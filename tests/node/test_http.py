@@ -917,11 +917,28 @@ def test_hl9_health_is_logged_at_debug(level, lines, fake_ollama, sidecar, capsy
     capsys.readouterr()
     for i in range(10):
         httpx.get(car.url + "/seriatim/health", headers={"x-request-id": f"h{i}"})
-    logged = log_lines(capsys.readouterr().out)
+    logged = _health_lines(capsys, lines)
     assert len(logged) == lines
     for i, d in enumerate(logged):
         del d["ts"]
         assert d == _health_line(f"h{i}", "ok", 200, b'{"status":"ok"}')
+
+
+HEALTH_LOG_WAIT_S = 1.0
+
+
+def _health_lines(capsys, n: int) -> list[dict]:
+    """The health lines logged so far, read until there are `n` or `HEALTH_LOG_WAIT_S` passes.
+    Health logs after it sends (#117), so a client can see the response before its line is
+    written. The deadline never fails here: the caller asserts the exact list, so a missing
+    line still fails, and with `n` 0 a late line has the whole wait to show up."""
+    lines: list[dict] = []
+    deadline = time.monotonic() + HEALTH_LOG_WAIT_S
+    while True:
+        lines.extend(log_lines(capsys.readouterr().out))
+        if (n and len(lines) >= n) or time.monotonic() > deadline:
+            return lines
+        time.sleep(0.002)
 
 
 def _health_line(rid: str, outcome: str, status_: int, body: bytes) -> dict:
@@ -954,7 +971,7 @@ def test_hl9_a_degraded_health_line(sidecar, capsys):
         car = sidecar(f"http://127.0.0.1:{closed.getsockname()[1]}", gate=gate, log_level="DEBUG")
         capsys.readouterr()
         httpx.get(car.url + "/seriatim/health", headers={"x-request-id": "d1"}, timeout=30)
-        (line,) = log_lines(capsys.readouterr().out)
+        (line,) = _health_lines(capsys, 1)
         del line["ts"]
         degraded = b'{"status":"degraded","reasons":["ollama_unreachable"]}'
         assert line == _health_line("d1", "degraded", 503, degraded)
