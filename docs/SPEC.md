@@ -1797,7 +1797,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   5. Send a smoke request through the gateway.
   6. Upgrade the other nodes.
 
-  Supported Ollama versions are listed in `README.md`; the first is 0.40.16.
+  Supported Ollama versions are listed in `README.md`; the first is 0.40.16. The PPE job
+  verifies only the current pin in `ppe/compose.yaml`; each earlier version was verified
+  while it was pinned.
 
   The gateway's model rollout (REQ-71) never upgrades Ollama; upgrades follow these steps
   only.

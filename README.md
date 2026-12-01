@@ -181,8 +181,9 @@ set it the same way if you want Seriatim's immediate answer.) When that suite la
 section will name the exact versions verified: "a drop-in Ollama endpoint, verified against
 Ollama x.y with ollama-python a.b and openai c.d".
 
-Supported Ollama versions, each verified by the PPE run in CI:
-- 0.40.16, the first one targeted;
+Supported Ollama versions. The PPE run in CI verifies only the current pin, on every pull
+request; earlier versions were verified while they were pinned:
+- 0.40.16, the first one targeted, verified by the PPE until #118 moved the pin;
 - 0.40.19, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#118).
 
 ## What it does not do
