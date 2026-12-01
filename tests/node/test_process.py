@@ -62,29 +62,39 @@ def _serves(car: SidecarProcess) -> bool:
     return resp.headers.get("x-seriatim-node") == "node-a" and car.proc.poll() is None
 
 
+# #114: on Windows, closing after a refusal that left the body unread can reset the
+# connection, while the client still writes the body or before it reads the 503 (#122).
+# A reset is retried like a 503 but never counts as one. A refused connection or a timeout
+# is not caught, so a dead or hung sidecar still fails at once.
+_RESET = (httpx.ReadError, httpx.WriteError)
+
+
 def _starting_then_admitted(car: SidecarProcess) -> None:
-    """The first gated request is refused with NODE_STARTING, and every one is until
-    `drain_s` has passed since the process started; then one is admitted (REQ-12a)."""
+    """Gated requests are refused with NODE_STARTING until `drain_s` has passed since the
+    process started; then one is admitted (REQ-12a). The first 503 received has the
+    refusal's exact headers, and at least one must arrive before the admission."""
     listening = time.perf_counter()
-    first = _gated(car)
-    assert first.status_code == 503
-    assert first.json()["error_code"] == "NODE_STARTING"
-    assert 0 < int(first.headers["retry-after"]) <= DRAIN_S
-    assert first.headers["x-seriatim-gate"] == "refused"
-    deadline = time.monotonic() + DRAIN_S + WAIT_S
+    deadline = time.monotonic() + DRAIN_S + WAIT_S  # bounds every retry, the first included
+    first: httpx.Response | None = None
+    last_reset: Exception | None = None
     while True:
         try:
             resp = _gated(car)
-        except httpx.ReadError:
-            # #114: on Windows, closing after a refusal that left the body unread can reset
-            # the connection before the 503 is read. The loop retries it like a 503 (#122).
-            resp = None
-        if resp is not None and resp.status_code != 503:
-            break
-        if resp is not None:
+        except _RESET as exc:
+            last_reset = exc
+        else:
+            if resp.status_code != 503:
+                break
             assert resp.json()["error_code"] == "NODE_STARTING"
-        assert time.monotonic() < deadline, "the quarantine never ended"
+            if first is None:
+                first = resp
+                assert 0 < int(first.headers["retry-after"]) <= DRAIN_S
+                assert first.headers["x-seriatim-gate"] == "refused"
+        assert time.monotonic() < deadline, (
+            f"the quarantine never ended; last reset: {last_reset!r}"
+        )
         time.sleep(POLL_S)
+    assert first is not None, "admitted without a 503 NODE_STARTING first"
     admitted = time.perf_counter()
     assert resp.status_code == 200
     # The quarantine starts after the spawn and before the port listens.
