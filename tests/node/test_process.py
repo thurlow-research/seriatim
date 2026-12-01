@@ -73,10 +73,16 @@ def _starting_then_admitted(car: SidecarProcess) -> None:
     assert first.headers["x-seriatim-gate"] == "refused"
     deadline = time.monotonic() + DRAIN_S + WAIT_S
     while True:
-        resp = _gated(car)
-        if resp.status_code != 503:
+        try:
+            resp = _gated(car)
+        except httpx.ReadError:
+            # #114: on Windows, closing after a refusal that left the body unread can reset
+            # the connection before the 503 is read. The loop retries it like a 503 (#122).
+            resp = None
+        if resp is not None and resp.status_code != 503:
             break
-        assert resp.json()["error_code"] == "NODE_STARTING"
+        if resp is not None:
+            assert resp.json()["error_code"] == "NODE_STARTING"
         assert time.monotonic() < deadline, "the quarantine never ended"
         time.sleep(POLL_S)
     admitted = time.perf_counter()
