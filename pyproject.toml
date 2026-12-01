@@ -25,6 +25,7 @@ dev = [
     "pyyaml",
     "mutmut>=3.3,<4",
     "ruff",
+    "mypy",
     # Security scanners (SPEC REQ-63): exact versions, hash-verified through uv.lock.
     "bandit==1.9.4",
     "pip-audit==2.10.1",
@@ -39,6 +40,12 @@ select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["seriatim_node"]
+
+# SPEC REQ-63: the sidecar package is type-checked strictly (#124). Tests are not, yet.
+[tool.mypy]
+python_version = "3.12"
+files = ["node/seriatim_node"]
+strict = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -2386,6 +2386,8 @@ command output, and never just says "tests pass".
 
 - **REQ-63. CI on `ubuntu-latest` runs these checks:**
   - ruff (lint and format);
+  - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
+    (#124). Tests aren't type-checked yet;
   - pytest with coverage;
   - mutmut;
   - the contract lint (`openapi-spec-validator`, OpenAPI 3.1 only) and the
@@ -2617,7 +2619,7 @@ command output, and never just says "tests pass".
     the document chooses for itself, so a 3.0 contract fails. Every `$ref` must resolve.
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
-  `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
+  `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
   `mutation`, `contract-lint`, `ip-literals` and `pr-size`, and its roll-up job **`ci`**
   fails unless every one of them passed
   (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
