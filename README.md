@@ -179,8 +179,11 @@ the plain format with no extra keys. (The suite builds the `openai`
 client with `max_retries=0`. Its default of 2 retries turns a fast "busy" into a delay, so
 set it the same way if you want Seriatim's immediate answer.) When that suite lands, this
 section will name the exact versions verified: "a drop-in Ollama endpoint, verified against
-Ollama x.y with ollama-python a.b and openai c.d". The first Ollama version targeted is
-0.40.16.
+Ollama x.y with ollama-python a.b and openai c.d".
+
+Supported Ollama versions, each verified by the PPE run in CI:
+- 0.40.16, the first one targeted;
+- 0.40.19, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#118).
 
 ## What it does not do
 
