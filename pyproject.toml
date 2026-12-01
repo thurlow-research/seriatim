@@ -23,7 +23,7 @@ dev = [
     "openapi-spec-validator",
     "jsonschema",
     "pyyaml",
-    "mutmut>=3.3,<4",
+    "mutmut>=3.9.0,<4",
     "ruff",
     "mypy",
     # Security scanners (SPEC REQ-63): exact versions, hash-verified through uv.lock.
