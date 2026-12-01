@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypedDict
 
 import anyio
 import httpx
@@ -330,6 +330,23 @@ _HEALTH_OUTCOMES: Mapping[int | None, str] = MappingProxyType({200: "ok", 503: "
 _NO_GATE: Mapping[str, None] = MappingProxyType({"wait_ms": None, "hold_ms": None})
 
 
+class _Where(TypedDict, total=False):
+    """The route's fields on a dispatcher line (TD Appendix A), passed to `reply` as log
+    fields. `client` is added once auth has allowed the request."""
+
+    path: str
+    kind: str
+    scope: str
+    known: bool
+    client: str | None
+
+
+class _EnvelopeExtra(TypedDict, total=False):
+    """Optional `ErrorEnvelope` fields that `reply` adds to the body."""
+
+    hint: str
+
+
 def request_id_from(headers: list[tuple[bytes, bytes]]) -> str:
     """Keep the client's `X-Request-Id` only if there is exactly one and it is valid; else a
     fresh `uuid4().hex` (TD §2.4 step 2)."""
@@ -437,7 +454,8 @@ class _Dispatcher:
         if self.gate is None:  # a new Gate starts in its startup quarantine (REQ-12a)
             self.gate = Gate(s.slots, s.retry_after_s, s.drain_s, s.max_hold_s)
         owned = self.client is None
-        client = self.client = new_ungated_client(s) if owned else self.client
+        client = new_ungated_client(s) if self.client is None else self.client
+        self.client = client
         self.health_client = new_health_client(s)
         self.proxy = Proxy(s, self.gate, client, self.log, self.errors)
         try:
@@ -470,7 +488,7 @@ class _Dispatcher:
         log_level: str = "INFO",
         outcome: str = "rejected",
         extra_headers: list[tuple[bytes, bytes]] | None = None,
-        envelope: Mapping[str, object] | None = None,
+        envelope: _EnvelopeExtra | None = None,
         **log_fields: object,
     ) -> None:
         """Send an ungated error response and log it (`slot_end` is `none`: no slot). The
@@ -478,7 +496,11 @@ class _Dispatcher:
         the write does, with the body bytes actually sent (L2). `envelope` holds optional
         `ErrorEnvelope` fields, such as the 401's `hint`."""
         status, headers, body = self.errors.response(
-            code, message, gate_value="ungated", request_id=request_id, **(envelope or {})
+            code,
+            message,
+            gate_value="ungated",
+            request_id=request_id,
+            **(envelope or _EnvelopeExtra()),
         )
         sent = SentBytes(send)
         try:
@@ -507,7 +529,7 @@ class _Dispatcher:
         request_id: str,
         method: str,
         headers: list[tuple[bytes, bytes]],
-        where: Mapping[str, object],
+        where: _Where,
     ) -> None:
         """The 400, 401 or 403 for a refused `decision` (TD-slice-2 §2.4), through `reply`: one
         response, one line. It is sent before the body is read, so a request with a body gets
@@ -525,7 +547,7 @@ class _Dispatcher:
         else:
             message = _AUTH_MESSAGES[verdict]
         hinted = verdict is Verdict.MISSING and decision.api_key_seen
-        envelope = {"hint": X_API_KEY_HINT} if hinted else None
+        envelope: _EnvelopeExtra | None = {"hint": X_API_KEY_HINT} if hinted else None
         if has_body(headers):
             extra.append((b"connection", b"close"))
         principal = decision.principal
@@ -628,7 +650,7 @@ class _Dispatcher:
             await self.reply(send, ErrorCode.BAD_PATH, str(e), request_id=rid, method=method)
             return
         route = classify(method, raw_path)
-        where: dict[str, object] = {
+        where: _Where = {
             "path": raw_path.decode("latin-1"),
             "kind": route.kind.value,
             "scope": route.scope.value,

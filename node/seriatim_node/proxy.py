@@ -25,7 +25,7 @@ import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, MutableMapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anyio
 import httpx
@@ -758,7 +758,8 @@ class Proxy:
             received = 0
             # The raw bytes, as `aiter_raw()` gives them, but without its close at the end:
             # every upstream close is in step (a), where `close_timeout_s` bounds it (H26).
-            async for chunk in resp.stream:
+            # The client is an `AsyncClient`, so its response stream is async.
+            async for chunk in cast(httpx.AsyncByteStream, resp.stream):
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
                 outcome.tail = (outcome.tail + chunk)[-2:]
                 received += len(chunk)
