@@ -1797,7 +1797,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   5. Send a smoke request through the gateway.
   6. Upgrade the other nodes.
 
-  Supported Ollama versions are listed in `README.md`; the first is 0.40.16.
+  Supported Ollama versions are listed in `README.md`; the first is 0.40.16. The PPE job
+  verifies only the current pin in `ppe/compose.yaml`; each earlier version was verified
+  while it was pinned.
 
   The gateway's model rollout (REQ-71) never upgrades Ollama; upgrades follow these steps
   only.
@@ -2188,8 +2190,8 @@ command output, and never just says "tests pass".
 - **Component tests** start the real sidecar (uvicorn on an ephemeral loopback port) in front
   of a scriptable fake Ollama that is also a real HTTP server. Process-level tests (restart and
   duplicate start) run the sidecar as a subprocess.
-- **Real data over synthetic data.** The fake Ollama replays **captured real Ollama 0.40.16
-  responses** (`tests/fixtures/ollama-0.40.16.json`, recorded in the PPE). Hand-written
+- **Real data over synthetic data.** The fake Ollama replays **captured real Ollama 0.40.19
+  responses** (`tests/fixtures/ollama-0.40.19.json`, recorded in the PPE). Hand-written
   fixtures are used only for faults that cannot be captured: resets, stalls and malformed
   chunks.
   - **How the file is made and kept true.** `tools/capture_fixtures.py` records it against
