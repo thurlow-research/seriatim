@@ -95,10 +95,16 @@ Go's. (Every other non-ASCII rune folds to a non-ASCII one in Go, so it can't ma
 name.) N3 checks the four runes and that no other code point folds to ASCII.
 
 ```python
-class BadBody(ValueError): ...      # → 400 BAD_REQUEST_BODY
-class Ambiguous(ValueError): ...    # → 400 NUM_CTX_AMBIGUOUS
+class BadBody(ValueError): ...  # → 400 BAD_REQUEST_BODY
+
+
+class Ambiguous(ValueError): ...  # → 400 NUM_CTX_AMBIGUOUS
+
+
 class Unsupported(ValueError): ...  # → 400 NUM_CTX_UNSUPPORTED_ROUTE
-class OverLimit(ValueError):        # → 422 NUM_CTX_EXCEEDS_LIMIT
+
+
+class OverLimit(ValueError):  # → 422 NUM_CTX_EXCEEDS_LIMIT
     limit: int
 ```
 
