@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 # Pinned runtime dependencies (TD-slice-1 §1). uvicorn without [standard], so only h11 is used.
 dependencies = [
     "starlette==1.10.0",
-    "uvicorn==0.54.0",
+    "uvicorn==0.55.0",
     "httpx==0.28.1",
     "anyio==4.16.0",
     "pydantic-settings==2.16.3",
