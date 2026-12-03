@@ -1,8 +1,16 @@
 # TD — Slice 3: the `num_ctx` policy
 
-**Status:** revision 1, for review. **Date:** 2026-12-03. The design for ADR-001 §10's S3 row.
+**Status:** revision 2, for review. **Date:** 2026-12-03. The design for ADR-001 §10's S3 row.
 §10 lists 16 questions, each with options and a recommendation. This TD follows every
 recommendation until a ruling on #36 says otherwise.
+
+**Revision 2** answers the pre-review on #130:
+- Go's folding rule is corrected (§2.1, N2, N3, P9);
+- N6's brute-force oracle is made sound;
+- Q9 now follows SPEC §5's failure table;
+- Q3 lists the SPEC and ADR amendment it needs;
+- the config details (§2.2) and the S3-2 guard (§9) are fixed;
+- `app.py` is added to §1, and Appendix B gains A7 and C1.
 
 Enforced: no
 
@@ -41,16 +49,19 @@ S4a").
 | 2 | `node/seriatim_node/config.py` | the `num_ctx_limits` setting, its validation and the overlap check (§2.2, load step 8) |
 | 3 | `node/seriatim_node/gate.py` | `HolderInfo.model`, and `Lease.set_model()` (§2.3) |
 | 4 | `node/seriatim_node/proxy.py` | the inspection step between reading the body and sending it, the `BodyRefused` replies, and the `model` log field (§2.4) |
-| 5 | `tests/node/test_num_ctx.py` (new) | N1 to N7 |
-| 6 | `tests/node/test_http_num_ctx.py` (new) | N8 to N10 |
-| 7 | `tests/node/harness.py` | `make_settings(num_ctx_limits=…)` |
-| 8 | `tests/node/test_http.py` | L1's field list gains `model`; H24's note says it runs with no limits (Appendix B) |
-| 9 | `tests/node/test_gate.py` | G6 shows the holder's `model` |
-| 10 | `tests/behaviour/test_sidecar.py` | P8 and P9 |
-| 11 | `ppe/compose.yaml` and `ppe/node.toml` (new) | `node-a` reads a config file with limits (§6, Q13) |
-| 12 | `.env.example` | limits are set in the TOML file, never in the environment |
-| 13 | `docs/design/TD-slice-1.md` | the rows S3 changes (Appendix B) |
-| 14 | `docs/design/TD-slice-3.md` | the details fixed by the code, and `Enforced: yes` in S3-4 |
+| 5 | `node/seriatim_node/app.py` | the lines the dispatcher logs itself (auth refusals, `/seriatim/*` replies) carry `model: null` (§2.4); S3-2's `main()` guard, removed in S3-3 (§9) |
+| 6 | `tests/node/test_num_ctx.py` (new) | N1 to N7 |
+| 7 | `tests/node/test_http_num_ctx.py` (new) | N8 to N10 |
+| 8 | `tests/node/harness.py` | `make_settings(num_ctx_limits=…)` |
+| 9 | `tests/node/test_http.py` | L1's field list gains `model`; H24's note says it runs with no limits (Appendix B) |
+| 10 | `tests/node/test_gate.py` | G6 shows the holder's `model` |
+| 11 | `tests/node/test_config.py` | C1's `model_dump()` gains `num_ctx_limits: ()` (Appendix B) |
+| 12 | `tests/node/test_http_auth.py` | A7 sends `{}` to the gated `/v1` pairs (Appendix B) |
+| 13 | `tests/behaviour/test_sidecar.py` | P8 and P9 |
+| 14 | `ppe/compose.yaml` and `ppe/node.toml` (new) | `node-a` reads a config file with limits (§6, Q13) |
+| 15 | `.env.example` | limits are set in the TOML file, never in the environment |
+| 16 | `docs/design/TD-slice-1.md` and `TD-slice-2.md` | the rows S3 changes (Appendix B) |
+| 17 | `docs/design/TD-slice-3.md` | the details fixed by the code, and `Enforced: yes` in S3-4 |
 
 **No new dependency.** The contract already has the three codes, `limit`, `hint` and
 `Slot.model`, so **no contract change** either. The SPEC and ADR changes are in §7.
@@ -64,15 +75,30 @@ Pure functions, with no I/O, so N1 to N7 test them directly.
 #### Why the check must read keys the way Ollama does
 
 Ollama decodes a request with Go's `encoding/json` into a struct (`ChatRequest`,
-`GenerateRequest`, `EmbedRequest`, and so on). Two of its rules decide what Ollama actually
-uses, and the check must follow them, or a request can carry a `num_ctx` that the check never
-sees:
+`GenerateRequest`, `EmbedRequest`, and so on), through gin's `ShouldBindJSON`.
+
+**The build this was checked against.** Ollama 0.40.19 (the PPE pin):
+- its `go.mod` says `go 1.26.10`, and its Dockerfile builds with that toolchain;
+- the Dockerfile sets no `GOEXPERIMENT` and no build tags;
+- Go 1.26.10's experiment baseline does not include `jsonv2`, so `encoding/json` is the v1
+  implementation, with `fold.go` (`//go:build !goexperiment.jsonv2`).
+
+The v2-backed `encoding/json` (`GOEXPERIMENT=jsonv2`) matches names differently, and this TD
+does not cover it. A pin move re-checks these three facts, and P9 is the run-time proof.
+
+Two rules of that decoder decide what Ollama actually uses. The check must follow them, or a
+request can carry a `num_ctx` that the check never sees:
 
 1. **Top-level field names are matched case-insensitively.** Go prefers an exact match but
-   accepts a folded one, so `"OPTIONS"`, `"Options"` and `"optıons"` (dotless ı) all fill
-   `options`. Go folds a name by upper-casing ASCII letters and mapping every other rune `r`
-   to `unicode.ToUpper(unicode.ToLower(r))`. Four non-ASCII runes fold to ASCII that way:
-   `ſ` (U+017F) → `S`, `K` (U+212A, Kelvin) → `K`, `ı` (U+0131) → `I`, and `İ` (U+0130) → `I`.
+   accepts a folded one, so `"OPTIONS"`, `"Options"` and `"optionſ"` (long s) all fill
+   `options`. Go's `foldName` upper-cases ASCII letters and maps every other rune to
+   `foldRune(r)`, the smallest rune in `r`'s `unicode.SimpleFold` orbit.
+   - Only two non-ASCII runes have an ASCII letter in their orbit: `ſ` (U+017F, orbit
+     `S s ſ`) → `S`, and `K` (U+212A, Kelvin, orbit `K k K`) → `K`.
+   - `ı` (U+0131) and `İ` (U+0130) are their own orbits. Go 1.26.10's `caseOrbit` table maps
+     each to itself, because only the Turkic mappings relate them to `i`. So `optıons` is
+     **not** `options` to Ollama.
+
    P9 shows real Ollama using a folded `options`.
 2. **A repeated field is decoded again, and the last one wins.** For `options`, which is a
    map, Go merges the second object into the first. `{"options":{"num_ctx":1},"options":{}}`
@@ -88,11 +114,18 @@ Inside `options`, Ollama's `Options.FromMap` looks each key up **exactly** (`num
 ```python
 def fold(key: str) -> str
 ```
-Go's folding, as above: ASCII letters upper-cased; `ſ`→`S`, `K`→`K`, `ı`→`I`, `İ`→`I`; every
-other character unchanged. That is exact for the purpose here: a key folds to one of the
-ASCII names `MODEL`, `OPTIONS` or `NUM_CTX` under this function exactly when it does under
-Go's. (Every other non-ASCII rune folds to a non-ASCII one in Go, so it can't match an ASCII
-name.) N3 checks the four runes and that no other code point folds to ASCII.
+Go's folding, as above: ASCII letters upper-cased; `ſ`→`S` and `K`→`K`; every other character
+unchanged. That is exact for the purpose here: a key folds to one of the ASCII names `MODEL`,
+`OPTIONS` or `NUM_CTX` under this function exactly when it does under Go's. Every other
+non-ASCII rune folds to a non-ASCII one in Go, so it can't match an ASCII name.
+
+`fold` is not Python's `str.upper()`, which maps `ı` to `I`. N3 checks:
+- the two runes;
+- that `ı` and `İ` stay non-ASCII;
+- that no other code point folds to ASCII.
+
+The sidecar would be safe if it also folded `ı`, because that only refuses more. But it
+would refuse bodies Ollama reads plainly, and P9 would then prove the wrong rule.
 
 ```python
 class BadBody(ValueError): ...  # → 400 BAD_REQUEST_BODY
@@ -147,9 +180,14 @@ The checks, in this order. The first that fails raises:
    that is not a `bool`, so `true`, `4096.0`, `4.096e3`, `"4096"`, `null`, `0` and `-1` are
    all `Ambiguous` (Q8).
 5. **Route (`Unsupported`):** on `/v1/*`, any `num_ctx` at all.
-6. **Limit (`OverLimit`):** with limits configured, `model` matched to a pattern
-   (`Limits.limit_for`), and the value above that pattern's `max`. A request with no `num_ctx`,
-   with no `model`, or whose model matches no pattern is not limited (Q9).
+6. **Model (`BadBody`):** with limits configured, a native route, and a `num_ctx` present,
+   the limit check needs `model`. If `model` is missing, not a string, or empty, the result is
+   400 `BAD_REQUEST_BODY`, as SPEC §5's failure table says ("`model` missing or not a string
+   … when a check needs the body") (Q9).
+   - With no `num_ctx`, or on `/v1`, no check needs `model`, so it may be absent. S1's S17
+     posts `{}` to `/v1/chat/completions`, and that still passes.
+7. **Limit (`OverLimit`):** `model` matched to a pattern (`Limits.limit_for`), and the value
+   above that pattern's `max`. A model that matches no pattern is not limited (Q9).
 
 `inspect` is called only when a check applies (§3). Nothing in it changes `parsed` or the
 body.
@@ -194,8 +232,22 @@ def overlaps(a: str, b: str) -> bool
 
 So `qwen2.5:*` and `qwen*` overlap (on `qwen2.5:x`), and `*:q4*` and `llama3*` overlap (on
 `llama3:q4`). `qwen2.5:*` and `llama3:*` don't. `*` overlaps every pattern, so `*` can only be
-the sole pattern. N6 checks `overlaps` against brute-force enumeration of short names, with
-Hypothesis.
+the sole pattern.
+
+**N6's oracle, and why it is sound.** If two patterns share a name, they share one of length
+at most `lit(a) + lit(b)`, where `lit` counts a pattern's literal (non-`*`) characters.
+- Take a shortest shared name. If one of its characters were matched by a `*` in both
+  patterns, deleting it would leave a shorter name that both patterns still match. So every
+  character is matched by a literal of at least one pattern.
+- Each literal matches at most one character of the name, so the name has at most
+  `lit(a) + lit(b)` characters.
+- Each character equals a literal, so names over the patterns' own literal characters are
+  enough.
+
+N6's brute force therefore enumerates every name over `{a, b, :}` of length up to
+`lit(a) + lit(b)`, and nothing shorter is assumed. With patterns of up to 5 characters, that
+is at most 10, or about 88 000 names for the worst pair. `aaaaa*` and `*bbbbb`, which share
+only `aaaaabbbbb` and longer names, are in N6's fixed table.
 
 ### 2.2 `config.py`
 
@@ -203,6 +255,12 @@ Hypothesis.
   `keys` is (Q10).
   - `SERIATIM_NODE_NUM_CTX_LIMITS` in the environment → exit 2.
   - Each table has `pattern` and `max`, and no other key.
+- **Errors use the existing `_where()` prefix:** `SERIATIM_NODE_NUM_CTX_LIMITS[i].max`, for
+  example. An unknown key in a table is shown as `<unknown field>`, as for `keys`. It is
+  never named, because `_where()` can't tell a limits table from a keys table, and keys must
+  never be echoed. `pattern` values may be named: they are not secrets.
+- **The load steps.** The new check is step 8. The startup warning moves from step 8 to
+  step 9, and stays last, after every check has passed.
 - **Load step 8,** after the keys (step 7). It builds `Limits`, which checks:
   - **the form:** each `pattern` matches `^[a-z0-9_.:/*-]{1,200}$` and is in normal form.
     That means no upper case and no `registry.ollama.ai/` or `library/` prefix. Its last
@@ -213,7 +271,8 @@ Hypothesis.
   - **no overlap:** no two patterns overlap (§2.1). The `ConfigError` names both patterns and
     a name they share.
 
-  Each failure exits 2, naming `num_ctx_limits[i].<field>`, as the keys errors do.
+  Each failure exits 2, naming `SERIATIM_NODE_NUM_CTX_LIMITS[i].<field>`, as the keys
+  errors do.
 - **`Settings.limits()`** returns the `Limits`, or None when there are none. With None,
   nothing is checked (REQ-8).
 
@@ -238,6 +297,9 @@ Hypothesis.
 - **The slot.** Nothing was sent, so `sent_upstream` stays false, and `_end` frees the slot
   with **no drain** (REQ-10, "Rejected before Ollama"). No new path is needed in `_end`.
 - **The log line** gains `model` after `client`: the holder's model, or `null`.
+  - The lines `app.py` logs itself never reach the proxy, so they carry `model: null`. These
+    are the auth refusals, and the `/seriatim/*` 404 and 405 replies.
+  - Every request line then has the same fields (L1).
 
 ## 3. Request flow
 
@@ -267,6 +329,10 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
 
    **If no check applies,** a parse failure is ignored (Q3): the body goes to Ollama
    unchanged, as in S1 (H24).
+
+   **On `/v1`, an empty or non-JSON body is 400 `BAD_REQUEST_BODY`,** because REQ-9's check
+   needs it (REQ-8's last rule). Ollama refuses such a body too. S2's A7 sent empty `/v1`
+   bodies, so it changes (Appendix B).
 6. **Send** the **original bytes**, never a re-serialisation (REQ-7). The parse result is
    used only for the decision.
 
@@ -274,7 +340,7 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
 
 | Condition | Reply | `X-Seriatim-Gate` | log `outcome` | slot |
 |---|---|---|---|---|
-| The body is not UTF-8, not JSON, too deep, `NaN`, or not an object, while a check applies | 400 `BAD_REQUEST_BODY` | `acquired` | `rejected` | freed, no drain |
+| The body is not UTF-8, not JSON, too deep, `NaN`, or not an object, while a check applies; or `model` is missing, not a string, or empty when the limit check needs it (§2.1 step 6) | 400 `BAD_REQUEST_BODY` | `acquired` | `rejected` | freed, no drain |
 | A duplicate key, a bad `options`, both placements, or a bad `num_ctx` type | 400 `NUM_CTX_AMBIGUOUS` | `acquired` | `rejected` | freed, no drain |
 | `num_ctx` on `/v1/*` | 400 `NUM_CTX_UNSUPPORTED_ROUTE`, `hint`: "use the native /api/chat (or /api/generate, /api/embed) with options.num_ctx" | `acquired` | `rejected` | freed, no drain |
 | Over the pattern's `max` | 422 `NUM_CTX_EXCEEDS_LIMIT`, `limit`: the `max`, `hint`: "lower num_ctx to at most <max> on this node" | `refused` | `num_ctx_limit` | freed, no drain |
@@ -308,7 +374,7 @@ max = 16384
 | `num_ctx_limits` | 0 to 256 tables, only in the TOML file; `SERIATIM_NODE_NUM_CTX_LIMITS` in the environment → exit 2 (Q10) |
 | `num_ctx_limits[].pattern` | `^[a-z0-9_.:/*-]{1,200}$`, in normal form (§2.2), unique, overlapping no other (§2.1) |
 | `num_ctx_limits[].max` | integer, 1 to 2³¹−1 (Q11) |
-| any other key in a table | exit 2, naming it |
+| any other key in a table | exit 2; the key is shown as `<unknown field>`, never named (§2.2) |
 
 **PPE.** `node-a` gets `SERIATIM_NODE_CONFIG=/opt/seriatim-config/node.toml`, read-only, from
 the new `ppe/node.toml` (Q13). It sets `qwen2.5:0.5b` to 32768, which covers P1's 30000, and
@@ -318,6 +384,11 @@ leaves the other two models unlimited.
 
 - **SPEC REQ-8.** Name the setting and its file-only rule. State the normal form, the overlap
   test and Go's folding, and give the tests: N1–N10, P8, P9.
+- **SPEC REQ-7 and ADR-001 D4, if Q3 is ruled (a).** Both say a body is read only to apply
+  REQ-8 and REQ-9 (and, on the gateway, to read `model`). Q3 (a) also reads `model` for the
+  holder (REQ-17) and the log (REQ-22) when no check applies. Each gains: "and on the sidecar
+  to record `model` for status and the log, by a parse that never refuses or changes the
+  body". With Q3 (b), neither changes.
 - **SPEC REQ-9.** Tests: N4, N8.
 - **SPEC REQ-22.** The `model` field.
 - **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is.
@@ -335,17 +406,17 @@ leaves the other two models unlimited.
 | id | test | REQ |
 |---|---|---|
 | N1 | `parse_body` → `BadBody` for `{"a":`, the invalid UTF-8 `\xff\xfe`, a UTF-8 BOM, UTF-16 JSON, `NaN`, `Infinity`, `[1]`, `"x"`, `null`, and 100 000 nested `[`. It accepts `{}`, unusual whitespace, `\u` escapes and big integers, and it reads `model` | 8 |
-| N2 | `inspect` → `Ambiguous` for: two `model`s; `options` twice; `options` and `OPTIONS`; `options` and `optıons`, `optİons` and `optionſ`; `num_ctx` twice in `options`; `options` as `[]`, `1` or `"x"`; `num_ctx` both at the top level and in `options`, with equal values; `num_ctx` as `true`, `4096.0`, `4.096e3`, `"4096"`, `null`, `0` and `-1`. A `"NUM_CTX"` inside `options` is not `num_ctx` (Ollama ignores it). `options: null` is absent | 8 |
-| N3 | `fold`: the four runes and ASCII as §2.1 gives them. Over every code point, `fold(c)` is ASCII only for ASCII, `ſ`, `K`, `ı` and `İ`. `"options"` is read as `options` | 8 |
+| N2 | `inspect` → `Ambiguous` for: two `model`s; `options` twice; `options` and `OPTIONS`; `options` and `optionſ`, and `options` and `OPTIONſ`; `num_ctx` twice in `options`; `options` as `[]`, `1` or `"x"`; `num_ctx` both at the top level and in `options`, with equal values; `num_ctx` as `true`, `4096.0`, `4.096e3`, `"4096"`, `null`, `0` and `-1`. A `"NUM_CTX"` inside `options` is not `num_ctx` (Ollama ignores it). `options: null` is absent. `options` with `optıons` or `optİons` is **not** a duplicate (Go doesn't fold them). With limits, a native `num_ctx` and `model` missing, `1`, `null` or `""` → `BadBody`; the same with no `num_ctx` passes | 8 |
+| N3 | `fold`: ASCII, `ſ` → `S` and `K` → `K` as §2.1 gives them; `ı` and `İ` unchanged. Over every code point, `fold(c)` is ASCII only for ASCII, `ſ` and `K`. `"optionſ"` is read as `options`; `"optıons"` is not | 8 |
 | N4 | `/v1/*`: `num_ctx` at the top level, in `options` or folded → `Unsupported`, with limits or without. A `/v1` body with no `num_ctx` passes. The strict rules come first (a duplicate is `Ambiguous`, not `Unsupported`) | 9 |
-| N5 | Config: valid tables load in order. These each exit 2, naming the field: a bad pattern character, upper case, the `library/` or `registry.ollama.ai/` prefix, a missing tag without `*`, `max` 0, 2³¹ or `"1"`, an unknown key, 257 tables, a repeated pattern, and limits in the environment | 23, 8 |
-| N6 | `overlaps`: a table of pairs (the §2.1 examples, `*` with anything, identical patterns, disjoint tags), plus Hypothesis over patterns of up to 6 characters from `{a, b, :, *}`, compared with brute-force matching of every name of up to 8 characters. A config with an overlapping pair → exit 2, naming both and a shared name | 8 |
+| N5 | Config: valid tables load in order. These each exit 2, naming the field: a bad pattern character, upper case, the `library/` or `registry.ollama.ai/` prefix, a missing tag without `*`, `max` 0, 2³¹ or `"1"`, an unknown key, 257 tables, a repeated pattern, and limits in the environment. Each message starts `SERIATIM_NODE_NUM_CTX_LIMITS[i]`; an unknown key shows as `<unknown field>`, and its name is in no output. With the flag set, the startup warning is still the last line, after step 8 | 23, 8 |
+| N6 | `overlaps`: a table of pairs (the §2.1 examples, `*` with anything, identical patterns, disjoint tags, and `aaaaa*` with `*bbbbb`), plus Hypothesis over patterns of up to 5 characters from `{a, b, :, *}`, compared with brute-force matching of every name over `{a, b, :}` of length up to `lit(a) + lit(b)` (§2.1). A config with an overlapping pair → exit 2, naming both and a shared name | 8 |
 | N7 | `normalise_name` and `limit_for`: `Llama3`, `library/llama3`, `registry.ollama.ai/library/llama3:latest` → `llama3:latest`; `hf.co/…` keeps its host; `limit_for` gives each pattern's `max`, and None for no match, an empty name or no limits | 8 |
-| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` | 7, 8, 9, 10 |
+| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` (an empty `/v1` body included), while `{}` on `/v1` passes | 7, 8, 9, 10 |
 | N9 | The holder's `model`: during a held request, `gate.slots()` shows the request's `model` (raw, not normalised), and None for an unparsable body, `/api/create` and an unknown gated pair. The log line has `model` after `client`, and `null` where unknown | 17, 22 |
 | N10 | A 32 MiB body with limits: while it is parsed, `GET /seriatim/health` answers within `WAIT_S`, because the parse runs in a thread. A hold limit shorter than the parse ends it as `LOCK_HOLD_EXCEEDED` | 8, 12 |
 | P8 | PPE wire capture, with `ppe/node.toml`: a `/api/chat` body for `qwen2.5:0.5b` with `num_ctx` 30000, unusual key order, whitespace and escapes → the bytes captured on the wire equal the bytes sent. The same with 40000 → 422, and **no** request is captured | 7, 8 |
-| P9 | PPE, Ollama's folding: `{"model":"qwen2.5:0.5b","optıons":{"num_ctx":6144}}` sent straight to Ollama (`DIRECT_URL`, through `dbg-a`) → `/api/ps` `context_length` is 6144, so Ollama reads the folded key. The same body through the sidecar with `num_ctx` 40000 → 422 | 8 |
+| P9 | PPE, Ollama's folding: `{"model":"qwen2.5:0.5b","optionſ":{"num_ctx":6144}}` sent straight to Ollama (`DIRECT_URL`, through `dbg-a`) → `/api/ps` `context_length` is 6144, so Ollama reads the folded key. The same with `OPTIONS` and 7168. The `optionſ` body through the sidecar with `num_ctx` 40000 → 422 | 8 |
 
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)
 
@@ -359,9 +430,17 @@ leaves the other two models unlimited.
 | PR | Scope | IDs | Needs |
 |---|---|---|---|
 | S3-1 | `num_ctx.py`: `fold`, `parse_body`, `inspect` | N1–N4 | this TD merged |
-| S3-2 | `normalise_name`, `Pattern`, `Limits`, `overlaps`, and the config setting | N5–N7 | S3-1 |
-| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field | N8–N10 | S3-2 |
+| S3-2 | `normalise_name`, `Pattern`, `Limits`, `overlaps`, and the config setting, with the guard below | N5–N7 | S3-1 |
+| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard | N8–N10 | S3-2 |
 | S3-4 | the PPE config, P8 and P9; SPEC and ADR (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
+
+**The S3-2 guard (fail closed).** S3-2 accepts `[[num_ctx_limits]]`, but nothing enforces
+them until S3-3. In between, a node with limits configured must not start as if they were
+enforced, so S3-2 follows S2-2's `KEYS_NOT_ENFORCED`:
+- `main()`, in the same `try` as `load_settings`, raises `ConfigError(app.LIMITS_NOT_ENFORCED)`
+  when `num_ctx_limits` is not empty;
+- it prints `seriatim-node: <message>` and exits 2 before the lock is taken;
+- S3-2 tests the guard, and S3-3 removes the guard and its test.
 
 Each PR stays within 15 files and 150 KB, and gets its own review.
 
@@ -373,13 +452,13 @@ Each has options and a recommendation (**R**). The TD follows each R until ruled
 |---|---|---|---|
 | Q1 | How is a request's `model` matched to a pattern? | (a) the raw string, exactly; (b) Ollama's short form: lower case, the `registry.ollama.ai/` and `library/` prefixes dropped, `:latest` added | **b.** Ollama resolves `Llama3` and `llama3` to `llama3:latest`, so with (a) a request could dodge a limit by changing its spelling |
 | Q2 | With no limits configured, do native routes get the strict checks? | (a) no, nothing is checked; (b) yes, the 400s always apply | **a.** It's REQ-8's wording, and it keeps S1's opaque-body behaviour (H24) for nodes with no limits. `/v1` is checked either way (REQ-9) |
-| Q3 | Is `model` read for the holder and the log when no check applies? | (a) yes, by a parse that never refuses; (b) only when a check applies | **a.** REQ-17 wants the holder's model whenever it is known, and the parse runs in a thread anyway |
+| Q3 | Is `model` read for the holder and the log when no check applies? | (a) yes, by a parse that never refuses; (b) only when a check applies | **a.** REQ-17 wants the holder's model whenever it is known, and the parse runs in a thread anyway. But (a) reads bodies REQ-7 and ADR D4 say are read only for REQ-8 and REQ-9, so it needs the amendment in §7. With (b), a node with no limits shows `model` only on `/v1` |
 | Q4 | Is a top-level `num_ctx` on a native route checked? Ollama ignores it there | (a) yes, as `options.num_ctx` is; (b) no | **a.** REQ-8 reads both placements. Checking a value Ollama ignores costs nothing, and refusing both together needs it read anyway |
 | Q5 | Follow Go's case folding for top-level keys? | (a) yes (§2.1); (b) exact keys only | **a.** With (b), `{"OPTIONS":{"num_ctx":…}}` passes unchecked, and Ollama uses it (P9) |
 | Q6 | Is a duplicate key at the top level or in `options` that is not one the check needs (`stream` twice, say) ambiguous? | (a) yes; (b) only `model`, `options` and `num_ctx` | **a.** REQ-8 says "duplicate JSON keys at any level the check reads", and a body with duplicates is one no client should send |
 | Q7 | `options: null`, and an `options` that is not an object? | (a) `null` is absent, any other non-object is `NUM_CTX_AMBIGUOUS`; (b) both `BAD_REQUEST_BODY` | **a.** Go treats `null` as absent; a non-object `options` can't be read for `num_ctx`, which is what the code is about |
 | Q8 | `num_ctx: null`? | (a) `NUM_CTX_AMBIGUOUS`; (b) absent | **a.** REQ-8: "not a positive integer" |
-| Q9 | `num_ctx` present with limits configured, but `model` missing, not a string, or matching no pattern? | (a) forwarded unlimited; (b) `NUM_CTX_AMBIGUOUS` | **a.** Limits are per pattern; Ollama itself refuses a missing model. An operator who wants every model limited sets `*` as the sole pattern |
+| Q9 | `num_ctx` present on a native route with limits configured, but `model` missing, not a string or empty, or matching no pattern? | (a) missing, non-string or empty → 400 `BAD_REQUEST_BODY`; no matching pattern → forwarded unlimited; (b) all of them forwarded unlimited, with SPEC §5's failure-table row amended; (c) all of them `NUM_CTX_AMBIGUOUS` | **a.** It is SPEC §5's row as written ("`model` missing or not a string … when a check needs the body"), so no SPEC change. Limits are per pattern, so an unmatched model is not limited; an operator who wants every model limited sets `*` as the sole pattern. With no `num_ctx`, or on `/v1`, `model` isn't needed, so S17's `{}` still passes |
 | Q10 | Are the limits set in the TOML file only? | (a) yes, as `keys` are; (b) also as JSON in the environment | **a.** One way to set them, and an array of tables doesn't fit an environment variable |
 | Q11 | The bounds of `max`? | (a) 1 to 2³¹−1; (b) a smaller cap, such as 2²⁰ | **a.** Seriatim doesn't judge sizes; the cap only keeps the value in range for Ollama's integer |
 | Q12 | Parse in a worker thread? | (a) always; (b) only above a size; (c) never | **a.** One path, and N10 tests it; the cost of a thread hop is tiny next to inference |
@@ -417,4 +496,12 @@ A request line with `model` (TD-slice-2 Appendix A, plus `model` after `client`)
 - **H2 and P1** send `num_ctx` 30000 with no limits (H2), or under the PPE's 32768 (P1), so
   both are unchanged.
 - **S3 and the other `/v1` cases** in TD-slice-1 send no `num_ctx`, so REQ-9 never fires for
-  them.
+  them. S17 posts `{}`, which parses, so it is unchanged.
+- **A7** (TD-slice-2, `tests/node/test_http_auth.py`) posts an empty body to every infer pair.
+  On the three gated `/v1` pairs, that becomes 400 `BAD_REQUEST_BODY` (§3), so A7 sends `{}`
+  there. What A7 checks, the scope rules, is unchanged. TD-slice-2's A7 row notes it.
+- **C1** (`tests/node/test_config.py`) compares `Settings.model_dump()` exactly, so its
+  expected dict gains `"num_ctx_limits": ()` in S3-2.
+- **The PPE tests** run with `ppe/node.toml`'s limits from S3-4 on. Each native body they
+  send to `qwen2.5:0.5b` either has no `num_ctx` or one within 32768, and has a string
+  `model`. S3-4 runs the whole PPE suite, and lists any test the check now refuses.
