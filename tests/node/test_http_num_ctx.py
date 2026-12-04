@@ -169,11 +169,38 @@ FOUR_HUNDREDS = [
 ]
 
 
-def _assert_400(resp: httpx.Response, line: dict, code: ErrorCode, hint: str | None) -> None:
+NOT_JSON = "the body is not standard JSON"
+NO_MODEL = "the body has no model, which this node's num_ctx limits need"
+ON_V1 = "num_ctx is not supported on the /v1 routes"
+# Each refused body's `error`: the fixed text of `num_ctx.py`'s exception (§2.1, S3-1).
+MESSAGES = {
+    b'{"model":': NOT_JSON,
+    b'{"options":{"num_ctx":1}}': NO_MODEL,  # on /v1: ON_V1, below
+    b'{"model":"","options":{"num_ctx":1}}': NO_MODEL,
+    b"\xff\xfe": "the body is not UTF-8",
+    b'{"model":"m","model":"m"}': "the body gives model more than once",
+    b'{"model":"m","options":{},"OPTIONS":{}}': "the body gives options more than once",
+    b'{"model":"m","options":{"num_ctx":"4096"}}': "num_ctx is not a positive integer",
+    b'{"model":"m","num_ctx":1,"options":{"num_ctx":1}}': (
+        "num_ctx is given both at the top level and in options"
+    ),
+    b'{"model":"m","options":[]}': "options is not an object",
+    b'{"model":"m","num_ctx":1}': ON_V1,
+    b'{"model":"m","options":{"num_ctx":1}}': ON_V1,
+    '{"OPTIONſ":{"num_ctx":1}}'.encode(): ON_V1,
+    b"": NOT_JSON,
+    b'{"a":': NOT_JSON,
+    b"[]": "the body is not a JSON object",
+}
+
+
+def _assert_400(
+    resp: httpx.Response, line: dict, code: ErrorCode, hint: str | None, message: str
+) -> None:
     assert resp.status_code == 400, resp.content
     assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
     doc = resp.json()
-    assert doc["error_code"] == code.value
+    assert (doc["error_code"], doc["error"]) == (code.value, message)
     assert (doc["retryable"], doc["replay_safe"]) == (False, True)
     assert doc.get("hint") == hint
     assert "limit" not in doc
@@ -194,7 +221,7 @@ def test_n8_each_400_is_acquired_with_nothing_sent_and_the_slot_freed(
     car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
     log = Log(capsys)
     resp = _post(car, path, body, "n8-400")
-    _assert_400(resp, log.line("n8-400"), code, hint)
+    _assert_400(resp, log.line("n8-400"), code, hint, MESSAGES[body])
     assert fake_ollama.requests == []
     assert all_free(gate)
 
@@ -287,7 +314,8 @@ def test_n8_with_no_limits_v1_is_still_checked(
     car = sidecar(fake_ollama.url, gate=gate)
     log = Log(capsys)
     resp = _post(car, path, body, "n8-v1")
-    _assert_400(resp, log.line("n8-v1"), code, hint)
+    unsupported = code is ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE
+    _assert_400(resp, log.line("n8-v1"), code, hint, ON_V1 if unsupported else MESSAGES[body])
     assert fake_ollama.requests == []
     assert all_free(gate)
 
@@ -424,6 +452,50 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     assert spy.threads and car.server.thread.ident not in spy.threads  # a worker thread
     (req,) = [r for r in fake_ollama.requests if r.raw_path == b"/api/chat"]  # and the probe
     assert req.body == big
+
+
+class Blocked:
+    """Wraps `proxy.parse_body`: waits, with the GIL released, until the test lets it go."""
+
+    def __init__(self) -> None:
+        self.go = threading.Event()
+        self.started = threading.Event()
+        self.done = threading.Event()
+
+    def __call__(self, body: bytes):
+        self.started.set()
+        self.go.wait(WAIT_S * 2)
+        try:
+            return parse_body(body)
+        finally:
+            self.done.set()
+
+
+@pytest.mark.td("N10")
+def test_n10_the_hold_limit_never_waits_for_the_parse_thread(
+    fake_ollama, sidecar, monkeypatch, capsys
+):
+    """§3 step 2, `abandon_on_cancel`: the hold limit ends the request at once, while the parse
+    thread is still running; the thread finishes on its own later."""
+    _script_ok(fake_ollama)
+    blocked = Blocked()
+    monkeypatch.setattr(proxy, "parse_body", blocked)
+    gate, _ = ready_gate(max_hold_s=0.2)
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    log = Log(capsys)
+    try:
+        resp = _post(car, "/api/chat", WITHIN, "n10-abandon")
+        assert not blocked.done.is_set()  # answered while the parse was still running
+    finally:
+        blocked.go.set()
+    assert resp.status_code == 504
+    assert resp.json()["error_code"] == "LOCK_HOLD_EXCEEDED"
+    assert blocked.started.is_set() and blocked.done.wait(WAIT_S)
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+    line = log.line("n10-abandon")
+    assert (line["outcome"], line["slot_end"]) == ("hold_exceeded", "free")
+    _assert_model_after_client(line, None)
 
 
 @pytest.mark.td("N10")

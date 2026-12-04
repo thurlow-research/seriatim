@@ -480,6 +480,7 @@ BAD_PATTERNS = [
     # dropped once, leaving one; `:latest` would make 207 characters
     ('"library/library/llama3:8b"', "'library/library/llama3:8b' is not in normal form"),
     (f'"{"a" * 200}"', f"'{'a' * 200}' is not in normal form"),
+    ('"Llama3*"', "'Llama3*' is not in normal form; write 'llama3*'"),  # a `*` may be the tag
     (f'"{"a" * 193}"', f"'{'a' * 193}' is not in normal form; write '{'a' * 193}:latest'"),
 ]
 

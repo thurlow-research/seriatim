@@ -266,9 +266,8 @@ class BodyRefused(Exception):
     §2.4, §4): one of the three 400s, or the 422 with its `limit` and `hint`."""
 
     def __init__(self, code: ErrorCode, message: str, extra: dict[str, Any]) -> None:
-        super().__init__(message)
+        super().__init__(message)  # the reply's `error`
         self.code = code
-        self.message = message
         self.extra = extra
 
 
@@ -901,7 +900,7 @@ def _error_reply(outcome: Outcome) -> tuple[ErrorCode, str, dict[str, Any]] | No
     if outcome.hold_exceeded:
         return ErrorCode.LOCK_HOLD_EXCEEDED, "the request exceeded the hold limit", {}
     if isinstance(err, BodyRefused):  # the gate header is ErrorFactory's (TD-slice-3 §2.4)
-        return err.code, err.message, err.extra
+        return err.code, str(err), err.extra
     if isinstance(err, BodyTooLarge):
         return ErrorCode.BODY_TOO_LARGE, "the request body is too large", {}
     if isinstance(err, BodyTimeout):
