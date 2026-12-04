@@ -1,27 +1,51 @@
 """`num_ctx.py` (TD-slice-3 §2.1): the strict parse (N1), the inspection (N2), Go's folding (N3)
-and the `/v1` rule (N4).
+and the `/v1` rule (N4); the limits in the configuration (N5, §2.2), the overlap test (N6), and
+the names and `limit_for` (N7). Last, S3-2's `main()` guard, which S3-3 removes (no TD ID).
 
-`inspect` takes the configured limits; their real class is S3-2's. Here a small double gives a
-`max` per raw model name, and records the names it was asked about.
+N1 to N4 give `inspect` a small double for the limits, with a `max` per raw model name, that
+records the names it was asked about; N7 checks the real `Limits` with `inspect` too.
 """
 
 from __future__ import annotations
 
-import json
+import itertools
+import logging
+import os
+import re
 
 import pytest
+from harness import key_tables, limit_tables
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
+from seriatim_node import app
+from seriatim_node.auth import new_key
+from seriatim_node.config import (
+    ALLOW_WARNING,
+    LIMITS_VAR,
+    NO_KEYS,
+    ConfigError,
+    NumCtxLimit,
+    load_settings,
+)
 from seriatim_node.num_ctx import (
     KELVIN,
     LONG_S,
+    MAX_LIMIT,
     Ambiguous,
     BadBody,
+    Limits,
+    LimitsError,
     OverLimit,
     Parsed,
+    Pattern,
     Unsupported,
     fold,
     inspect,
+    normalise_name,
+    overlaps,
     parse_body,
+    shared_name,
 )
 
 DOTLESS_I = "\u0131"  # ı: Go folds it to itself (only the Turkic mappings relate it to i)
@@ -43,11 +67,7 @@ class FakeLimits:
 LIMITS = FakeLimits({"qwen2.5:0.5b": 32768})
 
 
-def body(**fields: object) -> bytes:
-    return json.dumps(fields).encode()
-
-
-def check(raw: bytes, *, v1: bool = False, limits: FakeLimits | None = None) -> None:
+def check(raw: bytes, *, v1: bool = False, limits: FakeLimits | Limits | None = None) -> None:
     inspect(parse_body(raw), v1=v1, limits=limits)
 
 
@@ -391,3 +411,448 @@ def test_v1_strict_rules_come_first(raw: bytes, error: type[Exception]) -> None:
     for limits in (None, LIMITS):
         with pytest.raises(error):
             check(raw, v1=True, limits=limits)
+
+
+# --- N5: the limits in the configuration (§2.2) ------------------------------------------------
+
+P = "SERIATIM_NODE_"
+FLAG = {P + "ALLOW_UNAUTHENTICATED": "true"}
+GOOD = [("qwen2.5:*", 32768), ("llama3.1:8b", 16384), ("hf.co/org/*:q4_k_m", 1)]
+
+
+def config_file(tmp_path, text: str) -> dict[str, str]:
+    """The flag (no keys needed) and a `SERIATIM_NODE_CONFIG` file holding `text`."""
+    path = tmp_path / "node.toml"
+    path.write_text(text, encoding="utf-8")
+    return FLAG | {P + "CONFIG": str(path)}
+
+
+def refused(environ: dict[str, str]) -> str:
+    with pytest.raises(ConfigError) as e:
+        load_settings(environ)
+    return str(e.value)
+
+
+def table(**fields: str) -> str:
+    """One `[[num_ctx_limits]]` table; each value is written as given, as TOML."""
+    return "[[num_ctx_limits]]\n" + "".join(f"{name} = {value}\n" for name, value in fields.items())
+
+
+def warnings_in(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.td("N5")
+def test_limits_load_in_order(tmp_path) -> None:
+    """N5 (REQ-23): valid tables load in order, and `Settings.limits()` checks with them."""
+    settings = load_settings(config_file(tmp_path, limit_tables(GOOD)))
+    assert settings.num_ctx_limits == tuple(NumCtxLimit(pattern=p, max=m) for p, m in GOOD)
+    limits = settings.limits()
+    assert isinstance(limits, Limits)
+    assert limits.patterns == tuple(Pattern(p, m) for p, m in GOOD)
+    assert load_settings(FLAG).limits() is None  # none configured: nothing is checked
+
+
+BAD_PATTERNS = [
+    ('"qwen 2:*"', "'qwen 2:*' does not match ^[a-z0-9_.:/*-]{1,200}$"),
+    ('"qwen2.5:é"', "'qwen2.5:é' does not match ^[a-z0-9_.:/*-]{1,200}$"),
+    ('"a:b\\n"', "'a:b\\n' does not match ^[a-z0-9_.:/*-]{1,200}$"),
+    ('""', "'' does not match ^[a-z0-9_.:/*-]{1,200}$"),
+    (f'"a:{"b" * 199}"', f"'a:{'b' * 199}' does not match ^[a-z0-9_.:/*-]{{1,200}}$"),
+    ('"Qwen2.5:*"', "'Qwen2.5:*' is not in normal form; write 'qwen2.5:*'"),
+    ('"QWEN2.5:*"', "'QWEN2.5:*' is not in normal form; write 'qwen2.5:*'"),
+    ('"library/llama3:8b"', "'library/llama3:8b' is not in normal form; write 'llama3:8b'"),
+    (
+        '"registry.ollama.ai/library/llama3:8b"',
+        "'registry.ollama.ai/library/llama3:8b' is not in normal form; write 'llama3:8b'",
+    ),
+    (
+        '"registry.ollama.ai/org/llama3:8b"',
+        "'registry.ollama.ai/org/llama3:8b' is not in normal form; write 'org/llama3:8b'",
+    ),
+    ('"llama3"', "'llama3' is not in normal form; write 'llama3:latest'"),
+    ('"hf.co/org/repo"', "'hf.co/org/repo' is not in normal form; write 'hf.co/org/repo:latest'"),
+    ('"*/repo"', "'*/repo' is not in normal form; write '*/repo:latest'"),
+    ('"llama3:8b/x"', "'llama3:8b/x' is not in normal form; write 'llama3:8b/x:latest'"),
+]
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize(("pattern", "message"), BAD_PATTERNS)
+def test_a_pattern_not_in_form_is_refused(tmp_path, pattern, message) -> None:
+    """N5: a bad character or length, upper case, a prefix Ollama drops, or no tag (without a
+    `*` in the last segment) → exit 2 naming the table, with the normal form where one exists.
+    """
+    text = limit_tables(GOOD[:1]) + table(pattern=pattern, max="1")
+    assert refused(config_file(tmp_path, text)) == f"{LIMITS_VAR}[1].pattern: {message}"
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize(
+    "pattern", ["llama3:latest", "*", "llama3*", "org/*", "hf.co/org/repo:*", "a-b_c.d:e"]
+)
+def test_patterns_in_normal_form_load(tmp_path, pattern) -> None:
+    """N5: a tag, or a `*` in the last segment that may match one, is normal form."""
+    settings = load_settings(config_file(tmp_path, limit_tables([(pattern, 1)])))
+    assert settings.num_ctx_limits == (NumCtxLimit(pattern=pattern, max=1),)
+
+
+MAX_TOO_BIG = 2**31
+BAD_FIELDS = [
+    ({"max": "0"}, "max", "Input should be greater than or equal to 1"),
+    ({"max": "-1"}, "max", "Input should be greater than or equal to 1"),
+    ({"max": str(MAX_TOO_BIG)}, "max", "Input should be less than or equal to 2147483647"),
+    ({"max": '"1"'}, "max", "Input should be a valid integer"),
+    ({"max": "1.0"}, "max", "Input should be a valid integer"),
+    ({"max": "true"}, "max", "Input should be a valid integer"),
+    ({"max": None}, "max", "Field required"),
+    ({"pattern": "1"}, "pattern", "Input should be a valid string"),
+    ({"pattern": None}, "pattern", "Field required"),
+]
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize(("fields", "field", "message"), BAD_FIELDS)
+def test_a_bad_field_names_its_table(tmp_path, fields, field, message) -> None:
+    """N5 (Q11): `max` is an integer from 1 to 2³¹−1, never a string, float or boolean; both
+    fields are required."""
+    values = {"pattern": '"llama3:8b"', "max": "1"} | fields
+    text = limit_tables(GOOD[:1]) + table(**{k: v for k, v in values.items() if v is not None})
+    assert refused(config_file(tmp_path, text)) == f"{LIMITS_VAR}[1].{field}: {message}"
+
+
+@pytest.mark.td("N5")
+def test_the_bounds_of_max_are_accepted(tmp_path) -> None:
+    text = limit_tables([("a:1", 1), ("a:2", MAX_LIMIT)])
+    assert MAX_LIMIT == 2**31 - 1
+    assert [x.max for x in load_settings(config_file(tmp_path, text)).num_ctx_limits] == [
+        1,
+        MAX_LIMIT,
+    ]
+
+
+@pytest.mark.td("N5")
+def test_limits_must_be_tables(tmp_path) -> None:
+    message = refused(config_file(tmp_path, 'num_ctx_limits = "x"\n'))
+    assert message.startswith(f"{LIMITS_VAR}: "), message
+
+
+UNKNOWN = "zq-unknown-name"  # a name that appears nowhere else
+
+
+@pytest.mark.td("N5")
+def test_an_unknown_key_is_never_named(tmp_path, node_env, monkeypatch, capsys, caplog) -> None:
+    """N5: an unknown key shows as `<unknown field>`, and its name is in no output."""
+    text = limit_tables(GOOD[:1]) + table(pattern='"llama3:8b"', max="1", **{UNKNOWN: '"v"'})
+    environ = config_file(tmp_path, text)
+    message = refused(environ)
+    assert message == f"{LIMITS_VAR}[1].<unknown field>: Extra inputs are not permitted"
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    with caplog.at_level(logging.DEBUG):
+        assert app.main([]) == 2
+    out, err = capsys.readouterr()
+    assert err == f"seriatim-node: {message}\n"
+    assert UNKNOWN not in out + err + caplog.text
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
+def tables_of(n: int) -> str:
+    return limit_tables([(f"m{i}:1b", 1) for i in range(n)])
+
+
+@pytest.mark.td("N5")
+def test_at_most_256_patterns(tmp_path) -> None:
+    limits = load_settings(config_file(tmp_path, tables_of(256))).limits()
+    assert limits is not None and len(limits.patterns) == 256
+    message = refused(config_file(tmp_path, tables_of(257)))
+    assert message == f"{LIMITS_VAR}: at most 256 patterns, not 257"
+
+
+@pytest.mark.td("N5")
+def test_a_repeated_pattern_is_refused(tmp_path) -> None:
+    text = limit_tables([("qwen2.5:*", 1), ("llama3:8b", 2), ("qwen2.5:*", 3)])
+    message = refused(config_file(tmp_path, text))
+    assert message == f"{LIMITS_VAR}[2].pattern: 'qwen2.5:*' is repeated: it is [0] too"
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize("value", ['[{"pattern":"qwen2.5:*","max":1}]', "x", ""])
+def test_limits_in_the_environment_are_refused(tmp_path, value) -> None:
+    """N5 (Q10): limits are set in the file only, as keys are."""
+    environ = config_file(tmp_path, limit_tables(GOOD)) | {LIMITS_VAR: value}
+    message = refused(environ)
+    assert message == f"{LIMITS_VAR}: limits are set in the {P}CONFIG file only"
+
+
+@pytest.mark.td("N5")
+def test_the_startup_warning_comes_after_step_8(tmp_path, caplog) -> None:
+    """N5: with the flag set, the startup warning is still logged last, so limits that step 8
+    refuses log none. Step 8 comes after the keys (step 7)."""
+    overlapping = limit_tables([("qwen2.5:*", 1), ("qwen*", 2)])
+    with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
+        message = refused(config_file(tmp_path, overlapping))
+    assert message.startswith(f"{LIMITS_VAR}[1].pattern: ")
+    assert warnings_in(caplog) == []
+    with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
+        load_settings(config_file(tmp_path, limit_tables(GOOD)))
+    assert warnings_in(caplog) == [ALLOW_WARNING]
+    no_flag = {P + "CONFIG": config_file(tmp_path, overlapping)[P + "CONFIG"]}
+    assert refused(no_flag) == NO_KEYS  # step 7 refuses first
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize(
+    ("patterns", "where", "message"),
+    [
+        ([Pattern("a:b", 0)], "[0].max", f"must be an integer from 1 to {MAX_LIMIT}"),
+        ([Pattern("a:b", MAX_LIMIT + 1)], "[0].max", f"must be an integer from 1 to {MAX_LIMIT}"),
+        ([Pattern("a:b", True)], "[0].max", f"must be an integer from 1 to {MAX_LIMIT}"),
+        ([Pattern("a:b", 1.0)], "[0].max", f"must be an integer from 1 to {MAX_LIMIT}"),
+        (
+            [Pattern("a:b", 1), Pattern("A:c", 1)],
+            "[1].pattern",
+            "'A:c' is not in normal form; write 'a:c'",
+        ),
+        ([Pattern(f"m{i}:1", 1) for i in range(257)], "", "at most 256 patterns, not 257"),
+    ],
+)
+def test_limits_refuses_what_settings_would(patterns, where, message) -> None:
+    """N5: `Limits` itself checks the form, bounds and count, for limits built without
+    `load_settings`; its `where` names the table, or is empty for the list."""
+    with pytest.raises(LimitsError) as e:
+        Limits(patterns)
+    assert (e.value.where, str(e.value)) == (where, message)
+    assert isinstance(e.value, ValueError)
+    assert Limits([Pattern("a:b", 1), Pattern("a:c", MAX_LIMIT)]).limit_for("a:c") == MAX_LIMIT
+
+
+# --- N6: the overlap test (§2.1) ---------------------------------------------------------------
+
+
+OVERLAPS = [
+    ("qwen2.5:*", "qwen*", "qwen2.5:"),
+    ("*:q4*", "llama3*", "llama3:q4"),
+    ("qwen2.5:*", "llama3:*", None),
+    ("*", "llama3:8b", "llama3:8b"),
+    ("*", "*", ""),
+    ("*", "a*b", "ab"),
+    ("**", "*", ""),
+    ("llama3:8b", "llama3:8b", "llama3:8b"),
+    ("qwen*", "qwen*", "qwen"),
+    ("llama3:8b", "llama3:70b", None),
+    ("llama3:8b", "llama3:8b-q4", None),
+    ("aaaaa*", "*bbbbb", "aaaaabbbbb"),
+    ("*a", "b*", "ba"),
+    ("a*b", "a*c", None),
+    ("*a*", "*b*", "ba"),
+    ("a*a", "a", None),
+    ("a*a", "aa", "aa"),
+    ("a*:*b", "a:b", "a:b"),
+    ("*/m:*", "org/m:7b", "org/m:7b"),
+]
+
+
+@pytest.mark.td("N6")
+@pytest.mark.parametrize(("a", "b", "shared"), OVERLAPS)
+def test_overlaps_table(a, b, shared) -> None:
+    """N6 (REQ-8): §2.1's examples, `*` with anything, identical patterns, disjoint tags, and
+    `aaaaa*` with `*bbbbb`, which share only `aaaaabbbbb` and longer names. The name given is
+    a shortest one; it is in either order."""
+    assert overlaps(a, b) is (shared is not None)
+    assert overlaps(b, a) is (shared is not None)
+    assert shared_name(a, b) == shared
+    if shared is not None:
+        assert len(shared_name(b, a) or "") == len(shared)
+
+
+def lit(pattern: str) -> int:
+    return len(pattern.replace("*", ""))
+
+
+def glob(pattern: str) -> re.Pattern[str]:
+    """The oracle's matcher, independent of `Pattern.matches`: `*` as `.*`."""
+    return re.compile("".join(".*" if c == "*" else re.escape(c) for c in pattern), re.DOTALL)
+
+
+def brute_force(a: str, b: str) -> str | None:
+    """A shortest name over `{a, b, :}` that both match, trying every name of length up to
+    `lit(a) + lit(b)` (§2.1, N6's oracle), or None."""
+    ga, gb = glob(a), glob(b)
+    for n in range(lit(a) + lit(b) + 1):
+        for chars in itertools.product("ab:", repeat=n):
+            name = "".join(chars)
+            if ga.fullmatch(name) and gb.fullmatch(name):
+                return name
+    return None
+
+
+PATTERNS = st.text(alphabet="ab:*", min_size=1, max_size=5)
+
+
+@pytest.mark.td("N6")
+@settings(max_examples=300, deadline=None)
+@given(PATTERNS, PATTERNS)
+def test_overlaps_agrees_with_brute_force(a: str, b: str) -> None:
+    """N6: Hypothesis over patterns of up to 5 characters from `{a, b, :, *}`; `overlaps`
+    equals the brute force, and `shared_name` is a shortest name both match."""
+    expected = brute_force(a, b)
+    assert overlaps(a, b) is (expected is not None)
+    shared = shared_name(a, b)
+    if expected is None:
+        assert shared is None
+    else:
+        assert shared is not None and len(shared) == len(expected)
+        assert glob(a).fullmatch(shared) and glob(b).fullmatch(shared)
+
+
+@pytest.mark.td("N6")
+def test_an_overlapping_pair_exits_2(tmp_path, node_env, monkeypatch, capsys) -> None:
+    """N6: a config with an overlapping pair → exit 2, naming both and a shared name."""
+    environ = config_file(
+        tmp_path, limit_tables([("llama3:8b", 1), ("qwen2.5:*", 2), ("qwen*", 3)])
+    )
+    expected = f"{LIMITS_VAR}[2].pattern: 'qwen*' overlaps [1] 'qwen2.5:*': both match 'qwen2.5:'"
+    assert refused(environ) == expected
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    assert app.main([]) == 2
+    assert capsys.readouterr().err == f"seriatim-node: {expected}\n"
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
+# --- N7: names and limit_for (§2.1) ------------------------------------------------------------
+
+
+@pytest.mark.td("N7")
+@pytest.mark.parametrize(
+    ("name", "normal"),
+    [
+        ("Llama3", "llama3:latest"),
+        ("llama3", "llama3:latest"),
+        ("library/llama3", "llama3:latest"),
+        ("registry.ollama.ai/library/llama3:latest", "llama3:latest"),
+        ("registry.ollama.ai/llama3", "llama3:latest"),
+        ("REGISTRY.OLLAMA.AI/LIBRARY/Llama3:8B", "llama3:8b"),
+        ("library/registry.ollama.ai/x", "registry.ollama.ai/x:latest"),  # in that order only
+        ("hf.co/Org/Repo:Q4_K_M", "hf.co/org/repo:q4_k_m"),
+        ("hf.co/org/repo", "hf.co/org/repo:latest"),
+        ("org/library/m", "org/library/m:latest"),
+        ("qwen2.5:0.5b", "qwen2.5:0.5b"),
+        ("a:b/c", "a:b/c:latest"),  # only the last segment's tag counts
+        ("Kwen", "Kwen:latest"),  # ASCII letters only: the Kelvin sign is kept
+        ("", ":latest"),
+        ("llama*", "llama*:latest"),  # a `*` in a name is no wildcard
+    ],
+)
+def test_normalise_name(name, normal) -> None:
+    """N7 (Q1): Ollama's short form; `hf.co/…` keeps its host."""
+    assert normalise_name(name) == normal
+
+
+@pytest.mark.td("N7")
+def test_limit_for() -> None:
+    """N7: each pattern's `max`, after normalising the name; None for no match, an empty
+    name, or no limits."""
+    limits = Limits([Pattern(p, m) for p, m in GOOD + [("llama3:latest", 7)]])
+    assert limits.limit_for("Qwen2.5:0.5B") == 32768
+    assert limits.limit_for("library/qwen2.5:7b") == 32768
+    assert limits.limit_for("llama3.1:8b") == 16384
+    assert limits.limit_for("registry.ollama.ai/library/llama3.1:8b") == 16384
+    assert limits.limit_for("hf.co/Org/Repo:Q4_K_M") == 1
+    assert limits.limit_for("Llama3") == 7
+    assert limits.limit_for("llama3.1:70b") is None
+    assert limits.limit_for("qwen2.5") == 32768  # qwen2.5:latest
+    assert limits.limit_for("qwen2") is None
+    assert limits.limit_for("") is None
+    assert Limits([Pattern("*", 5)]).limit_for("") is None
+    assert Limits([Pattern("*", 5)]).limit_for("x") == 5
+    assert Limits([]).limit_for("qwen2.5:0.5b") is None
+
+
+@pytest.mark.td("N7")
+def test_inspect_with_the_real_limits() -> None:
+    """N7: `inspect` gets the `max` of the pattern the normalised `model` matches."""
+    limits = Limits([Pattern("qwen2.5:*", 32768)])
+    with pytest.raises(OverLimit) as info:
+        check(b'{"model":"Qwen2.5:0.5B","options":{"num_ctx":32769}}', limits=limits)
+    assert info.value.limit == 32768
+    assert str(info.value) == "num_ctx 32769 is over this node's limit for Qwen2.5:0.5B"
+    check(b'{"model":"Qwen2.5:0.5B","options":{"num_ctx":32768}}', limits=limits)
+    check(b'{"model":"llama3","options":{"num_ctx":99999}}', limits=limits)
+
+
+@pytest.mark.td("N7")
+@pytest.mark.parametrize(
+    ("pattern", "name", "matches"),
+    [
+        ("a:b", "a:b", True),
+        ("a:b", "a:bc", False),
+        ("a*", "a", True),
+        ("*b", "b", True),
+        ("a*b", "ab", True),
+        ("a*b", "b", False),
+        ("ab*ba", "aba", False),  # the first and last runs never share a character
+        ("ab*ba", "abba", True),
+        ("a*b*c", "acb", False),
+        ("a*b*c", "abbc", True),
+        ("*/*", "org/m:1", True),
+        ("org/*", "org/a/b:1", True),  # `*` matches `/` too
+        ("ab*b*c", "abc", False),  # a middle run starts after the first run
+        ("a*b*bc", "abc", False),  # and ends before the last one
+        ("*a*b*", "aba", True),  # each run is found leftmost
+        ("*a*a*", "a", False),  # and the next is found after it
+        ("*ab*ab*", "ab", False),
+        ("*ab*ab*", "abab", True),
+    ],
+)
+def test_pattern_matches(pattern, name, matches) -> None:
+    assert Pattern(pattern, 1).matches(name) is matches
+
+
+@pytest.mark.td("N7")
+@settings(max_examples=300)
+@given(st.text(alphabet="ab:/*", max_size=6), st.text(alphabet="ab:/", max_size=10))
+def test_pattern_matches_agrees_with_a_regex(pattern: str, name: str) -> None:
+    """N7: `Pattern.matches` equals a regex with `*` as `.*`."""
+    assert Pattern(pattern, 1).matches(name) is bool(glob(pattern).fullmatch(name))
+
+
+# --- Until S3-3: configured limits refuse to start (TD-slice-3 §9; no TD ID) ------------------
+
+
+@pytest.fixture
+def node_env(monkeypatch):
+    """A real `os.environ` without any `SERIATIM_NODE_*`, for `main()`; uvicorn never runs
+    (the fake records its call), and a lock that `main()` takes is closed afterwards."""
+    for name in list(os.environ):
+        if name.startswith(P):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(app, "_SINGLETON_FD", None)
+    calls: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(app.uvicorn, "run", lambda *a, **kw: calls.append((a, kw)))
+    yield calls
+    if app._SINGLETON_FD is not None:
+        os.close(app._SINGLETON_FD)
+
+
+@pytest.mark.parametrize("with_keys", [False, True])
+def test_main_refuses_configured_limits_until_they_are_enforced(
+    node_env, monkeypatch, tmp_path, capsys, with_keys
+) -> None:
+    """S3-2 never serves with limits it does not check. S3-3 removes this guard and this test.
+    Without limits the same environment starts (C8)."""
+    keys = key_tables([("client-a", "infer", new_key())]) if with_keys else ""
+    environ = config_file(tmp_path, keys + limit_tables(GOOD)) | {P + "LOCK_DIR": str(tmp_path)}
+    assert load_settings(environ).limits() is not None
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    assert app.main([]) == 2
+    assert capsys.readouterr().err == (
+        "seriatim-node: SERIATIM_NODE_NUM_CTX_LIMITS: limits are configured, but this build"
+        " does not enforce them yet (TD-slice-3 S3-3)\n"
+    )
+    assert node_env == [] and app._SINGLETON_FD is None
+    (tmp_path / "node.toml").write_text(keys, encoding="utf-8")
+    assert app.main([]) == 0
+    assert len(node_env) == 1

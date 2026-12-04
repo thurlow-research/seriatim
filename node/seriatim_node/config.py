@@ -6,6 +6,9 @@ result. Every failure is a `ConfigError` whose message starts with the variable 
 
 The keys (TD-slice-2 §2.2, §6) are `[[keys]]` tables in that file only, never in the
 environment (REQ-23; S2-R4). Error messages may name a key's id, never its `sha256`.
+
+So are the `num_ctx` limits (TD-slice-3 §2.2, §6): `[[num_ctx_limits]]` tables, each a
+`pattern` and its `max`, in the file only (Q10). A pattern may be named in a message.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 from . import auth
 from .auth import KeyEntry, Keyring
 from .gate import Scope
+from .num_ctx import MAX_LIMIT, Limits, LimitsError, Pattern
 
 PREFIX = "SERIATIM_NODE_"
 CONFIG_VAR = "SERIATIM_NODE_CONFIG"
@@ -34,6 +38,7 @@ HOST_VAR = "SERIATIM_NODE_LISTEN_HOST"
 LOCK_VAR = "SERIATIM_NODE_LOCK_DIR"
 ALLOW_VAR = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED"
 KEYS_VAR = "SERIATIM_NODE_KEYS"
+LIMITS_VAR = "SERIATIM_NODE_NUM_CTX_LIMITS"
 ALLOW_WARNING = ALLOW_VAR + "=true: the sidecar has no authentication (PPE and test mode only)"
 ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode; keys are enforced (PPE and test mode only)"
 NO_KEYS = (
@@ -69,6 +74,16 @@ class KeyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class NumCtxLimit(BaseModel):
+    """One `[[num_ctx_limits]]` table in the TOML file (TD-slice-3 §2.2, §6). Its type and
+    bounds are checked here; the pattern's form, uniqueness and overlaps in load step 8."""
+
+    pattern: str = Field(strict=True)
+    max: int = Field(strict=True, ge=1, le=MAX_LIMIT)  # strict: "1" is not 1 (Q11)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class Settings(BaseSettings):
     listen_host: str = "127.0.0.1"
     listen_port: int = Field(11434, ge=1, le=65535)
@@ -88,10 +103,18 @@ class Settings(BaseSettings):
     lock_dir: Path = Field(default_factory=default_lock_dir)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     keys: tuple[KeyConfig, ...] = ()  # from the TOML file only (S2-R4)
+    num_ctx_limits: tuple[NumCtxLimit, ...] = ()  # from the TOML file only (TD-slice-3 Q10)
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
     )
+
+    def limits(self) -> Limits | None:
+        """The `num_ctx` limits, or None when none are configured, so nothing is checked
+        (REQ-8). Raises `LimitsError` for limits `load_settings` would refuse."""
+        if not self.num_ctx_limits:
+            return None
+        return Limits([Pattern(limit.pattern, limit.max) for limit in self.num_ctx_limits])
 
     @classmethod
     def settings_customise_sources(
@@ -186,6 +209,8 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
             continue
         if key == KEYS_VAR:  # a field, but never from the environment (REQ-23; S2-R4)
             raise ConfigError(f"{KEYS_VAR}: keys are set in the {CONFIG_VAR} file only")
+        if key == LIMITS_VAR:  # likewise (TD-slice-3 Q10)
+            raise ConfigError(f"{LIMITS_VAR}: limits are set in the {CONFIG_VAR} file only")
         field = key[len(PREFIX) :].lower()
         if key != _var(field) or field not in FIELDS:
             raise ConfigError(f"{key}: unknown variable")
@@ -219,7 +244,13 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
     # 7. The keys (TD-slice-2 §2.2). Ids may be named here; hashes never are.
     _check_keys(settings)
 
-    # 8. The startup warning, once every check has passed.
+    # 8. The num_ctx limits (TD-slice-3 §2.2): their form, bounds, count and overlaps.
+    try:
+        settings.limits()
+    except LimitsError as e:
+        raise ConfigError(f"{LIMITS_VAR}{e.where}: {e}") from None
+
+    # 9. The startup warning, once every check has passed.
     if settings.allow_unauthenticated:
         log.warning(ALLOW_WITH_KEYS_WARNING if settings.keys else ALLOW_WARNING)
     return settings

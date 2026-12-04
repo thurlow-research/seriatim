@@ -1269,7 +1269,7 @@ also run on `windows-latest` and `macos-latest`.
 
 | id | test | REQ |
 |---|---|---|
-| C1 | `load_settings` gives the defaults in §6 exactly, including the per-OS lock directory, and `keys: ()`. From S2 it is called with `ALLOW_UNAUTHENTICATED=true`, since no keys without it refuses to start (TD-slice-2 Q13); the flag's default is still `false`. C2 to C11 load with a one-key baseline file wherever they set neither (TD-slice-2 Appendix B) | 23 |
+| C1 | `load_settings` gives the defaults in §6 exactly, including the per-OS lock directory, `keys: ()` and, from TD-slice-3's S3-2, `num_ctx_limits: ()`. From S2 it is called with `ALLOW_UNAUTHENTICATED=true`, since no keys without it refuses to start (TD-slice-2 Q13); the flag's default is still `false`. C2 to C11 load with a one-key baseline file wherever they set neither (TD-slice-2 Appendix B) | 23 |
 | C2 | A TOML file sets `slots=2` and the environment sets `SERIATIM_NODE_SLOTS=3` → 3; keys set only in the file are applied; an unknown key in the file → `ConfigError` naming it | 23 |
 | C3 | Out of range or wrong type → `ConfigError` whose message contains the variable name. Cases: `SLOTS` = `abc`, `0`, `-1`, `65`; `RETRY_AFTER_S=0`; `DRAIN_S` = `0` or `0.5`; `MAX_HOLD_S=0`; `CLOSE_TIMEOUT_S=0` | 23, 2, 10 |
 | C4 | `OLLAMA_URL` → `ConfigError` for: `http://192.0.2.5:11435`, `http://example.com:11435`, `http://localhost:11435`, `http://0.0.0.0:11435`, `https://127.0.0.1:11435`, `http://127.0.0.1:11435/x`, `http://127.0.0.1:11435/?a`, `http://127.0.0.1:11435/#f`, `http://u:p@127.0.0.1:11435`, `http://127.0.0.1` (no port). Accepted: `http://[::1]:11435` and `http://127.0.0.2:11435`. `load_settings({})` with `SERIATIM_NODE_SLOTS=5` set in the real `os.environ` still gives `slots == 1` | 1, 23 |

@@ -1,9 +1,13 @@
-"""The `num_ctx` check: the strict parse and the inspection (TD-slice-3 §2.1; SPEC REQ-8, REQ-9).
+"""The `num_ctx` check: the strict parse, the inspection and the limits (TD-slice-3 §2.1; SPEC
+REQ-8, REQ-9).
 
 Pure functions, with no I/O. The check reads a body's keys the way Ollama does, with Go's
 `encoding/json` (v1): top-level field names match case-insensitively under Go's folding, and
 `options` keys match exactly. A body the check can't read the same way is refused, never
 guessed at. Nothing here changes the body: the proxy sends the original bytes (REQ-7).
+
+The limits (S3-2) are patterns over model names in Ollama's short form (`normalise_name`),
+checked by `Limits` so that no two overlap (`overlaps`) and at most one matches a name.
 
 Standard library only (ADR-001 D7).
 """
@@ -11,8 +15,10 @@ Standard library only (ADR-001 D7).
 from __future__ import annotations
 
 import json
+import re
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 LONG_S = "ſ"  # ſ: its SimpleFold orbit is S s ſ, so Go folds it to S
 KELVIN = "K"  # K (Kelvin sign): its orbit is K k K, so Go folds it to K
@@ -59,15 +65,6 @@ class OverLimit(ValueError):
     def __init__(self, num_ctx: int, model: str, limit: int) -> None:
         super().__init__(f"num_ctx {num_ctx} is over this node's limit for {model}")
         self.limit = limit
-
-
-class Limits(Protocol):
-    """What `inspect` needs of the configured limits: the `max` for a model, or None.
-
-    S3-2 replaces this with the concrete `Limits` of §2.1 (patterns, normal form, overlaps).
-    """
-
-    def limit_for(self, model: str) -> int | None: ...
 
 
 Pairs = tuple[tuple[str, object], ...]
@@ -174,3 +171,171 @@ def inspect(parsed: Parsed, *, v1: bool, limits: Limits | None) -> None:
     limit = limits.limit_for(parsed.model)
     if limit is not None and num_ctx > limit:
         raise OverLimit(num_ctx, parsed.model, limit)
+
+
+# --- The limits: names, patterns and the overlap test (§2.1, §2.2) ----------------------------
+
+MAX_PATTERNS = 256  # §2.2
+MAX_LIMIT = 2**31 - 1  # Q11: keeps `max` in range for Ollama's integer
+PATTERN_FORM = "^[a-z0-9_.:/*-]{1,200}$"  # §2.2, as the messages show it
+_PATTERN_RE = re.compile(r"[a-z0-9_.:/*-]{1,200}")  # with fullmatch: `$` would allow a "\n"
+_LOWER = {c: c + 0x20 for c in range(ord("A"), ord("Z") + 1)}  # ASCII letters only
+REGISTRY = "registry.ollama.ai/"
+LIBRARY = "library/"
+
+
+def _normal(name: str, *, wildcard: bool) -> str:
+    """A name, or with `wildcard` a pattern, in Ollama's short form (§2.1, Q1). A pattern whose
+    last segment has a `*` gets no `:latest`, since the `*` may match the tag."""
+    name = name.translate(_LOWER).removeprefix(REGISTRY).removeprefix(LIBRARY)
+    last = name.rpartition("/")[2]
+    if ":" not in last and not (wildcard and "*" in last):
+        name += ":latest"
+    return name
+
+
+def normalise_name(name: str) -> str:
+    """A model name in Ollama's short form (§2.1, Q1): ASCII-lower-cased, without a leading
+    `registry.ollama.ai/` and then `library/`, and with `:latest` when the last `/`-segment
+    has no tag. `Llama3` and `registry.ollama.ai/library/llama3:latest` are `llama3:latest`."""
+    return _normal(name, wildcard=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Pattern:
+    """One `[[num_ctx_limits]]` table: `text` in normal form, with `*` the only wildcard."""
+
+    text: str
+    max: int
+
+    def matches(self, name: str) -> bool:
+        """Whether `name`, already normalised, matches. `*` matches any run, `/` included.
+
+        The literal runs between the `*`s are found left to right with `str.find`, which is
+        exact for a `*`-only glob and never backtracks, however long a request's `model` is.
+        """
+        first, *rest = self.text.split("*")
+        if not rest:
+            return name == first
+        *middle, last = rest
+        end = len(name) - len(last)
+        if end < len(first) or not name.startswith(first) or not name.endswith(last):
+            return False
+        at = len(first)
+        for run in middle:
+            found = name.find(run, at, end)
+            if found < 0:
+                return False
+            at = found + len(run)
+        return True
+
+
+State = tuple[int, int]  # a position in each pattern: one state of their product automaton
+
+
+def _move(pattern: str, at: int, char: str) -> int | None:
+    """The state after `char` from position `at`: a `*` loops, a literal must equal `char`."""
+    if at < len(pattern):
+        if pattern[at] == "*":
+            return at
+        if pattern[at] == char:
+            return at + 1
+    return None
+
+
+def _past_stars(pattern: str, at: int) -> int:
+    while at < len(pattern) and pattern[at] == "*":
+        at += 1
+    return at
+
+
+def _closure(a: str, b: str, i: int, j: int) -> list[State]:
+    """`(i, j)` and every state a `*` can skip to without reading a character."""
+    return [
+        (x, y) for x in range(i, _past_stars(a, i) + 1) for y in range(j, _past_stars(b, j) + 1)
+    ]
+
+
+def shared_name(a: str, b: str) -> str | None:
+    """A shortest name that both patterns match, or None: the breadth-first search of their
+    product automaton (§2.1). The alphabet is the literal characters of either pattern: by
+    N6's proof a shortest shared name has no other, so "any other character" is never needed.
+    """
+    alphabet = sorted(set(a + b) - {"*"})
+    goal = (len(a), len(b))
+    parent: dict[State, tuple[State, str] | None] = {s: None for s in _closure(a, b, 0, 0)}
+    queue = deque(parent)
+    while queue:
+        state = queue.popleft()
+        if state == goal:
+            chars: list[str] = []
+            step = parent[state]
+            while step is not None:
+                state, char = step
+                chars.append(char)
+                step = parent[state]
+            return "".join(reversed(chars))
+        for char in alphabet:
+            i, j = _move(a, state[0], char), _move(b, state[1], char)
+            if i is None or j is None:
+                continue
+            for after in _closure(a, b, i, j):
+                if after not in parent:
+                    parent[after] = (state, char)
+                    queue.append(after)
+    return None
+
+
+def overlaps(a: str, b: str) -> bool:
+    """Whether some name matches both patterns (REQ-8's deterministic overlap test)."""
+    return shared_name(a, b) is not None
+
+
+class LimitsError(ValueError):
+    """Patterns that `Limits` refuses. `where` is `[i].pattern` or `[i].max`, naming one table,
+    or empty for the list as a whole, for the configuration to append to its variable."""
+
+    def __init__(self, where: str, message: str) -> None:
+        super().__init__(message)
+        self.where = where
+
+
+class Limits:
+    """The configured limits (§2.1, §2.2): at most `MAX_PATTERNS` patterns, each in normal
+    form, with a `max` from 1 to `MAX_LIMIT`, unique, and no two overlapping. So at most one
+    pattern matches a name. Raises `LimitsError` for the first that is not."""
+
+    def __init__(self, patterns: Sequence[Pattern]) -> None:
+        if len(patterns) > MAX_PATTERNS:
+            raise LimitsError("", f"at most {MAX_PATTERNS} patterns, not {len(patterns)}")
+        index: dict[str, int] = {}  # each pattern so far → its position
+        for i, pattern in enumerate(patterns):
+            text, where = pattern.text, f"[{i}].pattern"
+            if not _PATTERN_RE.fullmatch(text.translate(_LOWER)):
+                raise LimitsError(where, f"{text!r} does not match {PATTERN_FORM}")
+            normal = _normal(text, wildcard=True)
+            if normal != text:
+                raise LimitsError(where, f"{text!r} is not in normal form; write {normal!r}")
+            if type(pattern.max) is not int or not 1 <= pattern.max <= MAX_LIMIT:
+                raise LimitsError(f"[{i}].max", f"must be an integer from 1 to {MAX_LIMIT}")
+            if text in index:
+                raise LimitsError(where, f"{text!r} is repeated: it is [{index[text]}] too")
+            for other, j in index.items():
+                shared = shared_name(other, text)
+                if shared is not None:
+                    raise LimitsError(
+                        where, f"{text!r} overlaps [{j}] {other!r}: both match {shared!r}"
+                    )
+            index[text] = i
+        self.patterns: tuple[Pattern, ...] = tuple(patterns)
+
+    def limit_for(self, model: str) -> int | None:
+        """The `max` of the one pattern `model` matches once normalised, or None: for no match,
+        and for an empty name, which no request's `model` is (`Parsed.model`)."""
+        if not model:
+            return None
+        name = normalise_name(model)
+        for pattern in self.patterns:
+            if pattern.matches(name):
+                return pattern.max
+        return None

@@ -6,8 +6,8 @@ and Q9 (a) as revision 2 gives them. The rulings are recorded as S3-R1 to S3-R16
 Qn, with its recommendation (§10).
 
 **Revision 2** answered the pre-review on #130 (Go's folding, N6's oracle, Q9, Q3's
-amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 records the details its code
-fixes in §2.1 ("Fixed by S3-1").
+amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 and S3-2 record the details their
+code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2").
 
 Enforced: no
 
@@ -262,6 +262,35 @@ N6's brute force therefore enumerates every name over `{a, b, :}` of length up t
 `lit(a) + lit(b)`, and nothing shorter is assumed. With patterns of up to 5 characters, that
 is at most 10, or about 88 000 names for the worst pair. `aaaaa*` and `*bbbbb`, which share
 only `aaaaabbbbb` and longer names, are in N6's fixed table.
+
+**Fixed by S3-2** (§1 row 17):
+- **`overlaps`' alphabet** is the literal characters of the two patterns only. The "any other
+  character" symbol never changes the answer: by N6's proof, a shortest shared name has only
+  characters that some literal matches. `shared_name(a, b)` returns such a shortest name, or
+  None, and `overlaps(a, b)` is `shared_name(a, b) is not None`.
+- **`Pattern.matches`** finds the literal runs between the `*`s from left to right with
+  `str.find`. That is exact for a `*`-only pattern and never backtracks, so a long `model`
+  costs time linear in its length.
+- **The tag rule.** In "its last segment has a `:` unless it contains a `*`", "it" is the
+  last `/`-segment. So `*/repo` must be written `*/repo:latest`: as written it could match no
+  name, since every normalised name ends in a tag.
+- **`limit_for("")`** is None, even with `*` as a pattern, as N7 asks, although
+  `normalise_name("")` is `:latest`. `inspect` never asks about an empty name.
+- **Where each check runs.** `max`'s type and bounds, missing fields and unknown keys are
+  checked as the settings are built (load step 3), as for `keys`, so an unknown key goes
+  through `_where()`. `max` is a strict integer there, so `"1"`, `1.0` and `true` are refused.
+  Step 8 builds `Limits`, which checks each pattern's form, the count, uniqueness and
+  overlaps. It also checks `max`'s bounds, for a `Limits` built without `load_settings`, and
+  raises `LimitsError` (a `ValueError`), whose `where` names the table.
+- **The messages.** `SERIATIM_NODE_NUM_CTX_LIMITS[i].pattern` says the pattern does not
+  match `^[a-z0-9_.:/*-]{1,200}$`, or is not in normal form (with the normal form), or is
+  repeated, or overlaps `[j]` (naming both and a shared name). `[i].max` and
+  `[i].<unknown field>` carry pydantic's message. The form check runs on the pattern with its
+  ASCII letters lower-cased, so upper case gets the normal form rather than a character
+  error. A list over 256 tables, and the variable in the environment, are named as the whole
+  list (`SERIATIM_NODE_NUM_CTX_LIMITS: …`), as the keys are.
+- **The guard's message** is `SERIATIM_NODE_NUM_CTX_LIMITS: limits are configured, but this
+  build does not enforce them yet (TD-slice-3 S3-3)`.
 
 ### 2.2 `config.py`
 
