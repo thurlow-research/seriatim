@@ -742,6 +742,7 @@ def test_an_overlapping_pair_exits_2(tmp_path, node_env, monkeypatch, capsys) ->
         ("a:b/c", "a:b/c:latest"),  # only the last segment's tag counts
         ("Kwen", "Kwen:latest"),  # ASCII letters only: the Kelvin sign is kept
         ("", ":latest"),
+        ("llama*", "llama*:latest"),  # a `*` in a name is no wildcard
     ],
 )
 def test_normalise_name(name, normal) -> None:
@@ -797,6 +798,12 @@ def test_inspect_with_the_real_limits() -> None:
         ("a*b*c", "abbc", True),
         ("*/*", "org/m:1", True),
         ("org/*", "org/a/b:1", True),  # `*` matches `/` too
+        ("ab*b*c", "abc", False),  # a middle run starts after the first run
+        ("a*b*bc", "abc", False),  # and ends before the last one
+        ("*a*b*", "aba", True),  # each run is found leftmost
+        ("*a*a*", "a", False),  # and the next is found after it
+        ("*ab*ab*", "ab", False),
+        ("*ab*ab*", "abab", True),
     ],
 )
 def test_pattern_matches(pattern, name, matches) -> None:
