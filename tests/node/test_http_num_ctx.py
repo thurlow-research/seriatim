@@ -1,0 +1,462 @@
+"""The `num_ctx` step over real sockets (TD-slice-3 §3, §4, §8): N8 to N10.
+
+The real sidecar on a loopback port, in front of `fake_ollama` (TD-slice-1 §7), on a ready gate
+with a fake clock, so a slot that started to drain would never be free again within a test:
+`all_free` straight after a refusal shows it was freed with no drain. Each error body is also
+checked against the contract by `conftest.py`'s K-OAS2 hook.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import threading
+import time
+
+import httpx
+import pytest
+from harness import (
+    WAIT_S,
+    Hold,
+    all_free,
+    log_lines,
+    ready_gate,
+    status,
+    wait_for,
+)
+
+from seriatim_node import proxy
+from seriatim_node.app import ErrorCode
+from seriatim_node.auth import new_key
+from seriatim_node.num_ctx import parse_body
+
+LIMITS = [("qwen2.5:*", 32768), ("llama3.1:8b", 16384)]
+OK = b'{"done":true}'
+VERSION_OK = status(200, b'{"version":"0.40.19"}', [(b"content-type", b"application/json")])
+NATIVE = ["/api/generate", "/api/chat", "/api/embed", "/api/embeddings"]
+V1 = ["/v1/chat/completions", "/v1/completions", "/v1/embeddings"]
+UNSUPPORTED_HINT = "use the native /api/chat (or /api/generate, /api/embed) with options.num_ctx"
+
+
+def _script_ok(fake) -> None:
+    for path in NATIVE + V1 + ["/api/create", "/api/new-feature"]:
+        fake.script("POST", path, status(200, OK))
+
+
+def _post(car, path: str, body: bytes, rid: str, headers: dict | None = None) -> httpx.Response:
+    return httpx.post(
+        car.url + path,
+        content=body,
+        headers={"x-request-id": rid} | (headers or {}),
+        timeout=WAIT_S,
+    )
+
+
+def _in_background(fn, *args, **kwargs) -> concurrent.futures.Future:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn, *args, **kwargs)
+    pool.shutdown(wait=False)
+    return future
+
+
+class Log:
+    """The request lines written since it was made."""
+
+    def __init__(self, capsys) -> None:
+        self.capsys = capsys
+        self.text = ""
+        capsys.readouterr()
+
+    def line(self, rid: str) -> dict:
+        """The one line for `rid`, waited for: a reply's line follows its write."""
+
+        def found() -> list[dict]:
+            self.text += self.capsys.readouterr().out
+            return [d for d in log_lines(self.text) if d["request_id"] == rid]
+
+        wait_for(found)
+        (line,) = found()
+        return line
+
+
+def _assert_model_after_client(line: dict, model: str | None) -> None:
+    keys = list(line)
+    assert keys.index("model") == keys.index("client") + 1  # TD-slice-3 Appendix A
+    assert line["model"] == model
+
+
+# --- N8: the replies, the slot and the bytes (§4, §5) ------------------------------------------
+
+OVER = b'{"model":"qwen2.5:0.5b","messages":[],"options":{"num_ctx":40000}}'
+WITHIN = b'{"model":"qwen2.5:0.5b","messages":[],"options":{"num_ctx":32768}}'
+
+
+@pytest.mark.td("N8")
+def test_n8_over_the_limit_is_a_422_refused_and_the_slot_is_free_at_once(
+    fake_ollama, sidecar, capsys
+):
+    """REQ-8, REQ-10: Appendix A's 422, `X-Seriatim-Gate: refused` (the existing `_FIXED_GATE`
+    mapping; S3-3 adds no branch of its own), Ollama not contacted, and the slot freed with no
+    drain, so the next request is admitted at once."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    log = Log(capsys)
+    resp = _post(car, "/api/chat", OVER, "n8-over")
+    assert resp.status_code == 422
+    assert resp.headers.get_list("x-seriatim-gate") == ["refused"]
+    assert resp.headers.get_list("x-seriatim-node") == ["node-a"]
+    assert resp.headers.get("connection") != "close"  # the body was read whole
+    assert resp.json() == {
+        "error": "num_ctx 40000 is over this node's limit for qwen2.5:0.5b",
+        "error_code": "NUM_CTX_EXCEEDS_LIMIT",
+        "retryable": False,
+        "replay_safe": True,
+        "source": "sidecar",
+        "node": "node-a",
+        "limit": 32768,
+        "hint": "lower num_ctx to at most 32768 on this node",
+    }
+    assert fake_ollama.requests == []
+    assert all_free(gate)  # no drain: the fake clock never moves
+    line = log.line("n8-over")
+    assert (line["level"], line["outcome"], line["status"], line["slot_end"]) == (
+        "INFO", "num_ctx_limit", 422, "free",
+    )  # fmt: skip
+    assert line["bytes_in"] == len(OVER)
+    _assert_model_after_client(line, "qwen2.5:0.5b")
+    nxt = _post(car, "/api/chat", WITHIN, "n8-next")
+    assert (nxt.status_code, nxt.content) == (200, OK)
+    assert nxt.headers.get_list("x-seriatim-gate") == ["acquired"]
+    (req,) = fake_ollama.requests
+    assert req.body == WITHIN
+
+
+FOUR_HUNDREDS = [
+    # (path, body, code, hint)
+    ("/api/chat", b'{"model":', ErrorCode.BAD_REQUEST_BODY, None),
+    ("/api/chat", b'{"options":{"num_ctx":1}}', ErrorCode.BAD_REQUEST_BODY, None),  # no model
+    ("/api/generate", b'{"model":"","options":{"num_ctx":1}}', ErrorCode.BAD_REQUEST_BODY, None),
+    ("/api/chat", b"\xff\xfe", ErrorCode.BAD_REQUEST_BODY, None),
+    ("/api/generate", b'{"model":"m","model":"m"}', ErrorCode.NUM_CTX_AMBIGUOUS, None),
+    ("/api/embed", b'{"model":"m","options":{},"OPTIONS":{}}', ErrorCode.NUM_CTX_AMBIGUOUS, None),
+    (
+        "/api/embeddings",
+        b'{"model":"m","options":{"num_ctx":"4096"}}',
+        ErrorCode.NUM_CTX_AMBIGUOUS,
+        None,
+    ),
+    (
+        "/api/chat",
+        b'{"model":"m","num_ctx":1,"options":{"num_ctx":1}}',
+        ErrorCode.NUM_CTX_AMBIGUOUS,
+        None,
+    ),
+    ("/api/chat", b'{"model":"m","options":[]}', ErrorCode.NUM_CTX_AMBIGUOUS, None),
+    (
+        "/v1/chat/completions",
+        b'{"model":"m","num_ctx":1}',
+        ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE,
+        UNSUPPORTED_HINT,
+    ),
+    (
+        "/v1/completions",
+        b'{"model":"m","options":{"num_ctx":1}}',
+        ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE,
+        UNSUPPORTED_HINT,
+    ),
+    ("/v1/embeddings", b"", ErrorCode.BAD_REQUEST_BODY, None),
+    ("/v1/chat/completions", b"[]", ErrorCode.BAD_REQUEST_BODY, None),
+]
+
+
+def _assert_400(resp: httpx.Response, line: dict, code: ErrorCode, hint: str | None) -> None:
+    assert resp.status_code == 400, resp.content
+    assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
+    doc = resp.json()
+    assert doc["error_code"] == code.value
+    assert (doc["retryable"], doc["replay_safe"]) == (False, True)
+    assert doc.get("hint") == hint
+    assert "limit" not in doc
+    assert (line["level"], line["outcome"], line["status"], line["slot_end"]) == (
+        "INFO", "rejected", 400, "free",
+    )  # fmt: skip
+
+
+@pytest.mark.td("N8")
+@pytest.mark.parametrize(("path", "body", "code", "hint"), FOUR_HUNDREDS)
+def test_n8_each_400_is_acquired_with_nothing_sent_and_the_slot_freed(
+    path, body, code, hint, fake_ollama, sidecar, capsys
+):
+    """§4's three 400s, with limits: `acquired` (the slot was taken), nothing sent upstream,
+    the slot free with no drain."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    log = Log(capsys)
+    resp = _post(car, path, body, "n8-400")
+    _assert_400(resp, log.line("n8-400"), code, hint)
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+
+
+# Accepted bodies (§5): each reaches Ollama byte for byte. Unusual key order, whitespace and
+# escapes; N1's and N2's accepted shapes; and a model no pattern matches, which is not limited.
+ACCEPTED = [
+    (
+        "/api/chat",
+        b' { "options" : {"num_ctx":32768 } ,\n\t"model":"qwen2.5:0.5b" ,'
+        b' "messages":[{"role":"user","content":"\\u00e9\\n\\"x\\""}] }\r\n',
+    ),
+    ("/api/generate", b'{"model":"Qwen2.5:0.5B","prompt":"p","options":{"num_ctx":1}}'),
+    ("/api/chat", b'{"model":"llama3","options":{"num_ctx":99999}}'),  # matches no pattern
+    ("/api/chat", b'{"messages":[]}'),  # no num_ctx: no model needed
+    ("/api/chat", b'{"model":"qwen2.5:0.5b","options":{"NUM_CTX":99999}}'),  # Ollama ignores it
+    ("/api/chat", b'{"model":"qwen2.5:0.5b","options":null}'),  # null is absent (Q7)
+    ("/api/chat", '{"model":"qwen2.5:0.5b","options":{},"optıons":{"num_ctx":99999}}'.encode()),
+    ("/api/embed", b'{"model":"qwen2.5:0.5b","input":"x","seed":123456789012345678901234567890}'),
+    ("/api/embeddings", b'{"model":"qwen2.5:0.5b","prompt":"x","stream":false,"STREAM":true}'),
+    ("/v1/chat/completions", b"{}"),  # S17's body
+    ("/v1/completions", b'{"model":"qwen2.5:0.5b","prompt":"p","max_tokens":1}'),
+    ("/v1/embeddings", b'{"model":"m","input":["a","b"]}'),
+]
+
+
+@pytest.mark.td("N8")
+@pytest.mark.parametrize("limits", [LIMITS, []], ids=["limits", "no-limits"])
+@pytest.mark.parametrize(("path", "body"), ACCEPTED)
+def test_n8_an_accepted_body_reaches_ollama_unchanged(path, body, limits, fake_ollama, sidecar):
+    """REQ-7: reading never changes the bytes; the framing is the body's own length."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=limits)
+    resp = _post(car, path, body, "n8-ok")
+    assert (resp.status_code, resp.content) == (200, OK)
+    assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
+    (req,) = fake_ollama.requests
+    assert req.body == body
+    assert [v for k, v in req.headers if k == b"content-length"] == [str(len(body)).encode()]
+    wait_for(lambda: all_free(gate))  # a clean end: the lease ends just after the last byte
+
+
+@pytest.mark.td("N8")
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"model":"qwen2.5:0.5b","options":{"num_ctx":99999999}}',
+        b'{"model":"a","model":"b","options":{"num_ctx":1},"num_ctx":2}',
+        b'{"model":"m","options":{"num_ctx":"x"}}',
+        b"not json",
+        b"",
+    ],
+)
+@pytest.mark.parametrize("path", NATIVE)
+def test_n8_with_no_limits_native_bodies_pass_unchecked(path, body, fake_ollama, sidecar):
+    """Q2: with no limits, nothing is checked on the native routes (H24 unchanged)."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate)
+    resp = _post(car, path, body, "n8-native")
+    assert (resp.status_code, resp.content) == (200, OK)
+    (req,) = fake_ollama.requests
+    assert req.body == body
+
+
+@pytest.mark.td("N8")
+@pytest.mark.parametrize(
+    ("body", "code", "hint"),
+    [
+        (b'{"model":"m","num_ctx":1}', ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE, UNSUPPORTED_HINT),
+        (b'{"options":{"num_ctx":1}}', ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE, UNSUPPORTED_HINT),
+        (
+            '{"OPTIONſ":{"num_ctx":1}}'.encode(),
+            ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE,
+            UNSUPPORTED_HINT,
+        ),
+        (b"", ErrorCode.BAD_REQUEST_BODY, None),  # REQ-9's check needs the body (§3 step 5)
+        (b'{"a":', ErrorCode.BAD_REQUEST_BODY, None),
+        (b'{"model":"m","model":"m"}', ErrorCode.NUM_CTX_AMBIGUOUS, None),
+    ],
+)
+@pytest.mark.parametrize("path", V1)
+def test_n8_with_no_limits_v1_is_still_checked(
+    path, body, code, hint, fake_ollama, sidecar, capsys
+):
+    """REQ-9 has no condition: `/v1` is checked with no limits configured."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate)
+    log = Log(capsys)
+    resp = _post(car, path, body, "n8-v1")
+    _assert_400(resp, log.line("n8-v1"), code, hint)
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+
+
+# --- N9: the holder's model and the log field (§2.3, §2.4) -------------------------------------
+
+HELD = [
+    # (path, body, limits, the holder's model)
+    ("/api/chat", b'{"model":"Qwen2.5:0.5B","messages":[]}', [], "Qwen2.5:0.5B"),  # Q3 (a)
+    ("/api/chat", b'{"model":"Qwen2.5:0.5B","options":{"num_ctx":1}}', LIMITS, "Qwen2.5:0.5B"),
+    ("/api/embed", b'{"MODEL":"hf.co/Org/Repo:Q4_K_M"}', [], "hf.co/Org/Repo:Q4_K_M"),
+    ("/v1/chat/completions", b'{"model":"Llama3"}', [], "Llama3"),
+    ("/api/chat", b'{"model":', [], None),  # unparsable, and no check applies
+    ("/api/chat", b'{"model":""}', [], None),
+    ("/api/chat", b'{"model":1}', [], None),
+    ("/api/chat", b'{"model":"a","model":"b"}', [], None),  # no one model
+    ("/api/create", b'{"model":"m","from":"x"}', LIMITS, None),  # never parsed (Q16)
+    ("/api/new-feature", b'{"model":"m"}', LIMITS, None),  # an unknown gated pair
+]
+
+
+@pytest.mark.td("N9")
+@pytest.mark.parametrize(("path", "body", "limits", "model"), HELD)
+def test_n9_the_holder_shows_the_requests_model_raw(
+    path, body, limits, model, fake_ollama, sidecar, capsys
+):
+    """REQ-17, REQ-22: during a held request `gate.slots()` shows the body's `model` as sent
+    (not normalised), or None; the line has `model` after `client`."""
+    hold = Hold()
+    fake_ollama.script("POST", path, hold)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=limits)
+    log = Log(capsys)
+    held = _in_background(_post, car, path, body, "n9-held")
+    hold.wait_entered()
+    (view,) = gate.slots()
+    assert view.holder is not None and view.holder.path == path
+    assert view.holder.model == model
+    hold.release()
+    assert held.result(WAIT_S).status_code == 200
+    line = log.line("n9-held")
+    assert (line["outcome"], line["slot_end"]) == ("ok", "free")
+    _assert_model_after_client(line, model)
+    (req,) = fake_ollama.requests
+    assert req.body == body
+
+
+@pytest.mark.td("N9")
+def test_n9_lines_without_a_body_read_carry_model_null(fake_ollama, sidecar, capsys):
+    """`null` where unknown: an auth refusal, a `/seriatim/*` reply, a busy refusal and an
+    ungated route are never parsed (TD-slice-3 §2.4)."""
+    key = new_key()
+    _script_ok(fake_ollama)
+    fake_ollama.script("POST", "/api/show", status(200, OK))
+    hold = Hold()
+    fake_ollama.script("POST", "/api/chat", hold)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, keys=[("client-a", "infer", key)])
+    log = Log(capsys)
+    bearer = {"authorization": f"Bearer {key}"}
+    body = b'{"model":"m"}'
+    assert _post(car, "/api/chat", body, "n9-401").status_code == 401
+    assert _post(car, "/seriatim/nope", body, "n9-403", headers=bearer).status_code == 403
+    assert _post(car, "/api/show", body, "n9-show", headers=bearer).status_code == 200
+    held = _in_background(_post, car, "/api/chat", body, "n9-held", headers=bearer)
+    hold.wait_entered()
+    assert _post(car, "/api/chat", b"", "n9-429", headers=bearer).status_code == 429
+    hold.release()
+    assert held.result(WAIT_S).status_code == 200
+    for rid in ("n9-401", "n9-403", "n9-show", "n9-429"):
+        _assert_model_after_client(log.line(rid), None)
+    _assert_model_after_client(log.line("n9-held"), "m")
+
+
+# --- N10: the parse runs in a worker thread (Q12) ----------------------------------------------
+
+BIG_BYTES = 32 * 2**20
+
+
+def _big_body() -> bytes:
+    """About 32 MiB, in the worst shape for the event loop: one flat array, which CPython's C
+    scanner reads without calling back into Python, so it holds the GIL for the whole parse
+    (§2.4). With `num_ctx` within the limit, so the request is checked and then sent."""
+    head = b'{"model":"qwen2.5:0.5b","options":{"num_ctx":1},"x":['
+    n = (BIG_BYTES - len(head) - 2) // 2
+    return head + b"0," * (n - 1) + b"0]}"
+
+
+class Spy:
+    """Wraps `proxy.parse_body`: records the thread and times of each parse. With `first`,
+    parses that body before the request's own."""
+
+    def __init__(self, first: bytes | None = None) -> None:
+        self.first = first
+        self.threads: list[int] = []
+        self.started = threading.Event()
+        self.ended = threading.Event()
+        self.times: list[tuple[float, float]] = []
+
+    def __call__(self, body: bytes):
+        self.threads.append(threading.get_ident())
+        self.started.set()
+        start = time.perf_counter()
+        try:
+            if self.first is not None:
+                parse_body(self.first)
+            return parse_body(body)
+        finally:
+            self.times.append((start, time.perf_counter()))
+            self.ended.set()
+
+
+@pytest.mark.td("N10")
+def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, monkeypatch):
+    """Q12: the parse runs in a worker thread, never on the server's event loop, so health
+    answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
+    stalled for one whole parse at most (§2.4)."""
+    big = _big_body()
+    assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
+    _script_ok(fake_ollama)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    spy = Spy()
+    monkeypatch.setattr(proxy, "parse_body", spy)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    sent = _in_background(_post, car, "/api/chat", big, "n10-big")
+    assert spy.started.wait(WAIT_S * 2)
+    asked = time.perf_counter()
+    health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+    assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
+    assert time.perf_counter() - asked < WAIT_S
+    resp = sent.result(WAIT_S * 2)
+    assert (resp.status_code, resp.content) == (200, OK)
+    assert spy.threads and car.server.thread.ident not in spy.threads  # a worker thread
+    (req,) = [r for r in fake_ollama.requests if r.raw_path == b"/api/chat"]  # and the probe
+    assert req.body == big
+
+
+@pytest.mark.td("N10")
+def test_n10_a_hold_limit_shorter_than_the_parse_ends_the_request(
+    fake_ollama, sidecar, monkeypatch, capsys
+):
+    """A hold limit that falls during the parse ends the request as `LOCK_HOLD_EXCEEDED` at
+    the first await after it: the GIL-holding parse stalls the loop until then (§2.4). Nothing
+    is sent, so the slot is freed with no drain. The request's own body is small, so its
+    upload takes no part of the hold; the spy parses the 32 MiB body first."""
+    big = _big_body()
+    start = time.perf_counter()
+    parse_body(big)
+    parse_s = time.perf_counter() - start
+    hold_s = parse_s / 4
+    _script_ok(fake_ollama)
+    spy = Spy(first=big)
+    monkeypatch.setattr(proxy, "parse_body", spy)
+    gate, _ = ready_gate(max_hold_s=hold_s)
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    log = Log(capsys)
+    resp = _post(car, "/api/chat", WITHIN, "n10-hold")
+    answered = time.perf_counter()
+    assert resp.status_code == 504
+    assert resp.json()["error_code"] == "LOCK_HOLD_EXCEEDED"
+    assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
+    assert spy.started.is_set()
+    assert spy.ended.wait(WAIT_S * 2)  # the abandoned parse finishes on its own
+    ((began, _),) = spy.times
+    # The loop could not act on the deadline until the scan had (nearly) ended.
+    assert answered - began > parse_s / 2, (answered - began, parse_s)
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+    line = log.line("n10-hold")
+    assert (line["outcome"], line["status"], line["slot_end"]) == ("hold_exceeded", 504, "free")
+    _assert_model_after_client(line, None)  # the abandoned parse's result is never used

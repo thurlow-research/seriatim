@@ -157,6 +157,9 @@ def test_g5_stuck_then_finish_stays_stuck():
 def test_g6_slots_show_state_holder_and_drain():
     gate, clock, _ = make(slots=4, drain_s=5.0)
     held, drained, stuck = lease(gate, rid="h"), lease(gate, rid="d"), lease(gate, rid="s")
+    assert held.info.model is None  # until the proxy has read the body (TD-slice-3 §2.3)
+    held.set_model("Qwen2.5:0.5B")  # raw, as the request gave it
+    stuck.set_model("m")
     drained.finish(clean=False)
     stuck.stuck()
     clock.advance(2.0)
@@ -166,6 +169,25 @@ def test_g6_slots_show_state_holder_and_drain():
         SlotView(SlotState.STUCK, stuck.info, None),
         SlotView(SlotState.FREE, None, None),
     ]
+    assert [view.holder.model if view.holder else None for view in gate.slots()] == [
+        "Qwen2.5:0.5B", None, "m", None,
+    ]  # fmt: skip
+    assert held.info == HolderInfo("/api/chat", "h", clock.t - 2.0, 1_700_000_000.0, "Qwen2.5:0.5B")
+
+
+@pytest.mark.td("G6")
+def test_g6_set_model_after_the_end_leaves_a_newer_holder_alone():
+    """TD-slice-3 §2.3: an ended lease's `set_model` never touches the slot, which may hold a
+    newer lease by then."""
+    gate, _, _ = make()
+    old = lease(gate, rid="old")
+    old.set_model("first")
+    assert gate.slots()[0].holder == old.info and old.info.model == "first"
+    old.finish(clean=True)
+    new = lease(gate, rid="new")
+    old.set_model("late")
+    assert old.info.model == "late"
+    assert gate.slots()[0].holder == new.info and new.info.model is None
 
 
 @pytest.mark.td("G6")

@@ -1,6 +1,7 @@
 """`num_ctx.py` (TD-slice-3 §2.1): the strict parse (N1), the inspection (N2), Go's folding (N3)
 and the `/v1` rule (N4); the limits in the configuration (N5, §2.2), the overlap test (N6), and
-the names and `limit_for` (N7). Last, S3-2's `main()` guard, which S3-3 removes (no TD ID).
+the names and `limit_for` (N7). Last, `main()` serving with limits configured, now that S3-3
+has removed S3-2's guard (no TD ID).
 
 N1 to N4 give `inspect` a small double for the limits, with a `max` per raw model name, that
 records the names it was asked about; N7 checks the real `Limits` with `inspect` too.
@@ -32,6 +33,7 @@ from seriatim_node.num_ctx import (
     KELVIN,
     LONG_S,
     MAX_LIMIT,
+    PATTERN_FORM,
     Ambiguous,
     BadBody,
     Limits,
@@ -474,6 +476,11 @@ BAD_PATTERNS = [
     ('"hf.co/org/repo"', "'hf.co/org/repo' is not in normal form; write 'hf.co/org/repo:latest'"),
     ('"*/repo"', "'*/repo' is not in normal form; write '*/repo:latest'"),
     ('"llama3:8b/x"', "'llama3:8b/x' is not in normal form; write 'llama3:8b/x:latest'"),
+    # No suggestion where the normal form would itself be refused (S3-3): `library/` is
+    # dropped once, leaving one; `:latest` would make 207 characters
+    ('"library/library/llama3:8b"', "'library/library/llama3:8b' is not in normal form"),
+    (f'"{"a" * 200}"', f"'{'a' * 200}' is not in normal form"),
+    (f'"{"a" * 193}"', f"'{'a' * 193}' is not in normal form; write '{'a' * 193}:latest'"),
 ]
 
 
@@ -485,6 +492,15 @@ def test_a_pattern_not_in_form_is_refused(tmp_path, pattern, message) -> None:
     """
     text = limit_tables(GOOD[:1]) + table(pattern=pattern, max="1")
     assert refused(config_file(tmp_path, text)) == f"{LIMITS_VAR}[1].pattern: {message}"
+
+
+@pytest.mark.td("N5")
+@pytest.mark.parametrize("pattern", ['a"b:1', "a\\b:1", "a\nb:1"])
+def test_limit_tables_quotes_a_pattern_for_the_form_check(tmp_path, pattern) -> None:
+    """`harness.limit_tables` writes `pattern` as a TOML string (JSON's escapes), so a `"` or
+    a `\\` reaches the pattern check rather than failing as bad TOML."""
+    message = refused(config_file(tmp_path, limit_tables([(pattern, 1)])))
+    assert message == f"{LIMITS_VAR}[0].pattern: {pattern!r} does not match {PATTERN_FORM}"
 
 
 @pytest.mark.td("N5")
@@ -818,7 +834,7 @@ def test_pattern_matches_agrees_with_a_regex(pattern: str, name: str) -> None:
     assert Pattern(pattern, 1).matches(name) is bool(glob(pattern).fullmatch(name))
 
 
-# --- Until S3-3: configured limits refuse to start (TD-slice-3 §9; no TD ID) ------------------
+# --- From S3-3: configured limits start (TD-slice-3 §9, "The S3-2 guard"; no TD ID) ------------
 
 
 @pytest.fixture
@@ -837,22 +853,33 @@ def node_env(monkeypatch):
 
 
 @pytest.mark.parametrize("with_keys", [False, True])
-def test_main_refuses_configured_limits_until_they_are_enforced(
+def test_main_serves_with_limits_configured(
     node_env, monkeypatch, tmp_path, capsys, with_keys
 ) -> None:
-    """S3-2 never serves with limits it does not check. S3-3 removes this guard and this test.
-    Without limits the same environment starts (C8)."""
+    """S3-3 removed S3-2's guard: a node with limits starts, and the app checks with them."""
     keys = key_tables([("client-a", "infer", new_key())]) if with_keys else ""
     environ = config_file(tmp_path, keys + limit_tables(GOOD)) | {P + "LOCK_DIR": str(tmp_path)}
     assert load_settings(environ).limits() is not None
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
-    assert app.main([]) == 2
-    assert capsys.readouterr().err == (
-        "seriatim-node: SERIATIM_NODE_NUM_CTX_LIMITS: limits are configured, but this build"
-        " does not enforce them yet (TD-slice-3 S3-3)\n"
-    )
-    assert node_env == [] and app._SINGLETON_FD is None
-    (tmp_path / "node.toml").write_text(keys, encoding="utf-8")
     assert app.main([]) == 0
-    assert len(node_env) == 1
+    assert capsys.readouterr().err == ""
+    assert len(node_env) == 1 and app._SINGLETON_FD is not None
+
+
+def test_create_app_refuses_limits_settings_would_refuse() -> None:
+    """Fail closed (TD-slice-3 §2.2): `Settings` built directly, without `load_settings`'s step
+    8, with overlapping patterns → `ConfigError` naming the table, as step 8's would."""
+    settings = load_settings(FLAG).model_copy(
+        update={
+            "num_ctx_limits": (
+                NumCtxLimit(pattern="qwen2.5:*", max=1),
+                NumCtxLimit(pattern="qwen*", max=2),
+            )
+        }
+    )
+    with pytest.raises(ConfigError) as e:
+        app.create_app(settings)
+    assert str(e.value) == (
+        f"{LIMITS_VAR}[1].pattern: 'qwen*' overlaps [0] 'qwen2.5:*': both match 'qwen2.5:'"
+    )
