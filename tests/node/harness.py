@@ -660,21 +660,36 @@ def key_tables(keys: Sequence[tuple[str, str, str]]) -> str:
     )
 
 
+def limit_tables(limits: Sequence[tuple[str, object]]) -> str:
+    """`[[num_ctx_limits]]` tables for `(pattern, max)` pairs (TD-slice-3 §6). `max` is
+    written as TOML, so `"1"` (a string) or `1.5` can be given to test a refusal."""
+    return "".join(
+        f'[[num_ctx_limits]]\npattern = "{pattern}"\nmax = {json.dumps(max_)}\n\n'
+        for pattern, max_ in limits
+    )
+
+
 def make_settings(
-    ollama_url: str, *, keys: Sequence[tuple[str, str, str]] = (), **overrides: object
+    ollama_url: str,
+    *,
+    keys: Sequence[tuple[str, str, str]] = (),
+    num_ctx_limits: Sequence[tuple[str, int]] = (),
+    **overrides: object,
 ) -> Settings:
     """Settings for a test sidecar. With no `keys`, unauthenticated test mode, S1's behaviour
     (TD-slice-2 Q12). With `keys`, `(id, scope, key)` triples, written as `[[keys]]` to a
-    temporary `SERIATIM_NODE_CONFIG` file, and the flag is not set (TD-slice-2 Appendix B)."""
+    temporary `SERIATIM_NODE_CONFIG` file, and the flag is not set (TD-slice-2 Appendix B).
+    `num_ctx_limits`, `(pattern, max)` pairs, go to that file as `[[num_ctx_limits]]`
+    (TD-slice-3 §1 row 8)."""
     env = {"SERIATIM_NODE_OLLAMA_URL": ollama_url, "SERIATIM_NODE_ID": "node-a"}
     if not keys:
         env["SERIATIM_NODE_ALLOW_UNAUTHENTICATED"] = "true"
     env |= {f"SERIATIM_NODE_{k.upper()}": str(v) for k, v in overrides.items()}
-    if not keys:
+    if not keys and not num_ctx_limits:
         return load_settings(env)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "node.toml"
-        path.write_text(key_tables(keys), encoding="utf-8")
+        path.write_text(key_tables(keys) + limit_tables(num_ctx_limits), encoding="utf-8")
         return load_settings(env | {"SERIATIM_NODE_CONFIG": str(path)})
 
 

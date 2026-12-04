@@ -7,7 +7,8 @@ client. S1-6 hands every other route to the proxy (`proxy.py`). S1-12 adds the s
 lock (`acquire_singleton`) and `main()`. S1-13 completes the log line (TD Appendix A): each
 line has `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`. TD-slice-2's S2-3 adds the auth
 step (`auth.authorise`, `refuse_auth`), `PRINCIPAL_KEY` and the log line's `client`. S2-5 adds
-test mode's hourly warning (`RequestLog.event`, `create_app`'s `warn_every_s`).
+test mode's hourly warning (`RequestLog.event`, `create_app`'s `warn_every_s`). TD-slice-3's
+S3-2 adds `main()`'s `LIMITS_NOT_ENFORCED` guard, which S3-3 removes.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from seriatim_node.config import (
     ALLOW_WARNING,
     ALLOW_WITH_KEYS_WARNING,
     KEYS_VAR,
+    LIMITS_VAR,
     NO_KEYS,
     ConfigError,
     Settings,
@@ -50,6 +52,13 @@ from seriatim_node.config import (
     load_settings,
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
+
+# Until S3-3 enforces them, `main()` refuses to start with any num_ctx limits configured, so
+# this build never serves as if they were checked (TD-slice-3 §9, "The S3-2 guard").
+LIMITS_NOT_ENFORCED = (
+    f"{LIMITS_VAR}: limits are configured, but this build does not enforce them yet"
+    " (TD-slice-3 S3-3)"
+)
 
 
 class ErrorCode(StrEnum):
@@ -852,6 +861,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         settings = load_settings()
+        if settings.num_ctx_limits:  # never serve with limits this build does not check
+            raise ConfigError(LIMITS_NOT_ENFORCED)
     except ConfigError as e:
         print(f"seriatim-node: {e}", file=sys.stderr)
         return 2

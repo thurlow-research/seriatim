@@ -81,6 +81,7 @@ def test_defaults():
         "lock_dir": default_lock_dir(),
         "log_level": "INFO",
         "keys": (),
+        "num_ctx_limits": (),
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"
