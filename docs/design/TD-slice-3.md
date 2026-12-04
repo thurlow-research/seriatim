@@ -1,7 +1,7 @@
 # TD — Slice 3: the `num_ctx` policy
 
 **Status:** ruled. **Date:** 2026-12-04. The design for ADR-001 §10's S3 row. The maintainer
-ruled on all 16 questions of §10 in a comment on #36, taking every recommendation, Q3 (a)
+ruled on all 16 questions of §10 on #36 (issuecomment-7405627707), taking every recommendation, Q3 (a)
 and Q9 (a) as revision 2 gives them. The rulings are recorded as S3-R1 to S3-R16: S3-Rn rules
 Qn, with its recommendation (§10).
 
@@ -461,7 +461,7 @@ Each PR stays within 15 files and 150 KB, and gets its own review.
 ## 10. Questions for the maintainer
 
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
-comment on #36 takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
+comment on #36 (issuecomment-7405627707) takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
 recorded as S3-Rn for Qn, in the Ruling column. SPEC §9's rulings row for them is added in
 S3-4, with the SPEC changes of §7.
 
