@@ -194,6 +194,12 @@ def _normal(name: str, *, wildcard: bool) -> str:
     return name
 
 
+def _in_form(pattern: str) -> bool:
+    """Whether `pattern` passes the form check as written: §2.2's characters and length, and
+    its own normal form. `library/library/m:1` normalises to `library/m:1`, which does not."""
+    return _PATTERN_RE.fullmatch(pattern) is not None and _normal(pattern, wildcard=True) == pattern
+
+
 def normalise_name(name: str) -> str:
     """A model name in Ollama's short form (§2.1, Q1): ASCII-lower-cased, without a leading
     `registry.ollama.ai/` and then `library/`, and with `:latest` when the last `/`-segment
@@ -315,7 +321,10 @@ class Limits:
                 raise LimitsError(where, f"{text!r} does not match {PATTERN_FORM}")
             normal = _normal(text, wildcard=True)
             if normal != text:
-                raise LimitsError(where, f"{text!r} is not in normal form; write {normal!r}")
+                message = f"{text!r} is not in normal form"
+                if _in_form(normal):  # suggest only a pattern this check would accept
+                    message += f"; write {normal!r}"
+                raise LimitsError(where, message)
             if type(pattern.max) is not int or not 1 <= pattern.max <= MAX_LIMIT:
                 raise LimitsError(f"[{i}].max", f"must be an integer from 1 to {MAX_LIMIT}")
             if text in index:

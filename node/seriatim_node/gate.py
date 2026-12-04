@@ -5,11 +5,13 @@ REQ-20a, REQ-5). The gate holds the slots, leases, the startup quarantine and th
 
 Every method is synchronous and never awaits, so admission is atomic on the single event
 loop (TD §3.2). Times are monotonic (`clock`); the wall clock (`wall`) is only recorded in
-`HolderInfo.started_wall` for display.
+`HolderInfo.started_wall` for display. TD-slice-3's S3-3 adds the holder's `model`
+(`Lease.set_model`).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 import time
@@ -158,6 +160,9 @@ class HolderInfo:
     request_id: str
     started_mono: float
     started_wall: float
+    # The request's `model`, raw, once the proxy has read it; None until then, and for a
+    # body it can't read or a route it never parses (TD-slice-3 §2.3, §3 step 3).
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +219,13 @@ class Lease:
             self._slot.state = SlotState.DRAINING
             self._slot.drain_until = self._gate._clock() + self._gate.drain_s
         return True
+
+    def set_model(self, model: str | None) -> None:
+        """Record the request's `model` in the holder's info (TD-slice-3 §2.3). Once the lease
+        has ended, the slot's holder is left alone: it may be a newer lease's."""
+        self.info = dataclasses.replace(self.info, model=model)
+        if not self._ended:
+            self._slot.holder = self.info
 
     def remaining_s(self) -> float:
         """Seconds left before the hold limit (`max_hold_s`), on the gate's monotonic clock."""
