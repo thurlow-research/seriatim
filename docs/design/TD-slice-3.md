@@ -1,16 +1,13 @@
 # TD — Slice 3: the `num_ctx` policy
 
-**Status:** revision 2, for review. **Date:** 2026-12-03. The design for ADR-001 §10's S3 row.
-§10 lists 16 questions, each with options and a recommendation. This TD follows every
-recommendation until a ruling on #36 says otherwise.
+**Status:** ruled. **Date:** 2026-12-04. The design for ADR-001 §10's S3 row. The maintainer
+ruled on all 16 questions of §10 on #36 (issuecomment-7405627707), taking every recommendation, Q3 (a)
+and Q9 (a) as revision 2 gives them. The rulings are recorded as S3-R1 to S3-R16: S3-Rn rules
+Qn, with its recommendation (§10).
 
-**Revision 2** answers the pre-review on #130:
-- Go's folding rule is corrected (§2.1, N2, N3, P9);
-- N6's brute-force oracle is made sound;
-- Q9 now follows SPEC §5's failure table;
-- Q3 lists the SPEC and ADR amendment it needs;
-- the config details (§2.2) and the S3-2 guard (§9) are fixed;
-- `app.py` is added to §1, and Appendix B gains A7 and C1.
+**Revision 2** answered the pre-review on #130 (Go's folding, N6's oracle, Q9, Q3's
+amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 records the details its code
+fixes in §2.1 ("Fixed by S3-1").
 
 Enforced: no
 
@@ -191,6 +188,23 @@ The checks, in this order. The first that fails raises:
 
 `inspect` is called only when a check applies (§3). Nothing in it changes `parsed` or the
 body.
+
+**Fixed by S3-1** (§1 row 17):
+- **`parse_body`** also refuses, as `BadBody`, an empty body, trailing data after the object,
+  and a number past Python's 4300-digit integer limit. gin's decoder reads only the first
+  value, so Go may accept the last two; refusing them only refuses more, and never lets a
+  `num_ctx` through unread. A UTF-8 BOM is refused by `json.loads` itself.
+- **The parse keeps objects as pairs.** Each object is held as its key-value pairs, in order,
+  so a nested `options` value can be told from an array. `Parsed.options` is None when there
+  is no folded `options` key, more than one, or one whose value is not an object.
+- **Step 1** checks a key that folds to `MODEL`, `OPTIONS` or `NUM_CTX` by its folded form,
+  and any other key exactly. So `stream` and `STREAM` are not duplicates (Q6 names exact
+  keys), while `options` and `optionſ` are.
+- **The messages** each exception carries are fixed text that never echoes a key or a value,
+  except `OverLimit`'s, which is Appendix A's: "num_ctx <n> is over this node's limit for
+  <model>", with the request's raw `model`. `OverLimit.limit` is the pattern's `max`.
+- **`Limits`, in S3-1,** is a `typing.Protocol` with `limit_for` only, so `inspect` has its
+  final signature. S3-2 replaces it with the class above.
 
 ```python
 def normalise_name(name: str) -> str
@@ -384,11 +398,11 @@ leaves the other two models unlimited.
 
 - **SPEC REQ-8.** Name the setting and its file-only rule. State the normal form, the overlap
   test and Go's folding, and give the tests: N1–N10, P8, P9.
-- **SPEC REQ-7 and ADR-001 D4, if Q3 is ruled (a).** Both say a body is read only to apply
+- **SPEC REQ-7 and ADR-001 D4 (Q3 (a), S3-R3).** Both say a body is read only to apply
   REQ-8 and REQ-9 (and, on the gateway, to read `model`). Q3 (a) also reads `model` for the
   holder (REQ-17) and the log (REQ-22) when no check applies. Each gains: "and on the sidecar
   to record `model` for status and the log, by a parse that never refuses or changes the
-  body". With Q3 (b), neither changes.
+  body".
 - **SPEC REQ-9.** Tests: N4, N8.
 - **SPEC REQ-22.** The `model` field.
 - **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is.
@@ -446,26 +460,29 @@ Each PR stays within 15 files and 150 KB, and gets its own review.
 
 ## 10. Questions for the maintainer
 
-Each has options and a recommendation (**R**). The TD follows each R until ruled.
+Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
+comment on #36 (issuecomment-7405627707) takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
+recorded as S3-Rn for Qn, in the Ruling column. SPEC §9's rulings row for them is added in
+S3-4, with the SPEC changes of §7.
 
-| Q | Question | Options | R |
-|---|---|---|---|
-| Q1 | How is a request's `model` matched to a pattern? | (a) the raw string, exactly; (b) Ollama's short form: lower case, the `registry.ollama.ai/` and `library/` prefixes dropped, `:latest` added | **b.** Ollama resolves `Llama3` and `llama3` to `llama3:latest`, so with (a) a request could dodge a limit by changing its spelling |
-| Q2 | With no limits configured, do native routes get the strict checks? | (a) no, nothing is checked; (b) yes, the 400s always apply | **a.** It's REQ-8's wording, and it keeps S1's opaque-body behaviour (H24) for nodes with no limits. `/v1` is checked either way (REQ-9) |
-| Q3 | Is `model` read for the holder and the log when no check applies? | (a) yes, by a parse that never refuses; (b) only when a check applies | **a.** REQ-17 wants the holder's model whenever it is known, and the parse runs in a thread anyway. But (a) reads bodies REQ-7 and ADR D4 say are read only for REQ-8 and REQ-9, so it needs the amendment in §7. With (b), a node with no limits shows `model` only on `/v1` |
-| Q4 | Is a top-level `num_ctx` on a native route checked? Ollama ignores it there | (a) yes, as `options.num_ctx` is; (b) no | **a.** REQ-8 reads both placements. Checking a value Ollama ignores costs nothing, and refusing both together needs it read anyway |
-| Q5 | Follow Go's case folding for top-level keys? | (a) yes (§2.1); (b) exact keys only | **a.** With (b), `{"OPTIONS":{"num_ctx":…}}` passes unchecked, and Ollama uses it (P9) |
-| Q6 | Is a duplicate key at the top level or in `options` that is not one the check needs (`stream` twice, say) ambiguous? | (a) yes; (b) only `model`, `options` and `num_ctx` | **a.** REQ-8 says "duplicate JSON keys at any level the check reads", and a body with duplicates is one no client should send |
-| Q7 | `options: null`, and an `options` that is not an object? | (a) `null` is absent, any other non-object is `NUM_CTX_AMBIGUOUS`; (b) both `BAD_REQUEST_BODY` | **a.** Go treats `null` as absent; a non-object `options` can't be read for `num_ctx`, which is what the code is about |
-| Q8 | `num_ctx: null`? | (a) `NUM_CTX_AMBIGUOUS`; (b) absent | **a.** REQ-8: "not a positive integer" |
-| Q9 | `num_ctx` present on a native route with limits configured, but `model` missing, not a string or empty, or matching no pattern? | (a) missing, non-string or empty → 400 `BAD_REQUEST_BODY`; no matching pattern → forwarded unlimited; (b) all of them forwarded unlimited, with SPEC §5's failure-table row amended; (c) all of them `NUM_CTX_AMBIGUOUS` | **a.** It is SPEC §5's row as written ("`model` missing or not a string … when a check needs the body"), so no SPEC change. Limits are per pattern, so an unmatched model is not limited; an operator who wants every model limited sets `*` as the sole pattern. With no `num_ctx`, or on `/v1`, `model` isn't needed, so S17's `{}` still passes |
-| Q10 | Are the limits set in the TOML file only? | (a) yes, as `keys` are; (b) also as JSON in the environment | **a.** One way to set them, and an array of tables doesn't fit an environment variable |
-| Q11 | The bounds of `max`? | (a) 1 to 2³¹−1; (b) a smaller cap, such as 2²⁰ | **a.** Seriatim doesn't judge sizes; the cap only keeps the value in range for Ollama's integer |
-| Q12 | Parse in a worker thread? | (a) always; (b) only above a size; (c) never | **a.** One path, and N10 tests it; the cost of a thread hop is tiny next to inference |
-| Q13 | The PPE's limits: a mounted `ppe/node.toml`? | (a) yes, read-only, next to the staged package; (b) none, and test limits only in `tests/node` | **a.** P8 and P9 need real Ollama with limits on. `tools/ppe_guard.py` allows a bind of a path inside `ppe/` |
-| Q14 | Add threat row T23 to ADR-001 (§7)? | (a) yes, in S3-4; (b) no | **a.** The bypasses in §2.1 are the threat that S3's strictness answers |
-| Q15 | The log `outcome` for the 422? | (a) `num_ctx_limit`, a new value; (b) `rejected` | **a.** It matches the gateway's reroute reason and REQ-67's `refused` count, and keeps it apart from client errors |
-| Q16 | Which routes are inspected? | (a) the seven `GATED_INFER` pairs; (b) also `/api/create` and unknown gated pairs | **a.** `/api/create` sets context through a Modelfile, not `num_ctx` in the body, and unknown pairs have no known body format |
+| Q | Ruling | Question | Options | R |
+|---|---|---|---|---|
+| Q1 | S3-R1: (b) | How is a request's `model` matched to a pattern? | (a) the raw string, exactly; (b) Ollama's short form: lower case, the `registry.ollama.ai/` and `library/` prefixes dropped, `:latest` added | **b.** Ollama resolves `Llama3` and `llama3` to `llama3:latest`, so with (a) a request could dodge a limit by changing its spelling |
+| Q2 | S3-R2: (a) | With no limits configured, do native routes get the strict checks? | (a) no, nothing is checked; (b) yes, the 400s always apply | **a.** It's REQ-8's wording, and it keeps S1's opaque-body behaviour (H24) for nodes with no limits. `/v1` is checked either way (REQ-9) |
+| Q3 | S3-R3: (a) | Is `model` read for the holder and the log when no check applies? | (a) yes, by a parse that never refuses; (b) only when a check applies | **a.** REQ-17 wants the holder's model whenever it is known, and the parse runs in a thread anyway. But (a) reads bodies REQ-7 and ADR D4 say are read only for REQ-8 and REQ-9, so it needs the amendment in §7. With (b), a node with no limits shows `model` only on `/v1` |
+| Q4 | S3-R4: (a) | Is a top-level `num_ctx` on a native route checked? Ollama ignores it there | (a) yes, as `options.num_ctx` is; (b) no | **a.** REQ-8 reads both placements. Checking a value Ollama ignores costs nothing, and refusing both together needs it read anyway |
+| Q5 | S3-R5: (a) | Follow Go's case folding for top-level keys? | (a) yes (§2.1); (b) exact keys only | **a.** With (b), `{"OPTIONS":{"num_ctx":…}}` passes unchecked, and Ollama uses it (P9) |
+| Q6 | S3-R6: (a) | Is a duplicate key at the top level or in `options` that is not one the check needs (`stream` twice, say) ambiguous? | (a) yes; (b) only `model`, `options` and `num_ctx` | **a.** REQ-8 says "duplicate JSON keys at any level the check reads", and a body with duplicates is one no client should send |
+| Q7 | S3-R7: (a) | `options: null`, and an `options` that is not an object? | (a) `null` is absent, any other non-object is `NUM_CTX_AMBIGUOUS`; (b) both `BAD_REQUEST_BODY` | **a.** Go treats `null` as absent; a non-object `options` can't be read for `num_ctx`, which is what the code is about |
+| Q8 | S3-R8: (a) | `num_ctx: null`? | (a) `NUM_CTX_AMBIGUOUS`; (b) absent | **a.** REQ-8: "not a positive integer" |
+| Q9 | S3-R9: (a) | `num_ctx` present on a native route with limits configured, but `model` missing, not a string or empty, or matching no pattern? | (a) missing, non-string or empty → 400 `BAD_REQUEST_BODY`; no matching pattern → forwarded unlimited; (b) all of them forwarded unlimited, with SPEC §5's failure-table row amended; (c) all of them `NUM_CTX_AMBIGUOUS` | **a.** It is SPEC §5's row as written ("`model` missing or not a string … when a check needs the body"), so no SPEC change. Limits are per pattern, so an unmatched model is not limited; an operator who wants every model limited sets `*` as the sole pattern. With no `num_ctx`, or on `/v1`, `model` isn't needed, so S17's `{}` still passes |
+| Q10 | S3-R10: (a) | Are the limits set in the TOML file only? | (a) yes, as `keys` are; (b) also as JSON in the environment | **a.** One way to set them, and an array of tables doesn't fit an environment variable |
+| Q11 | S3-R11: (a) | The bounds of `max`? | (a) 1 to 2³¹−1; (b) a smaller cap, such as 2²⁰ | **a.** Seriatim doesn't judge sizes; the cap only keeps the value in range for Ollama's integer |
+| Q12 | S3-R12: (a) | Parse in a worker thread? | (a) always; (b) only above a size; (c) never | **a.** One path, and N10 tests it; the cost of a thread hop is tiny next to inference |
+| Q13 | S3-R13: (a) | The PPE's limits: a mounted `ppe/node.toml`? | (a) yes, read-only, next to the staged package; (b) none, and test limits only in `tests/node` | **a.** P8 and P9 need real Ollama with limits on. `tools/ppe_guard.py` allows a bind of a path inside `ppe/` |
+| Q14 | S3-R14: (a) | Add threat row T23 to ADR-001 (§7)? | (a) yes, in S3-4; (b) no | **a.** The bypasses in §2.1 are the threat that S3's strictness answers |
+| Q15 | S3-R15: (a) | The log `outcome` for the 422? | (a) `num_ctx_limit`, a new value; (b) `rejected` | **a.** It matches the gateway's reroute reason and REQ-67's `refused` count, and keeps it apart from client errors |
+| Q16 | S3-R16: (a) | Which routes are inspected? | (a) the seven `GATED_INFER` pairs; (b) also `/api/create` and unknown gated pairs | **a.** `/api/create` sets context through a Modelfile, not `num_ctx` in the body, and unknown pairs have no known body format |
 
 ## Appendix A — Data shapes
 
