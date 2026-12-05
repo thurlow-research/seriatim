@@ -1,6 +1,6 @@
 # TD — Slice 4a: exposure and status
 
-**Status:** ruled; Revision 2. **Date:** 2026-12-05. The design for ADR-001 §10's S4a row. The maintainer
+**Status:** ruled; Revision 3. **Date:** 2026-12-05. The design for ADR-001 §10's S4a row. The maintainer
 ruled on all 17 questions of §10 on #37 (issuecomment-7444414522), taking every
 recommendation. The rulings are recorded as S4a-R1 to S4a-R17: S4a-Rn rules Qn, with its
 recommendation (§10).
@@ -12,6 +12,14 @@ check's bound (§2.1, "The schedule", X4, X6); a listing that can be abandoned (
 check", X2); status reads Ollama through the health client (§2.3, ST5); the settings and
 REQ-19's check rules move to S4a-3, which wires the monitor (§7, §9); X5's listener assertion;
 and the firewall that rejects a node's own connections (§2.1).
+
+**Revision 3** answers #148's second pre-review (pullrequestreview-6206021376), again as
+review fixes: status reads Ollama through **a client of its own**, `status_client`, with two
+connections, not through the health client, so status traffic can't make health report
+`ollama_unreachable` (§2.3, ST5; this replaces revision 2's health-client reads); the upper
+timing bounds of X2, X3 and ST5 use `TIMING_BOUND_S`, with `timer_slack()` kept for lower
+bounds only; and X3's combined-bound case uses a slow listing that succeeds, so it reaches
+the probes.
 
 Enforced: no
 
@@ -57,7 +65,7 @@ install scripts of S5 (Windows) or S6 (macOS).
 |---|---|---|
 | 1 | `node/seriatim_node/exposure.py` (new) | the address list, the probe, the check, the monitor and its schedule, the test-mode fixture (§2.1) |
 | 2 | `node/seriatim_node/status.py` (new) | the status document: slots, redaction, `/api/ps`, the staged `capacity` and `admin_state` (§2.2) |
-| 3 | `node/seriatim_node/app.py` | the lifespan runs the first check before the listener opens and then the monitor's loop; health's exposure reasons; `GET /seriatim/status` (§2.3) |
+| 3 | `node/seriatim_node/app.py` | the lifespan runs the first check before the listener opens and then the monitor's loop; health's exposure reasons; `new_status_client` and `GET /seriatim/status` (§2.3) |
 | 4 | `node/seriatim_node/proxy.py` | the exposure refusals, right before `try_acquire` (§2.4) |
 | 5 | `node/seriatim_node/gate.py` | `/seriatim/status` in `SERIATIM_ROUTES`, with the `infer` scope (§2.5) |
 | 6 | `node/seriatim_node/config.py` | `exposure_probe_timeout_s` and `exposure_fixture` (S4a-3, which first reads them); load step 5 lifted (S4a-4) (§2.6) |
@@ -391,20 +399,29 @@ def build_status(...) -> dict[str, object]
   `offline_admin`).
 - **`GET /seriatim/status`** is a Starlette route beside health. Its handler:
   - reads `GET /api/version` and `GET /api/ps` from Ollama at the same time, through
-    **`health_client`** (`new_health_client`, the client health's probe uses), each under
-    `fail_after(health_probe_timeout_s)` started at the same instant (Q13). Not through the
-    shared ungated client: proxied ungated traffic (a long `/api/pull`, many `/api/tags`)
-    can hold every connection of that pool, and status would then wait on it. The health
-    client has one connection and nothing proxied uses it, so the second read, or a
-    concurrent health probe, waits only for the other read, within the same deadline; the
-    pair ends within `health_probe_timeout_s`. A read that can't get the connection in time
-    is a timeout, reported as `reachable: false` or `loaded_models_error` like any other
-    (ST5);
+    **`status_client`**, each under `fail_after(health_probe_timeout_s)` started at the same
+    instant (Q13). A read that can't finish in time, the wait for a connection included, is
+    a timeout, reported as `reachable: false` or `loaded_models_error` like any other (ST5);
   - reads the principal the dispatcher left in the scope (`PRINCIPAL_KEY`, TD-slice-2 §2.4)
     for `full` (§2.2);
   - answers 200 with `build_status(...)`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node` and
     `X-Request-Id`. Once authorised, status never answers an error of its own: an Ollama
     failure is in the document (`reachable: false`, `loaded_models: null`).
+- **`new_status_client(settings)`**, beside `new_health_client` and of the same shape (every
+  phase bounded by `health_probe_timeout_s`), with **two** connections, one for each of
+  status's reads. The lifespan opens it with the health client and closes it in the same
+  `finally`. Status uses no other client, for two reasons:
+  - **not the shared ungated client:** proxied ungated traffic (a long `/api/pull`, many
+    `/api/tags`) can hold every connection of that pool, and status would then wait on it;
+  - **not the health client:** it has one connection, and health's probe counts the wait for
+    it inside its `fail_after` and maps any timeout to `ollama_unreachable`. Status reads on
+    it would let a slow `/api/ps` or a burst of status polls make health answer 503 while
+    `/api/version` itself answers at once, against REQ-18's definition, and status's own
+    two reads would serialise.
+
+  So neither proxied traffic nor health can delay status, and status can't delay health. A
+  burst of status polls can only make status's own reads wait, within their deadline; that
+  shows as `reachable: false` in status, never in health.
 - **`_health_route` becomes `_seriatim_route(handler, …)`**, shared by both routes: the same
   one line once the response is sent, the same handling of a failed write. Health keeps
   `scope: none`, `client: null` and `DEBUG`. Status logs `scope: infer`, the key's `client`,
@@ -622,8 +639,8 @@ issuecomment-7444376370):
 | id | test | REQ |
 |---|---|---|
 | X1 | `run_check` with fakes: one address of three `CONNECTED` → `exposed`, reason `connected`, that address in `exposed`; the same with another address `TIMEOUT` → still `exposed` (Q7). The monitor's `refusal()` → `OLLAMA_EXPOSED` with no `retry_after`; `health_reason()` → `ollama_exposed`; the `exposure` line is `ERROR` and names the address | 19 |
-| X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing that blocks past the deadline (its thread held on a `threading.Event` that is set only after the check has returned, so the check ends at the timeout plus `timer_slack()`, not when the listing does); an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified` | 19 |
-| X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `2 × timeout + 1` s after its listing (plus `timer_slack()`), the probe counted as `TIMEOUT`. A listing and a probe that both block: the whole check ends within `check_bound_s` (`3 × timeout + 1`) plus `timer_slack()`. With 70 addresses, at most 32 probes run at once | 19 |
+| X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing that blocks past the deadline (its thread held on a `threading.Event` that is set only after the check has returned, so the check ends before the timeout plus `TIMING_BOUND_S`, not when the listing does); an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified` | 19 |
+| X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `2 × timeout + 1` s after its listing (plus `TIMING_BOUND_S`), the probe counted as `TIMEOUT`. The combined bound: a listing that is slow but succeeds, returning its addresses just before `timeout_s`, then a probe that blocks past `2 × timeout + 1`: the whole check ends within `check_bound_s` (`3 × timeout + 1`) plus `TIMING_BOUND_S`, with the probe counted as `TIMEOUT` (a listing that blocks past `timeout_s` never reaches the probes, X2). With 70 addresses, at most 32 probes run at once | 19 |
 | X4 | Incomplete checks → `unverified`: a probe `ERROR` (`EADDRNOTAVAIL`, reason `probe_error`, the errno name in `failed`; Q5); a probe that raises; `run_check`'s own failure (`check_failed`, and the line has the exception's type only). The staleness bound, with an injected clock: a `local_only` result whose check started `interval_s + check_bound_s` ago (316 s at the defaults) → `current()` is still `local_only`, and one tick later → `unverified`, measured from the check's **start**, not its end (a check that took 10 s goes stale at the same instant as one that took 0 s); `refusal()` then gives `EXPOSURE_UNVERIFIED` | 19 |
 | X5 | HTTP, first-check gating and the refusals. The lifespan doesn't complete while the first check is blocked (driven by hand, with a probe held on an event), and completes once it ends. The listener's ordering, with a `ThreadServer` (not waited on) over an app whose exposed first check is held on an event: while it is held, uvicorn's `started` is false and no listener accepts, so a connect to the reserved port with a 0.5 s timeout is not accepted (refused on Linux and Windows, unanswered on macOS, per `reserve_socket`; either passes, an accepted connection fails); once released, the lifespan completes, `started` turns true and a gated request gets 503 `OLLAMA_EXPOSED`. Nothing is asserted about uvicorn's internals beyond `started`. Then: exposed → a gated `POST /api/chat` with a body → 503 `OLLAMA_EXPOSED`, no `Retry-After`, `X-Seriatim-Gate: refused`, `Connection: close`, the body never read, `fake_ollama` never contacted, the slot free, the line `outcome: exposure`; unverified → 503 `EXPOSURE_UNVERIFIED` with `Retry-After` equal to the body's `retry_after`. Both bodies validate against `ErrorEnvelope`. During the quarantine, exposed → `OLLAMA_EXPOSED`, not `NODE_STARTING`. Ungated `GET /api/tags`, `POST /api/pull` (admin), health and status are served while exposed. Health: 503 `degraded` with `ollama_exposed`, then `exposure_unverified`; with Ollama down and the quarantine too, `reasons` is exactly `["ollama_unreachable", "starting", "ollama_exposed"]` | 19, 18, 19a |
 | X6 | Recovery, with an injected sleep and clock: exposed → the next check passes → the gated request is admitted, with no restart. The schedule is measured from each check's start: with checks that take 10 s on the injected clock, a pass's next check starts 300 s after that check started (the sleep is 290 s), and a non-pass's 30 s after (sleep 20 s); a check that outlasts `retry_s` is followed at once (sleep 0); over a simulated hour of passes, every gap between check starts is exactly `interval_s`, so no pass is ever in force longer than `interval_s + check_bound_s`; checks never overlap. The `Retry-After` follows the time to the next check. Lines: one `INFO` line for the first `local_only`, none for an unchanged pass, one `ERROR` per exposed check, one `WARNING` per unverified one | 19, 22 |
@@ -634,7 +651,7 @@ issuecomment-7444376370):
 | ST2 | `slot_doc` and `build_status`, with an admin view: a free slot (every holder field null); a held one (`path`, the raw `model`, `request_id`, `started_at` from the injected wall clock, `elapsed_s` from the injected monotonic clock); a draining one (`drain_remaining_s`); a stuck one (the holder kept); slots in the gate's order. `starting` follows the quarantine; `version` is the package's; `ollama.reachable` and `ollama.version` follow `/api/version` (200 with a version; down; 200 `{}`) | 17 |
 | ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
 | ST4 | The staged placeholders: `capacity` is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included | 16, 17, 19a |
-| ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers within `health_probe_timeout_s` plus `timer_slack()`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within `health_probe_timeout_s` plus `timer_slack()`, with `reachable: true` and the captured `loaded_models` (it reads through `health_client`); with the health client's one connection held by a health probe that `fake_ollama` stalls, status answers within the same bound with `reachable: false`. Served during the quarantine and while exposed. Its line: `scope: infer`, the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
+| ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers before `health_probe_timeout_s` plus `TIMING_BOUND_S`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within the same bound, with `reachable: true` and the captured `loaded_models` (it reads through `status_client`). The reverse: with status's `/api/ps` stalled by `fake_ollama`, a concurrent health probe gets 200 within its own bound (`health_probe_timeout_s` plus `TIMING_BOUND_S`), so status can't make health fail. With `/api/version` answered and `/api/ps` stalled, status answers within the same bound with `reachable: true`, `loaded_models: null` and `loaded_models_error` set. Served during the quarantine and while exposed. Its line: `scope: infer`, the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
 | P10 | PPE, status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19 |
 | P11 | PPE, exposure: a `socat` listener on the namespace's own address at Ollama's port, forwarding to `127.0.0.1:11435`, started with `docker compose exec -d` in `dbg-a` (Q17); `node-a` restarted → a gated request gets 503 `OLLAMA_EXPOSED` with `X-Seriatim-Gate: refused`, health 503 with `ollama_exposed`, status `exposure: exposed`. The listener stopped and `node-a` restarted → the gate probe is served once the quarantine ends. The listener is stopped whatever happens | 19, 18 |
 
@@ -683,7 +700,8 @@ for Qn, in the Ruling column. SPEC §9's rulings table for S4a-R1 to S4a-R17 goe
 S4a's last code PR (S4a-5), with the rest of §7, as S3's went in with S3-4. Revision 2's
 other changes answer #148's pre-review (issuecomment-7444376370); they are review fixes
 within these rulings, not rulings: Q3 (a)'s intervals are now measured from each check's
-start, and Q13 (a)'s reads go through the health client.
+start, and Q13 (a)'s reads go through a client of status's own. Revision 3's changes answer
+the second pre-review (pullrequestreview-6206021376), within the same rulings.
 
 | Q | Ruling | Question | Options | R |
 |---|---|---|---|---|
