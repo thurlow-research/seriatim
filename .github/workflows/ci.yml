@@ -231,7 +231,10 @@ jobs:
 
   mutation:
     runs-on: ubuntu-latest
-    timeout-minutes: 60  # a whole-run timeout fails the job; it never counts as a pass
+    # A whole-run timeout fails the job; it never counts as a pass. mutmut mutates every
+    # changed file whole, so a PR touching proxy.py and app.py runs ~2,600 mutants: 60
+    # minutes was too short for that (#144).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
