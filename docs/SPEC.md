@@ -237,7 +237,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     are matched exactly.
   - A request over its limit gets HTTP 422 `NUM_CTX_EXCEEDS_LIMIT`, with `limit` and a `hint`.
     Ollama is not contacted.
-  - There is no clamp mode and no flag mode. With no limits configured, nothing is checked.
+  - There is no clamp mode and no flag mode. With no limits configured, native routes are not
+    checked; `/v1` routes always are (REQ-9, S3-R2).
   - **Strict inspection.** Each of these gets 400 `NUM_CTX_AMBIGUOUS` and is never guessed at:
     duplicate JSON keys at any level the check reads; a `num_ctx` that is not a positive
     integer (booleans, floats, strings and negatives are all rejected); and `num_ctx` set both
@@ -793,7 +794,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     load balancer's polling adds no lines (TD-slice-1 HL9).
   - **The `model` field** (slice S3). Every line that has `client` has `model` after it: the
     request body's `model` string as sent, not normalised (REQ-8), or `null` when the body
-    was never read (a refusal at admission, health, `/api/create`, an unknown gated route),
+    was never read (a refusal at admission or by auth, health, an ungated route such as
+    `/api/show`, `/api/create`, an unknown gated route, a `/seriatim/*` 404 or 405),
     can't be parsed, or holds no one non-empty `model` string. Lines the sidecar writes before
     it classifies a request (a 505, a framing 400, a missing raw path's 500, `BAD_PATH`) have
     neither field.
@@ -1631,7 +1633,7 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
 | Closing the upstream connection fails or times out | Slot *stuck*; health degraded; freed only by a restart (REQ-10) | Node unhealthy |
 | Unknown `/seriatim/*` path, or the wrong method on one | 404 `NOT_FOUND` / 405 `METHOD_NOT_ALLOWED` | The same |
 | `num_ctx` over its limit, ambiguous, or sent on `/v1` | 422 / 400; Ollama not contacted; the over-limit 422 carries `X-Seriatim-Gate: refused` | Over the limit: the next eligible candidate is tried, and if all refuse, the largest limit is returned (REQ-37). Ambiguous or on `/v1`: passed through, because every node would refuse it |
-| Body cannot be parsed, or `model` missing or not a string | 400 `BAD_REQUEST_BODY`: an unparsable body when a check needs the body (REQ-8, REQ-9); a missing, non-string or empty `model` when a check needs `model`, which is only REQ-8's limit check (so `{}` on `/v1` passes) | 400 `BAD_REQUEST_BODY` before routing (REQ-32); no node contacted |
+| Body cannot be parsed, or `model` missing or not a string | 400 `BAD_REQUEST_BODY`: an unparsable body when a check needs the body (REQ-8, REQ-9); a missing, non-string or empty `model` when REQ-8's limit check runs, which needs `num_ctx` present and limits configured (so `{}` on `/v1` passes) | 400 `BAD_REQUEST_BODY` before routing (REQ-32); no node contacted |
 | GPU probe fails / `/api/ps` fails | `source: unavailable`, with an error / `loaded_models: null`, with an error | Shown in `/seriatim/nodes`. Routing is unaffected, because it uses the configured rules (REQ-32) |
 | Ollama reachable from the LAN | 503 `OLLAMA_EXPOSED` + `X-Seriatim-Gate: refused` on gated routes; health degraded | Tries the next eligible node (REQ-37); node unhealthy |
 | Exposure check uncertain | 503 `EXPOSURE_UNVERIFIED`; never treated as safe | Tries the next node |
@@ -2733,7 +2735,7 @@ Qn. They are applied as follows:
 | S3-R4 | Q4: A. A top-level `num_ctx` on a native route is checked like `options.num_ctx` | REQ-8; TD-slice-3 §2.1, N2 |
 | S3-R5 | Q5: A. Top-level keys are read with Go's `encoding/json` folding | REQ-8, ADR-001 T23; TD-slice-3 §2.1, N3, P9 |
 | S3-R6 | Q6: A. Any duplicate key at the top level or in `options` is `NUM_CTX_AMBIGUOUS` | REQ-8; TD-slice-3 §2.1, N2 |
-| S3-R7 | Q7: A. `options: null` is absent; any other non-object `options` is `NUM_CTX_AMBIGUOUS` | REQ-8; TD-slice-3 §2.1, N2 |
+| S3-R7 | Q7: A. `options: null` is absent; any other non-object `options` is `NUM_CTX_AMBIGUOUS` | TD-slice-3 §2.1, N2 |
 | S3-R8 | Q8: A. `num_ctx: null` is `NUM_CTX_AMBIGUOUS` | REQ-8; TD-slice-3 §2.1, N2 |
 | S3-R9 | Q9: A. When the limit check needs `model`, a missing, non-string or empty one is 400 `BAD_REQUEST_BODY`; a model no pattern matches is not limited | REQ-8, §5; TD-slice-3 §2.1, N2 |
 | S3-R10 | Q10: A. The limits are set in the TOML file only, as the keys are | REQ-8, REQ-23; TD-slice-3 §2.2, N5 |
@@ -2741,8 +2743,8 @@ Qn. They are applied as follows:
 | S3-R12 | Q12: A. The body is always parsed in a worker thread | TD-slice-3 §2.4, §3, N10 |
 | S3-R13 | Q13: A. The PPE's `node-a` reads `ppe/node.toml`, mounted read-only, with a limit for `qwen2.5:0.5b` | §8.3 (Suites); TD-slice-3 §6, P8, P9 |
 | S3-R14 | Q14: A. ADR-001 gains threat row T23 | ADR-001 T23 |
-| S3-R15 | Q15: A. The 422's log `outcome` is `num_ctx_limit` | REQ-22; TD-slice-3 §2.4, N8 |
-| S3-R16 | Q16: A. Only the seven gated inference routes are inspected | REQ-8, REQ-9; TD-slice-3 §3 |
+| S3-R15 | Q15: A. The 422's log `outcome` is `num_ctx_limit` | TD-slice-3 §2.4, N8 |
+| S3-R16 | Q16: A. Only the seven gated inference routes are inspected | TD-slice-3 §3 |
 | S3-R17 | Q17: A. S3-3, which starts enforcing the limits, carries the SPEC text for the setting (REQ-8, REQ-23); S3-4 the rest of TD-slice-3 §7 | REQ-8, REQ-23; TD-slice-3 §7, §9 |
 
 ## 10. Open questions
