@@ -8,7 +8,8 @@ lock (`acquire_singleton`) and `main()`. S1-13 completes the log line (TD Append
 line has `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`. TD-slice-2's S2-3 adds the auth
 step (`auth.authorise`, `refuse_auth`), `PRINCIPAL_KEY` and the log line's `client`. S2-5 adds
 test mode's hourly warning (`RequestLog.event`, `create_app`'s `warn_every_s`). TD-slice-3's
-S3-2 adds `main()`'s `LIMITS_NOT_ENFORCED` guard, which S3-3 removes.
+S3-3 gives the proxy the `num_ctx` limits, removes S3-2's `main()` guard, and puts `model: null`
+on the lines the dispatcher logs itself after `classify`.
 """
 
 from __future__ import annotations
@@ -52,13 +53,7 @@ from seriatim_node.config import (
     load_settings,
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
-
-# Until S3-3 enforces them, `main()` refuses to start with any num_ctx limits configured, so
-# this build never serves as if they were checked (TD-slice-3 §9, "The S3-2 guard").
-LIMITS_NOT_ENFORCED = (
-    f"{LIMITS_VAR}: limits are configured, but this build does not enforce them yet"
-    " (TD-slice-3 S3-3)"
-)
+from seriatim_node.num_ctx import LimitsError
 
 
 class ErrorCode(StrEnum):
@@ -341,13 +336,15 @@ _NO_GATE: Mapping[str, None] = MappingProxyType({"wait_ms": None, "hold_ms": Non
 
 class _Where(TypedDict, total=False):
     """The route's fields on a dispatcher line (TD Appendix A), passed to `reply` as log
-    fields. `client` is added once auth has allowed the request."""
+    fields. `client` is added once auth has allowed the request, then `model`, always null:
+    the dispatcher never reads a body (TD-slice-3 §2.4)."""
 
     path: str
     kind: str
     scope: str
     known: bool
     client: str | None
+    model: None
 
 
 class _EnvelopeExtra(TypedDict, total=False):
@@ -442,6 +439,10 @@ class _Dispatcher:
             self.keyring = keyring(settings)
         except ValueError as e:  # only from `Settings` built directly: names ids, never hashes
             raise ConfigError(f"{KEYS_VAR}: {e}") from None
+        try:  # None with no limits: nothing is checked (TD-slice-3 §2.2)
+            self.limits = settings.limits()
+        except LimitsError as e:  # likewise only from `Settings` built directly
+            raise ConfigError(f"{LIMITS_VAR}{e.where}: {e}") from None
         self.gate = gate
         self.client = client  # the shared ungated client; the lifespan creates it if None
         self.health_client: httpx.AsyncClient | None = None
@@ -466,7 +467,7 @@ class _Dispatcher:
         client = new_ungated_client(s) if self.client is None else self.client
         self.client = client
         self.health_client = new_health_client(s)
-        self.proxy = Proxy(s, self.gate, client, self.log, self.errors)
+        self.proxy = Proxy(s, self.gate, client, self.log, self.errors, self.limits)
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -571,6 +572,7 @@ class _Dispatcher:
             envelope=envelope,
             **where,
             client=None if principal is None else principal.id,
+            model=None,  # the body is never read (TD-slice-3 §2.4)
         )
 
     async def _health_route(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -603,6 +605,7 @@ class _Dispatcher:
                 scope="none",
                 known=True,
                 client=None,  # health reads no credentials (TD-slice-2 S2-R5)
+                model=None,  # nor a body (TD-slice-3 §2.4)
                 **fields,
                 outcome=result,
                 status=status,
@@ -679,6 +682,7 @@ class _Dispatcher:
             return
         scope[PRINCIPAL_KEY] = decision.principal
         where["client"] = client_of(scope)
+        where["model"] = None  # the proxy builds its own line, with the body's model
         if route.kind is not Kind.SERIATIM:
             assert self.proxy is not None  # set by the lifespan
             await self.proxy(scope, receive, send, route, rid)
@@ -861,8 +865,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         settings = load_settings()
-        if settings.num_ctx_limits:  # never serve with limits this build does not check
-            raise ConfigError(LIMITS_NOT_ENFORCED)
     except ConfigError as e:
         print(f"seriatim-node: {e}", file=sys.stderr)
         return 2

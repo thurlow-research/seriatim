@@ -14,7 +14,9 @@ the exchange) and logs a failed final write. S1-11 streams blob uploads (`first_
 `body_stream`): no size limit, an idle timeout between chunks, and 408 `UPLOAD_INTERRUPTED`
 once bytes may have reached Ollama. S1-13 completes the request's log line (TD Appendix A):
 `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`, on every path. TD-slice-2's S2-3 adds
-`client`, the id of the key the dispatcher authenticated.
+`client`, the id of the key the dispatcher authenticated. TD-slice-3's S3-3 adds the `num_ctx`
+step between reading the body and sending it (`_check_body`, `BodyRefused`), and the line's
+`model`, cut to `num_ctx.MODEL_SHOWN_MAX` characters.
 """
 
 from __future__ import annotations
@@ -28,11 +30,24 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import httpx
 
 from seriatim_node.app import ErrorCode, ErrorFactory, RequestLog, client_of, new_client
 from seriatim_node.config import Settings
-from seriatim_node.gate import BLOB_RE, Busy, Gate, Kind, Lease, Route, Starting
+from seriatim_node.gate import BLOB_RE, GATED_INFER, Busy, Gate, Kind, Lease, Route, Starting
+from seriatim_node.num_ctx import (
+    Ambiguous,
+    BadBody,
+    Limits,
+    OverLimit,
+    Parsed,
+    Unsupported,
+    inspect,
+    parse_body,
+    shown_model,
+)
 
 Scope = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
@@ -247,6 +262,34 @@ class BodyTimeout(Exception):
     """The request body had not fully arrived within `body_timeout_s` (408)."""
 
 
+class BodyRefused(Exception):
+    """The `num_ctx` check refused the body before anything was sent upstream (TD-slice-3
+    §2.4, §4): one of the three 400s, or the 422 with its `limit` and `hint`."""
+
+    def __init__(self, code: ErrorCode, message: str, extra: dict[str, Any]) -> None:
+        super().__init__(message)  # the reply's `error`
+        self.code = code
+        self.extra = extra
+
+
+UNSUPPORTED_HINT = "use the native /api/chat (or /api/generate, /api/embed) with options.num_ctx"
+
+
+def _refusal(exc: ValueError) -> BodyRefused:
+    """The reply for an exception of `num_ctx.inspect` (or the parse) (TD-slice-3 §4)."""
+    if isinstance(exc, OverLimit):
+        hint = f"lower num_ctx to at most {exc.limit} on this node"
+        return BodyRefused(
+            ErrorCode.NUM_CTX_EXCEEDS_LIMIT, str(exc), {"limit": exc.limit, "hint": hint}
+        )
+    if isinstance(exc, Unsupported):
+        hint = UNSUPPORTED_HINT
+        return BodyRefused(ErrorCode.NUM_CTX_UNSUPPORTED_ROUTE, str(exc), {"hint": hint})
+    if isinstance(exc, Ambiguous):
+        return BodyRefused(ErrorCode.NUM_CTX_AMBIGUOUS, str(exc), {})
+    return BodyRefused(ErrorCode.BAD_REQUEST_BODY, str(exc), {})  # BadBody
+
+
 class UploadInterrupted(Exception):
     """A streamed upload stalled, or its client left, after Ollama was contacted: bytes may
     have reached Ollama, so a retry is not replay-safe (408 `UPLOAD_INTERRUPTED`, §5)."""
@@ -448,12 +491,14 @@ class Proxy:
         client: httpx.AsyncClient,
         log: RequestLog,
         errors: ErrorFactory,
+        limits: Limits | None = None,
     ) -> None:
         self.settings = settings
         self.gate = gate
         self.client = client  # shared by ungated routes
         self.log = log
         self.errors = errors
+        self.limits = limits  # `settings.limits()`, built once by the app; None: no limits
 
     async def _reply(
         self,
@@ -517,6 +562,7 @@ class Proxy:
             "scope": route.scope.value,
             "known": route.known,
             "client": client_of(scope),  # the authenticated key's id (TD-slice-2 §2.5)
+            "model": None,  # set once the body is read, if it says (TD-slice-3 §3 step 3)
         }
         outcome = Outcome(body_pending=has_body(scope["headers"]))
         receive, send = _counted(receive, send, outcome)
@@ -571,7 +617,9 @@ class Proxy:
                 req_client = new_gated_client(self.settings)  # inside the try (E16)
             with anyio.move_on_after(self._hold_remaining(lease)) as hold:
                 async with anyio.create_task_group() as tg:
-                    await self._exchange(scope, receive, send, rid, lease, req_client, outcome, tg)
+                    await self._exchange(
+                        scope, receive, send, where, lease, req_client, outcome, tg
+                    )
                     tg.cancel_scope.cancel()
             outcome.hold_exceeded = hold.cancelled_caught and not outcome.disconnected
         except Exception as exc:  # defence in depth: _exchange never raises one
@@ -681,14 +729,16 @@ class Proxy:
         scope: Scope,
         receive: Receive,
         send: Send,
-        rid: str,
+        where: dict[str, Any],
         lease: Lease | None,
         req_client: httpx.AsyncClient | None,
         outcome: Outcome,
         tg: anyio.abc.TaskGroup,
     ) -> None:
-        """Read the body, send it upstream and relay the response. Records every failure in
-        `outcome` instead of raising, so the task group only ever sees cancellations."""
+        """Read the body, check it, send it upstream and relay the response. Records every
+        failure in `outcome` instead of raising, so the task group only ever sees
+        cancellations."""
+        rid = where["request_id"]
         watching = False
 
         def watch() -> None:
@@ -724,6 +774,9 @@ class Proxy:
                 )
                 body_len = len(content)
                 body_ended()
+                if (scope["method"], scope["raw_path"]) in GATED_INFER:  # Q16
+                    assert lease is not None  # every GATED_INFER pair is gated
+                    await self._check_body(content, scope["raw_path"], where, lease)
             client = req_client if req_client is not None else self.client
             query = scope["query_string"]
             url = client.base_url.copy_with(
@@ -771,6 +824,43 @@ class Proxy:
         except Exception as exc:
             outcome.error = exc
 
+    async def _check_body(
+        self, body: bytes, raw_path: bytes, where: dict[str, Any], lease: Lease
+    ) -> None:
+        """TD-slice-3 §3 steps 2 to 5: parse in a worker thread, record `model`, then check
+        the body if a check applies, raising `BodyRefused`. `body` is never changed: the
+        original bytes are what is sent (REQ-7).
+
+        The parse runs in a thread so the event loop can serve other requests (Q12). Its
+        bound: CPython's C JSON scanner holds the GIL until it calls back into Python, once
+        per object here, so a large flat array or long string still stalls the loop for one
+        whole parse (§2.4). `abandon_on_cancel`: the hold limit or a disconnect ends the
+        request at the first await after it, without waiting for the thread."""
+        parsed: Parsed | BadBody
+        try:
+            parsed = await anyio.to_thread.run_sync(parse_body, body, abandon_on_cancel=True)
+        except BadBody as exc:
+            parsed = exc
+        # The first await after the parse. A hold limit or a disconnect that fell during it,
+        # while the loop could not run, may not have reached this task yet: anyio delivers a
+        # cancellation to a task whose awaited result is already in at the task's next await,
+        # so it lands here, with nothing sent and the slot freed with no drain.
+        await anyio.lowlevel.checkpoint()
+        if isinstance(parsed, Parsed):  # read whenever the body says, checked or not (Q3)
+            # Stored and logged cut to `MODEL_SHOWN_MAX`; the check reads the whole value.
+            model = None if parsed.model is None else shown_model(parsed.model)
+            lease.set_model(model)
+            where["model"] = model
+        v1 = raw_path.startswith(b"/v1/")
+        if not v1 and self.limits is None:
+            return  # no check applies: the body goes to Ollama as it is (Q2, Q3; H24)
+        if isinstance(parsed, BadBody):
+            raise _refusal(parsed)  # on /v1, an empty or non-JSON body too (§3 step 5)
+        try:
+            inspect(parsed, v1=v1, limits=self.limits)
+        except (BadBody, Ambiguous, Unsupported, OverLimit) as exc:
+            raise _refusal(exc) from None
+
     async def _finish_response(
         self, send: Send, outcome: Outcome, lease: Lease | None, rid: str
     ) -> None:
@@ -812,6 +902,8 @@ def _error_reply(outcome: Outcome) -> tuple[ErrorCode, str, dict[str, Any]] | No
     err = outcome.error
     if outcome.hold_exceeded:
         return ErrorCode.LOCK_HOLD_EXCEEDED, "the request exceeded the hold limit", {}
+    if isinstance(err, BodyRefused):  # the gate header is ErrorFactory's (TD-slice-3 §2.4)
+        return err.code, str(err), err.extra
     if isinstance(err, BodyTooLarge):
         return ErrorCode.BODY_TOO_LARGE, "the request body is too large", {}
     if isinstance(err, BodyTimeout):
@@ -836,6 +928,9 @@ def _log_outcome(outcome: Outcome) -> tuple[str, str]:
         return "client_disconnect", "INFO"
     if outcome.hold_exceeded:
         return "hold_exceeded", "CRITICAL"
+    if isinstance(err, BodyRefused):  # TD-slice-3 Q15
+        limited = err.code is ErrorCode.NUM_CTX_EXCEEDS_LIMIT
+        return ("num_ctx_limit" if limited else "rejected"), "INFO"
     if isinstance(err, (BodyTooLarge, BodyTimeout)):
         return "rejected", "INFO"
     if isinstance(err, UploadInterrupted):

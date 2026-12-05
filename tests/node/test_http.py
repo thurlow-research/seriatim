@@ -545,15 +545,16 @@ REFUSALS = [
      {}),
     ("GET", b"/a//b", "1.1", ErrorCode.BAD_PATH, "the path contains //", [], "INFO", "rejected",
      {}),
-    # After `classify`, `client` follows `known` (null in test mode); TD-slice-2 §2.3 gives
-    # these two `admin` (S2-R3)
+    # After `classify`, `client` follows `known` (null in test mode), then `model`, always
+    # null here (TD-slice-3 §2.4); TD-slice-2 §2.3 gives these two `admin` (S2-R3)
     ("GET", b"/seriatim/nope", "1.1", ErrorCode.NOT_FOUND, "no such path", [], "INFO",
      "rejected", {"path": "/seriatim/nope", "kind": "seriatim", "scope": "admin",
-                  "known": False, "client": None}),
+                  "known": False, "client": None, "model": None}),
     ("POST", b"/seriatim/health", "1.1", ErrorCode.METHOD_NOT_ALLOWED, "method not allowed",
      [(b"allow", b"GET")], "INFO", "rejected", {"path": "/seriatim/health",
                                                 "kind": "seriatim", "scope": "admin",
-                                                "known": False, "client": None}),
+                                                "known": False, "client": None,
+                                                "model": None}),
 ]  # fmt: skip
 
 
@@ -940,6 +941,7 @@ def _health_line(rid: str, outcome: str, status_: int, body: bytes) -> dict:
         "scope": "none",
         "known": True,
         "client": None,
+        "model": None,  # health reads no body (TD-slice-3 §2.4)
         "outcome": outcome,
         "status": status_,
         "slot_end": "none",
@@ -1599,9 +1601,14 @@ def test_proxy_a_failed_final_write_never_changes_the_slot(monkeypatch, capsys):
     monkeypatch.setattr(proxy_module, "new_gated_client", lambda s: _Client(_ok))
     gate, _ = ready_gate()
     sent: list[dict] = []
+    received: list[bool] = []
 
     async def receive():
-        if not sent:
+        # The body once, then wait, as an ASGI server does. Since TD-slice-3's S3-3 the
+        # watcher's first call can come before any send (the parse awaits a thread), and a
+        # `receive` that never suspends would starve the loop.
+        if not received:
+            received.append(True)
             return {"type": "http.request", "body": b"{}", "more_body": False}
         await anyio.sleep(30)
 
@@ -2166,6 +2173,7 @@ def test_h21_a_redirect_is_passed_through_not_followed(method, path, fake_ollama
     ids=["truncated", "duplicate-keys", "invalid-utf8", "random-1k"],
 )
 def test_h24_the_body_is_opaque_bytes(body, fake_ollama, sidecar):
+    """With no limits configured, a native route's body is never checked (TD-slice-3 Q2)."""
     fake_ollama.script("POST", "/api/chat", status(200, b'{"done":true}'))
     gate, _ = ready_gate()
     car = sidecar(fake_ollama.url, gate=gate)
@@ -4495,7 +4503,7 @@ def test_k_oas2_a_record_must_be_one_line_or_one_event(contract_schemas):
 
 APPENDIX_A_KEYS = [
     "ts", "level", "event", "request_id", "method", "path", "kind", "scope", "known", "client",
-    *APPENDIX_A_TAIL, "node",
+    "model", *APPENDIX_A_TAIL, "node",
 ]  # fmt: skip
 BODY_MARK = "l1-body-mark-7f3a"
 AUTH_MARK = "l1-auth-mark-91c2"
@@ -4602,6 +4610,8 @@ def test_l1_one_line_each_with_appendix_a_fields_and_no_secret(
             "POST", "/api/chat", "gated", "infer", True,
         )  # fmt: skip
         assert d["client"] is None  # test mode: no key was authenticated (TD-slice-2 §2.4)
+        # the body's `model` once it is read; a busy request's body never is (TD-slice-3 §2.4)
+        assert d["model"] == (None if d["outcome"] == "busy" else "m")
         assert _number(d["wait_ms"]) and d["wait_ms"] < WAIT_S * 1000  # each asked the gate
         if d["slot_end"] == "none":
             assert d["hold_ms"] is None

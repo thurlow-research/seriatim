@@ -1160,10 +1160,12 @@ def _s16_run(order: str, monkeypatch) -> tuple[list, list[dict], list[dict], lis
         # The watcher records the disconnect while the last chunk is still being written, so
         # the stream never ended cleanly: a drain, and nothing more is written.
         ("with-the-last-chunk", "client_disconnect", "draining", [LINE_1, LINE_2]),
-        # The disconnect is delivered in the same step as upstream's end. The exchange runs
-        # on to its end with no await, and the task group cancels the watcher before it
-        # wakes, so the disconnect is never recorded: a clean end, and the final message.
-        ("with-the-end", "ok", "free", [LINE_1, LINE_2, b""]),
+        # The disconnect is delivered in the same step as upstream's end. Since TD-slice-3's
+        # S3-3 the watcher is already waiting by then (the body's parse awaits a worker thread
+        # before anything is sent), so it wakes and records the disconnect as the exchange
+        # ends: upstream completed, so the slot is freed with no drain, and nobody is left to
+        # get the final message.
+        ("with-the-end", "client_disconnect", "free", [LINE_1, LINE_2]),
     ],
     ids=["with-the-last-chunk", "with-the-end"],
 )

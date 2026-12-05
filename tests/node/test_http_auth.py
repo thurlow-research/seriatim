@@ -230,6 +230,13 @@ def envelope(contract_schemas):
     return contract_schemas["ErrorEnvelope"]
 
 
+def body_for(method: str, path: str) -> bytes | None:
+    """A7's body: none, except `{}` to the gated `/v1` pairs, where REQ-9's check refuses an
+    empty body (TD-slice-3 §3 step 5, Appendix B)."""
+    gated_v1 = path.startswith("/v1/") and (method, path) in PAIRS["gated_infer"]
+    return b"{}" if gated_v1 else None
+
+
 def script_every_pair(fake) -> None:
     """Ollama answers every pair a key may pass: 200 with a small body (none to a HEAD)."""
     for method, path in [*EVERY_PAIR]:
@@ -275,7 +282,7 @@ def test_a7_an_infer_key_passes_infer_routes_and_gets_403_on_admin_ones(
     log = Log(capsys)
     for i, (method, path) in enumerate(INFER_PAIRS):
         rid = f"a7-pass-{i}"
-        resp = call(car, method, path, rid, [bearer(keys.infer)])
+        resp = call(car, method, path, rid, [bearer(keys.infer)], body_for(method, path))
         assert resp.status_code == 200, (method, path)
         gate_value = "ungated" if (method, path) in UNGATED else "acquired"
         assert resp.headers.get_list("x-seriatim-gate") == [gate_value]
@@ -306,7 +313,7 @@ def test_a7_an_admin_key_passes_every_route_class(fake_ollama, sidecar, keys, ca
     forwarded = INFER_PAIRS + ADMIN_PAIRS + UNLISTED  # GET /SERIATIM/HEALTH included
     for i, (method, path) in enumerate(forwarded):
         rid = f"a7-admin-{i}"
-        resp = call(car, method, path, rid, [bearer(keys.admin)])
+        resp = call(car, method, path, rid, [bearer(keys.admin)], body_for(method, path))
         assert resp.status_code == 200, (method, path)
         gate_value = "ungated" if (method, path) in UNGATED else "acquired"
         assert resp.headers.get_list("x-seriatim-gate") == [gate_value]

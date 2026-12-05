@@ -7,7 +7,7 @@ Qn, with its recommendation (§10).
 
 **Revision 2** answered the pre-review on #130 (Go's folding, N6's oracle, Q9, Q3's
 amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 and S3-2 record the details their
-code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2").
+code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2"), and S3-3 in §2.4 ("Fixed by S3-3").
 
 Enforced: no
 
@@ -47,11 +47,12 @@ S4a").
 | 3 | `node/seriatim_node/gate.py` | `HolderInfo.model`, and `Lease.set_model()` (§2.3) |
 | 4 | `node/seriatim_node/proxy.py` | the inspection step between reading the body and sending it, the `BodyRefused` replies, and the `model` log field (§2.4) |
 | 5 | `node/seriatim_node/app.py` | the lines the dispatcher logs itself (auth refusals, `/seriatim/*` replies) carry `model: null` (§2.4); S3-2's `main()` guard, removed in S3-3 (§9) |
-| 6 | `tests/node/test_num_ctx.py` (new) | N1 to N7 |
+| 6 | `tests/node/test_num_ctx.py` (new) | N1 to N7; S3-3 replaces the guard's test with one that `main()` serves with limits |
 | 7 | `tests/node/test_http_num_ctx.py` (new) | N8 to N10 |
-| 8 | `tests/node/harness.py` | `make_settings(num_ctx_limits=…)` |
-| 9 | `tests/node/test_http.py` | L1's field list gains `model`; H24's note says it runs with no limits (Appendix B) |
+| 8 | `tests/node/harness.py` | `make_settings(num_ctx_limits=…)`; `limit_tables` quotes `pattern` with `json.dumps` (S3-3) |
+| 9 | `tests/node/test_http.py` | L1's field list gains `model`; H24's note says it runs with no limits; HL9 and `REFUSALS` gain `model: null` (Appendix B) |
 | 10 | `tests/node/test_gate.py` | G6 shows the holder's `model` |
+| 10a | `tests/node/test_streaming.py` | S16's "with-the-end" outcome (Appendix B; S3-3) |
 | 11 | `tests/node/test_config.py` | C1's `model_dump()` gains `num_ctx_limits: ()` (Appendix B) |
 | 12 | `tests/node/test_http_auth.py` | A7 sends `{}` to the gated `/v1` pairs (Appendix B) |
 | 13 | `tests/behaviour/test_sidecar.py` | P8 and P9 |
@@ -202,7 +203,8 @@ body.
   keys), while `options` and `optionſ` are.
 - **The messages** each exception carries are fixed text that never echoes a key or a value,
   except `OverLimit`'s, which is Appendix A's: "num_ctx <n> is over this node's limit for
-  <model>", with the request's raw `model`. `OverLimit.limit` is the pattern's `max`.
+  <model>", with the request's raw `model` (from S3-3, cut to 256 characters: §2.4).
+  `OverLimit.limit` is the pattern's `max`.
 - **`Limits`, in S3-1,** is a `typing.Protocol` with `limit_for` only, so `inspect` has its
   final signature. S3-2 replaces it with the class above.
 
@@ -283,7 +285,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   overlaps. It also checks `max`'s bounds, for a `Limits` built without `load_settings`, and
   raises `LimitsError` (a `ValueError`), whose `where` names the table.
 - **The messages.** `SERIATIM_NODE_NUM_CTX_LIMITS[i].pattern` says the pattern does not
-  match `^[a-z0-9_.:/*-]{1,200}$`, or is not in normal form (with the normal form), or is
+  match `^[a-z0-9_.:/*-]{1,200}$`, or is not in normal form (with the normal form, when
+  that passes the form check: §2.4, "Fixed by S3-3"), or is
   repeated, or overlaps `[j]` (naming both and a shared name). `[i].max` and
   `[i].<unknown field>` carry pydantic's message. The form check runs on the pattern with its
   ASCII letters lower-cased, so upper case gets the normal form rather than a character
@@ -308,7 +311,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   - **the form:** each `pattern` matches `^[a-z0-9_.:/*-]{1,200}$` and is in normal form.
     That means no upper case and no `registry.ollama.ai/` or `library/` prefix. Its last
     segment has a `:` unless it contains a `*`, so `llama3` must be written `llama3:latest`.
-    A pattern not in normal form is refused, and the message gives the normal form;
+    A pattern not in normal form is refused, and the message gives the normal form when
+    that itself passes the form check (§2.4, "Fixed by S3-3");
   - **the bounds:** `max` is an integer, 1 ≤ max ≤ 2³¹−1 (Q11);
   - **the count:** at most 256 patterns, each one unique;
   - **no overlap:** no two patterns overlap (§2.1). The `ConfigError` names both patterns and
@@ -321,7 +325,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
 
 ### 2.3 `gate.py`
 
-- `HolderInfo` gains `model: str | None = None`.
+- `HolderInfo` gains `model: str | None = None`: the request's `model` as sent, not
+  normalised, but cut to 256 characters (§2.4, "Fixed by S3-3").
 - `Lease.set_model(model: str | None)` replaces the holder's info with
   `dataclasses.replace(info, model=model)`. It is called once, after the parse (§3). It is
   synchronous and runs on the event loop, like every other gate method, so no lock is needed.
@@ -335,14 +340,56 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   - `num_ctx_limit` at `INFO` for the 422.
 - **The gate header.** The 422 carries `X-Seriatim-Gate: refused`, as the SPEC's failure table
   and REQ-37 require (the gateway tries the next node). The 400s carry `acquired`, as the 408 and 413
-  read after admission already do. `_finish_response` takes the gate value from the error
-  for `BodyRefused`.
+  read after admission already do. The existing mapping gives both, with no branch for
+  `BodyRefused`: `app.py`'s `_FIXED_GATE` already forces `refused` for
+  `NUM_CTX_EXCEEDS_LIMIT`, and `_finish_response` already sends `acquired` under a lease.
+- **The parse's bound (Q12).** The parse runs in a worker thread, but CPython's C JSON scanner
+  holds the GIL until it calls back into Python, and `object_pairs_hook` calls back once per
+  object. So a large flat array or a long string still stalls the event loop for one whole
+  parse: about 0.4 to 0.6 s for a 32 MiB flat array. That is the bound, not zero: health and
+  the other requests wait at most one parse, and the hold limit or a disconnect that falls
+  during it takes effect at the first await after it (N10).
 - **The slot.** Nothing was sent, so `sent_upstream` stays false, and `_end` frees the slot
   with **no drain** (REQ-10, "Rejected before Ollama"). No new path is needed in `_end`.
-- **The log line** gains `model` after `client`: the holder's model, or `null`.
+- **The log line** gains `model` after `client`: the holder's model (cut to 256 characters,
+  "Fixed by S3-3"), or `null`.
   - The lines `app.py` logs itself never reach the proxy, so they carry `model: null`. These
-    are the auth refusals, and the `/seriatim/*` 404 and 405 replies.
+    are the auth refusals, the `/seriatim/*` 404 and 405 replies, and `_health_route`'s own
+    line for `GET /seriatim/health`.
   - Every request line then has the same fields (L1).
+
+**Fixed by S3-3** (§1 row 17):
+- **`Proxy`** takes the limits as an argument, `None` by default. The dispatcher builds them
+  once with `Settings.limits()`, and `create_app` refuses limits that `load_settings` would
+  refuse (a `Settings` built directly) with a `ConfigError` named like step 8's, as it does
+  for keys.
+- **The check** is `Proxy._check_body`, called only for the seven `GATED_INFER` pairs, right
+  after the body is read whole. Its first await after the parse is an explicit checkpoint, so
+  a hold limit or disconnect that fell during a GIL-holding parse ends the request there, with
+  nothing sent, even when anyio delivers the cancellation late (to a task whose awaited result
+  is already in, anyio cancels at the task's next await).
+- **The replies' messages** are the exceptions' own (§2.1, "Fixed by S3-1"). The
+  `NUM_CTX_UNSUPPORTED_ROUTE` hint is §4's text.
+- **`Lease.set_model`** updates the slot's holder only while the lease has not ended, so a late
+  call can never overwrite a newer lease's holder; a stuck slot keeps the model.
+- **Pre-`classify` lines** (the 505, the `Transfer-Encoding` and `Content-Length` 400, the
+  missing raw path's 500 and `BAD_PATH`) have no `path` or `client`, so they get no `model`
+  either. Every line that has `client` has `model` after it.
+- **The "write …" suggestion** in a `[i].pattern` message is given only when the suggested
+  pattern itself passes the form check (§2.2's characters and length, and its own normal
+  form). `library/library/llama3:8b` and a 200-character untagged pattern get the message
+  without one.
+- **`harness.limit_tables`** writes `pattern` with `json.dumps`, as it does `max`, so a pattern
+  holding `"` or `\` reaches the pattern check.
+- **`model` is cut before it is stored, logged or echoed** (a review fix of S3-3, from #144's
+  pre-review, review 6199342543). A body may be up to `max_body_bytes`, so a raw `model` could
+  make a huge holder string, log line or 422 body. `num_ctx.shown_model` keeps the first
+  `MODEL_SHOWN_MAX` (256) characters, counted as code points, not bytes, and adds `…`
+  (U+2026) when the value is longer. The holder (§2.3), the log line's `model` and
+  `OverLimit`'s message, which is the 422's `error` (§4), all use it, so they agree. The match
+  (`Limits.limit_for`) reads the whole value, and the body is sent unchanged (REQ-7). The
+  422's `hint` names only the `max`, and the config's "write …" suggestion only a pattern
+  that passes the form check (at most 200 characters), so neither needs a cut.
 
 ## 3. Request flow
 
@@ -359,8 +406,9 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
      and a disconnect end the request at once, and the slot is freed with no drain, because
      nothing was sent.
    - The abandoned parse finishes on its own, and is bounded by the body size.
-3. **Record the model:** `lease.set_model(parsed.model)` and `where["model"] = parsed.model`.
-   If the parse failed, the model stays None.
+3. **Record the model:** `lease.set_model(model)` and `where["model"] = model`, where `model`
+   is `shown_model(parsed.model)`, cut to 256 characters (§2.4, "Fixed by S3-3"). If the parse
+   failed, or the body has no one `model` string, the model stays None.
 4. **Decide whether a check applies:**
    - on `/v1/*`, always (REQ-9 has no condition);
    - on the native routes, only when limits are configured (REQ-8: "With no limits
@@ -386,7 +434,7 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
 | The body is not UTF-8, not JSON, too deep, `NaN`, or not an object, while a check applies; or `model` is missing, not a string, or empty when the limit check needs it (§2.1 step 6) | 400 `BAD_REQUEST_BODY` | `acquired` | `rejected` | freed, no drain |
 | A duplicate key, a bad `options`, both placements, or a bad `num_ctx` type | 400 `NUM_CTX_AMBIGUOUS` | `acquired` | `rejected` | freed, no drain |
 | `num_ctx` on `/v1/*` | 400 `NUM_CTX_UNSUPPORTED_ROUTE`, `hint`: "use the native /api/chat (or /api/generate, /api/embed) with options.num_ctx" | `acquired` | `rejected` | freed, no drain |
-| Over the pattern's `max` | 422 `NUM_CTX_EXCEEDS_LIMIT`, `limit`: the `max`, `hint`: "lower num_ctx to at most <max> on this node" | `refused` | `num_ctx_limit` | freed, no drain |
+| Over the pattern's `max` | 422 `NUM_CTX_EXCEEDS_LIMIT`, `error`: "num_ctx <n> is over this node's limit for <model>", with `model` cut to 256 characters and `…` (§2.4, "Fixed by S3-3"), `limit`: the `max`, `hint`: "lower num_ctx to at most <max> on this node" | `refused` | `num_ctx_limit` | freed, no drain |
 
 Each reply is `replay_safe: true` and `retryable: false` (the contract's table), and closes
 the connection only if the body was still unread, which it never is here.
@@ -423,10 +471,14 @@ max = 16384
 the new `ppe/node.toml` (Q13). It sets `qwen2.5:0.5b` to 32768, which covers P1's 30000, and
 leaves the other two models unlimited.
 
-## 7. SPEC and ADR changes (in S3-4, with the code)
+## 7. SPEC and ADR changes (with the code)
+
+S3-R17 split these between two PRs. **S3-3**, which starts enforcing the limits, carries the
+SPEC text for the setting: REQ-8's setting, normal form, overlap and folding bullets, and
+REQ-23's file-only rule. **S3-4** carries everything else below.
 
 - **SPEC REQ-8.** Name the setting and its file-only rule. State the normal form, the overlap
-  test and Go's folding, and give the tests: N1–N10, P8, P9.
+  test and Go's folding (S3-3). Give the tests: N1–N10, P8, P9 (S3-4 adds P8 and P9).
 - **SPEC REQ-7 and ADR-001 D4 (Q3 (a), S3-R3).** Both say a body is read only to apply
   REQ-8 and REQ-9 (and, on the gateway, to read `model`). Q3 (a) also reads `model` for the
   holder (REQ-17) and the log (REQ-22) when no check applies. Each gains: "and on the sidecar
@@ -434,7 +486,7 @@ leaves the other two models unlimited.
   body".
 - **SPEC REQ-9.** Tests: N4, N8.
 - **SPEC REQ-22.** The `model` field.
-- **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is.
+- **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is (S3-3).
 - **ADR-001 threat model, a new row T23** (Q14):
 
   | | |
@@ -455,9 +507,9 @@ leaves the other two models unlimited.
 | N5 | Config: valid tables load in order. These each exit 2, naming the field: a bad pattern character, upper case, the `library/` or `registry.ollama.ai/` prefix, a missing tag without `*`, `max` 0, 2³¹ or `"1"`, an unknown key, 257 tables, a repeated pattern, and limits in the environment. Each message starts `SERIATIM_NODE_NUM_CTX_LIMITS[i]`; an unknown key shows as `<unknown field>`, and its name is in no output. With the flag set, the startup warning is still the last line, after step 8 | 23, 8 |
 | N6 | `overlaps`: a table of pairs (the §2.1 examples, `*` with anything, identical patterns, disjoint tags, and `aaaaa*` with `*bbbbb`), plus Hypothesis over patterns of up to 5 characters from `{a, b, :, *}`, compared with brute-force matching of every name over `{a, b, :}` of length up to `lit(a) + lit(b)` (§2.1). A config with an overlapping pair → exit 2, naming both and a shared name | 8 |
 | N7 | `normalise_name` and `limit_for`: `Llama3`, `library/llama3`, `registry.ollama.ai/library/llama3:latest` → `llama3:latest`; `hf.co/…` keeps its host; `limit_for` gives each pattern's `max`, and None for no match, an empty name or no limits | 8 |
-| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` (an empty `/v1` body included), while `{}` on `/v1` passes | 7, 8, 9, 10 |
-| N9 | The holder's `model`: during a held request, `gate.slots()` shows the request's `model` (raw, not normalised), and None for an unparsable body, `/api/create` and an unknown gated pair. The log line has `model` after `client`, and `null` where unknown | 17, 22 |
-| N10 | A 32 MiB body with limits: while it is parsed, `GET /seriatim/health` answers within `WAIT_S`, because the parse runs in a thread. A hold limit shorter than the parse ends it as `LOCK_HOLD_EXCEEDED` | 8, 12 |
+| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` (an empty `/v1` body included), while `{}` on `/v1` passes. A 10 000-character `model` and a non-ASCII one, each matched by `qwen2.5:*` → the 422's `error` and the line's `model` carry its first 256 characters and `…` | 7, 8, 9, 10 |
+| N9 | The holder's `model`: during a held request, `gate.slots()` shows the request's `model` (raw, not normalised), and None for an unparsable body, `/api/create` and an unknown gated pair. The log line has `model` after `client`, and `null` where unknown. A long `model` (10 000 ASCII characters, or 300 non-ASCII ones) is held and logged as its first 256 characters and `…`, and sent unchanged. `shown_model` leaves 256 characters unchanged, cuts 257 to 256 and `…`, and counts characters, not bytes; `OverLimit` is matched on the whole `model` and names it cut | 17, 22 |
+| N10 | A 32 MiB body with limits, in the worst shape (one flat array, §2.4): while it is parsed, `GET /seriatim/health` answers within `WAIT_S`, because the parse runs in a thread. A hold limit shorter than the parse ends it as `LOCK_HOLD_EXCEEDED` at the first await after the parse, with nothing sent | 8, 12 |
 | P8 | PPE wire capture, with `ppe/node.toml`: a `/api/chat` body for `qwen2.5:0.5b` with `num_ctx` 30000, unusual key order, whitespace and escapes → the bytes captured on the wire equal the bytes sent. The same with 40000 → 422, and **no** request is captured | 7, 8 |
 | P9 | PPE, Ollama's folding: `{"model":"qwen2.5:0.5b","optionſ":{"num_ctx":6144}}` sent straight to Ollama (`DIRECT_URL`, through `dbg-a`) → `/api/ps` `context_length` is 6144, so Ollama reads the folded key. The same with `OPTIONS` and 7168. The `optionſ` body through the sidecar with `num_ctx` 40000 → 422 | 8 |
 
@@ -474,8 +526,8 @@ leaves the other two models unlimited.
 |---|---|---|---|
 | S3-1 | `num_ctx.py`: `fold`, `parse_body`, `inspect` | N1–N4 | this TD merged |
 | S3-2 | `normalise_name`, `Pattern`, `Limits`, `overlaps`, and the config setting, with the guard below | N5–N7 | S3-1 |
-| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard | N8–N10 | S3-2 |
-| S3-4 | the PPE config, P8 and P9; SPEC and ADR (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
+| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard; SPEC REQ-8's setting text and REQ-23 (§7, S3-R17) | N8–N10 | S3-2 |
+| S3-4 | the PPE config, P8 and P9; the rest of the SPEC and ADR changes (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
 
 **The S3-2 guard (fail closed).** S3-2 accepts `[[num_ctx_limits]]`, but nothing enforces
 them until S3-3. In between, a node with limits configured must not start as if they were
@@ -491,8 +543,9 @@ Each PR stays within 15 files and 150 KB, and gets its own review.
 
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
 comment on #36 (issuecomment-7405627707) takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
-recorded as S3-Rn for Qn, in the Ruling column. SPEC §9's rulings row for them is added in
-S3-4, with the SPEC changes of §7.
+recorded as S3-Rn for Qn, in the Ruling column. Q17 was asked later, during S3-2's review, and
+was ruled (a) on #36 (issuecomment-7428353897). SPEC §9's rulings row for S3-R1 to S3-R17 is
+added in S3-4, with the rest of §7.
 
 | Q | Ruling | Question | Options | R |
 |---|---|---|---|---|
@@ -507,11 +560,12 @@ S3-4, with the SPEC changes of §7.
 | Q9 | S3-R9: (a) | `num_ctx` present on a native route with limits configured, but `model` missing, not a string or empty, or matching no pattern? | (a) missing, non-string or empty → 400 `BAD_REQUEST_BODY`; no matching pattern → forwarded unlimited; (b) all of them forwarded unlimited, with SPEC §5's failure-table row amended; (c) all of them `NUM_CTX_AMBIGUOUS` | **a.** It is SPEC §5's row as written ("`model` missing or not a string … when a check needs the body"), so no SPEC change. Limits are per pattern, so an unmatched model is not limited; an operator who wants every model limited sets `*` as the sole pattern. With no `num_ctx`, or on `/v1`, `model` isn't needed, so S17's `{}` still passes |
 | Q10 | S3-R10: (a) | Are the limits set in the TOML file only? | (a) yes, as `keys` are; (b) also as JSON in the environment | **a.** One way to set them, and an array of tables doesn't fit an environment variable |
 | Q11 | S3-R11: (a) | The bounds of `max`? | (a) 1 to 2³¹−1; (b) a smaller cap, such as 2²⁰ | **a.** Seriatim doesn't judge sizes; the cap only keeps the value in range for Ollama's integer |
-| Q12 | S3-R12: (a) | Parse in a worker thread? | (a) always; (b) only above a size; (c) never | **a.** One path, and N10 tests it; the cost of a thread hop is tiny next to inference |
+| Q12 | S3-R12: (a) | Parse in a worker thread? | (a) always; (b) only above a size; (c) never | **a.** One path, and N10 tests it; the cost of a thread hop is tiny next to inference. The GIL bounds what the thread buys: a large flat array or long string still stalls the loop for one whole parse (§2.4) |
 | Q13 | S3-R13: (a) | The PPE's limits: a mounted `ppe/node.toml`? | (a) yes, read-only, next to the staged package; (b) none, and test limits only in `tests/node` | **a.** P8 and P9 need real Ollama with limits on. `tools/ppe_guard.py` allows a bind of a path inside `ppe/` |
 | Q14 | S3-R14: (a) | Add threat row T23 to ADR-001 (§7)? | (a) yes, in S3-4; (b) no | **a.** The bypasses in §2.1 are the threat that S3's strictness answers |
 | Q15 | S3-R15: (a) | The log `outcome` for the 422? | (a) `num_ctx_limit`, a new value; (b) `rejected` | **a.** It matches the gateway's reroute reason and REQ-67's `refused` count, and keeps it apart from client errors |
 | Q16 | S3-R16: (a) | Which routes are inspected? | (a) the seven `GATED_INFER` pairs; (b) also `/api/create` and unknown gated pairs | **a.** `/api/create` sets context through a Modelfile, not `num_ctx` in the body, and unknown pairs have no known body format |
+| Q17 | S3-R17: (a) | S3-3 removes the guard, so limits are enforced from S3-3. Which PR carries the SPEC text for the setting? | (a) S3-3 carries REQ-8's setting text and REQ-23; S3-4 the rest of §7; (b) all of §7 in S3-4 | **a.** Each merge on `main` should match its SPEC |
 
 ## Appendix A — Data shapes
 
@@ -538,7 +592,20 @@ A request line with `model` (TD-slice-2 Appendix A, plus `model` after `client`)
   (Q2). Its note changes from "S3's inspection does not exist yet" to "with no limits
   configured".
 - **L1's field list** gains `model` after `client`.
+- **HL9** (`tests/node/test_http.py`, `_health_line`) and the dispatcher's **`REFUSALS`** table
+  there compare exact log lines, so `_health_route`'s line and the `/seriatim/*` 404 and 405
+  lines gain `model: null` after `client`. The pre-`classify` rows of `REFUSALS` have no
+  `client`, and gain no `model`.
 - **G6** shows the holder's `model`.
+- **S16** (`tests/node/test_streaming.py`) still checks its row (one effective end, one line,
+  50 runs), but its "with-the-end" case pinned an interleaving in which the watcher had never
+  run before upstream's end. The parse's await now starts it first, so the disconnect sent
+  with upstream's end is recorded: `client_disconnect`, slot `free` (upstream completed), no
+  final message. The "with-the-last-chunk" case is unchanged.
+- **`test_proxy_a_failed_final_write_never_changes_the_slot`** (`test_http.py`, no ID) had a
+  `receive` double that handed the body back, without suspending, until something was sent.
+  With the watcher now running before the first send, that spun the loop for ever; the double
+  now hands the body over once and then waits, as an ASGI server does.
 - **H2 and P1** send `num_ctx` 30000 with no limits (H2), or under the PPE's 32768 (P1), so
   both are unchanged.
 - **S3 and the other `/v1` cases** in TD-slice-1 send no `num_ctx`, so REQ-9 never fires for

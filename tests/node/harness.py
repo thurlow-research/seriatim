@@ -661,10 +661,12 @@ def key_tables(keys: Sequence[tuple[str, str, str]]) -> str:
 
 
 def limit_tables(limits: Sequence[tuple[str, object]]) -> str:
-    """`[[num_ctx_limits]]` tables for `(pattern, max)` pairs (TD-slice-3 §6). `max` is
-    written as TOML, so `"1"` (a string) or `1.5` can be given to test a refusal."""
+    """`[[num_ctx_limits]]` tables for `(pattern, max)` pairs (TD-slice-3 §6). Both are
+    written with `json.dumps`, which TOML reads alike: `max` as given, so `"1"` (a string) or
+    `1.5` can be given to test a refusal, and `pattern` as a quoted string, so one holding a
+    `"` or a `\\` reaches the pattern check."""
     return "".join(
-        f'[[num_ctx_limits]]\npattern = "{pattern}"\nmax = {json.dumps(max_)}\n\n'
+        f"[[num_ctx_limits]]\npattern = {json.dumps(pattern)}\nmax = {json.dumps(max_)}\n\n"
         for pattern, max_ in limits
     )
 
