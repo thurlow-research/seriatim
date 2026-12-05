@@ -456,10 +456,14 @@ max = 16384
 the new `ppe/node.toml` (Q13). It sets `qwen2.5:0.5b` to 32768, which covers P1's 30000, and
 leaves the other two models unlimited.
 
-## 7. SPEC and ADR changes (in S3-4, with the code)
+## 7. SPEC and ADR changes (with the code)
+
+S3-R17 split these between two PRs. **S3-3**, which starts enforcing the limits, carries the
+SPEC text for the setting: REQ-8's setting, normal form, overlap and folding bullets, and
+REQ-23's file-only rule. **S3-4** carries everything else below.
 
 - **SPEC REQ-8.** Name the setting and its file-only rule. State the normal form, the overlap
-  test and Go's folding, and give the tests: N1–N10, P8, P9.
+  test and Go's folding (S3-3). Give the tests: N1–N10, P8, P9 (S3-4 adds P8 and P9).
 - **SPEC REQ-7 and ADR-001 D4 (Q3 (a), S3-R3).** Both say a body is read only to apply
   REQ-8 and REQ-9 (and, on the gateway, to read `model`). Q3 (a) also reads `model` for the
   holder (REQ-17) and the log (REQ-22) when no check applies. Each gains: "and on the sidecar
@@ -467,7 +471,7 @@ leaves the other two models unlimited.
   body".
 - **SPEC REQ-9.** Tests: N4, N8.
 - **SPEC REQ-22.** The `model` field.
-- **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is.
+- **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is (S3-3).
 - **ADR-001 threat model, a new row T23** (Q14):
 
   | | |
@@ -507,8 +511,8 @@ leaves the other two models unlimited.
 |---|---|---|---|
 | S3-1 | `num_ctx.py`: `fold`, `parse_body`, `inspect` | N1–N4 | this TD merged |
 | S3-2 | `normalise_name`, `Pattern`, `Limits`, `overlaps`, and the config setting, with the guard below | N5–N7 | S3-1 |
-| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard | N8–N10 | S3-2 |
-| S3-4 | the PPE config, P8 and P9; SPEC and ADR (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
+| S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard; SPEC REQ-8's setting text and REQ-23 (§7, S3-R17) | N8–N10 | S3-2 |
+| S3-4 | the PPE config, P8 and P9; the rest of the SPEC and ADR changes (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
 
 **The S3-2 guard (fail closed).** S3-2 accepts `[[num_ctx_limits]]`, but nothing enforces
 them until S3-3. In between, a node with limits configured must not start as if they were
@@ -524,8 +528,9 @@ Each PR stays within 15 files and 150 KB, and gets its own review.
 
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
 comment on #36 (issuecomment-7405627707) takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
-recorded as S3-Rn for Qn, in the Ruling column. SPEC §9's rulings row for them is added in
-S3-4, with the SPEC changes of §7.
+recorded as S3-Rn for Qn, in the Ruling column. Q17 was asked later, during S3-2's review, and
+was ruled (a) on #36 (issuecomment-7428353897). SPEC §9's rulings row for S3-R1 to S3-R17 is
+added in S3-4, with the rest of §7.
 
 | Q | Ruling | Question | Options | R |
 |---|---|---|---|---|
@@ -545,6 +550,7 @@ S3-4, with the SPEC changes of §7.
 | Q14 | S3-R14: (a) | Add threat row T23 to ADR-001 (§7)? | (a) yes, in S3-4; (b) no | **a.** The bypasses in §2.1 are the threat that S3's strictness answers |
 | Q15 | S3-R15: (a) | The log `outcome` for the 422? | (a) `num_ctx_limit`, a new value; (b) `rejected` | **a.** It matches the gateway's reroute reason and REQ-67's `refused` count, and keeps it apart from client errors |
 | Q16 | S3-R16: (a) | Which routes are inspected? | (a) the seven `GATED_INFER` pairs; (b) also `/api/create` and unknown gated pairs | **a.** `/api/create` sets context through a Modelfile, not `num_ctx` in the body, and unknown pairs have no known body format |
+| Q17 | S3-R17: (a) | S3-3 removes the guard, so limits are enforced from S3-3. Which PR carries the SPEC text for the setting? | (a) S3-3 carries REQ-8's setting text and REQ-23; S3-4 the rest of §7; (b) all of §7 in S3-4 | **a.** Each merge on `main` should match its SPEC |
 
 ## Appendix A — Data shapes
 

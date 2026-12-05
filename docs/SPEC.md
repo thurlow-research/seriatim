@@ -221,6 +221,19 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - An operator MAY set a maximum `num_ctx` per model pattern (exact names or `*` globs). Two
     patterns that can match the same name are a configuration error at startup; S3 defines a
     deterministic overlap test.
+  - **The setting.** The limits are `[[num_ctx_limits]]` tables, each a `pattern` and its
+    `max` (1 to 2³¹−1), in the `SERIATIM_NODE_CONFIG` file only (REQ-23). There are at most
+    256 tables.
+    - A pattern is written in Ollama's short form: lower case, without the
+      `registry.ollama.ai/` and `library/` prefixes, and with a tag, unless the last segment
+      has a `*`.
+    - A request's `model` is put into that same form before it is matched, so `Llama3` and
+      `library/llama3` are both `llama3:latest`.
+    - Patterns must be unique and must not overlap; startup stops with exit code 2 otherwise.
+    - A model that matches no pattern is not limited.
+  - **Read as Ollama reads.** Top-level keys are matched case-insensitively, under Go's
+    `encoding/json` folding, so `OPTIONS` and `optionſ` are `options`. Keys inside `options`
+    are matched exactly.
   - A request over its limit gets HTTP 422 `NUM_CTX_EXCEEDS_LIMIT`, with `limit` and a `hint`.
     Ollama is not contacted.
   - There is no clamp mode and no flag mode. With no limits configured, nothing is checked.
@@ -790,11 +803,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Keys are configured in the file only.** The sidecar's keys (REQ-13) are `[[keys]]`
     tables in the `SERIATIM_NODE_CONFIG` file. They have no environment form:
     `SERIATIM_NODE_KEYS` in the environment MUST stop startup with exit code 2 (ruling S2-R4).
+  - **So are the `num_ctx` limits** (REQ-8): `[[num_ctx_limits]]` tables in the same file,
+    with no environment form. `SERIATIM_NODE_NUM_CTX_LIMITS` in the environment MUST stop
+    startup with exit code 2 (TD-slice-3 Q10).
   - An unknown key under the process's own prefix, a value out of range, or a missing config
     file MUST stop startup with exit code 2 and a message that names the key.
   - Only `.env.example`, with placeholder values, is committed.
 
-  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3.
+  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
