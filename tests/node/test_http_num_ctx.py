@@ -9,6 +9,7 @@ checked against the contract by `conftest.py`'s K-OAS2 hook.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import threading
 import time
 
@@ -27,7 +28,7 @@ from harness import (
 from seriatim_node import proxy
 from seriatim_node.app import ErrorCode
 from seriatim_node.auth import new_key
-from seriatim_node.num_ctx import parse_body
+from seriatim_node.num_ctx import MODEL_SHOWN_MAX, parse_body
 
 LIMITS = [("qwen2.5:*", 32768), ("llama3.1:8b", 16384)]
 OK = b'{"done":true}'
@@ -129,6 +130,47 @@ def test_n8_over_the_limit_is_a_422_refused_and_the_slot_is_free_at_once(
     assert nxt.headers.get_list("x-seriatim-gate") == ["acquired"]
     (req,) = fake_ollama.requests
     assert req.body == WITHIN
+
+
+# Long `model`s (#144's pre-review): each matches `qwen2.5:*` whole, but is stored, logged and
+# echoed as its first 256 characters and `…`. One is non-ASCII: the cut counts characters.
+LONG_ASCII = "qwen2.5:" + "x" * 10_000
+LONG_WIDE = "qwen2.5:" + "\u00e9" * 300  # é: two bytes in UTF-8, one character
+LONG_MODELS = [
+    (LONG_ASCII, "qwen2.5:" + "x" * (MODEL_SHOWN_MAX - 8) + "\u2026"),
+    (LONG_WIDE, "qwen2.5:" + "\u00e9" * (MODEL_SHOWN_MAX - 8) + "\u2026"),
+]
+
+
+def _model_body(model: str, num_ctx: int) -> bytes:
+    return json.dumps(
+        {"model": model, "options": {"num_ctx": num_ctx}}, ensure_ascii=False
+    ).encode()
+
+
+@pytest.mark.td("N8")
+@pytest.mark.parametrize(("model", "shown"), LONG_MODELS, ids=["ascii", "non-ascii"])
+def test_n8_a_long_model_is_matched_whole_and_echoed_cut(
+    model, shown, fake_ollama, sidecar, capsys
+):
+    """The 422 matches the whole `model` against `qwen2.5:*`, but its `error` and the line's
+    `model` carry only `shown_model`'s form: 256 characters and `…`."""
+    _script_ok(fake_ollama)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
+    log = Log(capsys)
+    body = _model_body(model, 40000)
+    resp = _post(car, "/api/chat", body, "n8-long")
+    assert resp.status_code == 422
+    doc = resp.json()
+    assert doc["error"] == f"num_ctx 40000 is over this node's limit for {shown}"
+    assert (doc["limit"], doc["hint"]) == (32768, "lower num_ctx to at most 32768 on this node")
+    assert len(shown) == MODEL_SHOWN_MAX + 1
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+    line = log.line("n8-long")
+    assert (line["outcome"], line["bytes_in"]) == ("num_ctx_limit", len(body))
+    _assert_model_after_client(line, shown)
 
 
 FOUR_HUNDREDS = [
@@ -334,6 +376,9 @@ HELD = [
     ("/api/chat", b'{"model":"a","model":"b"}', [], None),  # no one model
     ("/api/create", b'{"model":"m","from":"x"}', LIMITS, None),  # never parsed (Q16)
     ("/api/new-feature", b'{"model":"m"}', LIMITS, None),  # an unknown gated pair
+    # Long ones, within the limit: matched whole, held and logged cut, sent unchanged.
+    pytest.param("/api/chat", _model_body(LONG_ASCII, 1), LIMITS, LONG_MODELS[0][1], id="long"),
+    pytest.param("/api/chat", _model_body(LONG_WIDE, 1), [], LONG_MODELS[1][1], id="long-wide"),
 ]
 
 
@@ -343,7 +388,8 @@ def test_n9_the_holder_shows_the_requests_model_raw(
     path, body, limits, model, fake_ollama, sidecar, capsys
 ):
     """REQ-17, REQ-22: during a held request `gate.slots()` shows the body's `model` as sent
-    (not normalised), or None; the line has `model` after `client`."""
+    (not normalised, but cut to 256 characters and `…`), or None; the line has `model` after
+    `client`."""
     hold = Hold()
     fake_ollama.script("POST", path, hold)
     gate, _ = ready_gate()
@@ -417,8 +463,8 @@ class Spy:
 
     def __call__(self, body: bytes):
         self.threads.append(threading.get_ident())
-        self.started.set()
         start = time.perf_counter()
+        self.started.set()
         try:
             if self.first is not None:
                 parse_body(self.first)
@@ -432,7 +478,8 @@ class Spy:
 def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, monkeypatch):
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
     answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
-    stalled for one whole parse at most (§2.4)."""
+    stalled for one whole parse at most (§2.4). Health is asked only once the parse has begun,
+    and before it has ended, as the spy's own times show, so the two overlap."""
     big = _big_body()
     assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
     _script_ok(fake_ollama)
@@ -444,11 +491,15 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     sent = _in_background(_post, car, "/api/chat", big, "n10-big")
     assert spy.started.wait(WAIT_S * 2)
     asked = time.perf_counter()
+    parsing = not spy.ended.is_set()
     health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+    answered = time.perf_counter()
     assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
-    assert time.perf_counter() - asked < WAIT_S
+    assert answered - asked < WAIT_S
     resp = sent.result(WAIT_S * 2)
     assert (resp.status_code, resp.content) == (200, OK)
+    ((began, ended),) = spy.times
+    assert parsing and began < asked < ended, (began, asked, ended)  # asked during the parse
     assert spy.threads and car.server.thread.ident not in spy.threads  # a worker thread
     (req,) = [r for r in fake_ollama.requests if r.raw_path == b"/api/chat"]  # and the probe
     assert req.body == big
@@ -507,10 +558,10 @@ def test_n10_a_hold_limit_shorter_than_the_parse_ends_the_request(
     is sent, so the slot is freed with no drain. The request's own body is small, so its
     upload takes no part of the hold; the spy parses the 32 MiB body first."""
     big = _big_body()
+    parse_body(big)  # a warm-up, so the timed parse is like the spy's
     start = time.perf_counter()
     parse_body(big)
-    parse_s = time.perf_counter() - start
-    hold_s = parse_s / 4
+    hold_s = (time.perf_counter() - start) / 4
     _script_ok(fake_ollama)
     spy = Spy(first=big)
     monkeypatch.setattr(proxy, "parse_body", spy)
@@ -524,7 +575,8 @@ def test_n10_a_hold_limit_shorter_than_the_parse_ends_the_request(
     assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
     assert spy.started.is_set()
     assert spy.ended.wait(WAIT_S * 2)  # the abandoned parse finishes on its own
-    ((began, _),) = spy.times
+    ((began, ended),) = spy.times
+    parse_s = ended - began  # this run's own parse, timed by the spy
     # The loop could not act on the deadline until the scan had (nearly) ended.
     assert answered - began > parse_s / 2, (answered - began, parse_s)
     assert fake_ollama.requests == []

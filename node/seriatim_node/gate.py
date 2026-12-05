@@ -160,8 +160,9 @@ class HolderInfo:
     request_id: str
     started_mono: float
     started_wall: float
-    # The request's `model`, raw, once the proxy has read it; None until then, and for a
-    # body it can't read or a route it never parses (TD-slice-3 §2.3, §3 step 3).
+    # The request's `model` as sent (not normalised), cut by `num_ctx.shown_model` to 256
+    # characters, once the proxy has read it; None until then, and for a body it can't read
+    # or a route it never parses (TD-slice-3 §2.3, §3 step 3).
     model: str | None = None
 
 

@@ -16,7 +16,7 @@ once bytes may have reached Ollama. S1-13 completes the request's log line (TD A
 `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`, on every path. TD-slice-2's S2-3 adds
 `client`, the id of the key the dispatcher authenticated. TD-slice-3's S3-3 adds the `num_ctx`
 step between reading the body and sending it (`_check_body`, `BodyRefused`), and the line's
-`model`.
+`model`, cut to `num_ctx.MODEL_SHOWN_MAX` characters.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from seriatim_node.num_ctx import (
     Unsupported,
     inspect,
     parse_body,
+    shown_model,
 )
 
 Scope = MutableMapping[str, Any]
@@ -846,8 +847,10 @@ class Proxy:
         # so it lands here, with nothing sent and the slot freed with no drain.
         await anyio.lowlevel.checkpoint()
         if isinstance(parsed, Parsed):  # read whenever the body says, checked or not (Q3)
-            lease.set_model(parsed.model)
-            where["model"] = parsed.model
+            # Stored and logged cut to `MODEL_SHOWN_MAX`; the check reads the whole value.
+            model = None if parsed.model is None else shown_model(parsed.model)
+            lease.set_model(model)
+            where["model"] = model
         v1 = raw_path.startswith(b"/v1/")
         if not v1 and self.limits is None:
             return  # no check applies: the body goes to Ollama as it is (Q2, Q3; H24)

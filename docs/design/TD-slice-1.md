@@ -506,7 +506,10 @@ cases of §3.3 and §5 and tests the ungated pool and its timeouts over the wire
   and a drain, with nothing written after it. A disconnect delivered in the same step as
   upstream's end is never recorded: the exchange runs on to its end with no `await`, and the
   task group cancels the watcher before it wakes, so the response ends cleanly (`ok`, freed,
-  the final message). Every run has one effective end and one log line.
+  the final message). From TD-slice-3's S3-3, the body check's await after the parse starts
+  the watcher before upstream's end, so that disconnect is recorded: `client_disconnect`,
+  the slot freed (upstream completed), and no final message (TD-slice-3 Appendix B). Every
+  run has one effective end and one log line.
 - **S14 and F2 use 32 MiB**, far more than every socket buffer on the path, so the fake can
   never finish while the other side stalls: in S14 the client sets a 4 KiB receive buffer
   and reads nothing, and the fake's `sendall` fails when the sidecar closes at the deadline;

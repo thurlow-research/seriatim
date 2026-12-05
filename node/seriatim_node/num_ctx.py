@@ -45,6 +45,20 @@ def fold(key: str) -> str:
     return key.translate(_FOLD)
 
 
+MODEL_SHOWN_MAX = 256  # the most characters of a request's `model` stored, logged or echoed
+CUT = "\u2026"  # …: marks a `model` cut to `MODEL_SHOWN_MAX`
+
+
+def shown_model(model: str) -> str:
+    """`model` as the holder stores it, the log line writes it and the 422 echoes it (TD-slice-3
+    §2.3, §2.4, §4): its first `MODEL_SHOWN_MAX` characters (code points, not bytes), then `…`
+    when it is longer. Only these copies are cut: matching reads the whole value, and the body
+    is sent unchanged (REQ-7)."""
+    if len(model) <= MODEL_SHOWN_MAX:
+        return model
+    return model[:MODEL_SHOWN_MAX] + CUT
+
+
 class BadBody(ValueError):
     """→ 400 BAD_REQUEST_BODY."""
 
@@ -58,12 +72,13 @@ class Unsupported(ValueError):
 
 
 class OverLimit(ValueError):
-    """→ 422 NUM_CTX_EXCEEDS_LIMIT, with the pattern's `max` as `limit`."""
+    """→ 422 NUM_CTX_EXCEEDS_LIMIT, with the pattern's `max` as `limit`. The message names
+    `model` as `shown_model` gives it, so a long one never makes a long reply."""
 
     limit: int
 
     def __init__(self, num_ctx: int, model: str, limit: int) -> None:
-        super().__init__(f"num_ctx {num_ctx} is over this node's limit for {model}")
+        super().__init__(f"num_ctx {num_ctx} is over this node's limit for {shown_model(model)}")
         self.limit = limit
 
 

@@ -33,6 +33,7 @@ from seriatim_node.num_ctx import (
     KELVIN,
     LONG_S,
     MAX_LIMIT,
+    MODEL_SHOWN_MAX,
     PATTERN_FORM,
     Ambiguous,
     BadBody,
@@ -48,6 +49,7 @@ from seriatim_node.num_ctx import (
     overlaps,
     parse_body,
     shared_name,
+    shown_model,
 )
 
 DOTLESS_I = "\u0131"  # ı: Go folds it to itself (only the Turkic mappings relate it to i)
@@ -289,6 +291,37 @@ def test_inspect_limit() -> None:
     check(b'{"model":"Qwen2.5:0.5B","options":{"num_ctx":32768}}', limits=limits)
     check(b'{"model":"unlimited:7b","options":{"num_ctx":2147483648}}', limits=limits)
     assert limits.asked[-3:] == ["tiny:1b", "Qwen2.5:0.5B", "unlimited:7b"]
+
+
+@pytest.mark.td("N9")
+@pytest.mark.parametrize(
+    ("model", "shown"),
+    [
+        ("", ""),
+        ("m" * 256, "m" * 256),  # exactly the bound: unchanged, no marker
+        ("m" * 257, "m" * 256 + "\u2026"),
+        ("m" * 10_000, "m" * 256 + "\u2026"),
+        ("\u00e9" * 256, "\u00e9" * 256),  # 512 bytes in UTF-8, but 256 characters
+        ("\u00e9" * 257, "\u00e9" * 256 + "\u2026"),
+        ("\U0001f600" * 300, "\U0001f600" * 256 + "\u2026"),  # four bytes each
+    ],
+)
+def test_shown_model_keeps_256_characters(model: str, shown: str) -> None:
+    """#144's pre-review: the holder, the log line and the 422 keep a `model`'s first 256
+    characters (code points, not bytes), and mark a longer one with `…`."""
+    assert MODEL_SHOWN_MAX == 256
+    assert shown_model(model) == shown
+
+
+@pytest.mark.td("N9")
+def test_over_limit_names_the_model_cut_but_matches_it_whole() -> None:
+    """`limit_for` is asked about the whole `model`; `OverLimit`'s message carries it cut."""
+    model = "m" * 300
+    limits = FakeLimits({model: 1})
+    with pytest.raises(OverLimit) as info:
+        check(f'{{"model":"{model}","num_ctx":2}}'.encode(), limits=limits)
+    assert limits.asked == [model]
+    assert str(info.value) == f"num_ctx 2 is over this node's limit for {'m' * 256}\u2026"
 
 
 @pytest.mark.td("N2")

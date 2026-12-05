@@ -7,7 +7,7 @@ Qn, with its recommendation (§10).
 
 **Revision 2** answered the pre-review on #130 (Go's folding, N6's oracle, Q9, Q3's
 amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 and S3-2 record the details their
-code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2").
+code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2"), and S3-3 in §2.4 ("Fixed by S3-3").
 
 Enforced: no
 
@@ -203,7 +203,8 @@ body.
   keys), while `options` and `optionſ` are.
 - **The messages** each exception carries are fixed text that never echoes a key or a value,
   except `OverLimit`'s, which is Appendix A's: "num_ctx <n> is over this node's limit for
-  <model>", with the request's raw `model`. `OverLimit.limit` is the pattern's `max`.
+  <model>", with the request's raw `model` (from S3-3, cut to 256 characters: §2.4).
+  `OverLimit.limit` is the pattern's `max`.
 - **`Limits`, in S3-1,** is a `typing.Protocol` with `limit_for` only, so `inspect` has its
   final signature. S3-2 replaces it with the class above.
 
@@ -284,7 +285,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   overlaps. It also checks `max`'s bounds, for a `Limits` built without `load_settings`, and
   raises `LimitsError` (a `ValueError`), whose `where` names the table.
 - **The messages.** `SERIATIM_NODE_NUM_CTX_LIMITS[i].pattern` says the pattern does not
-  match `^[a-z0-9_.:/*-]{1,200}$`, or is not in normal form (with the normal form), or is
+  match `^[a-z0-9_.:/*-]{1,200}$`, or is not in normal form (with the normal form, when
+  that passes the form check: §2.4, "Fixed by S3-3"), or is
   repeated, or overlaps `[j]` (naming both and a shared name). `[i].max` and
   `[i].<unknown field>` carry pydantic's message. The form check runs on the pattern with its
   ASCII letters lower-cased, so upper case gets the normal form rather than a character
@@ -309,7 +311,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   - **the form:** each `pattern` matches `^[a-z0-9_.:/*-]{1,200}$` and is in normal form.
     That means no upper case and no `registry.ollama.ai/` or `library/` prefix. Its last
     segment has a `:` unless it contains a `*`, so `llama3` must be written `llama3:latest`.
-    A pattern not in normal form is refused, and the message gives the normal form;
+    A pattern not in normal form is refused, and the message gives the normal form when
+    that itself passes the form check (§2.4, "Fixed by S3-3");
   - **the bounds:** `max` is an integer, 1 ≤ max ≤ 2³¹−1 (Q11);
   - **the count:** at most 256 patterns, each one unique;
   - **no overlap:** no two patterns overlap (§2.1). The `ConfigError` names both patterns and
@@ -322,7 +325,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
 
 ### 2.3 `gate.py`
 
-- `HolderInfo` gains `model: str | None = None`.
+- `HolderInfo` gains `model: str | None = None`: the request's `model` as sent, not
+  normalised, but cut to 256 characters (§2.4, "Fixed by S3-3").
 - `Lease.set_model(model: str | None)` replaces the holder's info with
   `dataclasses.replace(info, model=model)`. It is called once, after the parse (§3). It is
   synchronous and runs on the event loop, like every other gate method, so no lock is needed.
@@ -347,7 +351,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   during it takes effect at the first await after it (N10).
 - **The slot.** Nothing was sent, so `sent_upstream` stays false, and `_end` frees the slot
   with **no drain** (REQ-10, "Rejected before Ollama"). No new path is needed in `_end`.
-- **The log line** gains `model` after `client`: the holder's model, or `null`.
+- **The log line** gains `model` after `client`: the holder's model (cut to 256 characters,
+  "Fixed by S3-3"), or `null`.
   - The lines `app.py` logs itself never reach the proxy, so they carry `model: null`. These
     are the auth refusals, the `/seriatim/*` 404 and 405 replies, and `_health_route`'s own
     line for `GET /seriatim/health`.
@@ -376,6 +381,15 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
   without one.
 - **`harness.limit_tables`** writes `pattern` with `json.dumps`, as it does `max`, so a pattern
   holding `"` or `\` reaches the pattern check.
+- **`model` is cut before it is stored, logged or echoed** (a review fix of S3-3, from #144's
+  pre-review, review 6199342543). A body may be up to `max_body_bytes`, so a raw `model` could
+  make a huge holder string, log line or 422 body. `num_ctx.shown_model` keeps the first
+  `MODEL_SHOWN_MAX` (256) characters, counted as code points, not bytes, and adds `…`
+  (U+2026) when the value is longer. The holder (§2.3), the log line's `model` and
+  `OverLimit`'s message, which is the 422's `error` (§4), all use it, so they agree. The match
+  (`Limits.limit_for`) reads the whole value, and the body is sent unchanged (REQ-7). The
+  422's `hint` names only the `max`, and the config's "write …" suggestion only a pattern
+  that passes the form check (at most 200 characters), so neither needs a cut.
 
 ## 3. Request flow
 
@@ -392,8 +406,9 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
      and a disconnect end the request at once, and the slot is freed with no drain, because
      nothing was sent.
    - The abandoned parse finishes on its own, and is bounded by the body size.
-3. **Record the model:** `lease.set_model(parsed.model)` and `where["model"] = parsed.model`.
-   If the parse failed, the model stays None.
+3. **Record the model:** `lease.set_model(model)` and `where["model"] = model`, where `model`
+   is `shown_model(parsed.model)`, cut to 256 characters (§2.4, "Fixed by S3-3"). If the parse
+   failed, or the body has no one `model` string, the model stays None.
 4. **Decide whether a check applies:**
    - on `/v1/*`, always (REQ-9 has no condition);
    - on the native routes, only when limits are configured (REQ-8: "With no limits
@@ -419,7 +434,7 @@ applies only to the seven `GATED_INFER` pairs: `/api/generate`, `/api/chat`, `/a
 | The body is not UTF-8, not JSON, too deep, `NaN`, or not an object, while a check applies; or `model` is missing, not a string, or empty when the limit check needs it (§2.1 step 6) | 400 `BAD_REQUEST_BODY` | `acquired` | `rejected` | freed, no drain |
 | A duplicate key, a bad `options`, both placements, or a bad `num_ctx` type | 400 `NUM_CTX_AMBIGUOUS` | `acquired` | `rejected` | freed, no drain |
 | `num_ctx` on `/v1/*` | 400 `NUM_CTX_UNSUPPORTED_ROUTE`, `hint`: "use the native /api/chat (or /api/generate, /api/embed) with options.num_ctx" | `acquired` | `rejected` | freed, no drain |
-| Over the pattern's `max` | 422 `NUM_CTX_EXCEEDS_LIMIT`, `limit`: the `max`, `hint`: "lower num_ctx to at most <max> on this node" | `refused` | `num_ctx_limit` | freed, no drain |
+| Over the pattern's `max` | 422 `NUM_CTX_EXCEEDS_LIMIT`, `error`: "num_ctx <n> is over this node's limit for <model>", with `model` cut to 256 characters and `…` (§2.4, "Fixed by S3-3"), `limit`: the `max`, `hint`: "lower num_ctx to at most <max> on this node" | `refused` | `num_ctx_limit` | freed, no drain |
 
 Each reply is `replay_safe: true` and `retryable: false` (the contract's table), and closes
 the connection only if the body was still unread, which it never is here.
@@ -492,8 +507,8 @@ REQ-23's file-only rule. **S3-4** carries everything else below.
 | N5 | Config: valid tables load in order. These each exit 2, naming the field: a bad pattern character, upper case, the `library/` or `registry.ollama.ai/` prefix, a missing tag without `*`, `max` 0, 2³¹ or `"1"`, an unknown key, 257 tables, a repeated pattern, and limits in the environment. Each message starts `SERIATIM_NODE_NUM_CTX_LIMITS[i]`; an unknown key shows as `<unknown field>`, and its name is in no output. With the flag set, the startup warning is still the last line, after step 8 | 23, 8 |
 | N6 | `overlaps`: a table of pairs (the §2.1 examples, `*` with anything, identical patterns, disjoint tags, and `aaaaa*` with `*bbbbb`), plus Hypothesis over patterns of up to 5 characters from `{a, b, :, *}`, compared with brute-force matching of every name over `{a, b, :}` of length up to `lit(a) + lit(b)` (§2.1). A config with an overlapping pair → exit 2, naming both and a shared name | 8 |
 | N7 | `normalise_name` and `limit_for`: `Llama3`, `library/llama3`, `registry.ollama.ai/library/llama3:latest` → `llama3:latest`; `hf.co/…` keeps its host; `limit_for` gives each pattern's `max`, and None for no match, an empty name or no limits | 8 |
-| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` (an empty `/v1` body included), while `{}` on `/v1` passes | 7, 8, 9, 10 |
-| N9 | The holder's `model`: during a held request, `gate.slots()` shows the request's `model` (raw, not normalised), and None for an unparsable body, `/api/create` and an unknown gated pair. The log line has `model` after `client`, and `null` where unknown | 17, 22 |
+| N8 | HTTP, with limits: over the limit → 422, the `limit`, `hint` and `X-Seriatim-Gate: refused`, and Ollama is not contacted. The slot is freed with no drain, so the next request is admitted at once. Each 400 of §4 → `acquired`, nothing sent upstream, slot freed. Within the limit → `fake_ollama` records identical bytes. With **no** limits: native bodies pass unchecked (H24 unchanged), and `/v1` still gets `NUM_CTX_UNSUPPORTED_ROUTE` and `BAD_REQUEST_BODY` (an empty `/v1` body included), while `{}` on `/v1` passes. A 10 000-character `model` and a non-ASCII one, each matched by `qwen2.5:*` → the 422's `error` and the line's `model` carry its first 256 characters and `…` | 7, 8, 9, 10 |
+| N9 | The holder's `model`: during a held request, `gate.slots()` shows the request's `model` (raw, not normalised), and None for an unparsable body, `/api/create` and an unknown gated pair. The log line has `model` after `client`, and `null` where unknown. A long `model` (10 000 ASCII characters, or 300 non-ASCII ones) is held and logged as its first 256 characters and `…`, and sent unchanged. `shown_model` leaves 256 characters unchanged, cuts 257 to 256 and `…`, and counts characters, not bytes; `OverLimit` is matched on the whole `model` and names it cut | 17, 22 |
 | N10 | A 32 MiB body with limits, in the worst shape (one flat array, §2.4): while it is parsed, `GET /seriatim/health` answers within `WAIT_S`, because the parse runs in a thread. A hold limit shorter than the parse ends it as `LOCK_HOLD_EXCEEDED` at the first await after the parse, with nothing sent | 8, 12 |
 | P8 | PPE wire capture, with `ppe/node.toml`: a `/api/chat` body for `qwen2.5:0.5b` with `num_ctx` 30000, unusual key order, whitespace and escapes → the bytes captured on the wire equal the bytes sent. The same with 40000 → 422, and **no** request is captured | 7, 8 |
 | P9 | PPE, Ollama's folding: `{"model":"qwen2.5:0.5b","optionſ":{"num_ctx":6144}}` sent straight to Ollama (`DIRECT_URL`, through `dbg-a`) → `/api/ps` `context_length` is 6144, so Ollama reads the folded key. The same with `OPTIONS` and 7168. The `optionſ` body through the sidecar with `num_ctx` 40000 → 422 | 8 |
