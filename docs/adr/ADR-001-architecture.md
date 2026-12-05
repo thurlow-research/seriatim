@@ -128,8 +128,10 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
 **Decision.**
 - Bodies are forwarded as the exact bytes received, and responses as raw bytes, without
   decoding.
-- A body is parsed only to check `num_ctx` on the sidecar (S3), and on the gateway to read
-  `model` for routing (D5). The parse is strict, and never changes the bytes sent.
+- A body is parsed only to check `num_ctx` on the sidecar (S3), and on the sidecar to record
+  `model` for status and the log, by a parse that never refuses or changes the body
+  (TD-slice-3 Q3), and on the gateway to read `model` for routing (D5). The parse is strict,
+  and never changes the bytes sent.
   - **The sidecar** rejects duplicate keys, wrong types and conflicting placements of
     `num_ctx` as `NUM_CTX_AMBIGUOUS`.
   - **The gateway** rejects invalid JSON, duplicate top-level keys, and a missing, empty
@@ -702,6 +704,7 @@ The details are in TD-slice-1 §3.
 | T20 | DoS: the GitHub API is unavailable (follower) | An outage, a rate limit, or a failed attestation lookup | SPEC REQ-69: the follower keeps running the current version, retries with backoff, reports the condition, and never installs anything it could not fully verify; rollback uses the cached, digest-checked last-good artifacts, with no network | No updates during the outage |
 | T21 | Elevation: misuse of the promotion builder's App identity (interim deployment) | A leaked `seriatim-worker` token pushes a `promote/ppe-*` branch or opens a promotion pull request | The token is short-lived, minted per use outside the repository, and never stored in Actions secrets; the App bypasses no ruleset but `promote-branches`, so it can't push `main`, `ppe`, `prod` or a `v*` tag; only it can create `promote/**` branches, and the builder refuses any whose `.github/` differs from `main`'s, so no counterfeit `promotion-source` job can ride on a promotion; a promotion still needs the maintainer's approval of the pull request and of the `ppe` environment, `promotion-source`, and `deploy.yml`'s checks (SPEC REQ-70, D16) | A leaked token can open pull requests and push working branches until it expires; nothing merges without the maintainer |
 | T22 | DoS: a model rollout takes nodes out of service (deferred, SPEC REQ-71) | A stolen admin key starts rollouts, or a failing pull leaves a node offline | Only key ids on the gateway's allow list may start one, and the list is empty by default; one node at a time, so the rest keep serving (a cross-gateway lock is required before a second gateway is deployed); every rollout is logged with the key id; the sidecar gains no route, so a key can't make a node run anything | A failed rollout leaves one node offline until a person brings it back, by design |
+| T23 | DoS: a context too large for the GPU (slice S3) | A large `num_ctx`, sent openly or hidden by a duplicate key or a folded key name (`OPTIONS`, `optionſ`) that Ollama still reads | The per-pattern limits (SPEC REQ-8); a strict inspection that reads keys as Ollama's Go decoder does and refuses any duplicate, placement conflict, non-object `options`, or `num_ctx` that isn't a positive integer as `NUM_CTX_AMBIGUOUS` instead of guessing (TD-slice-3 §2.1); `num_ctx` on `/v1` refused (REQ-9); an over-limit request never reaches Ollama | Ollama's own default context (a model's `PARAMETER num_ctx`, `OLLAMA_CONTEXT_LENGTH`) isn't checked; an admin key can `copy` a model to a name no pattern covers, unless `*` is the sole pattern; a limit is per node; a pin to an Ollama build whose decoder reads names differently needs the inspection re-checked (P9) |
 | T15 | Repudiation | "Who used the GPU?" | A request log with key id, request id, path, model and timings (REQ-22) | Logs are local and not tamper-proof |
 
 ## 8. Residual risks

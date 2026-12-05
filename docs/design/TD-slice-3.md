@@ -7,13 +7,15 @@ Qn, with its recommendation (§10).
 
 **Revision 2** answered the pre-review on #130 (Go's folding, N6's oracle, Q9, Q3's
 amendment, §2.2, the S3-2 guard, `app.py`, A7 and C1). S3-1 and S3-2 record the details their
-code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2"), and S3-3 in §2.4 ("Fixed by S3-3").
+code fixes in §2.1 ("Fixed by S3-1", "Fixed by S3-2"), S3-3 in §2.4 ("Fixed by S3-3"), and
+S3-4 in §8 ("Fixed by S3-4"). **All four PRs of §9 are done.**
 
-Enforced: no
+Enforced: yes
 
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S3's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
-**last** one, S3-4, sets this line to `yes`, so every ID of §8 must then have a passing test.)
+**last** one, S3-4, set this line to `yes`, so every ID of §8 must now have a passing test:
+N1 to N10 in the `test` job, P8 and P9 in the `ppe` job.)
 
 **Implements:**
 - SPEC REQ-8: the per-pattern limit, the overlap check, and the strict inspection;
@@ -475,7 +477,9 @@ leaves the other two models unlimited.
 
 S3-R17 split these between two PRs. **S3-3**, which starts enforcing the limits, carries the
 SPEC text for the setting: REQ-8's setting, normal form, overlap and folding bullets, and
-REQ-23's file-only rule. **S3-4** carries everything else below.
+REQ-23's file-only rule. **S3-4** carries everything else below. **Both are done:** S3-4 also
+added SPEC §9's rulings table for S3-R1 to S3-R17, P8–P9 to §8.3's suites, and the §5 wording
+of "Fixed by S3-4" (§8).
 
 - **SPEC REQ-8.** Name the setting and its file-only rule. State the normal form, the overlap
   test and Go's folding (S3-3). Give the tests: N1–N10, P8, P9 (S3-4 adds P8 and P9).
@@ -485,7 +489,7 @@ REQ-23's file-only rule. **S3-4** carries everything else below.
   to record `model` for status and the log, by a parse that never refuses or changes the
   body".
 - **SPEC REQ-9.** Tests: N4, N8.
-- **SPEC REQ-22.** The `model` field.
+- **SPEC REQ-22.** The `model` field, with S3-3's 256-character cut (§2.4, "Fixed by S3-3").
 - **SPEC REQ-23.** `num_ctx_limits` is set in the file only, as `keys` is (S3-3).
 - **ADR-001 threat model, a new row T23** (Q14):
 
@@ -513,6 +517,34 @@ REQ-23's file-only rule. **S3-4** carries everything else below.
 | P8 | PPE wire capture, with `ppe/node.toml`: a `/api/chat` body for `qwen2.5:0.5b` with `num_ctx` 30000, unusual key order, whitespace and escapes → the bytes captured on the wire equal the bytes sent. The same with 40000 → 422, and **no** request is captured | 7, 8 |
 | P9 | PPE, Ollama's folding: `{"model":"qwen2.5:0.5b","optionſ":{"num_ctx":6144}}` sent straight to Ollama (`DIRECT_URL`, through `dbg-a`) → `/api/ps` `context_length` is 6144, so Ollama reads the folded key. The same with `OPTIONS` and 7168. The `optionſ` body through the sidecar with `num_ctx` 40000 → 422 | 8 |
 
+**Fixed by S3-4** (§1 row 17):
+- **`ppe/node.toml`** has one table, `qwen2.5:0.5b` with `max` 32768: the exact name, not a
+  glob, so `qwen2.5:1.5b` and `all-minilm:22m` match nothing and are not limited (§6).
+  `ppe/compose.yaml` binds that one file read-only at `/opt/seriatim-config/node.toml` and
+  names it in `node-a`'s `SERIATIM_NODE_CONFIG`; no limit is in the environment (REQ-23).
+- **The limit P8 and P9 expect** is read from `ppe/node.toml` with `tomllib`, as `drain_s` is
+  read from `compose.yaml`, so the tests stay black-box (REQ-62) and follow the file.
+- **The 422** is checked in full: `X-Seriatim-Gate: refused`, the node, Appendix A's `error`
+  with the model, `limit`, `hint`, `retryable: false`, `replay_safe: true`, `source: sidecar`.
+- **"No request is captured"** is shown by order, not by a wait: once the refused request's
+  slot is free, a gate probe with its own `X-Request-Id` is sent, and only after that probe is
+  in the capture is the refused request's id looked for, so the capture file has every byte
+  sent before it.
+- **P8's body** is a `/api/chat` body with `options` first and `model` last, two spaces in
+  places, `"stream":false` without one, and a `é` escape. The 30000 case also checks the
+  200, `acquired` and the captured `Content-Length`, as P1 does.
+- **P9's direct request** goes to `/api/generate` with no prompt, which loads the model with
+  the request's options and returns, so the body is exactly the row's. 6144 and 7168 differ
+  from P8's 30000, which loaded the model last, and from the PPE's `OLLAMA_CONTEXT_LENGTH`
+  (2048), so `context_length` can only come from the folded key. The sidecar's refusal is
+  sent to `/api/generate` too.
+- **The order.** P8 and P9 run after P6 and before P7, which restarts the sidecar and stays
+  last.
+- **SPEC §5's `BAD_REQUEST_BODY` row** now says which check needs what: an unparsable body
+  when a check needs the body (REQ-8, REQ-9), and a missing, non-string or empty `model` only
+  when the limit check needs `model`, so `{}` on `/v1` passes. That is S3-R9 as ruled; only the
+  wording changed.
+
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)
 
 - Every TD-slice-1 and TD-slice-2 ID still passes.
@@ -527,7 +559,7 @@ REQ-23's file-only rule. **S3-4** carries everything else below.
 | S3-1 | `num_ctx.py`: `fold`, `parse_body`, `inspect` | N1–N4 | this TD merged |
 | S3-2 | `normalise_name`, `Pattern`, `Limits`, `overlaps`, and the config setting, with the guard below | N5–N7 | S3-1 |
 | S3-3 | the proxy step, `BodyRefused`, the holder's `model` and the log field; removes the guard; SPEC REQ-8's setting text and REQ-23 (§7, S3-R17) | N8–N10 | S3-2 |
-| S3-4 | the PPE config, P8 and P9; the rest of the SPEC and ADR changes (§7); `Enforced: yes`. Closes #36 | P8, P9 | S3-3 |
+| S3-4 | the PPE config, P8 and P9; the rest of the SPEC and ADR changes (§7); `Enforced: yes`. Closes #36. **Done** | P8, P9 | S3-3 |
 
 **The S3-2 guard (fail closed).** S3-2 accepts `[[num_ctx_limits]]`, but nothing enforces
 them until S3-3. In between, a node with limits configured must not start as if they were
@@ -544,8 +576,8 @@ Each PR stays within 15 files and 150 KB, and gets its own review.
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
 comment on #36 (issuecomment-7405627707) takes every R, Q3 (a) and Q9 (a) as revision 2 gives them. Each ruling is
 recorded as S3-Rn for Qn, in the Ruling column. Q17 was asked later, during S3-2's review, and
-was ruled (a) on #36 (issuecomment-7428353897). SPEC §9's rulings row for S3-R1 to S3-R17 is
-added in S3-4, with the rest of §7.
+was ruled (a) on #36 (issuecomment-7428353897). SPEC §9's rulings table for S3-R1 to S3-R17
+was added in S3-4, with the rest of §7.
 
 | Q | Ruling | Question | Options | R |
 |---|---|---|---|---|
@@ -618,3 +650,8 @@ A request line with `model` (TD-slice-2 Appendix A, plus `model` after `client`)
 - **The PPE tests** run with `ppe/node.toml`'s limits from S3-4 on. Each native body they
   send to `qwen2.5:0.5b` either has no `num_ctx` or one within 32768, and has a string
   `model`. S3-4 runs the whole PPE suite, and lists any test the check now refuses.
+  **S3-4's list is empty.** Every native body of P1 to P7 was run through `parse_body` and
+  `inspect` with `ppe/node.toml`'s limits: P1's two bodies (6144 and 30000) and the
+  `chat()`, P4, P6 and `ttft` bodies all pass, so neither the config nor a test changed.
+  S0b's checks go straight to Ollama, and the gate probe is an unknown gated pair, never
+  parsed. The `ppe` job's run of the whole suite is the proof.

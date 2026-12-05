@@ -1,5 +1,5 @@
-"""S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), run only by the `ppe` job against a
-PPE started with `ppe/ppe up --ci`.
+"""S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), and S3's, P8 and P9 (TD-slice-3 §8),
+run only by the `ppe` job against a PPE started with `ppe/ppe up --ci`.
 
 Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
 - the sidecar, node-a, at SERIATIM_BASE_URL;
@@ -7,8 +7,9 @@ Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
 - the capture of the bytes Ollama receives (cap-a's pcap, SERIATIM_PPE_PCAP);
 - for P7 only, `docker compose kill` and `start` on node-a.
 
-node-a's drain_s is read from `ppe/compose.yaml`, so the bounds follow the PPE's own setting.
-They run in this file's order, after S0b's checks: P7 restarts the sidecar, so it is last.
+node-a's drain_s is read from `ppe/compose.yaml`, and its num_ctx limit from `ppe/node.toml`,
+so the bounds follow the PPE's own settings. They run in this file's order, after S0b's
+checks: P7 restarts the sidecar, so it is last.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import statistics
 import struct
 import subprocess
 import time
+import tomllib
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -49,6 +51,14 @@ NODE_ID = NODE_ENV["SERIATIM_NODE_ID"]
 BODY_TIMEOUT_S = float(NODE_ENV["SERIATIM_NODE_BODY_TIMEOUT_S"])  # bounds P4's held request
 MODEL = "qwen2.5:0.5b"
 EMBED_MODEL = "all-minilm:22m"
+# node-a's num_ctx limits (TD-slice-3 §6): ppe/node.toml, which compose.yaml mounts for it.
+NODE_TOML = ROOT / "ppe" / "node.toml"
+LIMITS = {
+    t["pattern"]: t["max"]
+    for t in tomllib.loads(NODE_TOML.read_text(encoding="utf-8"))["num_ctx_limits"]
+}
+LIMIT = LIMITS[MODEL]  # 32768
+OVER_LIMIT = 40000  # P8 and P9: over LIMIT, so refused before Ollama
 # Generation on the PPE's CPUs takes seconds; nothing here waits longer than this for one answer.
 GENERATION_TIMEOUT = httpx.Timeout(120.0, connect=5.0)
 WAIT_S = 60.0  # the upper bound of every poll for a state; a hang fails the test instead
@@ -679,6 +689,126 @@ def test_p6_a_disconnect_lets_the_next_generation_start_soon():
         f"(limit drain_s / 2 = {DRAIN_S / 2:g} s)"
     )
     assert extra <= DRAIN_S / 2
+
+
+def assert_over_limit(r: httpx.Response, num_ctx: int) -> None:
+    """The 422 of TD-slice-3 §4 and Appendix A, for MODEL under ppe/node.toml's limit."""
+    assert r.status_code == 422, r.text
+    assert r.headers["x-seriatim-gate"] == "refused"  # the gateway may try the next node
+    assert r.headers["x-seriatim-node"] == NODE_ID
+    doc = r.json()
+    assert doc["error_code"] == "NUM_CTX_EXCEEDS_LIMIT"
+    assert doc["error"] == f"num_ctx {num_ctx} is over this node's limit for {MODEL}"
+    assert doc["limit"] == LIMIT
+    assert doc["hint"] == f"lower num_ctx to at most {LIMIT} on this node"
+    assert doc["retryable"] is False and doc["replay_safe"] is True
+    assert doc["source"] == "sidecar" and doc["node"] == NODE_ID
+
+
+def assert_never_captured(request_id: str) -> None:
+    """The request carrying `request_id` never reached Ollama. A later gated request, sent
+    once the refused one's slot is free, is waited for in the capture first, so the capture
+    file is read only after everything sent before it has been written."""
+    wait_free()
+    marker = rid("marker")
+    r = httpx.get(f"{BASE_URL}{GATE_PROBE}", headers={"x-request-id": marker}, timeout=10)
+    assert r.status_code == 404 and r.headers["x-seriatim-gate"] == "acquired", r.text
+    wait_captured({marker})
+    assert request_id not in {c.request_id for c in captured()}
+
+
+def p8_body(num_ctx: int) -> bytes:
+    """A `/api/chat` body ordered, spaced and escaped as no JSON encoder would: `options`
+    first and `model` last, so a re-serialised body differs."""
+    template = (
+        '{"options": {"num_predict": 4,  "num_ctx": NUM_CTX, "seed": 4242,'
+        ' "temperature": 0.30},  "stream":false, "messages": [{"content":'
+        ' "Name one colour, caf\\u00e9 owner.", "role": "user"}], "model":  "qwen2.5:0.5b"}'
+    )
+    return template.replace("NUM_CTX", str(num_ctx)).encode()
+
+
+@pytest.mark.td("P8")
+def test_p8_a_body_within_the_limit_is_sent_unchanged_and_one_over_it_never_reaches_ollama():
+    within = 30000
+    assert within <= LIMIT < OVER_LIMIT
+    wait_free()
+    request_id = rid("p8-within")
+    body = p8_body(within)
+    doc = json.loads(body)
+    assert list(doc) == ["options", "stream", "messages", "model"]
+    assert doc["options"]["num_ctx"] == within and doc["model"] == MODEL
+    r = httpx.post(
+        f"{BASE_URL}/api/chat",
+        content=body,
+        headers={"content-type": "application/json", "x-request-id": request_id},
+        timeout=GENERATION_TIMEOUT,
+    )
+    assert r.status_code == 200, r.text
+    assert r.headers["x-seriatim-gate"] == "acquired"
+    assert r.json()["done"] is True
+    [wire] = wait_captured({request_id}, bodies=True)[request_id]
+    assert (wire.method, wire.target) == (b"POST", b"/api/chat")
+    assert wire.body == body
+    assert wire.headers["content-length"] == [str(len(body)).encode()]
+    print(f"P8 num_ctx {within}: {len(body)} bytes on the wire, equal")
+
+    wait_free()
+    refused_id = rid("p8-over")
+    r = httpx.post(
+        f"{BASE_URL}/api/chat",
+        content=p8_body(OVER_LIMIT),
+        headers={"content-type": "application/json", "x-request-id": refused_id},
+        timeout=30,
+    )
+    assert_over_limit(r, OVER_LIMIT)
+    assert_never_captured(refused_id)
+    print(f"P8 num_ctx {OVER_LIMIT}: 422 (limit {LIMIT}), nothing captured")
+
+
+# P9's folded `options` keys (TD-slice-3 §2.1): Go's encoding/json matches a top-level field
+# name case-insensitively, and `ſ` (U+017F, long s) folds to `S`.
+LONG_S_OPTIONS = "optionſ"
+
+
+def folded_body(key: str, num_ctx: int) -> bytes:
+    return f'{{"model":"{MODEL}","{key}":{{"num_ctx":{num_ctx}}}}}'.encode()
+
+
+@pytest.mark.td("P9")
+def test_p9_ollama_reads_a_folded_options_key_and_the_sidecar_checks_it():
+    assert folded_body(LONG_S_OPTIONS, 6144) == (
+        b'{"model":"qwen2.5:0.5b","option\xc5\xbf":{"num_ctx":6144}}'
+    )
+    # Straight to Ollama: a `/api/generate` with no prompt loads the model with the request's
+    # options and returns. Each num_ctx differs from the context the model was loaded with
+    # before (P8's 30000, then 6144), and from OLLAMA_CONTEXT_LENGTH's 2048, so the context
+    # Ollama loads can only come from the folded key.
+    for key, num_ctx in ((LONG_S_OPTIONS, 6144), ("OPTIONS", 7168)):
+        wait_free()
+        r = httpx.post(
+            f"{DIRECT_URL}/api/generate",
+            content=folded_body(key, num_ctx),
+            headers={"content-type": "application/json"},
+            timeout=GENERATION_TIMEOUT,
+        )
+        assert r.status_code == 200, r.text
+        ps = {m["name"]: m for m in httpx.get(f"{DIRECT_URL}/api/ps", timeout=30).json()["models"]}
+        assert ps[MODEL]["context_length"] == num_ctx, (key, ps[MODEL])
+        print(f"P9 {key!r} straight to Ollama: context_length {num_ctx}")
+
+    # The same folded key through the sidecar, over the limit: refused, never sent.
+    wait_free()
+    refused_id = rid("p9-over")
+    r = httpx.post(
+        f"{BASE_URL}/api/generate",
+        content=folded_body(LONG_S_OPTIONS, OVER_LIMIT),
+        headers={"content-type": "application/json", "x-request-id": refused_id},
+        timeout=30,
+    )
+    assert_over_limit(r, OVER_LIMIT)
+    assert_never_captured(refused_id)
+    print(f"P9 {LONG_S_OPTIONS!r} through the sidecar, num_ctx {OVER_LIMIT}: 422")
 
 
 @dataclass

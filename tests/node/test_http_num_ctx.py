@@ -452,10 +452,13 @@ def _big_body() -> bytes:
 
 class Spy:
     """Wraps `proxy.parse_body`: records the thread and times of each parse. With `first`,
-    parses that body before the request's own."""
+    parses that body before the request's own. With `gate`, waits (GIL released) until the test
+    sets it before parsing: once the C scanner runs it holds the GIL, so the test thread may not
+    run again until the parse ends."""
 
-    def __init__(self, first: bytes | None = None) -> None:
+    def __init__(self, first: bytes | None = None, gate: threading.Event | None = None) -> None:
         self.first = first
+        self.gate = gate
         self.threads: list[int] = []
         self.started = threading.Event()
         self.ended = threading.Event()
@@ -465,6 +468,8 @@ class Spy:
         self.threads.append(threading.get_ident())
         start = time.perf_counter()
         self.started.set()
+        if self.gate is not None:
+            assert self.gate.wait(WAIT_S)
         try:
             if self.first is not None:
                 parse_body(self.first)
@@ -478,13 +483,14 @@ class Spy:
 def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, monkeypatch):
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
     answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
-    stalled for one whole parse at most (§2.4). Health is asked only once the parse has begun,
-    and before it has ended, as the spy's own times show, so the two overlap."""
+    stalled for one whole parse at most (§2.4). Health is asked only once the parse call has
+    begun, and the spy parses only after that, so the two overlap (the spy's own times)."""
     big = _big_body()
     assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
     _script_ok(fake_ollama)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    spy = Spy()
+    go = threading.Event()
+    spy = Spy(gate=go)
     monkeypatch.setattr(proxy, "parse_body", spy)
     gate, _ = ready_gate()
     car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
@@ -492,6 +498,7 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     assert spy.started.wait(WAIT_S * 2)
     asked = time.perf_counter()
     parsing = not spy.ended.is_set()
+    go.set()
     health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
     answered = time.perf_counter()
     assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
