@@ -34,7 +34,7 @@ defects (SPEC §1, F1 to F4). This ADR records how Seriatim is built instead.
 | D4 | **Byte-for-byte passthrough.** `num_ctx` is never changed; an over-limit value is rejected. |
 | D5 | The gateway is a **thin router**: it routes by the operator's eligibility rules, and merges the read-only views **in Ollama's own shapes**; Seriatim's data lives on `/seriatim/*`. |
 | D6 | **Bearer keys** with `infer` and `admin` scopes. Nodes store hashes. Each node has its own keys. |
-| D7 | **Python 3.12, Starlette, uvicorn (h11), httpx, anyio and pydantic-settings.** A 30-line OS lock (`fcntl.flock` / `msvcrt.locking`) for the singleton. WinSW and launchd run the services. |
+| D7 | **Python 3.12, Starlette, uvicorn (h11), httpx, anyio, pydantic-settings and ifaddr.** A 30-line OS lock (`fcntl.flock` / `msvcrt.locking`) for the singleton. WinSW and launchd run the services. |
 | D8 | **The contract comes first** (Appendix A), plus a black-box behaviour suite, so another implementation can drop in. |
 | D9 | **Config-driven deploy scripts.** The local-only check runs after every Ollama upgrade. Maintenance goes through the sidecar. |
 | D10 | **Abnormal ends and restarts drain.** A slot is freed only after the upstream connection is closed and a bounded drain has passed. |
@@ -231,6 +231,10 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
 - **uvicorn with h11**, one worker.
 - **anyio** for cancellation scopes.
 - **pydantic-settings** for the env and TOML config.
+- **ifaddr** (pure Python, MIT, pinned and hash-locked) for the exposure check's address list
+  (REQ-19; TD-slice-4a Q1). It wraps `getifaddrs` on Linux and macOS and
+  `GetAdaptersAddresses` on Windows with ctypes, and reports each IPv6 address with the OS's
+  own scope id, so the sidecar's code has no OS branch.
 - **A small OS lock** for the singleton (D11): `fcntl.flock` on POSIX and `msvcrt.locking` on
   Windows. It is about 30 lines and never deletes the lock file.
 - **WinSW and launchd** for the services; **uv** for the workspace and lock file.
@@ -246,6 +250,14 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
   lock a fresh file at the same path. Two live sidecars would then hold locks on different
   files. The singleton needs a lock file that is never deleted, and the OS calls give that
   directly.
+- **For the address list** (TD-slice-4a Q1): **psutil's `net_if_addrs()`** gives Linux and
+  macOS link-local addresses with an interface name, but its Windows addresses appear to
+  carry no zone, and its Windows interface names are friendly names `socket.if_nametoindex`
+  can't resolve. **Our own ctypes module** would be ifaddr's code, ours to maintain, with
+  Windows branches the ubuntu mutation run can't kill. **The standard library** has no
+  per-interface address API on any of the three OSes: `socket.if_nameindex()` gives names and
+  indices only, and `getaddrinfo(gethostname())` gives what the host name resolves to, not the
+  interfaces.
 - **Go or Rust now.** The contract (D8) keeps a later port possible.
 - **NSSM.** Unmaintained since 2017. **AlwaysUp** is commercial. **pywin32 services** would be
   code needing its own tests.

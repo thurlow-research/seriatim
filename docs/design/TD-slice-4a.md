@@ -33,6 +33,8 @@ back into the first 20 lines; ST5's reverse case asserts that health answers whi
 `/api/ps` is still stalled, so it fails if status shares health's connection; X3's slow
 listing returns at `timeout_s − 2 × TIMING_BOUND_S` or earlier.
 
+S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1").
+
 **Implements:**
 - SPEC REQ-19: the fail-closed exposure check, at startup and every 5 minutes;
 - SPEC REQ-17: `GET /seriatim/status`, with Ollama's `/api/ps` list and its error state, and
@@ -327,6 +329,55 @@ read at **each** check, so the next check sees an edit. An unreadable or malform
 listing failure, so it fails closed. A fixture never sleeps: `timeout` is reported at once.
 Since the fixture needs test mode, and test mode forces a loopback listen address (S2-R2), a
 sidecar that listens beyond loopback always runs the real check.
+
+**Fixed by S4a-1** (§1 rows 1, 7 and 8):
+- **`Refusal`** is a frozen dataclass in `exposure.py`: `code` (`app.ErrorCode`), `message`
+  (Appendix A's two texts) and `retry_after` (None for `OLLAMA_EXPOSED`). `exposure.py`
+  imports `ErrorCode` and `RequestLog` from `app.py` at module level, as `proxy.py` does, so
+  S4a-3's `app.py` imports `exposure.py` inside `create_app`, as it imports the proxy.
+- **The address list.** `addresses_of(adapters)` does steps 1 to 4 on `ifaddr`'s adapters;
+  `system_addresses()` calls it on `ifaddr.get_adapters()`. Also:
+  - a scope id is kept for **link-local** IPv6 only: any other IPv6 address is probed with
+    scope id 0, whatever the OS reports for it;
+  - a KAME-form address whose embedded index **equals** its scope id is normalised too (the
+    group cleared), so no link-local address in the list has a non-zero second group (X8);
+  - an IPv6 text that carries a zone (`%…`), an entry that is neither a string nor an
+    `(address, flowinfo, scope_id)` tuple with a non-negative integer scope id, and any
+    exception while reading the adapters are listing failures;
+  - only loopback is dropped, so an unspecified address, should an OS ever list one, is
+    probed. A connect to it reaches loopback, so it can only make the result `exposed`, never
+    a pass.
+- **The probe's second value** is `""` for `REFUSED`, `CONNECTED` and `TIMEOUT`, and for an
+  `ERROR` the name `errno.errorcode` gives its errno (`WSAE…` names on Windows), or `""` when
+  it has none.
+- **A probe that raises** (only a fake or a fixture can) counts as `ERROR`, with the
+  exception's type name in place of an errno name: reason `probe_error`, unless another
+  address connected (Q7).
+- **`check_failed`.** `CheckResult` gains `error: str | None`, set to the exception's type
+  name for `check_failed` only. Its `exposure` line is `ERROR`, not `WARNING`, and carries
+  `error`, with no message and no traceback. The other unverified results keep `WARNING`.
+- **The deadlines** use `anyio.move_on_after` rather than `fail_after`: the same deadlines,
+  without an exception to catch. `probes_bound_s(t)` (`2t + 1`) and `check_bound_s(t)`
+  (`3t + 1`) are functions of the module; `PROBE_THREADS` is 32.
+- **The line's `failed`** is a list of objects, `{"address", "outcome", "errno"}`.
+- **`retry_after`** is the probe timeout rounded up (at least 1) while a check is running
+  **and before the first result**; after a result, the whole seconds until the next check is
+  due, at least 1. So a stale result, whose next check is overdue, gives 1.
+- **Staleness** applies to every state: a stale `exposed` result also reads `unverified`, as
+  `current()` says, so `OLLAMA_EXPOSED` is never older than a pass may be.
+- **`run()`** always awaits `sleep`, with 0 when the next check is overdue (X6's "sleep 0").
+  Called without `first_check()`, it checks at once. The monitor also exposes `result` (the
+  `CheckResult` in force, or None) and `stale_after_s` (`interval_s + check_bound_s`).
+- **The fixture.** An entry has `address` and `outcome`, and may have `scope_id` (a
+  non-negative integer); any other key, a missing one or a wrong type makes the file
+  malformed. The addresses replace the listing as they are, loopback included; a repeated
+  address keeps its last outcome. `error` reports an empty errno name. The probe answers from
+  the last reading, and an address that reading doesn't name gets `ERROR`.
+- **X8 on the development host** (Linux, with container bridges): 18 addresses, IPv4 and
+  IPv6 link-local and unique-local, all refused in 0.012 s with the listener on `127.0.0.1`.
+  X8 prints each runner's count and one refused probe's time; pytest shows a passing test's
+  output only with `-rP` or `-s`, which the `test` job doesn't pass, so Windows' delay is on
+  record when the job is re-run with either.
 
 ### 2.2 `status.py`
 
