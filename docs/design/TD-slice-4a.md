@@ -1,0 +1,722 @@
+# TD — Slice 4a: exposure and status
+
+**Status:** revision 1, for review. **Date:** 2026-12-05. The design for ADR-001 §10's S4a row.
+§10 lists 17 questions, each with options and a recommendation. This TD follows every
+recommendation until a ruling on #37 says otherwise.
+
+Enforced: no
+
+(The `td-test-ids` check, SPEC REQ-63, reads this line. S4a's code ships as the PRs in §9.
+Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
+**last** one, S4a-5, sets this line to `yes`, so every ID of §8 must then have a passing test:
+X1 to X9 and ST1 to ST5 in the `test` job, P10 and P11 in the `ppe` job.)
+
+**Implements:**
+- SPEC REQ-19: the fail-closed exposure check, at startup and every 5 minutes;
+- SPEC REQ-17: `GET /seriatim/status`, with Ollama's `/api/ps` list and its error state, and
+  the slots;
+- SPEC REQ-5: the redaction of `/seriatim/status` for `infer` keys;
+- SPEC REQ-18: health's two exposure reasons;
+- SPEC REQ-15: a non-loopback listen address, once keys are configured and the check runs;
+- SPEC REQ-16 and REQ-19a, staged only: `capacity` as `source: unavailable` and `admin_state`
+  as online in the zero epoch, both valid against the contract, until S4b and S4c;
+- SPEC REQ-22 and REQ-23: the new log lines and settings.
+
+**Architecture:** ADR-001 D2 (its consequence: an Ollama upgrade can reset the bind), D3
+(the refusals carry `X-Seriatim-Gate: refused`), D6 (the status scope), D7 (one new runtime
+library, Q1), §6 (admission stays one synchronous step), threat rows T1 and T12.
+
+**Not in this slice:**
+- the capacity probes (REQ-16; S4b). S4a reports the staged `capacity` only;
+- the durable admin switch, `NODE_OFFLINE` and health's `offline` (REQ-19a; S4c), and the
+  GPU-sharing issues #131 to #135, which target S4c and S8. S4a reports the staged
+  `admin_state` only, and leaves a place for `NODE_OFFLINE` ahead of the exposure codes (§3);
+- node metrics, including `exposure{state}` (REQ-67; S4d);
+- the deploy scripts and the local-only check (REQ-53 to REQ-58; S5, S6). The deploy order
+  REQ-19 asks for (stop the sidecar before reconfiguring Ollama) is theirs;
+- the gateway's use of status, health and the refusals (REQ-37, REQ-42; S7, S8);
+- TLS (S11).
+
+**Deployable after S4a.** TD-slice-1's "Exposure before S4a" kept S1 to S3 off GPU nodes,
+because REQ-19 must pass before anything is admitted and REQ-15 needs it before a
+non-loopback listen address. S4a removes that barrier. The first node deploy still needs the
+install scripts of S5 (Windows) or S6 (macOS).
+
+## 1. Files
+
+| # | File | Change |
+|---|---|---|
+| 1 | `node/seriatim_node/exposure.py` (new) | the address list, the probe, the check, the monitor and its schedule, the test-mode fixture (§2.1) |
+| 2 | `node/seriatim_node/status.py` (new) | the status document: slots, redaction, `/api/ps`, the staged `capacity` and `admin_state` (§2.2) |
+| 3 | `node/seriatim_node/app.py` | the lifespan runs the first check before the listener opens and then the monitor's loop; health's exposure reasons; `GET /seriatim/status` (§2.3) |
+| 4 | `node/seriatim_node/proxy.py` | the exposure refusals, right before `try_acquire` (§2.4) |
+| 5 | `node/seriatim_node/gate.py` | `/seriatim/status` in `SERIATIM_ROUTES`, with the `infer` scope (§2.5) |
+| 6 | `node/seriatim_node/config.py` | `exposure_probe_timeout_s` and `exposure_fixture` (S4a-1); load step 5 lifted (S4a-4) (§2.6) |
+| 7 | `node/pyproject.toml` and `uv.lock` | `ifaddr`, hash-pinned (Q1) |
+| 8 | `tests/node/test_exposure.py` (new) | X1 to X4, X8 |
+| 9 | `tests/node/test_status.py` (new) | ST1 to ST4 |
+| 10 | `tests/node/test_http_exposure.py` (new) | X5, X6 |
+| 11 | `tests/node/test_http_status.py` (new) | ST5 |
+| 12 | `tests/node/harness.py` | a passing monitor by default in `start_sidecar`, and a passing fixture in `process_env` (Appendix B) |
+| 13 | `tests/node/test_config.py`, `test_process.py`, `test_http.py`, `test_http_auth.py`, `test_auth.py` | X7, X9; C1, C5, A4, K-OAS1 and the status route's auth rows (Appendix B) |
+| 14 | `tests/behaviour/test_sidecar.py` | P10, P11; a key on every request (Q16) |
+| 15 | `ppe/compose.yaml`, `tools/ppe_guard.py`, `tests/tools/test_ppe_guard.py` | the PPE with keys and a non-loopback listen address (Q16) |
+| 16 | `.env.example` | the two settings; the listen-address rule |
+| 17 | `docs/SPEC.md`, `docs/adr/ADR-001-architecture.md` | §7, with the code that each change describes |
+| 18 | `docs/design/TD-slice-1.md`, `TD-slice-2.md`, `TD-slice-3.md` | "Exposure before S4a" and the rows S4a changes (Appendix B) |
+| 19 | `docs/design/TD-slice-4a.md` | the details fixed by the code, and `Enforced: yes` in S4a-5 |
+
+**No contract change.** `contract/openapi.yaml` already has everything S4a serves:
+`/seriatim/status` with `x-seriatim-scope: infer` and its redaction note, `NodeStatus`,
+`Slot`, `AdminState`, `Capacity` (whose `unavailable` branch the staged report fits), health's
+`ollama_exposed` and `exposure_unverified` reasons, and both codes with their flags and
+`Retry-After` rules. ST4 validates every status document against it. **One new runtime
+dependency** (Q1). The SPEC and ADR changes are in §7.
+
+## 2. Modules and functions
+
+### 2.1 `exposure.py`
+
+#### What the check proves, and what it can't
+
+The check connects from the node to Ollama's port (the port of `SERIATIM_NODE_OLLAMA_URL`,
+11435 by default) on each of the node's own non-loopback addresses. Ollama bound to
+`127.0.0.1` refuses those connections; Ollama bound to `0.0.0.0`, `::` or a LAN address
+accepts at least one. So the check finds the failure D2 names: an Ollama upgrade or a
+mistaken `OLLAMA_HOST` that rebinds Ollama beyond loopback.
+
+It is a detector, not the boundary (REQ-19, "Limits of the check"):
+- **A bind on another port** is not seen. A forwarder that publishes Ollama on a port of its
+  own (as the PPE's `dbg-a` does on 11434, inside its namespace only) is outside the check.
+  The local-only check (REQ-53) and the firewall cover it;
+- **A host firewall** usually doesn't filter a node's connections to itself, so the check sees
+  the bind, not what the firewall lets in;
+- **Forwarding and NAT done elsewhere** can't be seen from the node;
+- **The window:** up to one interval between checks (§2.1, "The schedule").
+
+#### Types
+
+```python
+class Exposure(StrEnum):  # the contract's NodeStatus.ollama.exposure
+    LOCAL_ONLY = "local_only"
+    EXPOSED = "exposed"
+    UNVERIFIED = "unverified"
+
+
+class Outcome(StrEnum):  # one probe
+    REFUSED = "refused"
+    CONNECTED = "connected"
+    TIMEOUT = "timeout"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class Address:
+    ip: IPv4Address | IPv6Address
+    scope_id: int = 0  # the interface index; set for IPv6 link-local only
+
+    def __str__(self) -> str: ...  # "192.0.2.10", or the IPv6 text with "%<scope_id>"
+
+
+class ListingError(Exception): ...  # the addresses could not be listed
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    state: Exposure
+    reason: str  # a fixed word: §2.1, "Combining the outcomes"
+    probed: int  # how many addresses were probed
+    exposed: tuple[Address, ...]  # the addresses that accepted
+    failed: tuple[tuple[Address, Outcome, str], ...]  # timeouts and errors, with the errno name
+    finished_at: float  # the monitor's monotonic clock
+```
+
+#### The address list
+
+```python
+def system_addresses() -> list[Address]
+```
+Every address of every interface, from `ifaddr.get_adapters()` (Q1), then:
+1. **Loopback is dropped:** `127.0.0.0/8` and `::1`. Everything else is kept, IPv4
+   link-local (`169.254/16`) and IPv6 link-local, unique-local and global addresses
+   included. A wildcard bind reaches every one of them.
+2. **IPv6 link-local addresses carry their scope id** (REQ-19). `ifaddr` reports an IPv6
+   address as `(address, flowinfo, scope_id)`, so the id comes from the OS's own
+   `sockaddr_in6`.
+   - **The KAME form.** macOS's `getifaddrs` can return a link-local address with the
+     interface index embedded in its second 16-bit group and `sin6_scope_id` 0. When the
+     group is non-zero and the scope id is 0, the group becomes the scope id and is cleared.
+     When both are set and differ, the listing is refused.
+   - A link-local address left with scope id 0 can't be probed, so the listing is refused.
+3. **Duplicates** (the same address and scope id on two entries) are probed once.
+4. **The order** is the numeric order of `(version, ip, scope_id)`, so logs and tests are
+   stable.
+
+It raises `ListingError` when `ifaddr` raises, returns an entry it can't parse, or one of the
+refusals above applies. An **empty list** after step 1 also raises it (Q6): a listing that
+silently drops every address must never pass.
+
+#### The probe
+
+```python
+def probe(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]
+```
+One blocking TCP connect, run in a worker thread:
+- a socket of the address's family, `settimeout(timeout_s)`, then `connect()` with
+  `(ip, port)` or, for IPv6, `(ip, port, 0, scope_id)`;
+- **connected:** the socket is closed at once and nothing is sent. Ollama sees a connection
+  open and close;
+- **`ConnectionRefusedError`:** `REFUSED`;
+- **`TimeoutError`:** `TIMEOUT`;
+- **any other `OSError`** (`EADDRNOTAVAIL`, `ENETUNREACH`, `EHOSTUNREACH`, `EACCES`, …):
+  `ERROR`, with the errno's name (Q5).
+
+The second value is the errno's name, or `""`. **Windows refuses slowly.** Its TCP stack
+retries a SYN that was answered with a reset before it reports a refusal, so a refused
+connect to a node's own address takes about 2 s there, not microseconds. The probe timeout
+therefore defaults to 5 s, not health's 2 s (Q4). X8 measures it on `windows-latest`.
+
+#### The check
+
+```python
+async def run_check(
+    list_addresses: Callable[[], list[Address]],
+    probe: Callable[[Address, int, float], tuple[Outcome, str]],
+    *, port: int, timeout_s: float, clock: Callable[[], float],
+) -> CheckResult
+```
+1. **List,** in a worker thread, under `anyio.fail_after(timeout_s)`. A `ListingError`, any
+   other exception, or the deadline gives `UNVERIFIED`.
+2. **Probe every address at once,** each in a worker thread with
+   `abandon_on_cancel=True`, under a `CapacityLimiter(32)` of the check's own, so a node with
+   many addresses never takes the threads S3's body parse uses.
+3. **The bound.** The probes run under `fail_after(ceil(n / 32) × timeout_s + 1)`. A probe
+   still running at the deadline counts as `TIMEOUT`. An abandoned thread ends by itself
+   within its socket timeout.
+
+**Combining the outcomes,** the first rule that applies:
+
+| rule | `state` | `reason` |
+|---|---|---|
+| the listing failed, or was empty (Q6) | `unverified` | `listing_failed` |
+| any probe `CONNECTED` (Q7) | `exposed` | `connected` |
+| any probe `TIMEOUT` | `unverified` | `probe_timeout` |
+| any probe `ERROR` (Q5) | `unverified` | `probe_error` |
+| every probe `REFUSED` | `local_only` | `refused` |
+
+`run_check` never raises: an unexpected exception inside it is caught and gives
+`unverified` with the reason `check_failed`, and an `ERROR` line with its type (never a
+traceback with addresses in it).
+
+#### The monitor
+
+```python
+class ExposureMonitor:
+    def __init__(
+        self,
+        check: Callable[[], Awaitable[CheckResult]],
+        log: RequestLog,
+        *, port: int, probe_timeout_s: float,
+        interval_s: float = 300, retry_s: float = 30, stale_s: float = 120,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+    ) -> None
+    async def first_check(self) -> None
+    async def run(self) -> None  # the loop; returns only when cancelled
+    def current(self) -> Exposure
+    def refusal(self) -> Refusal | None  # synchronous; never awaits
+    def health_reason(self) -> str | None  # "ollama_exposed", "exposure_unverified" or None
+```
+
+- **The state** is one `CheckResult`, or None before the first check. A check replaces it
+  in **one assignment on the event loop**, after the check's last await. Admission reads it
+  with `refusal()`, which never awaits, so a request sees the old result or the new one,
+  never a mix (TD-slice-1 §3.2). A check in progress leaves the previous result in force.
+- **`current()`:** `UNVERIFIED` before the first check; `UNVERIFIED` when the result is
+  **stale**, finished more than `interval_s + stale_s` ago (a stalled loop can never leave
+  an old pass in force); otherwise the result's state.
+- **`refusal()`:** None for `LOCAL_ONLY`; `OLLAMA_EXPOSED` for `EXPOSED`;
+  `EXPOSURE_UNVERIFIED` for `UNVERIFIED`, with `retry_after` (Q8): the whole seconds until
+  the next check is due, at least 1, or the probe timeout rounded up while that check is
+  already running.
+- **The schedule** (Q3). `first_check()` runs one check. `run()` then sleeps and checks
+  again, for ever: `interval_s` (300) after a `local_only` result, `retry_s` (30) after any
+  other. The sleep starts when a check ends, so checks never overlap.
+- **The loop can't die silently.** `run_check` never raises, and `run()` also catches any
+  exception around it, records an `unverified` result with the reason `check_failed`, and
+  goes on. Only cancellation (shutdown) ends it. If it stopped anyway, the staleness rule
+  turns the last result into `UNVERIFIED` within `interval_s + stale_s`.
+
+**Logging** (Q10). Each result is an `event` line (TD-slice-2 §2.4's `RequestLog.event`)
+named `exposure`, with `state`, `reason`, `port`, `probed`, `exposed` (the addresses that
+accepted, as text) and `failed` (each with its outcome and errno name):
+- `local_only`: `INFO`, for the first result and on each change to it only, so a healthy
+  node writes one line, not one every 5 minutes;
+- `exposed`: `ERROR`, every check;
+- `unverified`: `WARNING`, every check.
+
+Addresses appear in this local log only. Health, status, error envelopes and metrics never
+carry them (REQ-18, T12).
+
+#### The test-mode fixture (Q14)
+
+```python
+def fixture_source(
+    path: Path,
+) -> tuple[Callable[[], list[Address]], Callable[[Address, int, float], tuple[Outcome, str]]]
+```
+`SERIATIM_NODE_EXPOSURE_FIXTURE`, accepted only with `ALLOW_UNAUTHENTICATED=true` (§2.6),
+like REQ-16's probe fixture. It names a JSON file that replaces the address list and the
+probes, never the monitor:
+
+```json
+{"addresses": [{"address": "192.0.2.10", "outcome": "refused"},
+               {"address": "198.51.100.7", "outcome": "connected"}]}
+```
+
+Each entry is an `address`, an optional `scope_id` and an `outcome` of `refused`,
+`connected`, `timeout` or `error`; `{"listing": "error"}` makes the listing fail. The file is
+read at **each** check, so the next check sees an edit. An unreadable or malformed file is a
+listing failure, so it fails closed. A fixture never sleeps: `timeout` is reported at once.
+Since the fixture needs test mode, and test mode forces a loopback listen address (S2-R2), a
+sidecar that listens beyond loopback always runs the real check.
+
+### 2.2 `status.py`
+
+Pure functions, with no I/O, so ST1 to ST4 test them directly.
+
+```python
+ZERO_EPOCH = "0" * 32
+STAGED_ADMIN_STATE: Mapping[str, object]  # {"offline": False, "reason": None, "since": None,
+#   "changed_by": None, "epoch": ZERO_EPOCH, "revision": 0}
+CAPACITY_NOT_BUILT = "capacity probe not built"
+
+
+def staged_capacity(measured_at: str) -> dict[str, object]
+def loaded_models(resp: httpx.Response | None, error: str | None) -> tuple[list[dict] | None, str | None]
+def slot_doc(view: SlotView, now: float, wall: float, *, full: bool) -> dict[str, object]
+def build_status(...) -> dict[str, object]
+```
+
+- **`staged_capacity`** (until S4b): `source: "unavailable"`, `usable_bytes: null`,
+  `basis: null`, `devices: []`, `default_num_ctx`, `kv_cache_type` and `flash_attention`
+  null, `measured_at` (the request's time) and `error: "capacity probe not built"`. That is
+  `Capacity`'s `unavailable` branch exactly (REQ-16: one shape for every failure).
+- **`STAGED_ADMIN_STATE`** (until S4c): online, epoch 32 zeros, revision 0, every other field
+  null, the shape REQ-19a gives a state just after `init-state`. S4c's random epochs are
+  never the zero epoch (§7).
+- **`loaded_models`** reads `GET /api/ps` (REQ-17):
+  - a JSON object whose `models` is a list of objects → that list, unchanged as JSON values,
+    and no error;
+  - anything else → `(None, <error>)`, never an empty list. The errors are fixed strings:
+    `ollama unreachable` (connect error, any timeout, the pool's included), `ollama answered
+    <status>` (a status other than 200), `unreadable /api/ps response` (not UTF-8 JSON, not
+    an object, `models` missing or not a list, an item that isn't an object), and `/api/ps
+    response too large` (over 1 MiB; the body is read up to that and no further).
+- **`slot_doc`** gives every `Slot` property on every slot, so the shape never depends on the
+  key:
+  - `state`;
+  - `path`, `model` and `request_id`: the holder's (TD-slice-3 §2.3), or null with no
+    holder, and **null unless `full`** (REQ-5);
+  - `started_at`: the holder's `started_wall` in RFC 3339 UTC with milliseconds
+    (`2026-12-05T10:00:00.123Z`), or null;
+  - `elapsed_s`: now minus the holder's `started_mono`, rounded to 0.1 s, or null;
+  - `drain_remaining_s`: for a draining slot, rounded up to 0.1 s, otherwise null.
+
+  A held or stuck slot has a holder; a free or draining one has none (the gate clears it).
+- **`build_status`** puts the document together in the contract's order: `node`,
+  `version` (`seriatim_node.__version__`), `starting` (`gate.starting()`), `admin_state`,
+  `slots` (in the gate's order), `capacity`, `loaded_models` and, only with an error,
+  `loaded_models_error`, then `ollama`: `reachable` and `version` from the same rule as
+  health's probe (TD-slice-1 §3.4: 200, a JSON object, a non-empty string `version`), and
+  `exposure` (`monitor.current()`).
+- **`full`** is true for an `admin` key, and for unauthenticated test mode, where there are
+  no keys and every route passes (Q11; TD-slice-2 Q12). It is false for an `infer` key.
+  `admin_state.reason` and `changed_by` are null in the staged state anyway; S4c redacts
+  them for `infer` keys through the same flag.
+
+### 2.3 `app.py`
+
+- **`create_app(…, exposure: ExposureMonitor | None = None)`.** Tests inject a monitor;
+  otherwise the lifespan builds the real one: `run_check` over `system_addresses` and
+  `probe`, or over the fixture when `exposure_fixture` is set, with
+  `exposure_probe_timeout_s`.
+- **The lifespan** (Q2):
+  1. the gate is built, and its startup quarantine starts (REQ-12a), as today;
+  2. `await monitor.first_check()`, **before `yield`**. uvicorn opens its listener only
+     after the lifespan's startup completes, so no request of any kind reaches the sidecar
+     until the first check has a result. The wait is bounded by the check's bound (§2.1),
+     about one probe timeout on a typical node;
+  3. `tasks.start_soon(monitor.run)`, beside test mode's warning task; shutdown cancels it.
+
+  Whatever the first result is, the lifespan then yields, so an exposed or unverified node
+  still serves health, status and ungated routes, and says why gated requests are refused.
+- **Health** gains `monitor.health_reason()` after `starting`, so the reasons keep REQ-18's
+  order: `ollama_unreachable` or `ollama_bad_response`, `slot_overdue`, `slot_stuck`,
+  `starting`, then `ollama_exposed` or `exposure_unverified` (and, from S4c,
+  `offline_admin`).
+- **`GET /seriatim/status`** is a Starlette route beside health. Its handler:
+  - reads `GET /api/version` and `GET /api/ps` from Ollama at the same time, through the
+    shared ungated client, each under `fail_after(health_probe_timeout_s)` (Q13);
+  - reads the principal the dispatcher left in the scope (`PRINCIPAL_KEY`, TD-slice-2 §2.4)
+    for `full` (§2.2);
+  - answers 200 with `build_status(...)`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node` and
+    `X-Request-Id`. Once authorised, status never answers an error of its own: an Ollama
+    failure is in the document (`reachable: false`, `loaded_models: null`).
+- **`_health_route` becomes `_seriatim_route(handler, …)`**, shared by both routes: the same
+  one line once the response is sent, the same handling of a failed write. Health keeps
+  `scope: none`, `client: null` and `DEBUG`. Status logs `scope: infer`, the key's `client`,
+  `model: null`, `outcome: ok`, at `DEBUG` for a 200 and `ERROR` for an internal error (Q12).
+
+### 2.4 `proxy.py`
+
+- **`Proxy` takes the monitor** as an argument, like the limits (TD-slice-3 §2.4).
+- **The refusal step.** In `__call__`, for a gated route, right before
+  `self.gate.try_acquire(...)` and with **no await between them**:
+
+  ```python
+  refusal = self.exposure.refusal()
+  if refusal is not None:  # the body is never read (B3)
+      await self._refuse(send, where, outcome, "exposure", refusal.code, refusal.message,
+                         close=outcome.body_pending, retry_after=refusal.retry_after)
+      return
+  r = self.gate.try_acquire(where["path"], rid)
+  ```
+
+  So the exposure codes come before `NODE_STARTING` and busy (REQ-19a's precedence), and
+  S4c puts `NODE_OFFLINE` in front of them in the same synchronous run.
+- **What the refusal is:** no slot is taken, the body is never read (`Connection: close`
+  when one is pending, as for the 429), and Ollama is not contacted. `ErrorFactory` already
+  forces `X-Seriatim-Gate: refused` for both codes (`_FIXED_GATE`), and sends `Retry-After`
+  only when `retry_after` is given, so `OLLAMA_EXPOSED` has none, as the contract says.
+- **The line** has `outcome: exposure` for both codes (Q9), at `INFO`, `slot_end: none`,
+  `wait_ms` set and `hold_ms` null, like the 429's.
+- Ungated routes, `/seriatim/*` and the 413 on `Content-Length` (which comes first, before
+  admission) are unchanged.
+
+### 2.5 `gate.py`
+
+- `SERIATIM_ROUTES` maps each path to its methods **and its scope**:
+  `/seriatim/health` → `GET`, `none`; `/seriatim/status` → `GET`, `infer`.
+- `classify` returns that scope for a known pair. A wrong method or an unknown
+  `/seriatim/*` path keeps the `admin` scope (S2-R3). So `GET /seriatim/status` needs any
+  key, and `POST /seriatim/status` gets 401, 403 with an `infer` key, and 405 with an
+  `admin` key (TD-slice-2 §4).
+- `auth._HEALTH` is unchanged: only `GET /seriatim/health` skips reading credentials.
+
+### 2.6 `config.py`
+
+- **`exposure_probe_timeout_s`:** a float, `0 < t ≤ 30`, default 5 (Q4).
+- **`exposure_fixture`:** a path, default unset. Load step 6 refuses it, exit 2 naming
+  `SERIATIM_NODE_EXPOSURE_FIXTURE`, unless `ALLOW_UNAUTHENTICATED=true`, as it refuses
+  another lock directory (Q14).
+- **Load step 5, lifted in S4a-4** (REQ-15; Q15). The listen address:
+  - must be an IP literal, IPv4 or IPv6, without a zone (`%…`). A host name is refused, as
+    today;
+  - **loopback** (`127.0.0.0/8`, `::1`) is always accepted;
+  - **anything else**, the wildcards `0.0.0.0` and `::` included, is accepted only when keys
+    are configured and `ALLOW_UNAUTHENTICATED` is not set. With the flag set it is refused
+    whatever the keys (S2-R2). The exposure check has no off switch, so "the exposure check
+    is active" (REQ-15) holds in every sidecar from S4a-3 on;
+  - `listen_port` must differ from the upstream's port, so the check can never mistake the
+    sidecar for Ollama.
+
+  Each refusal exits 2 naming `SERIATIM_NODE_LISTEN_HOST` (or `_LISTEN_PORT`). The message
+  for a non-loopback address names what is missing: keys, or the flag that must be unset.
+- **`::` on Windows** listens on IPv6 only (Windows sockets default to `IPV6_V6ONLY`), while
+  Linux listens on both families. `.env.example` says so; an operator who wants both on
+  Windows sets `0.0.0.0` or a specific address.
+
+## 3. Request flow
+
+TD-slice-2 §3's table, with S4a's changes in bold. The first rule that applies answers:
+
+| step | check | answer | since |
+|---|---|---|---|
+| 1–4 | HTTP version, framing, raw path present, path safety | 505, 400, 500, 400 | S1 |
+| 5 | `classify()` | — | S1 |
+| 6 | auth | 400, 401, 401, 403 | S2 |
+| 7 | `/seriatim/*`: unknown path, wrong method, health, **status** | 404, 405, health, **status** | S1, **S4a** |
+| 8 | `Content-Length` over the limit (buffered routes) | 413 | S1 |
+| 9 | gated: `NODE_OFFLINE` (S4c), then **`OLLAMA_EXPOSED` or `EXPOSURE_UNVERIFIED`**, then `NODE_STARTING`, then busy | 503 or 429 | S1, **S4a**, S4c |
+| 10 | the body, the exchange with Ollama | as TD-slice-1 §5 | S1 |
+
+**At startup,** in order: the settings, the singleton lock, `create_app`, then the lifespan:
+the gate (quarantine starts), **the first exposure check**, **the listener opens**, **the
+monitor's loop starts**. The quarantine and the first check overlap, so on a typical node the
+check adds nothing to the time before admission: `drain_s` (10 s by default) is longer than
+the check.
+
+Consequences:
+- **An exposed or unverified node never admits a gated request,** whatever its slots say. An
+  exposed node in its quarantine answers `OLLAMA_EXPOSED`, not `NODE_STARTING`, so the
+  gateway learns the cause that isn't retryable (REQ-19a's precedence).
+- **Ungated requests are still served,** `POST /api/pull` included, and so are health and
+  status, so an operator can see the state and fix the node through the sidecar (REQ-19 limits
+  the refusal to gated requests; SPEC §5).
+- **Auth still comes first.** An unauthenticated client never learns that the node is
+  exposed (T11); health, which needs no key, says only `ollama_exposed`.
+
+## 4. Error mapping
+
+| Condition | Reply | `Retry-After` | `X-Seriatim-Gate` | log `outcome` | slot |
+|---|---|---|---|---|---|
+| The monitor's state is `exposed` | 503 `OLLAMA_EXPOSED`, `error`: "Ollama is reachable from the network on this node" | none | `refused` | `exposure` | none taken |
+| The state is `unverified`: before the first result, a listing failure, an empty list, a probe timeout or error, a failed check, or a stale result | 503 `EXPOSURE_UNVERIFIED`, `error`: "the node has not verified that Ollama is unreachable from the network" | the seconds to the next check (Q8) | `refused` | `exposure` | none taken |
+
+Both are `replay_safe: true`; `OLLAMA_EXPOSED` is `retryable: false` and
+`EXPOSURE_UNVERIFIED` `retryable: true` (the contract's table). The messages are fixed text,
+never an address. Health's reasons:
+
+| monitor state | health | `reasons` adds |
+|---|---|---|
+| `local_only` | unchanged | nothing |
+| `exposed` | 503 `degraded` | `ollama_exposed` |
+| `unverified` | 503 `degraded` | `exposure_unverified` |
+
+## 5. Behaviour fixed in this TD
+
+- **The check sends nothing to Ollama.** A probe opens a TCP connection and closes it. It
+  never sends a request, so it can't load a model or appear in Ollama's request log.
+- **Exposed wins over uncertain** (Q7): one accepting address makes the node exposed, even if
+  another timed out.
+- **An uncertain check never counts as a pass** (REQ-19): a listing failure, an empty list,
+  a timeout, any other connect error, a check that raised and a stale result are all
+  `unverified`.
+- **Recovery is automatic.** The next check that passes lifts the refusal; no restart is
+  needed. After a failed check it comes within 30 s (Q3).
+- **Status is served whatever the state:** during the quarantine, while exposed, and with
+  Ollama down (`reachable: false`, `loaded_models: null`, and `exposure` as the monitor says).
+- **The status document's shape never depends on the key.** Redacted fields are present, as
+  null (REQ-5).
+- **Admission stays one synchronous step** (ADR-001 §6). The exposure refusal, the
+  quarantine and the slots are read with no await between them.
+
+## 6. Configuration
+
+| key | rule |
+|---|---|
+| `exposure_probe_timeout_s` | float, `0 < t ≤ 30`, default 5 (Q4) |
+| `exposure_fixture` | a path, test mode only (`ALLOW_UNAUTHENTICATED=true`); otherwise exit 2 (Q14) |
+| `listen_host` | an IP literal without a zone; non-loopback only with keys and without `ALLOW_UNAUTHENTICATED` (S4a-4; Q15) |
+| `listen_port` | 1 to 65535, and not the upstream's port (S4a-4) |
+
+The interval (300 s) and the retry interval (30 s) are not settings: REQ-19 fixes the first,
+and the second only shortens the time to recovery (Q3). Tests change both through
+`create_app(exposure=…)`, never through the environment.
+
+**The PPE (Q16).** S4a-5 runs `node-a` as a node runs, not in test mode:
+- `ppe/ppe up` generates an `infer` key and an `admin` key with `seriatim-node keygen`'s
+  format, writes them to `ppe/data/keys.json` (mode 0600, gitignored, never committed), and
+  writes `node-a`'s config file, `ppe/node.toml`'s limits plus the two `[[keys]]` tables, to
+  `ppe/data/config/node.toml`, which `compose.yaml` binds read-only;
+- `node-a` drops `ALLOW_UNAUTHENTICATED`, keeps `SERIATIM_NODE_LOCK_DIR=/run/seriatim` (the
+  Linux default, so it is allowed outside test mode), and listens on `0.0.0.0:11436` inside
+  `ollama-a`'s namespace, which publishes it on the host's `127.0.0.1:11436` as today. `fwd-a`
+  goes, which frees its 0.1 CPU;
+- the P tests read the keys from `ppe/data/keys.json` and send the `infer` key, or the
+  `admin` key on the admin routes (P4's pull and delete) and on the gate probe, which is an
+  unknown gated pair and so needs `admin` (REQ-5).
+
+So the PPE runs a non-loopback listen address with keys and the real exposure check, with
+Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
+
+## 7. SPEC and ADR changes (with the code)
+
+Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
+
+- **S4a-1:**
+  - **SPEC REQ-19.** Which addresses are probed (every non-loopback address, IPv4 and IPv6,
+    link-local with its scope id), how each probe ends, the combining rule (Q5, Q6, Q7) and
+    the probe timeout (Q4).
+  - **SPEC REQ-23.** `exposure_probe_timeout_s`; `exposure_fixture`, test mode only, like
+    REQ-16's probe fixture (Q14).
+  - **ADR-001 D7.** `ifaddr` joins the libraries, with the alternatives Q1 rejects.
+- **S4a-3:**
+  - **SPEC REQ-19.** The first check runs before the listener opens (Q2); the schedule (Q3);
+    the staleness rule; `EXPOSURE_UNVERIFIED`'s `Retry-After` (Q8). Tests: X1 to X6, X8, X9.
+  - **SPEC REQ-17.** Status reads Ollama on each request (Q13); its errors are fixed strings
+    (§2.2). Tests: ST1 to ST5.
+  - **SPEC REQ-18.** The two reasons, in REQ-18's order. Tests: add X5.
+  - **SPEC REQ-5.** Unauthenticated test mode sees status in full (Q11).
+  - **SPEC REQ-22.** `outcome: exposure` (Q9); status lines at `DEBUG` (Q12); the
+    `exposure` event lines and their addresses (Q10).
+  - **SPEC REQ-16 and REQ-19a.** Until S4b and S4c, status reports the staged `capacity` and
+    `admin_state` (§2.2). REQ-19a: a random epoch is never the zero epoch, which stays the
+    staged state's.
+  - **SPEC §6.1, layer 4.** "Nothing is admitted until the check passes" becomes "no gated
+    request is admitted until the check passes", as REQ-19 and §5 say.
+- **S4a-4:**
+  - **SPEC REQ-15.** The non-loopback rule as §2.6 gives it, and the listen-address forms
+    (Q15). "In slices S1 to S3 that means loopback only" becomes history. Tests: add X7.
+  - **TD-slice-1, TD-slice-2 and TD-slice-3:** "Exposure before S4a" and "Still not
+    deployed" say S4a lifted the barrier (Appendix B).
+- **S4a-5:**
+  - **SPEC §8.3.** The topology (Q16) and the suites: P10 and P11 from S4a.
+  - **ADR-001 §10, the S4a row.** Its tests become X1 to X9, ST1 to ST5 and P10, P11; X7 to
+    X9, ST4, ST5, P10 and P11 are this TD's additions (health and the listen address had no
+    ID in the row).
+  - **SPEC §9.** The rulings on #37, as S4a-Rn.
+
+## 8. Tests to write (exact)
+
+| id | test | REQ |
+|---|---|---|
+| X1 | `run_check` with fakes: one address of three `CONNECTED` → `exposed`, reason `connected`, that address in `exposed`; the same with another address `TIMEOUT` → still `exposed` (Q7). The monitor's `refusal()` → `OLLAMA_EXPOSED` with no `retry_after`; `health_reason()` → `ollama_exposed`; the `exposure` line is `ERROR` and names the address | 19 |
+| X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing slower than the timeout; an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified` | 19 |
+| X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `ceil(n / 32) × timeout + 1` s (plus `timer_slack()`), the probe counted as `TIMEOUT`. With 70 addresses, at most 32 probes run at once | 19 |
+| X4 | Incomplete checks → `unverified`: a probe `ERROR` (`EADDRNOTAVAIL`, reason `probe_error`, the errno name in `failed`; Q5); a probe that raises; `run_check`'s own failure (`check_failed`, and the line has the exception's type only). With an injected clock: a `local_only` result older than `interval_s + stale_s` → `current()` is `unverified` | 19 |
+| X5 | HTTP, first-check gating and the refusals. The lifespan doesn't complete while the first check is blocked (driven by hand, with a probe held on an event), and completes once it ends; under uvicorn, a request sent while the first check is blocked gets no response before it ends. Then: exposed → a gated `POST /api/chat` with a body → 503 `OLLAMA_EXPOSED`, no `Retry-After`, `X-Seriatim-Gate: refused`, `Connection: close`, the body never read, `fake_ollama` never contacted, the slot free, the line `outcome: exposure`; unverified → 503 `EXPOSURE_UNVERIFIED` with `Retry-After` equal to the body's `retry_after`. Both bodies validate against `ErrorEnvelope`. During the quarantine, exposed → `OLLAMA_EXPOSED`, not `NODE_STARTING`. Ungated `GET /api/tags`, `POST /api/pull` (admin), health and status are served while exposed. Health: 503 `degraded` with `ollama_exposed`, then `exposure_unverified`; with Ollama down and the quarantine too, `reasons` is exactly `["ollama_unreachable", "starting", "ollama_exposed"]` | 19, 18, 19a |
+| X6 | Recovery, with an injected sleep and clock: exposed → the next check passes → the gated request is admitted, with no restart. After a non-pass result the next check is due in `retry_s` (30); after a pass, in `interval_s` (300); checks never overlap. The `Retry-After` follows the time to the next check. Lines: one `INFO` line for the first `local_only`, none for an unchanged pass, one `ERROR` per exposed check, one `WARNING` per unverified one | 19, 22 |
+| X7 | Config, REQ-15 lifted: `0.0.0.0`, `::` and `192.0.2.10` are accepted with keys and without the flag; refused with no keys, and with the flag whatever the keys (S2-R2), each exit 2 naming `SERIATIM_NODE_LISTEN_HOST` and what is missing. `127.0.0.1` and `::1` are accepted in every mode. `localhost`, `example.com` and an IPv6 literal with a zone → exit 2. `LISTEN_PORT` equal to the upstream's port → exit 2. `main()` with keys and `0.0.0.0` passes that host to `uvicorn.run` (patched, as A4 does) | 15, 23 |
+| X8 | The real address list and probe, on each OS of the test matrix (`ubuntu`, `windows`, `macos`): `system_addresses()` has no loopback address and no duplicate; every IPv6 link-local address has a scope id above 0 and its second group cleared; it contains the address the OS picks as the source of a UDP socket connected to `192.0.2.1` (which sends nothing), when the runner has a route. `run_check` with the real probe: a listener on `127.0.0.1` → `local_only`, in under the probe timeout per round; the same port listening on `0.0.0.0` → `exposed`, with that source address among the accepting ones. The time of a refused probe is printed, so Windows' delay is on record | 19, 46 |
+| X9 | The fixture: `SERIATIM_NODE_EXPOSURE_FIXTURE` without `ALLOW_UNAUTHENTICATED` → exit 2 naming it. A sidecar process with a fixture that says `connected` → `OLLAMA_EXPOSED` on a gated request and `ollama_exposed` in health; with `refused` everywhere, R1's `NODE_STARTING` and then 200 hold. A fixture rewritten between two checks (component level) changes the next result; a malformed one → `listing_failed` | 19, 23 |
+| ST1 | `loaded_models`: the `/api/ps` response captured in `tests/fixtures/ollama-0.40.19.json` → its `models` list, equal as JSON; an empty `models` list → `[]` with no error. `(None, error)` for a connect error, a timeout, 500, a body that isn't JSON, `[]`, `{}`, `{"models": {}}`, `{"models": [1]}` and a body over 1 MiB, each with its fixed error string; never `[]` | 17 |
+| ST2 | `slot_doc` and `build_status`, with an admin view: a free slot (every holder field null); a held one (`path`, the raw `model`, `request_id`, `started_at` from the injected wall clock, `elapsed_s` from the injected monotonic clock); a draining one (`drain_remaining_s`); a stuck one (the holder kept); slots in the gate's order. `starting` follows the quarantine; `version` is the package's; `ollama.reachable` and `ollama.version` follow `/api/version` (200 with a version; down; 200 `{}`) | 17 |
+| ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
+| ST4 | The staged placeholders: `capacity` is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included | 16, 17, 19a |
+| ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers within `health_probe_timeout_s` plus `timer_slack()`, with `reachable: false` and `loaded_models: null`. Served during the quarantine and while exposed. Its line: `scope: infer`, the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
+| P10 | PPE, status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19 |
+| P11 | PPE, exposure: a `socat` listener on the namespace's own address at Ollama's port, forwarding to `127.0.0.1:11435`, started with `docker compose exec -d` in `dbg-a` (Q17); `node-a` restarted → a gated request gets 503 `OLLAMA_EXPOSED` with `X-Seriatim-Gate: refused`, health 503 with `ollama_exposed`, status `exposure: exposed`. The listener stopped and `node-a` restarted → the gate probe is served once the quarantine ends. The listener is stopped whatever happens | 19, 18 |
+
+### 8.1 Quality gates for this slice (CI output quoted in each PR)
+
+- Every ID of TD-slice-1 to TD-slice-3 still passes.
+- Combined line and branch coverage is at least 80 %.
+- The mutation score on the changed files is at least 75 %, with every survivor explained.
+  `exposure.py` keeps OS-specific code out of the module (the library does it, Q1), so the
+  ubuntu mutation run can kill its mutants.
+- `mypy --strict` passes on `node/seriatim_node`.
+- X8 passes on all three operating systems. If a runner's interfaces make the `127.0.0.1`
+  case `unverified`, that is a finding about real nodes: S4a-1 records the addresses and
+  errors here ("Fixed by S4a-1"), and the rule is not loosened without a ruling.
+
+## 9. Delivery: the S4a PR series
+
+| PR | Scope | IDs | Needs |
+|---|---|---|---|
+| S4a-1 | `exposure.py`: the address list, the probe, the check, the monitor and its schedule, the fixture; `ifaddr` in `node/pyproject.toml` and `uv.lock`; the two settings; `.env.example`; SPEC REQ-19's check rules, REQ-23, ADR D7 (§7) | X1–X4, X8 | this TD merged |
+| S4a-2 | `status.py`: the document, `/api/ps`, slots, redaction, the staged placeholders | ST1–ST4 | this TD merged |
+| S4a-3 | the wiring: `app.py` (first check, loop, health, the status route), `proxy.py` (the refusals), `gate.py` (the status scope), the harness, the process tests' fixture; SPEC REQ-5, REQ-16, REQ-17, REQ-18, REQ-19, REQ-19a, REQ-22, §6.1 (§7) | X5, X6, X9, ST5 | S4a-1, S4a-2 |
+| S4a-4 | REQ-15 lifted: load step 5 (§2.6); C5 and A4 (Appendix B); SPEC REQ-15; the "Exposure before S4a" notes | X7 | S4a-3 |
+| S4a-5 | the PPE with keys and a non-loopback listen address (Q16), P10 and P11 (Q17); SPEC §8.3, the ADR §10 row, SPEC §9's rulings; `Enforced: yes`. Closes #37 | P10, P11 | S4a-4 |
+
+**Why this split.** mutmut mutates every changed Python file whole, and `proxy.py` and
+`app.py` are the two largest modules, so the slowest runs. Only S4a-3 changes them, once each.
+S4a-1 and S4a-2 add new modules, which are mutated alone and can be reviewed in parallel.
+S4a-4 touches `config.py` only, and S4a-5 nothing under `node/`, so it has nothing to score.
+
+**No guard is needed.** S4a-1's two settings are accepted before S4a-3 uses them, but
+neither relaxes anything: the timeout has no effect yet, and the fixture is test mode only.
+The listen address stays loopback-only until S4a-4, which comes after the check is wired, so
+REQ-15 holds at every merge.
+
+Each PR stays within 15 files and 150 KB (`uv.lock` excluded), and gets its own review.
+
+## 10. Questions for the maintainer
+
+Each has options and a recommendation (**R**). The TD follows each R until ruled.
+
+| Q | Question | Options | R |
+|---|---|---|---|
+| Q1 | How are the interface addresses listed? The standard library has no per-interface address API on any of the three OSes: `socket.if_nameindex()` gives names and indices only, and `getaddrinfo(gethostname())` gives what the host name resolves to, not the interfaces | (a) `ifaddr` (pure Python, MIT, ctypes over `getifaddrs` and `GetAdaptersAddresses`), pinned and hash-locked; (b) `psutil.net_if_addrs()`, which S4b needs anyway for the service's process tree; (c) our own ctypes module for the same two calls; (d) the standard library only | **a.** It reports every IPv6 address with the OS's own `scope_id`, on Linux, macOS and Windows, with no OS branch in our code. psutil gives Linux and macOS link-local addresses as `…%eth0`, but its Windows addresses appear to carry no zone, and its Windows interface names are friendly names `socket.if_nametoindex` can't resolve (to confirm on `windows-latest` if (b) is chosen). (c) is the same code, ours to maintain, with Windows branches the ubuntu mutation run can't kill. (d) can't list the interfaces |
+| Q2 | When does the first check run? REQ-19: no gated request before it has passed | (a) in the lifespan, before the listener opens, so nothing is served until it ends (bounded, about one probe timeout); (b) at once, serving meanwhile, with gated requests getting `EXPOSURE_UNVERIFIED` until it ends; (c) as (b), but reported as `NODE_STARTING` while the quarantine lasts | **a.** No request ever sees a pending state, R1, R2 and P7 keep `NODE_STARTING`, and the quarantine hides the wait. Health is unreachable for those few seconds, as during any start. With (b), every restart answers `EXPOSURE_UNVERIFIED` before `NODE_STARTING`; (c) puts a starting reason on an exposure state |
+| Q3 | How soon is the check repeated after a result that isn't a pass? | (a) after 30 s, until a pass, then every 300 s; (b) every 300 s whatever the result | **a.** One transient timeout would otherwise refuse gated work for 5 minutes, and a fixed bind recovers within 30 s. A probe costs a few connects. REQ-19's 5-minute interval still bounds the window after a pass |
+| Q4 | The probe timeout? | (a) a setting, `SERIATIM_NODE_EXPOSURE_PROBE_TIMEOUT_S`, default 5 s, at most 30; (b) a fixed 5 s; (c) health's `health_probe_timeout_s` (2 s) | **a.** Windows reports a refused connect only after about 2 s (§2.1), so 2 s would time out on refused probes, and a node's network may need more. A setting follows `health_probe_timeout_s`'s precedent |
+| Q5 | A probe that fails for a reason other than refused or timeout (`EADDRNOTAVAIL`, `ENETUNREACH`, …), for example on an address that is going away? | (a) the check is incomplete: `unverified`; (b) the address is skipped, with a `WARNING` | **a.** REQ-19: "the check is incomplete … an uncertain check never counts as a pass". The 30 s retry (Q3) covers an address that is only briefly unusable. S5 and S6 record any address a real node can't probe |
+| Q6 | No non-loopback address at all? | (a) `unverified`, as a listing failure; (b) a pass: nothing can be reached | **a.** A listing that silently drops every address, a library or permission fault, must not pass, and a node with no LAN address has no remote client to serve. With (b) such a fault opens the gate |
+| Q7 | One address accepts and another times out? | (a) `exposed`; (b) `unverified` | **a.** The exposure is known. `OLLAMA_EXPOSED` is the stronger, non-retryable answer, and it names the fault to fix |
+| Q8 | `Retry-After` on `EXPOSURE_UNVERIFIED`? | (a) the seconds until the next check is due, at least 1; (b) `retry_after_s` (15) | **a.** It is when the answer can change. With Q3 (a) it is at most 30 |
+| Q9 | The log `outcome` for both refusals? | (a) `exposure`; (b) `exposed` and `exposure_unverified`; (c) `rejected` | **a.** It is the gateway's reroute reason (REQ-37) and S4d's refused count, as S3-R15 did for `num_ctx_limit`. The `exposure` event lines carry the state |
+| Q10 | Do the node's `exposure` log lines name the addresses? | (a) yes, the addresses that accepted or failed, in the local log only; (b) counts only | **a.** An operator fixing a bind needs to know which address answered. Health, status, envelopes and metrics never carry them (T12) |
+| Q11 | Status in unauthenticated test mode, where no key is presented? | (a) in full; (b) redacted, as for `infer` | **a.** In test mode every route passes, admin routes included (TD-slice-2 Q12), and the PPE runs with keys from S4a-5 (Q16), where both views are tested |
+| Q12 | The log level of a status line? | (a) `DEBUG` for a 200, like health, `ERROR` for an internal error; (b) `INFO` | **a.** The gateway polls status (S8), and a poll per node every few seconds would drown the request lines. Auth refusals of status stay `INFO`, as for every route |
+| Q13 | How fresh is status's Ollama data? | (a) read on each request (`/api/version` and `/api/ps` at once, each bounded by `health_probe_timeout_s`); (b) cached for a few seconds | **a.** Both are cheap, ungated reads, and a cache would show a model as loaded after it was unloaded. REQ-16's 5 s cache is for S4b's GPU probes, which are slow |
+| Q14 | How do process-level tests get a known exposure result? | (a) `SERIATIM_NODE_EXPOSURE_FIXTURE`, test mode only, like REQ-16's probe fixture; (b) no setting: process tests run the real check on the CI runner | **a.** Process tests (R1 to R9, A4) then don't depend on a runner's interfaces, which would turn `NODE_STARTING` into `EXPOSURE_UNVERIFIED` on any odd address. X8 runs the real check on all three OSes, and the PPE runs it too |
+| Q15 | Which non-loopback listen addresses are accepted? | (a) IP literals only, the wildcards included, without a zone, and never the upstream's port; (b) also host names | **a.** A name is resolved by uvicorn after the checks, so the check can't know what it binds; today's rule already takes literals only |
+| Q16 | How does the PPE run from S4a? | (a) as a node: keys generated by `ppe/ppe up` and never committed, no test mode, `node-a` on `0.0.0.0:11436` in the namespace, `fwd-a` removed (§6); (b) keys, but still test mode, so loopback and `fwd-a`; (c) unchanged, unauthenticated test mode | **a.** S4a is the first deployable slice, and TD-slice-2's Q16 put the PPE's keys here. Only (a) runs the non-loopback listen address, keys and the real check together, against real Ollama. Its cost is one PR (S4a-5) and a key on every P request |
+| Q17 | How does the PPE show an exposed node? | (a) P11: a `socat` listener on the namespace's address at Ollama's port, started and stopped with `docker compose exec` in `dbg-a`, with `node-a` restarted around it, as P7 restarts it; (b) a compose service for the listener, stopped by default; (c) no PPE case: the component tests only | **a.** It changes no compose configuration the guard checks, uses an image the PPE already pins, and proves the real check on a real bind. (b) adds a service the guard must allow; (c) leaves the real probe untested against a real exposure |
+
+## Appendix A — Data shapes
+
+`GET /seriatim/status` with an `admin` key, one slot held (the PPE's model; `loaded_models`
+shortened):
+
+```json
+{"node":"node-a","version":"0.1.0","starting":false,
+ "admin_state":{"offline":false,"reason":null,"since":null,"changed_by":null,
+                "epoch":"00000000000000000000000000000000","revision":0},
+ "slots":[{"state":"held","path":"/api/chat","model":"qwen2.5:0.5b","request_id":"9f…",
+           "started_at":"2026-12-05T10:00:00.123Z","elapsed_s":12.4,"drain_remaining_s":null}],
+ "capacity":{"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],
+             "default_num_ctx":null,"kv_cache_type":null,"flash_attention":null,
+             "measured_at":"2026-12-05T10:00:12.523Z","error":"capacity probe not built"},
+ "loaded_models":[{"name":"qwen2.5:0.5b","model":"qwen2.5:0.5b","size_vram":0,"…":"…"}],
+ "ollama":{"reachable":true,"version":"0.40.19","exposure":"local_only"}}
+```
+
+The same slot for an `infer` key:
+
+```json
+{"state":"held","path":null,"model":null,"request_id":null,
+ "started_at":"2026-12-05T10:00:00.123Z","elapsed_s":12.4,"drain_remaining_s":null}
+```
+
+With Ollama down: `"loaded_models":null,"loaded_models_error":"ollama unreachable"` and
+`"ollama":{"reachable":false,"version":null,"exposure":"local_only"}`.
+
+The two refusals:
+
+```json
+{"error":"Ollama is reachable from the network on this node","error_code":"OLLAMA_EXPOSED",
+ "retryable":false,"replay_safe":true,"source":"sidecar","node":"node-a"}
+```
+
+```json
+{"error":"the node has not verified that Ollama is unreachable from the network",
+ "error_code":"EXPOSURE_UNVERIFIED","retryable":true,"replay_safe":true,"retry_after":30,
+ "source":"sidecar","node":"node-a"}
+```
+
+Health while exposed: `{"status":"degraded","reasons":["ollama_exposed"]}`.
+
+An `exposure` line, and a refused request's line:
+
+```json
+{"ts":"2026-12-05T10:00:00.456Z","level":"ERROR","event":"exposure","state":"exposed",
+ "reason":"connected","port":11435,"probed":2,"exposed":["192.0.2.10"],"failed":[],
+ "node":"node-a"}
+```
+
+```json
+{"ts":"2026-12-05T10:00:01.002Z","level":"INFO","event":"request","request_id":"a1…",
+ "method":"POST","path":"/api/chat","kind":"gated","scope":"infer","known":true,
+ "client":"client-a","model":null,"outcome":"exposure","status":503,"slot_end":"none",
+ "wait_ms":0.03,"hold_ms":null,"bytes_in":0,"bytes_out":178,"node":"node-a"}
+```
+
+## Appendix B — What S4a changes in S1's to S3's tests
+
+- **The harness.** `start_sidecar` passes a monitor whose fake listing returns two
+  documentation addresses that refuse, so every existing component test starts with a pass
+  and the first check ends at once (S4a-3). `process_env` points
+  `SERIATIM_NODE_EXPOSURE_FIXTURE` at a fixture whose addresses all refuse, so R1 to R9 and
+  A4's process cases keep their behaviour (Q14).
+- **C1** (`test_config.py`) compares `model_dump()` exactly, so its expected dict gains
+  `exposure_probe_timeout_s: 5.0` and `exposure_fixture: None` (S4a-1).
+- **C5** (TD-slice-1) and **A4** (TD-slice-2) refuse `0.0.0.0` in every mode. From S4a-4
+  they refuse it with no keys, and with the flag set; with keys and no flag it is X7's
+  accepted case. Their rows say so (S4a-4).
+- **K-OAS1** (`test_http.py`) checks the contract's `/seriatim/*` paths S1 serves itself
+  (`S1_SERIATIM_PATHS`). It gains `/seriatim/status`, whose `x-seriatim-scope: infer` now
+  agrees with `classify()` (S4a-3).
+- **HL6** still holds: with a passing monitor, the reasons are unchanged. X5 adds the
+  exposure reason after `starting`.
+- **`test_authorise_reads_every_other_seriatim_route`** (`test_auth.py`) already covers a
+  known `/seriatim/*` route with the `infer` scope; it gains `classify("GET",
+  b"/seriatim/status")` itself (S4a-3).
+- **TD-slice-2 §4's** status row loses its "S4a:" prefix, and **§3 step 9** names the
+  exposure codes as built (S4a-3).
+- **The P tests** send the `infer` key from `ppe/data/keys.json`, and the `admin` key for
+  P4's pull and delete and for every gate probe (an unknown gated pair) (S4a-5, Q16). What each checks is unchanged. S0b's checks and the
+  capture tool go straight to Ollama, so they need no key.
