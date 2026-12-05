@@ -705,6 +705,13 @@ def test_the_committed_compose_file_passes_the_guard():
     assert mounts["/run/seriatim"]["type"] == "tmpfs"
     assert mounts["/opt/seriatim"]["read_only"] is True
     assert mounts["/opt/seriatim"]["source"] == os.path.realpath(ROOT / "ppe/data/node")
+    # Its num_ctx limits (TD-slice-3 §6, Q13): ppe/node.toml, read-only, named by the config
+    # variable; the limits themselves are never in the environment (SPEC REQ-23).
+    config_file = "/opt/seriatim-config/node.toml"
+    assert node_env["SERIATIM_NODE_CONFIG"] == config_file
+    assert "SERIATIM_NODE_NUM_CTX_LIMITS" not in node_env
+    assert mounts[config_file]["type"] == "bind" and mounts[config_file]["read_only"] is True
+    assert mounts[config_file]["source"] == os.path.realpath(ROOT / "ppe/node.toml")
     published = {
         (p["host_ip"], int(p["published"]), p["target"])
         for p in config["services"]["ollama-a"]["ports"]

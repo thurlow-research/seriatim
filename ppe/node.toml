@@ -1,0 +1,13 @@
+# node-a's config file in the PPE (TD-slice-3 §6, Q13; SPEC REQ-8, REQ-23). ppe/compose.yaml
+# mounts it read-only and names it with SERIATIM_NODE_CONFIG. The num_ctx limits are set here
+# only: they have no environment form, and SERIATIM_NODE_NUM_CTX_LIMITS in the environment
+# stops startup with exit code 2.
+#
+# qwen2.5:0.5b is limited to 32768, which covers P1's 30000 and P8's 30000, and refuses P8's
+# and P9's 40000. qwen2.5:1.5b and all-minilm:22m match no pattern, so they are not limited.
+# Every native body the PPE tests send to qwen2.5:0.5b has a string `model` and either no
+# num_ctx or one within 32768 (TD-slice-3 Appendix B).
+
+[[num_ctx_limits]]
+pattern = "qwen2.5:0.5b"
+max = 32768

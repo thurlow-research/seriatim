@@ -92,7 +92,8 @@ services:
   # forwards to Ollama on 127.0.0.1:11435. It runs from ppe/data/node, mounted read-only,
   # which `python3 -I tools/ppe_stage_node.py` fills before `ppe/ppe up`, in CI and locally
   # (the package and its hash-pinned dependencies from uv.lock). No image is built, so the
-  # guard's allowlist needs no `build` key. drain_s is 10, so P7's NODE_STARTING window is
+  # guard's allowlist needs no `build` key. Its config file, ppe/node.toml, sets the num_ctx
+  # limits P8 and P9 test (TD-slice-3 §6). drain_s is 10, so P7's NODE_STARTING window is
   # wide. It runs as root with every capability dropped: `user`, `read_only` and
   # `security_opt` are not on the guard's allowlist.
   node-a:
@@ -116,10 +117,17 @@ services:
       # would make a slow registry look like a sidecar failure.
       SERIATIM_NODE_BODY_TIMEOUT_S: "300"
       SERIATIM_NODE_LOCK_DIR: /run/seriatim
+      # The num_ctx limits, which are set in this file only, never in the environment
+      # (TD-slice-3 §6, Q13; SPEC REQ-23): ppe/node.toml, mounted read-only below.
+      SERIATIM_NODE_CONFIG: /opt/seriatim-config/node.toml
     volumes:
       - type: bind
         source: ./data/node
         target: /opt/seriatim
+        read_only: true
+      - type: bind
+        source: ./node.toml
+        target: /opt/seriatim-config/node.toml
         read_only: true
       - type: tmpfs
         target: /run/seriatim
