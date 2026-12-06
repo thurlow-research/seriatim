@@ -11,7 +11,9 @@ So are the `num_ctx` limits (TD-slice-3 §2.2, §6): `[[num_ctx_limits]]` tables
 `pattern` and its `max`, in the file only (Q10). A pattern may be named in a message.
 
 TD-slice-4a's S4a-3 adds the exposure check's two settings (§2.6): the probe timeout, and
-the fixture that replaces the check's listing and probes, in test mode only (Q14).
+the fixture that replaces the check's listing and probes, in test mode only (Q14). Its S4a-4
+lifts REQ-15's loopback-only rule (§2.6, Q15): a non-loopback listen address needs keys and
+no `ALLOW_UNAUTHENTICATED`, now that the exposure check runs in every sidecar.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ PREFIX = "SERIATIM_NODE_"
 CONFIG_VAR = "SERIATIM_NODE_CONFIG"
 URL_VAR = "SERIATIM_NODE_OLLAMA_URL"
 HOST_VAR = "SERIATIM_NODE_LISTEN_HOST"
+PORT_VAR = "SERIATIM_NODE_LISTEN_PORT"
 LOCK_VAR = "SERIATIM_NODE_LOCK_DIR"
 ALLOW_VAR = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED"
 KEYS_VAR = "SERIATIM_NODE_KEYS"
@@ -234,12 +237,8 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
     # 4. The upstream URL.
     _check_ollama_url(str(values.get("ollama_url", DEFAULT_OLLAMA_URL)))
 
-    # 5. The listen address: loopback only, whatever ALLOW_UNAUTHENTICATED says (S2-R2).
-    if not _loopback_literal(settings.listen_host):
-        raise ConfigError(
-            f"{HOST_VAR}: {settings.listen_host!r} is not a loopback IP literal;"
-            " a non-loopback address needs keys and the exposure check (S4a)"
-        )
+    # 5. The listen address and port (TD-slice-4a §2.6; REQ-15, Q15).
+    _check_listen(settings)
 
     # 6. The lock directory, and the exposure fixture (TD-slice-4a Q14): test mode only.
     if not settings.allow_unauthenticated and settings.lock_dir != default_lock_dir():
@@ -263,6 +262,36 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
     if settings.allow_unauthenticated:
         log.warning(ALLOW_WITH_KEYS_WARNING if settings.keys else ALLOW_WARNING)
     return settings
+
+
+def _check_listen(settings: Settings) -> None:
+    """An IP literal without a zone; loopback always, anything else (the wildcards too) only
+    with keys and without `ALLOW_UNAUTHENTICATED` (S2-R2), since the exposure check always
+    runs. And never the upstream's port, so the check can't mistake the sidecar for Ollama."""
+    host = settings.listen_host
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        literal = False
+    else:
+        literal = "%" not in host  # a zone: ip_address takes ::%eth0
+    if not literal:
+        raise ConfigError(f"{HOST_VAR}: {host!r} is not an IP literal without a zone")
+    if not _loopback_literal(host):
+        missing = []
+        if not settings.keys:
+            missing.append(f"keys ([[keys]] in the {CONFIG_VAR} file)")
+        if settings.allow_unauthenticated:
+            missing.append(f"{ALLOW_VAR} unset")
+        if missing:
+            raise ConfigError(
+                f"{HOST_VAR}: {host!r} is not a loopback address, so it needs "
+                + " and ".join(missing)
+            )
+    if settings.listen_port == settings.ollama_url.port:
+        raise ConfigError(
+            f"{PORT_VAR}: {settings.listen_port} is the port of {URL_VAR}; listen on another"
+        )
 
 
 def _check_keys(settings: Settings) -> None:
