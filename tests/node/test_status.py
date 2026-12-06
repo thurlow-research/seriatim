@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import calendar
 import copy
+import gzip
 import json
 import time
+import tracemalloc
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import anyio
@@ -82,6 +84,11 @@ def answer(status: int = 200, content: bytes = b"", **kw: object) -> Handler:
     return handler
 
 
+def encoded(body: bytes, encoding: str) -> Handler:
+    """A 200 of `body` streamed under `Content-Encoding: encoding`."""
+    return answer(content=Streamed(body), headers={"content-encoding": encoding})  # type: ignore[arg-type]
+
+
 def raising(exc: Exception) -> Handler:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise exc
@@ -100,6 +107,18 @@ class Chunks:
         for _ in range(self.count):
             self.sent += 1
             yield b" " * CHUNK
+
+
+class Streamed:
+    """`data` streamed in `CHUNK`-byte pieces. Unlike a `bytes` body, which `httpx.Response`
+    decodes as it's built, the fake hands it to `read` exactly as a socket would."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for at in range(0, len(self.data), CHUNK):
+            yield self.data[at : at + CHUNK]
 
 
 def ps_of(read_result: Read) -> tuple[list | None, str | None]:
@@ -143,7 +162,14 @@ def test_an_empty_models_list_is_an_empty_list_with_no_error():
         (answer(content=b'{"models": null}'), PS_UNREADABLE),
         (answer(content=b'{"models": [1]}'), PS_UNREADABLE),
         (answer(content=b'{"models": [{}, []]}'), PS_UNREADABLE),
-        (answer(content=b"not gzip", headers={"content-encoding": "gzip"}), PS_UNREADABLE),
+        (encoded(b"not gzip", "gzip"), PS_UNREADABLE),
+        (encoded(b'{"models": []}', "br"), PS_UNREADABLE),
+        (answer(content=b'{"models": [{"size": NaN}]}'), PS_UNREADABLE),
+        (answer(content=b'{"models": [{"size": Infinity}]}'), PS_UNREADABLE),
+        (answer(content=b'{"models": [{"size": -Infinity}]}'), PS_UNREADABLE),
+        (answer(content=b'\xef\xbb\xbf{"models": []}'), PS_UNREADABLE),
+        (answer(content='{"models": []}'.encode("utf-16")), PS_UNREADABLE),
+        (answer(content=b"[" * 100_000 + b"]" * 100_000), PS_UNREADABLE),
         (answer(content=b" " * (BODY_LIMIT + 1)), PS_TOO_LARGE),
     ],
 )
@@ -151,6 +177,41 @@ def test_each_failure_gives_its_fixed_error_and_never_an_empty_list(handler, err
     models, got = ps_of(ps_read(handler))
     assert models is None
     assert got == error
+
+
+@pytest.mark.td("ST1")
+def test_a_compressed_body_is_unreadable_and_never_decompressed():
+    expanded = b'{"models": []}' + b" " * (64 * BODY_LIMIT)
+    wire = gzip.compress(expanded)
+    assert len(wire) < CHUNK  # one small chunk on the wire, 64 times the limit decoded
+    del expanded
+    handler = encoded(wire, "gzip")
+    tracemalloc.start()
+    try:
+        got = ps_read(handler)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert got == (None, PS_UNREADABLE)
+    assert peak < BODY_LIMIT  # nothing near the expanded size was allocated
+
+
+@pytest.mark.td("ST1")
+@pytest.mark.parametrize("encoding", ["identity", " Identity "])
+def test_an_identity_body_is_read(encoding):
+    assert ps_of(ps_read(encoded(b'{"models": []}', encoding))) == ([], None)
+
+
+@pytest.mark.td("ST1")
+def test_the_read_asks_for_an_uncompressed_body():
+    seen: list[str | None] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, content=b'{"models": []}')
+
+    ps_read(handler)
+    assert seen == ["identity"]
 
 
 @pytest.mark.td("ST1")
@@ -347,7 +408,7 @@ def test_the_slots_with_an_admin_view():
 @pytest.mark.td("ST2")
 @pytest.mark.parametrize(
     ("remaining", "shown"),
-    [(7.0, 7.0), (0.3, 0.3), (0.31, 0.4), (0.01, 0.1), (9.99, 10.0)],
+    [(7.0, 7.0), (0.3, 0.3), (0.1 + 0.2, 0.3), (0.31, 0.4), (0.01, 0.1), (9.99, 10.0)],
 )
 def test_drain_remaining_is_rounded_up_to_a_tenth(remaining, shown):
     view = SlotView(SlotState.DRAINING, None, remaining)

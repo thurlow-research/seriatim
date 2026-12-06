@@ -35,6 +35,7 @@ from seriatim_node.gate import Scope, SlotView
 VERSION_PATH = "/api/version"
 PS_PATH = "/api/ps"
 BODY_LIMIT = 1 << 20  # 1 MiB: a longer body is an error, and is never read past this
+IDENTITY = {"Accept-Encoding": "identity"}  # Ollama on loopback has no need to compress
 
 ZERO_EPOCH = "0" * 32
 # The state REQ-19a gives a node just after `init-state`, until S4c's durable switch.
@@ -74,22 +75,25 @@ def rfc3339(wall: float) -> str:
 
 
 async def read(client: httpx.AsyncClient, path: str, limit: int = BODY_LIMIT) -> Read:
-    """One `GET`. A 200's body is read up to `limit` bytes and no further; any other status is
-    returned with no body read. Every transport failure, an httpx timeout included, is
-    `ollama unreachable`. The caller bounds the whole read (`read_ollama`)."""
+    """One `GET`, asking for the body uncompressed. A 200's body is read up to `limit` bytes
+    and no further; any other status is returned with no body read. A 200 with a
+    `Content-Encoding` other than `identity` is unreadable, its body unread: decoding it could
+    expand one small chunk past `limit` before the cap is checked. Every transport failure, an
+    httpx timeout included, is `ollama unreachable`. The caller bounds the whole read
+    (`read_ollama`)."""
     try:
-        async with client.stream("GET", path) as resp:
+        async with client.stream("GET", path, headers=IDENTITY) as resp:
             if resp.status_code != 200:
                 return httpx.Response(resp.status_code), None
+            if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                return None, f"unreadable {path} response"
             body = bytearray()
-            async for chunk in resp.aiter_bytes():
+            async for chunk in resp.aiter_bytes():  # identity: the bytes as sent, undecoded
                 body += chunk
                 if len(body) > limit:
                     return None, f"{path} response too large"
     except httpx.TransportError:
         return None, OLLAMA_UNREACHABLE
-    except httpx.DecodingError:  # a body its `Content-Encoding` can't decode
-        return None, f"unreadable {path} response"
     return httpx.Response(200, content=bytes(body)), None
 
 
@@ -112,11 +116,17 @@ async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read
     return reads[VERSION_PATH], reads[PS_PATH]
 
 
+def _refuse_constant(name: str) -> object:
+    raise ValueError(f"{name} is not standard JSON")
+
+
 def _json(resp: httpx.Response) -> object:
-    """The body as JSON, or None for one that isn't UTF-8 JSON (`null` reads as None too)."""
+    """The body as JSON, or None for one that isn't standard UTF-8 JSON (`null` reads as None
+    too). As `num_ctx.parse_body`: UTF-8 only, a BOM refused, and so are nesting too deep to
+    parse and `NaN` and the infinities, which the route's `JSONResponse` couldn't serialize."""
     try:
-        doc: object = json.loads(resp.content)
-    except ValueError:  # includes a body that isn't UTF-8
+        doc: object = json.loads(resp.content.decode("utf-8"), parse_constant=_refuse_constant)
+    except (ValueError, RecursionError):  # not UTF-8, a BOM, a constant, not JSON, too deep
         return None
     return doc
 
@@ -179,7 +189,7 @@ def staged_capacity(measured_at: str) -> dict[str, object]:
 
 
 def _round_up(seconds: float) -> float:
-    """Up to the next 0.1 s. The 1e-9 keeps a float such as 0.3 (0.30000000000000004 × 10)
+    """Up to the next 0.1 s. The 1e-9 keeps a float such as 0.1 + 0.2 (0.30000000000000004)
     from rounding up a whole step."""
     return math.ceil(seconds * 10 - 1e-9) / 10
 

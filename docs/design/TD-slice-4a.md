@@ -391,7 +391,8 @@ sidecar that listens beyond loopback always runs the real check.
 
 ### 2.2 `status.py`
 
-Pure functions, with no I/O, so ST1 to ST4 test them directly.
+Pure functions, so ST1 to ST4 test them directly, beside the module's only I/O: the two Ollama
+reads, `read` and `read_ollama` ("Fixed by S4a-2").
 
 ```python
 ZERO_EPOCH = "0" * 32
@@ -402,8 +403,10 @@ CAPACITY_NOT_BUILT = "capacity probe not built"
 
 def staged_capacity(measured_at: str) -> dict[str, object]
 def loaded_models(resp: httpx.Response | None, error: str | None) -> tuple[list[dict] | None, str | None]
-def slot_doc(view: SlotView, now: float, wall: float, *, full: bool) -> dict[str, object]
-def build_status(...) -> dict[str, object]
+async def read(client: httpx.AsyncClient, path: str, limit: int = BODY_LIMIT) -> Read
+async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read, Read]
+def slot_doc(view: SlotView, now: float, *, full: bool) -> dict[str, object]
+def build_status(*, ...) -> dict[str, object]
 ```
 
 - **`staged_capacity`** (until S4b): `source: "unavailable"`, `usable_bytes: null`,
@@ -418,8 +421,9 @@ def build_status(...) -> dict[str, object]
     and no error;
   - anything else → `(None, <error>)`, never an empty list. The errors are fixed strings:
     `ollama unreachable` (connect error, any timeout, the pool's included), `ollama answered
-    <status>` (a status other than 200), `unreadable /api/ps response` (not UTF-8 JSON, not
-    an object, `models` missing or not a list, an item that isn't an object), and `/api/ps
+    <status>` (a status other than 200), `unreadable /api/ps response` (not UTF-8 JSON, a
+    BOM, `NaN` or an infinity, nesting too deep to parse, a `Content-Encoding` other than
+    `identity`, not an object, `models` missing or not a list, an item that isn't an object), and `/api/ps
     response too large` (over 1 MiB; the body is read up to that and no further).
 - **`slot_doc`** gives every `Slot` property on every slot, so the shape never depends on the
   key:
@@ -450,8 +454,11 @@ def build_status(...) -> dict[str, object]
     (1 MiB) and stops at the chunk that crosses it, so at most one chunk past the limit is
     read; exactly 1 MiB is accepted. Any other status is returned with no body read.
     `httpx.TransportError` (every httpx timeout, a connect error, a broken or truncated
-    response) is `ollama unreachable`; a body its `Content-Encoding` can't decode is
-    `unreadable /api/ps response`;
+    response) is `ollama unreachable`. The request sends `Accept-Encoding: identity`, and a
+    200 with any other `Content-Encoding` is `unreadable {path} response` with its body
+    unread: httpx decodes a whole network chunk before the cap is checked, and one 64 KiB
+    gzip chunk can decode to 64 MiB, so a compressed body would make the cap a bound per
+    raw chunk, not per byte (#157 review);
   - `read_ollama(client, timeout_s)` runs both reads in one task group under **one**
     `move_on_after(timeout_s)`, so both deadlines start at the same instant (Q13). A read
     still running at the deadline is `ollama unreachable`; the other keeps its result.
@@ -466,6 +473,11 @@ def build_status(...) -> dict[str, object]
   `ollama unreachable` if no error was given, so `loaded_models: null` never comes without
   `loaded_models_error`). A JSON `null` body, an empty body and `{"models": null}` are
   `unreadable /api/ps response`.
+- **The JSON is parsed as strictly as `num_ctx.parse_body`'s:** UTF-8 only (a BOM and
+  UTF-16 are unreadable), `NaN` and the infinities refused, and nesting too deep to parse
+  (`RecursionError`) is unreadable, not an exception. Python's `json.loads` accepts `NaN`,
+  and the route's `JSONResponse` (`allow_nan=False`) would then fail with a 500 where §2.3
+  requires a 200 with `loaded_models: null` (#157 review).
 - **`full_view(principal)`** gives `full`: True for None (test mode) and for an `admin`
   principal, False for `infer`.
 - **`slot_doc(view, now, *, full)`** takes no `wall`: `started_at` comes from the holder's
@@ -475,8 +487,8 @@ def build_status(...) -> dict[str, object]
   the two reads, `exposure` (`monitor.current()`) and `full`. `admin_state` is a fresh copy
   of `STAGED_ADMIN_STATE`, a read-only mapping.
 - **Rounding.** `elapsed_s` is `round(…, 1)`. `drain_remaining_s` is rounded up to 0.1 s with
-  a 1e-9 allowance, so a float such as 0.3 shows as 0.3, not 0.4. Times are RFC 3339 UTC with
-  milliseconds, rounded to the nearest millisecond (the log's `ts` truncates).
+  a 1e-9 allowance, so a float such as 0.1 + 0.2 shows as 0.3, not 0.4. Times are RFC 3339
+  UTC with milliseconds, rounded to the nearest millisecond (the log's `ts` truncates).
 
 ### 2.3 `app.py`
 
@@ -500,9 +512,11 @@ def build_status(...) -> dict[str, object]
   `offline_admin`).
 - **`GET /seriatim/status`** is a Starlette route beside health. Its handler:
   - reads `GET /api/version` and `GET /api/ps` from Ollama at the same time, through
-    **`status_client`**, each under `fail_after(health_probe_timeout_s)` started at the same
-    instant (Q13). A read that can't finish in time, the wait for a connection included, is
-    a timeout, reported as `reachable: false` or `loaded_models_error` like any other (ST5);
+    **`status_client`**, with `read_ollama(status_client, health_probe_timeout_s)`: both
+    under one `move_on_after` deadline started at the same instant (Q13; "Fixed by S4a-2",
+    §2.2). A read that can't finish in time, the wait for a connection included, is
+    `ollama unreachable`, reported as `reachable: false` or `loaded_models_error` like any
+    other (ST5);
   - reads the principal the dispatcher left in the scope (`PRINCIPAL_KEY`, TD-slice-2 §2.4)
     for `full` (§2.2);
   - answers 200 with `build_status(...)`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node` and
