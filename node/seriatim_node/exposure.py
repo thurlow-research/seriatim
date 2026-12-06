@@ -275,7 +275,12 @@ async def _list_in_daemon(list_addresses: Callable[[], list[Address]]) -> list[A
             except RuntimeError:  # the event loop has closed: the check ended long ago
                 pass
 
-    threading.Thread(target=work, name="seriatim-exposure-listing", daemon=True).start()
+    try:
+        threading.Thread(target=work, name="seriatim-exposure-listing", daemon=True).start()
+    except BaseException:  # no thread, so nothing else would ever clear the entry
+        with _LISTING_LOCK:
+            _LISTING.discard(list_addresses)
+        raise
     await done.wait()
     if not box:  # the listing raised a BaseException, which its thread reports
         return None

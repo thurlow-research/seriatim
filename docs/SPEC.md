@@ -374,8 +374,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `SERIATIM_NODE_LISTEN_PORT` MUST differ from the port of `SERIATIM_NODE_OLLAMA_URL`, so
       the exposure check can never mistake the sidecar for Ollama.
 
-    Each refusal exits with code 2 (REQ-23). On Windows, `::` listens on IPv6 only; set
-    `0.0.0.0` or a specific address there to reach IPv4 clients. In slices S1 to S3 the
+    Each refusal exits with code 2 (REQ-23). `::` listens on IPv6 only, on every platform;
+    set `0.0.0.0` or a specific address to reach IPv4 clients. In slices S1 to S3 the
     sidecar listened on loopback only, and the PPE reached it through container networking
     (S2-R2).
 

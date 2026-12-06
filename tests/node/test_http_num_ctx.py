@@ -484,8 +484,9 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
     answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
     stalled for one whole parse at most (§2.4). Health is asked only once the parse call has
-    begun, and the spy parses only after that (it waits on `go`), so the two overlap by
-    construction: no timing assertion is needed for it."""
+    begun, just after `go` lets the spy parse, so it is very likely asked during the parse but
+    not certainly: a fast parse may end first. What this proves for certain is that the parse
+    runs off the server's thread, and that health answers within `WAIT_S` around it."""
     big = _big_body()
     assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
     _script_ok(fake_ollama)

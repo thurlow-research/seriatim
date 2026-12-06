@@ -367,6 +367,27 @@ def test_a_listing_that_raises_a_base_exception_is_unverified(monkeypatch):
 
 
 @pytest.mark.td("X2")
+def test_a_thread_that_cant_start_leaves_the_next_listing_free(monkeypatch):
+    """#159: when the listing's thread can't be started, the check is `listing_failed`, and
+    the listing isn't left marked as running: the next check lists again."""
+    start = threading.Thread.start
+    fails = [True]
+
+    def start_once_failing(self: threading.Thread) -> None:
+        if fails.pop() if fails else False:
+            raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start_once_failing)
+    lister = listed(A)  # the same listing both times, as `system_addresses` is
+    first = check(lister, table_probe({}))
+    assert (first.state, first.reason) == (Exposure.UNVERIFIED, "listing_failed")
+    assert lister not in exposure._LISTING
+    second = check(lister, table_probe({}))
+    assert second.reason != "listing_failed"
+
+
+@pytest.mark.td("X2")
 def test_the_listing_thread_hands_back_its_result_or_its_exception():
     """#159: what the listing returns, or the exception it raised, itself."""
     error = OSError(errno.EACCES, "denied")

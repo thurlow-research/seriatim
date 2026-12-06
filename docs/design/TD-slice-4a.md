@@ -690,9 +690,9 @@ timeout and the fixture path as arguments and reads no setting.
 
   Each refusal exits 2 naming `SERIATIM_NODE_LISTEN_HOST` (or `_LISTEN_PORT`). The message
   for a non-loopback address names what is missing: keys, or the flag that must be unset.
-- **`::` on Windows** listens on IPv6 only (Windows sockets default to `IPV6_V6ONLY`), while
-  Linux listens on both families. `.env.example` says so; an operator who wants both on
-  Windows sets `0.0.0.0` or a specific address.
+- **`::`** listens on IPv6 only, on every platform: uvicorn binds through asyncio's
+  `create_server`, which sets `IPV6_V6ONLY` on every IPv6 socket. `.env.example` says so; an
+  operator who wants IPv4 clients sets `0.0.0.0` or a specific address.
 
 **Fixed by S4a-4** (§1 rows 1, 6, 8, 13, 16 to 18; §2.1, §2.6):
 - **The messages.** A host that isn't an IP literal without a zone (a name, `""`, a zone
