@@ -25,6 +25,7 @@ import errno
 import json
 import math
 import socket
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -34,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
 import ifaddr
 
@@ -240,12 +243,54 @@ def _unverified(reason: str, started_at: float, finished_at: float, **kw: Any) -
     return CheckResult(Exposure.UNVERIFIED, reason, 0, (), (), started_at, finished_at, **kw)
 
 
+# The listings whose thread still runs (#159), so a hung one is never started twice.
+_LISTING: set[Callable[[], list[Address]]] = set()
+_LISTING_LOCK = threading.Lock()
+
+
+async def _list_in_daemon(list_addresses: Callable[[], list[Address]]) -> list[Address] | None:
+    """`list_addresses()` in a daemon thread of its own, so a listing that never returns can't
+    hold up the interpreter's exit, as an abandoned anyio worker thread would (#159). While an
+    earlier call of the same listing still runs, raises `ListingError` at once rather than
+    starting another thread: a hung listing costs one thread, not one per retry. The thread
+    hands its result back through an event; if the caller has gone, nothing waits for it."""
+    with _LISTING_LOCK:
+        if list_addresses in _LISTING:
+            raise ListingError("an earlier listing is still running")
+        _LISTING.add(list_addresses)
+    token = anyio.lowlevel.current_token()
+    done = anyio.Event()
+    box: list[list[Address] | Exception] = []
+
+    def work() -> None:
+        try:
+            box.append(list_addresses())
+        except Exception as e:
+            box.append(e)
+        finally:
+            with _LISTING_LOCK:
+                _LISTING.discard(list_addresses)
+            try:
+                anyio.from_thread.run_sync(done.set, token=token)
+            except RuntimeError:  # the event loop has closed: the check ended long ago
+                pass
+
+    threading.Thread(target=work, name="seriatim-exposure-listing", daemon=True).start()
+    await done.wait()
+    if not box:  # the listing raised a BaseException, which its thread reports
+        return None
+    if isinstance(box[0], Exception):
+        raise box[0]
+    return box[0]
+
+
 async def _list(list_addresses: Callable[[], list[Address]], timeout_s: float) -> list[Address]:
-    """The listing, in an abandonable thread, within `timeout_s`. Raises `ListingError`."""
+    """The listing, in an abandonable daemon thread, within `timeout_s`. Raises
+    `ListingError`."""
     addresses: list[Address] | None = None
     with anyio.move_on_after(timeout_s):
         try:
-            addresses = await anyio.to_thread.run_sync(list_addresses, abandon_on_cancel=True)
+            addresses = await _list_in_daemon(list_addresses)
         except Exception as e:
             raise ListingError("the addresses could not be listed") from e
     if not addresses:  # the deadline passed, or the list is empty (Q6)

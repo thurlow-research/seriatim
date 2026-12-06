@@ -305,6 +305,65 @@ def test_a_listing_that_blocks_is_abandoned_at_the_deadline():
 
 
 @pytest.mark.td("X2")
+def test_a_hung_listing_holds_one_daemon_thread_and_is_never_started_twice(monkeypatch):
+    """#159: the listing runs in a daemon thread, so a hung one can't hold up the
+    interpreter's exit, and a check that comes while it still runs is `listing_failed` at
+    once, starting no other thread. The thread ends after its check's event loop has closed,
+    without an error; once it has ended, the listing runs again."""
+    errors: list[object] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    release = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def hung() -> list[Address]:
+        threads.append(threading.current_thread())
+        release.wait(WAIT_S)
+        return [A]
+
+    probe = table_probe({A: Outcome.REFUSED})
+    try:
+        first = check(hung, probe, timeout_s=0.2)
+        t0 = time.perf_counter()
+        second = check(hung, probe, timeout_s=1.0)
+        elapsed = time.perf_counter() - t0
+        (thread,) = threads  # the second check started none
+        assert thread.daemon and thread.is_alive()
+    finally:
+        release.set()
+    assert (first.reason, second.reason) == ("listing_failed", "listing_failed")
+    assert elapsed < TIMING_BOUND_S  # refused at once, not at its 1 s deadline
+    thread.join(WAIT_S)
+    assert not thread.is_alive() and errors == []
+    third = check(hung, probe)
+    assert (third.state, len(threads)) == (Exposure.LOCAL_ONLY, 2)
+    assert threads[1].daemon and threads[1] is not thread
+
+
+@pytest.mark.td("X2")
+def test_a_listing_that_raises_a_base_exception_is_unverified(monkeypatch):
+    """#159: a `BaseException` ends the listing's own thread, which reports it; the check is
+    `listing_failed`, and the next listing is started."""
+    errors: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+
+    class Stop(BaseException):
+        pass
+
+    threads: list[threading.Thread] = []
+
+    def stops() -> list[Address]:
+        threads.append(threading.current_thread())
+        raise Stop
+
+    for _ in range(2):
+        r = check(stops, table_probe({}))
+        assert (r.state, r.reason) == (Exposure.UNVERIFIED, "listing_failed")
+    for thread in threads:
+        thread.join(WAIT_S)  # it reports the exception after it has handed back
+    assert [e.exc_type for e in errors] == [Stop, Stop]
+
+
+@pytest.mark.td("X2")
 def test_an_empty_list_is_unverified():
     r = check(listed(), table_probe({}))
     assert (r.state, r.reason) == (Exposure.UNVERIFIED, "listing_failed")
