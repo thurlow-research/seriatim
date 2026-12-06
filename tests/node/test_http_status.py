@@ -1,0 +1,357 @@
+"""`GET /seriatim/status` over real sockets (TD-slice-4a §2.3, ST5; REQ-17, REQ-5, REQ-22).
+
+Auth and the route's rows (TD-slice-2 §4), the 200's headers and its document, the reads
+through status's own client (a stalled Ollama, a full ungated pool, health beside a stalled
+`/api/ps`), the quarantine and exposure, and the route's one line. Every status document a
+test here makes is validated against the contract's `NodeStatus` at teardown
+(`collect_status_bodies`).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import time
+from typing import Any
+
+import httpx
+import pytest
+from harness import (
+    PASSING_ADDRESSES,
+    TIMING_BOUND_S,
+    WAIT_S,
+    FakeClock,
+    Hold,
+    collect_status_bodies,
+    exchange_body,
+    log_lines,
+    monitor_for,
+    ready_gate,
+    replay,
+    stall_headers,
+    status,
+    timer_slack,
+)
+
+from seriatim_node import status as status_module
+from seriatim_node.app import _Dispatcher
+from seriatim_node.auth import new_key
+from seriatim_node.exposure import Outcome
+from seriatim_node.gate import Gate
+
+VERSION_OK = status(200, b'{"version":"0.40.19"}', [(b"content-type", b"application/json")])
+CAPTURED = json.loads(exchange_body("ps"))["models"]
+INFER, ADMIN = new_key(), new_key()
+KEYS = [("client-a", "infer", INFER), ("ops", "admin", ADMIN)]
+# The holder's start on the wall clock: x.1236 s, so a time rounded to the millisecond shows
+# .124 where one truncated would show .123 (TD-slice-4a §2.2, "Rounding").
+HELD_WALL = 1.7e9 + 0.1236
+HELD_AT = "2023-11-14T22:13:20.124Z"
+
+
+@pytest.fixture(autouse=True)
+def _status_bodies(monkeypatch, contract_bodies):
+    collect_status_bodies(monkeypatch, contract_bodies)
+
+
+def bearer(key: str) -> tuple[str, str]:
+    return ("authorization", f"Bearer {key}")
+
+
+def get_status(car, *headers: tuple[str, str], method: str = "GET", path: str = "/seriatim/status"):
+    return httpx.request(method, car.url + path, headers=list(headers), timeout=WAIT_S)
+
+
+def ollama_ok(fake) -> None:
+    fake.script("GET", "/api/version", VERSION_OK)
+    fake.script("GET", "/api/ps", replay("ps"))
+
+
+def held_gate() -> tuple[Gate, FakeClock]:
+    """A ready gate with its one slot held for 12.34 s by a chat whose model is known."""
+    clock = FakeClock()
+    gate = Gate(1, 15, 10, 1800, clock=clock, wall=lambda: HELD_WALL)
+    clock.advance(10)
+    lease = gate.try_acquire("/api/chat", "rid-held")
+    lease.set_model("qwen2.5:0.5b")
+    clock.advance(12.34)
+    return gate, clock
+
+
+def in_background(fn, *args: Any, **kwargs: Any) -> concurrent.futures.Future:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn, *args, **kwargs)
+    pool.shutdown(wait=False)
+    return future
+
+
+HELD_FULL = {
+    "state": "held",
+    "path": "/api/chat",
+    "model": "qwen2.5:0.5b",
+    "request_id": "rid-held",
+    "started_at": HELD_AT,
+    "elapsed_s": 12.3,
+    "drain_remaining_s": None,
+}
+HELD_REDACTED = HELD_FULL | {"path": None, "model": None, "request_id": None}
+
+
+# --- ST5: auth, the headers and the document ---------------------------------------------------
+
+
+@pytest.mark.td("ST5")
+def test_status_needs_a_key_and_redacts_for_infer(fake_ollama, sidecar):
+    ollama_ok(fake_ollama)
+    gate, _ = held_gate()
+    car = sidecar(fake_ollama.url, gate=gate, keys=KEYS)
+    cases = [
+        ((), 401, "AUTH_MISSING"),
+        ((bearer(new_key()),), 401, "AUTH_INVALID"),
+        ((bearer(INFER), bearer(ADMIN)), 400, "AUTH_AMBIGUOUS"),
+    ]
+    for headers, code, error_code in cases:
+        resp = get_status(car, *headers)
+        assert (resp.status_code, resp.json()["error_code"]) == (code, error_code), headers
+    infer = get_status(car, bearer(INFER), ("x-request-id", "st5-infer"))
+    admin = get_status(car, bearer(ADMIN))
+    for resp in (infer, admin):
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/json"
+        assert resp.headers.get_list("x-seriatim-gate") == ["ungated"]
+        assert resp.headers.get_list("x-seriatim-node") == ["node-a"]
+        assert len(resp.headers.get_list("x-request-id")) == 1
+    assert infer.headers["x-request-id"] == "st5-infer"
+    full, redacted = admin.json(), infer.json()
+    assert full["slots"] == [HELD_FULL]
+    assert redacted["slots"] == [HELD_REDACTED]
+    assert redacted.keys() == full.keys()
+    for doc in (full, redacted):
+        assert doc["node"] == "node-a" and doc["starting"] is False
+        assert doc["loaded_models"] == CAPTURED
+        assert "loaded_models_error" not in doc
+        assert doc["ollama"] == {"reachable": True, "version": "0.40.19", "exposure": "local_only"}
+        assert doc["capacity"]["source"] == "unavailable"
+    reads = sorted(r.raw_path for r in fake_ollama.requests)
+    assert reads == sorted([b"/api/ps", b"/api/version"] * 2)  # read on each request (Q13)
+
+
+@pytest.mark.td("ST5")
+def test_the_status_routes_other_rows(fake_ollama, sidecar):
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=KEYS)
+    resp = get_status(car, bearer(INFER), method="POST")
+    assert (resp.status_code, resp.json()["error_code"]) == (403, "FORBIDDEN_SCOPE")
+    resp = get_status(car, bearer(ADMIN), method="POST")
+    assert (resp.status_code, resp.json()["error_code"]) == (405, "METHOD_NOT_ALLOWED")
+    assert resp.headers["allow"] == "GET"
+    resp = get_status(car, bearer(ADMIN), path="/seriatim/status/")
+    assert (resp.status_code, resp.json()["error_code"]) == (404, "NOT_FOUND")
+    resp = get_status(car, bearer(INFER), path="/seriatim/status/")
+    assert resp.status_code == 403
+    assert fake_ollama.requests == []  # never forwarded
+
+
+@pytest.mark.td("ST5")
+def test_unauthenticated_test_mode_sees_status_in_full(fake_ollama, sidecar, contract_bodies):
+    ollama_ok(fake_ollama)
+    gate, _ = held_gate()
+    car = sidecar(fake_ollama.url, gate=gate)
+    resp = get_status(car)
+    assert resp.status_code == 200
+    assert resp.json()["slots"] == [HELD_FULL]
+    # The document is collected, so teardown validates it against `NodeStatus`.
+    assert contract_bodies.status == [resp.content]
+
+
+# --- ST5: status's own client -----------------------------------------------------------------
+
+
+@pytest.mark.td("ST5")
+def test_a_stalled_ollama_is_in_the_document(fake_ollama, sidecar):
+    fake_ollama.script("GET", "/api/version", stall_headers())
+    fake_ollama.script("GET", "/api/ps", stall_headers())
+    probe_s = 1.0
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], health_probe_timeout_s=probe_s)
+    started = time.perf_counter()
+    resp = get_status(car)
+    elapsed = time.perf_counter() - started
+    assert resp.status_code == 200
+    assert probe_s - timer_slack() < elapsed < probe_s + TIMING_BOUND_S
+    doc = resp.json()
+    assert doc["loaded_models"] is None
+    assert doc["loaded_models_error"] == "ollama unreachable"
+    assert doc["ollama"] == {"reachable": False, "version": None, "exposure": "local_only"}
+    fake_ollama.release.set()
+
+
+@pytest.mark.td("ST5")
+def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
+    """Every connection of the shared ungated client is held by an `/api/tags` the fake keeps
+    open: status still answers at once, through its own client."""
+    hold = Hold()
+    fake_ollama.script("GET", "/api/tags", hold)
+    ollama_ok(fake_ollama)
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0])
+    tags = [in_background(httpx.get, car.url + "/api/tags", timeout=WAIT_S) for _ in range(16)]
+    hold.wait_entered(16)  # the pool's 16 connections (proxy.new_ungated_client)
+    try:
+        started = time.perf_counter()
+        resp = get_status(car)
+        elapsed = time.perf_counter() - started
+        assert resp.status_code == 200
+        assert elapsed < car.settings.health_probe_timeout_s + TIMING_BOUND_S
+        doc = resp.json()
+        assert doc["ollama"]["reachable"] is True
+        assert doc["loaded_models"] == CAPTURED
+        assert hold.entered == 16 and not any(f.done() for f in tags)
+    finally:
+        hold.release_all()
+    assert [f.result(WAIT_S).status_code for f in tags] == [200] * 16
+
+
+@pytest.mark.td("ST5")
+def test_health_answers_while_statuss_api_ps_is_stalled(fake_ollama, sidecar):
+    """Status's stalled `/api/ps` never delays health, which has its own client: a probe
+    started while it is stalled answers before status's deadline does."""
+    hold = Hold()
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    fake_ollama.script("GET", "/api/ps", hold)
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0])
+    probe_s = car.settings.health_probe_timeout_s
+    assert probe_s > TIMING_BOUND_S  # 2 s, so the ordering below can't be a timer's slip
+    started = time.perf_counter()
+    pending = in_background(get_status, car)
+    try:
+        hold.wait_entered()
+        asked = time.perf_counter()
+        resp = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+        answered = time.perf_counter()
+        status_done = pending.done()
+        assert resp.status_code == 200 and resp.json() == {"status": "ok"}
+        assert answered - asked < TIMING_BOUND_S
+        assert not status_done  # health answered first
+        doc = pending.result(WAIT_S).json()
+    finally:
+        hold.release_all()
+    ended = time.perf_counter()
+    assert ended - started < probe_s + TIMING_BOUND_S
+    assert doc["loaded_models"] is None
+    assert doc["loaded_models_error"] == "ollama unreachable"
+    assert doc["ollama"] == {"reachable": True, "version": "0.40.19", "exposure": "local_only"}
+
+
+# --- ST5: served whatever the state -------------------------------------------------------------
+
+
+@pytest.mark.td("ST5")
+def test_status_is_served_while_starting_and_while_exposed(fake_ollama, sidecar):
+    ollama_ok(fake_ollama)
+    starting = Gate(1, 15, 10, 1800, clock=FakeClock())
+
+    def exposed(settings):
+        return monitor_for(
+            settings,
+            lambda: list(PASSING_ADDRESSES),
+            lambda address, port, timeout_s: (Outcome.CONNECTED, ""),
+        )
+
+    car = sidecar(fake_ollama.url, gate=starting, exposure=exposed)
+    doc = get_status(car).json()
+    assert doc["starting"] is True
+    assert doc["slots"] == [
+        {
+            "state": "draining",
+            "path": None,
+            "model": None,
+            "request_id": None,
+            "started_at": None,
+            "elapsed_s": None,
+            "drain_remaining_s": 10.0,
+        }
+    ]
+    assert doc["ollama"]["exposure"] == "exposed"
+    assert doc["loaded_models"] == CAPTURED
+
+
+# --- ST5: the line ------------------------------------------------------------------------------
+
+
+def status_line(rid: str, body: bytes, *, client: str | None, status_: int, outcome: str) -> dict:
+    return {
+        "level": "DEBUG" if status_ == 200 else "ERROR",
+        "event": "request",
+        "request_id": rid,
+        "method": "GET",
+        "path": "/seriatim/status",
+        "kind": "seriatim",
+        "scope": "infer",
+        "known": True,
+        "client": client,
+        "model": None,
+        "outcome": outcome,
+        "status": status_,
+        "slot_end": "none",
+        "wait_ms": None,
+        "hold_ms": None,
+        "bytes_in": 0,
+        "bytes_out": len(body),
+        "node": "node-a",
+    }
+
+
+@pytest.mark.td("ST5")
+@pytest.mark.parametrize(("level", "logged"), [("DEBUG", True), ("INFO", False)])
+def test_the_status_line_is_written_at_debug(level, logged, fake_ollama, sidecar, capsys):
+    ollama_ok(fake_ollama)
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=KEYS, log_level=level)
+    capsys.readouterr()
+    resp = get_status(car, bearer(INFER), ("x-request-id", "st5-line"))
+    assert resp.status_code == 200
+    car.server.stop()  # joins the server thread: the line, if any, has been written
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "st5-line"]
+    if not logged:
+        assert lines == []
+        return
+    (line,) = lines
+    del line["ts"]
+    assert line == status_line(
+        "st5-line", resp.content, client="client-a", status_=200, outcome="ok"
+    )
+
+
+@pytest.mark.td("ST5")
+def test_a_failing_status_handler_is_a_500_logged_at_error(
+    fake_ollama, sidecar, capsys, monkeypatch
+):
+    ollama_ok(fake_ollama)
+
+    def broken(**kwargs: object) -> dict:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(status_module, "build_status", broken)
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=KEYS, log_level="ERROR")
+    capsys.readouterr()
+    resp = get_status(car, bearer(ADMIN), ("x-request-id", "st5-500"))
+    assert resp.status_code == 500
+    car.server.stop()
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "st5-500"]
+    (line,) = lines
+    del line["ts"]
+    assert line == status_line(
+        "st5-500", resp.content, client="ops", status_=None, outcome="internal_error"
+    )
+
+
+@pytest.mark.td("ST5")
+def test_the_status_client_has_two_connections_of_its_own(fake_ollama, sidecar):
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], health_probe_timeout_s=1.5)
+    app: _Dispatcher = car.app
+    client = app.status_client
+    assert client is not None and client is not app.health_client and client is not app.client
+    pool = client._transport._pool
+    assert (pool._max_connections, pool._max_keepalive_connections) == (2, 2)
+    timeout = client.timeout
+    assert (timeout.connect, timeout.read, timeout.write, timeout.pool) == (1.5,) * 4
+    assert str(client.base_url) == fake_ollama.url + "/"
+    car.server.stop()
+    assert client.is_closed

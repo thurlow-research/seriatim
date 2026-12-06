@@ -21,7 +21,16 @@ from pathlib import Path
 
 import httpx
 import pytest
-from harness import WAIT_S, ThreadServer, key_tables, log_lines, ready_gate, reserve_socket, status
+from harness import (
+    WAIT_S,
+    ThreadServer,
+    key_tables,
+    log_lines,
+    passing_monitor,
+    ready_gate,
+    reserve_socket,
+    status,
+)
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -368,9 +377,12 @@ def test_authorise_health_reads_nothing() -> None:
 
 def test_authorise_reads_every_other_seriatim_route() -> None:
     """§2.1 step 2 covers health only: a `/seriatim/*` 404 or 405, and a known `/seriatim/*`
-    route with another scope (as S4a's `/seriatim/status` will be), need a key."""
+    route with another scope, `GET /seriatim/status` (TD-slice-4a §2.5), need a key."""
     ring = ring_of(new_key(), new_key())
+    assert classify("GET", b"/seriatim/status") == Route(Kind.SERIATIM, Scope.INFER, True, 200)
     for route in (
+        classify("GET", b"/seriatim/status"),
+        classify("POST", b"/seriatim/status"),
         classify("GET", b"/seriatim/nope"),
         classify("POST", b"/seriatim/health"),
         classify("HEAD", b"/seriatim/health"),
@@ -837,9 +849,8 @@ def test_the_printed_table_loads_and_its_key_is_accepted(fake_ollama, tmp_path, 
     environ = {CONFIG: str(path), P + "OLLAMA_URL": fake_ollama.url, P + "ID": "node-a"}
     settings = load_settings(environ)
     assert keyring(settings).match(key.encode("ascii")) == Principal("client-a", Scope.INFER)
-    server = ThreadServer(
-        app.create_app(settings, gate=ready_gate()[0]), reserve_socket(), lifespan="on"
-    ).start()
+    dispatcher = app.create_app(settings, gate=ready_gate()[0], exposure=passing_monitor(settings))
+    server = ThreadServer(dispatcher, reserve_socket(), lifespan="on").start()
     try:
         url = f"http://127.0.0.1:{server.port}/api/tags"
         headers = {"authorization": f"Bearer {key}", "x-request-id": "a5"}

@@ -1,5 +1,6 @@
 """TD-slice-1 §8.5: the sidecar as a process (R1 to R9), and the singleton lock (REQ-12a,
-REQ-12b, REQ-23).
+REQ-12b, REQ-23). TD-slice-4a's X9: the exposure fixture in a sidecar process (Q14); every
+other process here runs with the harness's fixture, whose addresses all refuse.
 
 The R tests spawn `python -m seriatim_node` through the `sidecar_process` fixture and are
 marked `process`. The unit tests of `acquire_singleton` at the end run in this process, so
@@ -25,6 +26,7 @@ from harness import (
     Hold,
     SidecarProcess,
     closed_port,
+    fixture_file,
     raw_connect,
     status,
     wait_for,
@@ -103,13 +105,38 @@ def _starting_then_admitted(car: SidecarProcess) -> None:
 
 
 @pytest.mark.process
-@pytest.mark.td("R1")
+@pytest.mark.td("R1", "X9")  # X9: with a fixture that refuses everywhere, R1 holds
 def test_r1_startup_quarantine(fake_ollama, sidecar_process):
     fake_ollama.script("POST", "/api/generate", status(200, b'{"done":true}'))
     car = sidecar_process(fake_ollama.url, drain_s=DRAIN_S)
     car.wait_listening()
     _starting_then_admitted(car)
     assert [r.raw_path for r in fake_ollama.requests] == [b"/api/generate"]  # 503s never reach it
+
+
+@pytest.mark.process
+@pytest.mark.td("X9")
+def test_x9_a_fixture_that_connects_refuses_gated_requests(fake_ollama, sidecar_process, tmp_path):
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    fixture = fixture_file(tmp_path / "exposure-connected.json", "connected")
+    car = sidecar_process(fake_ollama.url, drain_s=DRAIN_S, exposure_fixture=fixture)
+    car.wait_listening()
+    seen: list[list[str]] = []
+    deadline = time.monotonic() + DRAIN_S + WAIT_S
+    while seen[-1:] != [["ollama_exposed"]]:  # in the quarantine, then past it
+        assert time.monotonic() < deadline, seen
+        try:
+            resp = _gated(car)
+        except _RESET:  # #114: a reset after a refusal on Windows; retried, never counted
+            continue
+        assert (resp.status_code, resp.json()["error_code"]) == (503, "OLLAMA_EXPOSED")
+        assert resp.headers["x-seriatim-gate"] == "refused" and "retry-after" not in resp.headers
+        health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+        assert (health.status_code, health.json()["status"]) == (503, "degraded")
+        seen.append(health.json()["reasons"])
+        time.sleep(POLL_S)
+    assert seen[0] == ["starting", "ollama_exposed"]  # exposed, never NODE_STARTING
+    assert {r.raw_path for r in fake_ollama.requests} == {b"/api/version"}  # never a gated one
 
 
 @pytest.mark.process

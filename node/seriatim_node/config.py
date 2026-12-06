@@ -9,6 +9,9 @@ environment (REQ-23; S2-R4). Error messages may name a key's id, never its `sha2
 
 So are the `num_ctx` limits (TD-slice-3 §2.2, §6): `[[num_ctx_limits]]` tables, each a
 `pattern` and its `max`, in the file only (Q10). A pattern may be named in a message.
+
+TD-slice-4a's S4a-3 adds the exposure check's two settings (§2.6): the probe timeout, and
+the fixture that replaces the check's listing and probes, in test mode only (Q14).
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ LOCK_VAR = "SERIATIM_NODE_LOCK_DIR"
 ALLOW_VAR = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED"
 KEYS_VAR = "SERIATIM_NODE_KEYS"
 LIMITS_VAR = "SERIATIM_NODE_NUM_CTX_LIMITS"
+FIXTURE_VAR = "SERIATIM_NODE_EXPOSURE_FIXTURE"
 ALLOW_WARNING = ALLOW_VAR + "=true: the sidecar has no authentication (PPE and test mode only)"
 ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode; keys are enforced (PPE and test mode only)"
 NO_KEYS = (
@@ -99,6 +103,8 @@ class Settings(BaseSettings):
     max_body_bytes: int = Field(64 * 2**20, ge=1024)
     body_timeout_s: float = Field(30, gt=0, le=3600)
     health_probe_timeout_s: float = Field(2, gt=0, le=30)
+    exposure_probe_timeout_s: float = Field(5, gt=0, le=30)  # TD-slice-4a Q4
+    exposure_fixture: Path | None = None  # test mode only (TD-slice-4a Q14)
     allow_unauthenticated: bool = False
     lock_dir: Path = Field(default_factory=default_lock_dir)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -234,12 +240,14 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
             " a non-loopback address needs keys and the exposure check (S4a)"
         )
 
-    # 6. The lock directory.
+    # 6. The lock directory, and the exposure fixture (TD-slice-4a Q14): test mode only.
     if not settings.allow_unauthenticated and settings.lock_dir != default_lock_dir():
         raise ConfigError(
             f"{LOCK_VAR}: only the default {str(default_lock_dir())!r} is allowed"
             f" unless {ALLOW_VAR}=true"
         )
+    if not settings.allow_unauthenticated and settings.exposure_fixture is not None:
+        raise ConfigError(f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true")
 
     # 7. The keys (TD-slice-2 §2.2). Ids may be named here; hashes never are.
     _check_keys(settings)
