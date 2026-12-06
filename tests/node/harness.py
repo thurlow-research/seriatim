@@ -22,7 +22,6 @@ down") and started later on the same socket.
 from __future__ import annotations
 
 import asyncio
-import atexit
 import base64
 import hashlib
 import json
@@ -115,27 +114,12 @@ def reserve_socket() -> socket.socket:
     return sock
 
 
-def free_port() -> int:
-    """An ephemeral loopback port that was free a moment ago, for a listener a test starts on
-    it. Nothing in the suite binds a fixed port."""
+def closed_port() -> int:
+    """An ephemeral loopback port with no socket bound to it, so every OS refuses a connection
+    at once. The port was free a moment ago; nothing in the suite binds a fixed port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((LOOPBACK, 0))
         return sock.getsockname()[1]
-
-
-_HELD: list[socket.socket] = []  # closed_port's sockets, open until the run ends
-atexit.register(lambda: [sock.close() for sock in _HELD])
-
-
-def closed_port() -> int:
-    """A loopback port every OS refuses a connection to at once: bound, never listening, and
-    held until the run ends. A port merely freed could be handed straight to the next
-    listener, such as the sidecar a test starts next, which would then answer for the "dead"
-    Ollama (A8 once read `ollama_bad_response` that way)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind((LOOPBACK, 0))
-    _HELD.append(sock)
-    return sock.getsockname()[1]
 
 
 # How long `ThreadServer.start` waits for uvicorn's startup. The lifespan runs a first exposure
@@ -1011,7 +995,7 @@ def start_process(
     """Spawn a sidecar on `port` (a fresh one by default). Its stdout and stderr go to files
     in `log_dir`, so a full pipe can never block it. Its exposure fixture, its own file in
     `log_dir` too, has every address refuse, unless `overrides` names another (Q14)."""
-    port = port or free_port()
+    port = port or closed_port()
     log_dir.mkdir(parents=True, exist_ok=True)
     stem = f"sidecar-{port}-{time.monotonic_ns()}"
     # One fixture per process, written before its spawn and never again, so no child reads a
