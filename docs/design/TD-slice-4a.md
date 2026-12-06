@@ -33,7 +33,8 @@ back into the first 20 lines; ST5's reverse case asserts that health answers whi
 `/api/ps` is still stalled, so it fails if status shares health's connection; X3's slow
 listing returns at `timeout_s − 2 × TIMING_BOUND_S` or earlier.
 
-S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1").
+S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1"), and S4a-2 in §2.2
+("Fixed by S4a-2").
 
 **Implements:**
 - SPEC REQ-19: the fail-closed exposure check, at startup and every 5 minutes;
@@ -441,6 +442,41 @@ def build_status(...) -> dict[str, object]
   no keys and every route passes (Q11; TD-slice-2 Q12). It is false for an `infer` key.
   `admin_state.reason` and `changed_by` are null in the staged state anyway; S4c redacts
   them for `infer` keys through the same flag.
+
+**Fixed by S4a-2** (§1 rows 2 and 9):
+- **The reads live in `status.py`,** so S4a-3's handler stays short and `app.py`, the
+  slowest module to mutate, gains no read logic. They are the module's only I/O:
+  - `read(client, path)` is one streamed `GET`. A 200's body is read up to `BODY_LIMIT`
+    (1 MiB) and stops at the chunk that crosses it, so at most one chunk past the limit is
+    read; exactly 1 MiB is accepted. Any other status is returned with no body read.
+    `httpx.TransportError` (every httpx timeout, a connect error, a broken or truncated
+    response) is `ollama unreachable`; a body its `Content-Encoding` can't decode is
+    `unreadable /api/ps response`;
+  - `read_ollama(client, timeout_s)` runs both reads in one task group under **one**
+    `move_on_after(timeout_s)`, so both deadlines start at the same instant (Q13). A read
+    still running at the deadline is `ollama unreachable`; the other keeps its result.
+    S4a-3 calls it with `status_client` and `health_probe_timeout_s`.
+- **`/api/version` and `/api/ps` share the 1 MiB limit.** An oversized `/api/version`
+  reads as not reachable, like any other response that fails health's rule.
+- **`ollama_version(version_read)`** applies health's rule (200, a JSON object, a non-empty
+  string `version`) and gives the version or None; `reachable` is "not None", so `200 {}` is
+  `reachable: false`. It repeats `app._probe`'s rule, which this PR doesn't touch; S4a-3 may
+  make the probe use it.
+- **`loaded_models(resp, error)`** returns `(None, error)` when `resp` is None (and
+  `ollama unreachable` if no error was given, so `loaded_models: null` never comes without
+  `loaded_models_error`). A JSON `null` body, an empty body and `{"models": null}` are
+  `unreadable /api/ps response`.
+- **`full_view(principal)`** gives `full`: True for None (test mode) and for an `admin`
+  principal, False for `infer`.
+- **`slot_doc(view, now, *, full)`** takes no `wall`: `started_at` comes from the holder's
+  `started_wall`. `build_status` is keyword-only and pure: `node`, `starting` and `slots`
+  (read from the gate first), `now` (the gate's monotonic clock, read after the slots, so
+  `elapsed_s` is never negative), `wall` (the request's time, for `capacity.measured_at`),
+  the two reads, `exposure` (`monitor.current()`) and `full`. `admin_state` is a fresh copy
+  of `STAGED_ADMIN_STATE`, a read-only mapping.
+- **Rounding.** `elapsed_s` is `round(…, 1)`. `drain_remaining_s` is rounded up to 0.1 s with
+  a 1e-9 allowance, so a float such as 0.3 shows as 0.3, not 0.4. Times are RFC 3339 UTC with
+  milliseconds, rounded to the nearest millisecond (the log's `ts` truncates).
 
 ### 2.3 `app.py`
 
