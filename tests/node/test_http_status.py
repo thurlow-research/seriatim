@@ -23,6 +23,7 @@ from harness import (
     FakeClock,
     Hold,
     collect_status_bodies,
+    drip_body,
     exchange_body,
     log_lines,
     monitor_for,
@@ -167,9 +168,14 @@ def test_unauthenticated_test_mode_sees_status_in_full(fake_ollama, sidecar, con
 
 
 @pytest.mark.td("ST5")
-def test_a_stalled_ollama_is_in_the_document(fake_ollama, sidecar):
-    fake_ollama.script("GET", "/api/version", stall_headers())
-    fake_ollama.script("GET", "/api/ps", stall_headers())
+@pytest.mark.parametrize(
+    "behaviour",
+    [stall_headers, lambda: drip_body(100, 0.1)],
+    ids=["headers", "drip"],  # a drip never trips a per-read timeout: the bound is total
+)
+def test_a_stalled_ollama_is_in_the_document(behaviour, fake_ollama, sidecar):
+    fake_ollama.script("GET", "/api/version", behaviour())
+    fake_ollama.script("GET", "/api/ps", behaviour())
     probe_s = 1.0
     car = sidecar(fake_ollama.url, gate=ready_gate()[0], health_probe_timeout_s=probe_s)
     started = time.perf_counter()
