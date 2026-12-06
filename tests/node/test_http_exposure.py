@@ -33,6 +33,7 @@ from harness import (
     FakeClock,
     Hold,
     ThreadServer,
+    all_free,
     collect_status_bodies,
     fixture_file,
     log_lines,
@@ -626,4 +627,4 @@ def test_an_unverified_node_keeps_its_slot_free_for_a_held_upstream(fake_ollama,
     hold.release()
     assert held.result(WAIT_S).status_code == 200  # admitted work runs to completion
     pool.shutdown()
-    assert [s.state.value for s in gate.slots()] == ["free"]
+    wait_for(lambda: all_free(gate))  # freed after the body is sent: the client may see it first
