@@ -33,8 +33,8 @@ back into the first 20 lines; ST5's reverse case asserts that health answers whi
 `/api/ps` is still stalled, so it fails if status shares health's connection; X3's slow
 listing returns at `timeout_s − 2 × TIMING_BOUND_S` or earlier.
 
-S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1"), and S4a-2 in §2.2
-("Fixed by S4a-2").
+S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1"), S4a-2 in §2.2
+("Fixed by S4a-2"), and S4a-3 in §2.3 ("Fixed by S4a-3").
 
 **Implements:**
 - SPEC REQ-19: the fail-closed exposure check, at startup and every 5 minutes;
@@ -422,9 +422,10 @@ def build_status(*, ...) -> dict[str, object]
   - anything else → `(None, <error>)`, never an empty list. The errors are fixed strings:
     `ollama unreachable` (connect error, any timeout, the pool's included), `ollama answered
     <status>` (a status other than 200), `unreadable /api/ps response` (not UTF-8 JSON, a
-    BOM, `NaN` or an infinity, nesting too deep to parse, a `Content-Encoding` other than
-    `identity`, not an object, `models` missing or not a list, an item that isn't an object), and `/api/ps
-    response too large` (over 1 MiB; the body is read up to that and no further).
+    BOM, `NaN` or an infinity, a number that overflows a float such as `1e999` or a lone
+    surrogate escape such as `"\ud800"` (S4a-3), nesting too deep to parse, a
+    `Content-Encoding` other than `identity`, not an object, `models` missing or not a list,
+    an item that isn't an object), and `/api/ps response too large` (over 1 MiB; the body is read up to that and no further).
 - **`slot_doc`** gives every `Slot` property on every slot, so the shape never depends on the
   key:
   - `state`;
@@ -477,7 +478,15 @@ def build_status(*, ...) -> dict[str, object]
   UTF-16 are unreadable), `NaN` and the infinities refused, and nesting too deep to parse
   (`RecursionError`) is unreadable, not an exception. Python's `json.loads` accepts `NaN`,
   and the route's `JSONResponse` (`allow_nan=False`) would then fail with a 500 where §2.3
-  requires a 200 with `loaded_models: null` (#157 review).
+  requires a 200 with `loaded_models: null` (#157 review). S4a-3 found two more
+  values `json.loads` accepts and `JSONResponse` can't serialize: numbers that overflow a
+  float (`1e999` reads as an infinity, without calling `parse_constant`) and a lone
+  surrogate escape (`"\ud800"` reads as a string UTF-8 can't encode) (#158 review and
+  pre-review). So the rule is the serialization itself: `_json` parses, then runs
+  `json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8")`, `JSONResponse`'s
+  own options, and a body that fails is unreadable. That covers `NaN` and the infinities too,
+  so no `parse_constant` or `parse_float` hook is needed. Integers of any size, and surrogate
+  pairs, are kept.
 - **`full_view(principal)`** gives `full`: True for None (test mode) and for an `admin`
   principal, False for `infer`.
 - **`slot_doc(view, now, *, full)`** takes no `wall`: `started_at` comes from the holder's
@@ -541,6 +550,75 @@ def build_status(*, ...) -> dict[str, object]
   one line once the response is sent, the same handling of a failed write. Health keeps
   `scope: none`, `client: null` and `DEBUG`. Status logs `scope: infer`, the key's `client`,
   `model: null`, `outcome: ok`, at `DEBUG` for a 200 and `ERROR` for an internal error (Q12).
+
+**Fixed by S4a-3** (§1 rows 3 to 6, 12, 13, 16 and 17; §2.3 to §2.6):
+- **The monitor the lifespan builds** comes from `_Dispatcher._new_monitor`: `run_check` over
+  `exposure.system_addresses` and `exposure.probe`, or over `fixture_source(exposure_fixture)`,
+  at Ollama's port and `exposure_probe_timeout_s`, on `time.monotonic`, with the default
+  300 s and 30 s. `exposure.py` and `status.py` are imported inside the methods that use them.
+- **The lifespan's order:** the gate, the clients (health's and `status_client`), the proxy,
+  then, in the task group, test mode's warning task, `await monitor.first_check()`,
+  `start_soon(monitor.run)`, `yield`. The warning task starts before the first check, so test
+  mode is announced while the check runs; nothing is served until it ends.
+- **`Proxy`'s monitor is optional,** as its limits are: the app always passes its own, and
+  None, for a proxy a test builds alone (`test_streaming.py`, `test_http.py`), has no
+  exposure step. The refusal records `wait_ms` from the request's arrival, as the 429 does.
+- **Status's `full` fails closed.** The handler reads the principal the dispatcher left; a
+  None gives the full view only when there is no keyring (test mode). With keys, a missing
+  principal is redacted, so a later change that forgets to set it can't show holders to an
+  `infer` caller (pre-review hardening).
+- **`gate.SERIATIM_ROUTES`** maps each path to a `SeriatimPath(methods, scope)`; the 405's
+  `Allow` reads its `methods`. **`Gate.now()`** gives the gate's monotonic clock, for
+  `build_status`'s `now`.
+- **`_seriatim_route(scope, receive, send, where)`** takes the dispatcher's route fields, so
+  health's line is unchanged and status's has `scope: infer` and the key's `client` (null in
+  test mode). Both handlers leave their status under one scope key, and share one outcome
+  table (200 `ok`, 503 `degraded`; anything else is `internal_error`, at `ERROR`).
+- **The handler** reads Ollama first, then `gate.starting()`, `gate.slots()` and `gate.now()`,
+  then the wall clock for `capacity.measured_at`, so the slots are as fresh as the reads.
+  Health's `_probe` keeps its own rule: `status.ollama_version` is not reused, so `app.py`
+  changes no more than the wiring needs. The two agree on a body's status code and on the
+  `version` field, but not on what is readable JSON: health's `json.loads(bytes)` accepts a
+  BOM, UTF-16 and UTF-32, `NaN`, the infinities, `1e999` and lone surrogates anywhere in the
+  document, where
+  status's strict parse (§2.2) refuses them. So a `/api/version` body carrying one of those
+  next to a good `version` is `ok` to health and `reachable: false` to status. Real Ollama
+  sends none of them; status must refuse them, since it serializes what it reads, and health
+  serializes nothing it reads. Health's probe is S1's, and is not changed here (#158 review).
+- **`create_app` refuses the exposure fixture outside test mode** (`ConfigError`, the same
+  message `load_settings` gives), as it refuses no keys: `Settings` built directly never
+  passes `load_settings`, and a fixture would let a file stand in for the real check (Q14;
+  #158 review). `_new_monitor` is reached only through `create_app`'s app.
+- **The harness** (Appendix B): `start_sidecar(…, exposure=…)` takes a factory of the
+  settings, `passing_monitor` by default, a real monitor over `run_check` with
+  `PASSING_ADDRESSES` (192.0.2.10 and 192.0.2.11), both refusing; `monitor_for` builds one
+  over any listing and probe. `start_process` writes the refusing fixture into the log
+  directory (`fixture_file`), not the lock directory, which R4 makes unusable, and
+  `process_env` names it. Each process gets its own fixture file, written once before its
+  spawn, so no child reads a file a later spawn is rewriting (R6 starts four).
+  `ThreadServer.start` waits `START_S`: 10 s plus `check_bound_s` at the default probe
+  timeout (16 s), so a sidecar that runs the real first check starts whatever the host's
+  interfaces. `ThreadServer.call` runs a coroutine on the server's own loop, where X9 runs
+  its extra checks, as the monitor's one-loop contract requires. `collect_status_bodies` adds every status document to
+  `contract_bodies`, which validates it against `NodeStatus`, formats included.
+- **The files** (§9). S4a-3 is 15 files with X9's process case kept: the four modules,
+  `status.py` (the values status can't serialize), `.env.example`, the harness, six test files
+  (`test_http_exposure.py`, `test_http_status.py`, `test_config.py`, `test_process.py`,
+  `test_http.py`, `test_auth.py`), `SPEC.md` and this TD. `TD-slice-2.md`'s four table
+  lines (Appendix B's §3 step 9 and §4 row) move to S4a-4, which changes the earlier TDs
+  anyway, to make room for `status.py` (#158 review). `test_http_auth.py` is not changed:
+  ST5's auth rows are in `test_http_status.py`, and its A12 and A13 sidecars, built with
+  `create_app` and serving ungated routes only, run the real check (on a macOS runner its
+  `utun` link-local timeouts make each start wait about one probe timeout), which
+  `START_S` covers. `test_exposure.py` is not changed either: X6 and X9 are tested through the
+  app, and its unmarked monitor and fixture tests stay as they are.
+- **X6** drives the lifespan by hand with a scripted check, an injected clock and sleep;
+  recovery and `Retry-After` are tested over sockets, with a sleep the test releases.
+  **X9**'s process case runs in `test_process.py`, and R1 carries X9 too: with every address
+  refusing, R1 holds.
+- **ST5** also asserts that `started_at` is rounded to the millisecond, not truncated
+  (x.1236 s shows `.124`), and that the status line is `ERROR` with a 500 when the handler
+  fails.
 
 ### 2.4 `proxy.py`
 
@@ -765,7 +843,7 @@ issuecomment-7444376370):
 | X7 | Config, REQ-15 lifted: `0.0.0.0`, `::` and `192.0.2.10` are accepted with keys and without the flag; refused with no keys, and with the flag whatever the keys (S2-R2), each exit 2 naming `SERIATIM_NODE_LISTEN_HOST` and what is missing. `127.0.0.1` and `::1` are accepted in every mode. `localhost`, `example.com` and an IPv6 literal with a zone → exit 2. `LISTEN_PORT` equal to the upstream's port → exit 2. `main()` with keys and `0.0.0.0` passes that host to `uvicorn.run` (patched, as A4 does) | 15, 23 |
 | X8 | The real address list and probe, on each OS of the test matrix (`ubuntu`, `windows`, `macos`): `system_addresses()` has no loopback address and no duplicate; every IPv6 link-local address has a scope id above 0 and its second group cleared; it contains the address the OS picks as the source of a UDP socket connected to `192.0.2.1` (which sends nothing), when the runner has a route. `run_check` with the real probe: a listener on `127.0.0.1` → `local_only`, within the probe timeout per round of 32 plus `TIMING_BOUND_S`, with nothing in `failed` but IPv6 link-local `TIMEOUT`s (S4a-R18; a macOS runner's `utun0` to `utun3`, which run to the full timeout), printed with their interfaces; the same port listening on `0.0.0.0` → `exposed`, with that source address among the accepting ones. The time of a refused probe is printed, so Windows' delay is on record | 19, 46 |
 | X9 | The fixture: `SERIATIM_NODE_EXPOSURE_FIXTURE` without `ALLOW_UNAUTHENTICATED` → exit 2 naming it. A sidecar process with a fixture that says `connected` → `OLLAMA_EXPOSED` on a gated request and `ollama_exposed` in health; with `refused` everywhere, R1's `NODE_STARTING` and then 200 hold. A fixture rewritten between two checks (component level) changes the next result; a malformed one → `listing_failed` | 19, 23 |
-| ST1 | `loaded_models`: the `/api/ps` response captured in `tests/fixtures/ollama-0.40.19.json` → its `models` list, equal as JSON; an empty `models` list → `[]` with no error. `(None, error)` for a connect error, a timeout, 500, a body that isn't JSON, `[]`, `{}`, `{"models": {}}`, `{"models": [1]}` and a body over 1 MiB, each with its fixed error string; never `[]` | 17 |
+| ST1 | `loaded_models`: the `/api/ps` response captured in `tests/fixtures/ollama-0.40.19.json` → its `models` list, equal as JSON; an empty `models` list → `[]` with no error. `(None, error)` for a connect error, a timeout, 500, a body that isn't JSON, a number that overflows a float (`1e999`) or a lone surrogate escape (S4a-3), `[]`, `{}`, `{"models": {}}`, `{"models": [1]}` and a body over 1 MiB, each with its fixed error string; never `[]` | 17 |
 | ST2 | `slot_doc` and `build_status`, with an admin view: a free slot (every holder field null); a held one (`path`, the raw `model`, `request_id`, `started_at` from the injected wall clock, `elapsed_s` from the injected monotonic clock); a draining one (`drain_remaining_s`); a stuck one (the holder kept); slots in the gate's order. `starting` follows the quarantine; `version` is the package's; `ollama.reachable` and `ollama.version` follow `/api/version` (200 with a version; down; 200 `{}`) | 17 |
 | ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
 | ST4 | The staged placeholders: `capacity` is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included | 16, 17, 19a |
@@ -925,7 +1003,7 @@ An `exposure` line, and a refused request's line:
   known `/seriatim/*` route with the `infer` scope; it gains `classify("GET",
   b"/seriatim/status")` itself (S4a-3).
 - **TD-slice-2 §4's** status row loses its "S4a:" prefix, and **§3 step 9** names the
-  exposure codes as built (S4a-3).
+  exposure codes as built (S4a-4; planned for S4a-3, moved for its file budget).
 - **The P tests** send the `infer` key from `ppe/data/keys.json`, and the `admin` key for
   P4's pull and delete and for every gate probe (an unknown gated pair) (S4a-5, Q16). What each checks is unchanged. S0b's checks and the
   capture tool go straight to Ollama, so they need no key.

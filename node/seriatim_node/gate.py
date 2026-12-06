@@ -6,7 +6,8 @@ REQ-20a, REQ-5). The gate holds the slots, leases, the startup quarantine and th
 Every method is synchronous and never awaits, so admission is atomic on the single event
 loop (TD §3.2). Times are monotonic (`clock`); the wall clock (`wall`) is only recorded in
 `HolderInfo.started_wall` for display. TD-slice-3's S3-3 adds the holder's `model`
-(`Lease.set_model`).
+(`Lease.set_model`). TD-slice-4a's S4a-3 gives each Seriatim path its scope
+(`SeriatimPath`) and adds `/seriatim/status`, and `Gate.now` for status's `elapsed_s`.
 """
 
 from __future__ import annotations
@@ -72,9 +73,20 @@ class Route:
     seriatim_status: int | None  # 200 known, 404 unknown path, 405 wrong method (SERIATIM only)
 
 
+@dataclass(frozen=True)
+class SeriatimPath:
+    """A path Seriatim serves itself: its methods and the scope they need (TD-slice-4a §2.5)."""
+
+    methods: frozenset[str]
+    scope: Scope
+
+
 # Every table holds (method, raw_path); paths are compared as bytes, never decoded.
-SERIATIM_ROUTES: Mapping[bytes, frozenset[str]] = MappingProxyType(
-    {b"/seriatim/health": frozenset({"GET"})}
+SERIATIM_ROUTES: Mapping[bytes, SeriatimPath] = MappingProxyType(
+    {
+        b"/seriatim/health": SeriatimPath(frozenset({"GET"}), Scope.NONE),
+        b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.INFER),
+    }
 )
 UNGATED_INFER: frozenset[tuple[str, bytes]] = frozenset(
     {
@@ -125,13 +137,13 @@ def classify(method: str, raw_path: bytes) -> Route:
     """
     if raw_path == b"/seriatim" or raw_path.startswith(b"/seriatim/"):
         # An unlisted `/seriatim/*` pair takes the contract's unknown-endpoint scope, `admin`
-        # (TD-slice-2 §2.3, S2-R3); health needs none.
-        methods = SERIATIM_ROUTES.get(raw_path)
-        if methods is None:
+        # (TD-slice-2 §2.3, S2-R3); a listed one, its own: none for health, `infer` for status.
+        known = SERIATIM_ROUTES.get(raw_path)
+        if known is None:
             return Route(Kind.SERIATIM, Scope.ADMIN, False, 404)
-        if method not in methods:
+        if method not in known.methods:
             return Route(Kind.SERIATIM, Scope.ADMIN, False, 405)
-        return Route(Kind.SERIATIM, Scope.NONE, True, 200)
+        return Route(Kind.SERIATIM, known.scope, True, 200)
     pair = (method, raw_path)
     if pair in UNGATED_INFER:
         return _UNGATED_INFER
@@ -274,6 +286,10 @@ class Gate:
         for s in self._slots:
             if s.state is SlotState.DRAINING and s.drain_until <= now:
                 s.state = SlotState.FREE
+
+    def now(self) -> float:
+        """The gate's monotonic clock, for times shown against its holders (TD-slice-4a §2.2)."""
+        return self._clock()
 
     def starting(self) -> bool:
         now = self._clock()

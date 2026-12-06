@@ -21,7 +21,16 @@ from pathlib import Path
 
 import httpx
 import pytest
-from harness import WAIT_S, ThreadServer, key_tables, log_lines, ready_gate, reserve_socket, status
+from harness import (
+    WAIT_S,
+    ThreadServer,
+    key_tables,
+    log_lines,
+    passing_monitor,
+    ready_gate,
+    reserve_socket,
+    status,
+)
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -368,9 +377,12 @@ def test_authorise_health_reads_nothing() -> None:
 
 def test_authorise_reads_every_other_seriatim_route() -> None:
     """§2.1 step 2 covers health only: a `/seriatim/*` 404 or 405, and a known `/seriatim/*`
-    route with another scope (as S4a's `/seriatim/status` will be), need a key."""
+    route with another scope, `GET /seriatim/status` (TD-slice-4a §2.5), need a key."""
     ring = ring_of(new_key(), new_key())
+    assert classify("GET", b"/seriatim/status") == Route(Kind.SERIATIM, Scope.INFER, True, 200)
     for route in (
+        classify("GET", b"/seriatim/status"),
+        classify("POST", b"/seriatim/status"),
         classify("GET", b"/seriatim/nope"),
         classify("POST", b"/seriatim/health"),
         classify("HEAD", b"/seriatim/health"),
@@ -732,6 +744,24 @@ def test_create_app_refuses_no_keys_without_the_flag() -> None:
     assert app.create_app(Settings(keys=(), allow_unauthenticated=True)).keyring is None
 
 
+@pytest.mark.td("X9")
+def test_create_app_refuses_the_exposure_fixture_without_the_flag(tmp_path: Path) -> None:
+    """Fail closed (TD-slice-4a Q14): `Settings` built directly with the fixture and keys, but
+    not in test mode, would let a file stand in for the real exposure check."""
+    fixture = tmp_path / "exposure.json"
+    key = KeyConfig(id="a", scope="infer", sha256=sha(new_key()))
+    with pytest.raises(ConfigError) as e:
+        app.create_app(Settings(keys=(key,), exposure_fixture=fixture))
+    assert str(e.value) == (
+        "SERIATIM_NODE_EXPOSURE_FIXTURE: allowed only with SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true"
+    )
+    assert app.create_app(Settings(keys=(key,))).keyring is not None  # no fixture: served
+    served = app.create_app(
+        Settings(keys=(key,), exposure_fixture=fixture, allow_unauthenticated=True)
+    )
+    assert served.keyring is not None
+
+
 def test_create_app_refuses_keys_the_keyring_refuses() -> None:
     """`Settings` built directly with a repeated key: the keyring's refusal, as a
     `ConfigError` that names the id and never the hash (§2.2)."""
@@ -837,9 +867,8 @@ def test_the_printed_table_loads_and_its_key_is_accepted(fake_ollama, tmp_path, 
     environ = {CONFIG: str(path), P + "OLLAMA_URL": fake_ollama.url, P + "ID": "node-a"}
     settings = load_settings(environ)
     assert keyring(settings).match(key.encode("ascii")) == Principal("client-a", Scope.INFER)
-    server = ThreadServer(
-        app.create_app(settings, gate=ready_gate()[0]), reserve_socket(), lifespan="on"
-    ).start()
+    dispatcher = app.create_app(settings, gate=ready_gate()[0], exposure=passing_monitor(settings))
+    server = ThreadServer(dispatcher, reserve_socket(), lifespan="on").start()
     try:
         url = f"http://127.0.0.1:{server.port}/api/tags"
         headers = {"authorization": f"Bearer {key}", "x-request-id": "a5"}
