@@ -434,6 +434,37 @@ def blocking_probe(blocked: Address, release: threading.Event):
 
 
 @pytest.mark.td("X3")
+def test_a_link_local_address_never_probed_is_never_discounted(monkeypatch):
+    # §2.1 step 3: an address still queued at the probes' deadline was never probed, so it
+    # counts even where S4a-R18 would discount a link-local probe that ran and timed out.
+    monkeypatch.setattr(exposure, "PROBE_THREADS", 1)  # A, then l1 holds the only thread
+    timeout_s = 0.2
+    l1 = Address(IPv6Address(LINK_LOCAL | 0x10), 4)
+    l2 = Address(IPv6Address(LINK_LOCAL | 0x11), 5)
+    release = threading.Event()
+    try:
+        r = check(listed(A, l1, l2), blocking_probe(l1, release), timeout_s=timeout_s)
+    finally:
+        release.set()
+    assert (r.state, r.reason, r.failed) == (
+        Exposure.UNVERIFIED,
+        "probe_timeout",
+        ((l1, Outcome.TIMEOUT, ""), (l2, Outcome.TIMEOUT, exposure.NOT_STARTED)),
+    )
+    # The same with nothing left queued: the started link-local timeout is discounted.
+    release = threading.Event()
+    try:
+        r = check(listed(A, l1), blocking_probe(l1, release), timeout_s=timeout_s)
+    finally:
+        release.set()
+    assert (r.state, r.reason, r.failed) == (
+        Exposure.LOCAL_ONLY,
+        "refused",
+        ((l1, Outcome.TIMEOUT, ""),),
+    )
+
+
+@pytest.mark.td("X3")
 def test_a_probe_that_never_returns_is_a_timeout_at_the_probes_bound():
     timeout_s = 0.2
     bound = probes_bound_s(timeout_s)
@@ -587,7 +618,9 @@ def test_run_checks_own_failure_is_check_failed_and_logs_the_type_only(capsys):
 @pytest.mark.parametrize("took", [0.0, 10.0])
 def test_a_pass_goes_stale_from_its_checks_start(took):
     clock = Clock(1000.0)
-    monitor = monitor_of([result(Exposure.LOCAL_ONLY, 1000.0)], clock, took=took)
+    r = result(Exposure.LOCAL_ONLY, 1000.0, took=took)
+    assert r.finished_at == 1000.0 + took  # the 10 s check ends at 1010
+    monitor = monitor_of([r], clock, took=took)
     anyio.run(monitor.first_check)
     assert monitor.stale_after_s == 300 + check_bound_s(5.0) == 316
     clock.now = 1316.0

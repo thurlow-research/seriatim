@@ -195,6 +195,9 @@ def probe(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
 PROBE_THREADS = 32  # the check's own limiter, so probes never take the shared thread pool
 
 
+NOT_STARTED = "not_started"  # a leftover address's mark in `failed`: its probe never began
+
+
 def probes_bound_s(timeout_s: float) -> float:
     """How long the probes may run, all together (§2.1, "The probes' bound")."""
     return 2 * timeout_s + 1
@@ -214,11 +217,13 @@ def combine(
     kinds = {o for _, o, _ in outcomes}
     # S4a-R18 (Q18): an IPv6 link-local TIMEOUT (a macOS `utun` address, say) doesn't make
     # the check uncertain once another address has answered definitely. It stays in `failed`.
+    # An address that was never probed (`NOT_STARTED`) always counts (§2.1, step 3).
     definite = bool(kinds & {Outcome.REFUSED, Outcome.CONNECTED})
     timeouts = [
         a
-        for a, o, _ in outcomes
-        if o is Outcome.TIMEOUT and not (definite and a.ip.version == 6 and a.ip.is_link_local)
+        for a, o, n in outcomes
+        if o is Outcome.TIMEOUT
+        and not (definite and n != NOT_STARTED and a.ip.version == 6 and a.ip.is_link_local)
     ]
     if exposed:
         state, reason = Exposure.EXPOSED, "connected"
@@ -252,14 +257,21 @@ async def _probe_all(
     addresses: list[Address], probe: Probe, port: int, timeout_s: float
 ) -> list[tuple[Address, Outcome, str]]:
     """Every probe at once, at most `PROBE_THREADS` running; a probe still running at the
-    probes' deadline counts as `TIMEOUT`, and one that raises as `ERROR` with its type."""
+    probes' deadline counts as `TIMEOUT`, and one that raises as `ERROR` with its type. An
+    address whose probe never got a thread is a `TIMEOUT` marked `NOT_STARTED`, which
+    S4a-R18 never discounts."""
     limiter = anyio.CapacityLimiter(PROBE_THREADS)
     done: dict[int, tuple[Outcome, str]] = {}
+    started: set[int] = set()
+
+    def run(i: int, address: Address) -> tuple[Outcome, str]:
+        started.add(i)  # in the probe's own thread, once the limiter has let it in
+        return probe(address, port, timeout_s)
 
     async def one(i: int, address: Address) -> None:
         try:
             done[i] = await anyio.to_thread.run_sync(
-                probe, address, port, timeout_s, abandon_on_cancel=True, limiter=limiter
+                run, i, address, abandon_on_cancel=True, limiter=limiter
             )
         except Exception as e:
             done[i] = (Outcome.ERROR, type(e).__name__)
@@ -268,7 +280,10 @@ async def _probe_all(
         async with anyio.create_task_group() as tg:
             for i, address in enumerate(addresses):
                 tg.start_soon(one, i, address)
-    return [(a, *done.get(i, (Outcome.TIMEOUT, ""))) for i, a in enumerate(addresses)]
+    return [
+        (a, *done.get(i, (Outcome.TIMEOUT, "" if i in started else NOT_STARTED)))
+        for i, a in enumerate(addresses)
+    ]
 
 
 async def run_check(
