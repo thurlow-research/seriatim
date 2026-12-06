@@ -47,8 +47,9 @@ from seriatim_node.exposure import (
     system_addresses,
 )
 
-DOC6 = 0x20010DB8 << 96  # 2001:db8::/32 (RFC 3849)
-LINK_LOCAL = 0xFE80 << 112  # fe80::/10
+DOC6 = 0x20010DB8 << 96  # the IPv6 documentation prefix (RFC 3849)
+LINK_LOCAL = 0xFE80 << 112  # the IPv6 link-local prefix
+IPV4_LINK_LOCAL = IPv4Address((169 << 24) | (254 << 16) | 0x0101)  # in 169.254/16
 A = Address(IPv4Address("192.0.2.10"))
 B = Address(IPv4Address("192.0.2.11"))
 C = Address(IPv4Address("192.0.2.12"))
@@ -334,12 +335,12 @@ def test_the_list_keeps_every_non_loopback_address_once_in_numeric_order(monkeyp
         "get_adapters",
         lambda: [
             FakeAdapter("127.0.0.1", ("::1", 0, 0), "192.0.2.10", link_local),
-            FakeAdapter("192.0.2.9", "169.254.1.1", (v6(DOC6 | 1), 0, 4), link_local),
+            FakeAdapter("192.0.2.9", str(IPV4_LINK_LOCAL), (v6(DOC6 | 1), 0, 4), link_local),
             FakeAdapter("192.0.2.10", (v6(LINK_LOCAL | 0x10), 0, 2)),
         ],
     )
     assert system_addresses() == [
-        Address(IPv4Address("169.254.1.1")),  # IPv4 link-local is kept
+        Address(IPV4_LINK_LOCAL),  # IPv4 link-local is kept
         Address(IPv4Address("192.0.2.9")),  # numeric order, not text order
         Address(IPv4Address("192.0.2.10")),  # once
         Address(IPv6Address(DOC6 | 1)),  # a global address: the scope id is not kept
