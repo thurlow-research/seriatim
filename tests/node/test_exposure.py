@@ -73,7 +73,7 @@ def table_probe(table: dict[Address, Outcome], seen: list[Address] | None = None
     """A probe that answers from `table`, `REFUSED` for an address it doesn't name."""
 
     def fake(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
-        assert port == PORT
+        assert (port, timeout_s) == (PORT, 1.0)  # check()'s default timeout
         if seen is not None:
             seen.append(address)
         return table.get(address, Outcome.REFUSED), ""
@@ -131,7 +131,9 @@ def listed(*addresses: Address) -> Callable[[], list[Address]]:
 
 @pytest.mark.td("X1")
 def test_one_connected_address_makes_the_node_exposed(capsys):
-    r = check(listed(A, B, C), table_probe({B: Outcome.CONNECTED}))
+    ticks = iter([10.0, 12.5])
+    r = check(listed(A, B, C), table_probe({B: Outcome.CONNECTED}), clock=lambda: next(ticks))
+    assert (r.started_at, r.finished_at) == (10.0, 12.5)
     assert (r.state, r.reason, r.probed, r.exposed, r.failed) == (
         Exposure.EXPOSED,
         "connected",
@@ -210,6 +212,49 @@ def test_a_listing_that_cant_be_trusted_is_unverified(monkeypatch, entries):
         (),
     )
     assert seen == []
+
+
+def listing_error(fn: Callable[[], object]) -> str:
+    with pytest.raises(ListingError) as info:
+        fn()
+    return str(info.value)
+
+
+@pytest.mark.td("X2")
+def test_each_listing_failure_says_why_without_an_address(monkeypatch, tmp_path):
+    cases = [
+        ((), "no non-loopback address"),
+        (((v6(LINK_LOCAL | 0x10), 0, 0),), "a link-local address has no interface index"),
+        (
+            ((v6(LINK_LOCAL | (5 << 96) | 0x10), 0, 7),),
+            "a link-local address has two different interface indices",
+        ),
+        (((v6(DOC6 | 1), 0),), "an interface address could not be parsed"),
+        (((v6(DOC6 | 1) + "%eth0", 0, 0),), "an interface address could not be parsed"),
+        (("192.0.2.300",), "an interface address could not be parsed"),
+    ]
+    for entries, message in cases:
+        adapters(monkeypatch, *entries)
+        assert listing_error(system_addresses) == message
+
+    def boom() -> list[Address]:
+        raise RuntimeError("192.0.2.10")
+
+    monkeypatch.setattr(exposure.ifaddr, "get_adapters", boom)
+    assert listing_error(system_addresses) == "the interfaces could not be listed"
+    assert listing_error(lambda: anyio.run(exposure._list, boom, 1.0)) == (
+        "the addresses could not be listed"
+    )
+    assert listing_error(lambda: anyio.run(exposure._list, listed(), 1.0)) == (
+        "no address listed in time"
+    )
+    path = tmp_path / "exposure.json"
+    path.write_text('{"listing": "error"}', encoding="utf-8")
+    assert listing_error(lambda: exposure.read_fixture(path)) == "the fixture fails the listing"
+    path.write_text('{"listing": "ok"}', encoding="utf-8")
+    assert listing_error(lambda: exposure.read_fixture(path)) == (
+        "the exposure fixture could not be read"
+    )
 
 
 @pytest.mark.td("X2")
@@ -493,6 +538,7 @@ def test_run_checks_own_failure_is_check_failed_and_logs_the_type_only(capsys):
     anyio.run(monitor.first_check)  # the check callable itself raises
     assert monitor.result is not None
     assert (monitor.result.reason, monitor.result.error) == ("check_failed", "RuntimeError")
+    assert (monitor.result.started_at, monitor.result.finished_at) == (1000.0, 1000.0)
     first, second = lines(capsys)
     for line, error in ((first, "ZeroDivisionError"), (second, "RuntimeError")):
         assert (line["level"], line["reason"], line["error"]) == ("ERROR", "check_failed", error)
@@ -775,19 +821,20 @@ def test_the_fixture_replaces_the_listing_and_the_probes(tmp_path):
                 "addresses": [
                     {"address": "192.0.2.10", "outcome": "refused"},
                     {"address": "198.51.100.7", "outcome": "connected"},
-                    {"address": v6(LINK_LOCAL | 0x10), "scope_id": 3, "outcome": "refused"},
+                    {"address": v6(LINK_LOCAL | 0x10), "scope_id": 3, "outcome": "connected"},
                 ]
             }
         ),
         encoding="utf-8",
     )
     list_addresses, fixture_probe = fixture_source(path)
+    assert fixture_probe(A, PORT, 1.0) == (Outcome.ERROR, "")  # nothing read yet
     t0 = time.perf_counter()
     r = check(list_addresses, fixture_probe)
     assert (r.state, r.probed, r.exposed) == (
         Exposure.EXPOSED,
         3,
-        (Address(IPv4Address("198.51.100.7")),),
+        (Address(IPv4Address("198.51.100.7")), Address(IPv6Address(LINK_LOCAL | 0x10), 3)),
     )
     # Rewritten between two checks: the next check reads it again.
     entries = [

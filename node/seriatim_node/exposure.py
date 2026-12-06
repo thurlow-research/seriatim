@@ -423,13 +423,15 @@ _ENTRY_KEYS = frozenset({"address", "scope_id", "outcome"})
 
 
 def _fixture_entry(entry: object) -> tuple[Address, Outcome]:
+    """One entry; a `ValueError` for anything malformed, which `read_fixture` reports."""
+    # address and outcome, an optional scope_id, and nothing else
     if not isinstance(entry, dict) or not {"address", "outcome"} <= set(entry) <= _ENTRY_KEYS:
-        raise ValueError("a fixture entry needs address and outcome, and nothing else")
+        raise ValueError
     scope_id = entry.get("scope_id", 0)
-    if type(scope_id) is not int or scope_id < 0:
-        raise ValueError("a fixture scope_id must be a whole number")
+    if type(scope_id) is not int or scope_id < 0:  # a whole number, never a bool
+        raise ValueError
     if not isinstance(entry["address"], str) or not isinstance(entry["outcome"], str):
-        raise ValueError("a fixture address and outcome must be strings")
+        raise ValueError
     return Address(ip_address(entry["address"]), scope_id), Outcome(entry["outcome"])
 
 
@@ -441,9 +443,9 @@ def read_fixture(path: Path) -> dict[Address, Outcome]:
         if data == {"listing": "error"}:
             raise ListingError("the fixture fails the listing")
         if not isinstance(data, dict) or set(data) != {"addresses"}:
-            raise ValueError("a fixture is an object with addresses only")
+            raise ValueError  # an object with addresses only
         if not isinstance(data["addresses"], list):
-            raise ValueError("a fixture's addresses must be a list")
+            raise ValueError
         return dict(_fixture_entry(e) for e in data["addresses"])
     except (OSError, ValueError) as e:  # json.JSONDecodeError and UnicodeError are ValueErrors
         raise ListingError("the exposure fixture could not be read") from e
