@@ -328,6 +328,9 @@ def test_a_hung_listing_holds_one_daemon_thread_and_is_never_started_twice(monke
         elapsed = time.perf_counter() - t0
         (thread,) = threads  # the second check started none
         assert thread.daemon and thread.is_alive()
+        assert thread.name == "seriatim-exposure-listing"
+        with pytest.raises(ListingError, match="^an earlier listing is still running$"):
+            anyio.run(exposure._list_in_daemon, hung)
     finally:
         release.set()
     assert (first.reason, second.reason) == ("listing_failed", "listing_failed")
@@ -361,6 +364,20 @@ def test_a_listing_that_raises_a_base_exception_is_unverified(monkeypatch):
     for thread in threads:
         thread.join(WAIT_S)  # it reports the exception after it has handed back
     assert [e.exc_type for e in errors] == [Stop, Stop]
+
+
+@pytest.mark.td("X2")
+def test_the_listing_thread_hands_back_its_result_or_its_exception():
+    """#159: what the listing returns, or the exception it raised, itself."""
+    error = OSError(errno.EACCES, "denied")
+
+    def fails() -> list[Address]:
+        raise error
+
+    assert anyio.run(exposure._list_in_daemon, listed(A, B)) == [A, B]
+    with pytest.raises(OSError) as e:
+        anyio.run(exposure._list_in_daemon, fails)
+    assert e.value is error
 
 
 @pytest.mark.td("X2")
