@@ -45,7 +45,14 @@ import yaml
 
 from seriatim_node.app import RequestLog, _Dispatcher, create_app
 from seriatim_node.config import Settings, load_settings
-from seriatim_node.exposure import Address, ExposureMonitor, Outcome, Probe, run_check
+from seriatim_node.exposure import (
+    Address,
+    ExposureMonitor,
+    Outcome,
+    Probe,
+    check_bound_s,
+    run_check,
+)
 from seriatim_node.gate import Gate, SlotState
 
 LOOPBACK = "127.0.0.1"
@@ -115,16 +122,26 @@ def closed_port() -> int:
         return sock.getsockname()[1]
 
 
+# How long `ThreadServer.start` waits for uvicorn's startup. The lifespan runs a first exposure
+# check before uvicorn reports it started (TD-slice-4a Q2); a test that builds the app without
+# a monitor or a fixture (A12, A13) runs the real one, whose time depends on the host's
+# interfaces, up to `check_bound_s` at the default probe timeout (16 s). So the wait is that
+# bound plus the 10 s every other startup has, and never depends on the host.
+START_S = 10 + check_bound_s(Settings.model_fields["exposure_probe_timeout_s"].default)
+
+
 class ThreadServer:
     """Runs an ASGI app under uvicorn (h11) on a given socket, in a background thread."""
 
     def __init__(self, app: Any, sock: socket.socket, *, lifespan: str) -> None:
         self.sock = sock
         self.port: int = sock.getsockname()[1]
+        self.loop: asyncio.AbstractEventLoop | None = None  # the server's, from its first call
 
         # uvicorn inspects the app's signature to tell an app from a factory. Under mutmut the
         # app's methods take (*args, **kwargs), so it is always handed a plain 3-argument one.
         async def asgi(scope, receive, send):
+            self.loop = asyncio.get_running_loop()
             await app(scope, receive, send)
 
         config = uvicorn.Config(
@@ -145,12 +162,18 @@ class ThreadServer:
 
     def start(self) -> ThreadServer:
         self.thread.start()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + START_S
         while not self.server.started:
             if not self.thread.is_alive() or time.monotonic() > deadline:
                 raise RuntimeError("the test server did not start")
             time.sleep(0.005)
         return self
+
+    def call(self, fn: Callable[[], Awaitable[object]]) -> object:
+        """Run `fn()` on the server's own event loop and wait for it: the app's objects, such
+        as its exposure monitor, belong to that one loop."""
+        assert self.loop is not None, "the server has not started"
+        return asyncio.run_coroutine_threadsafe(fn(), self.loop).result(WAIT_S)
 
     def stop(self) -> None:
         self.server.should_exit = True
@@ -970,12 +993,14 @@ def start_process(
     **overrides: object,
 ) -> SidecarProcess:
     """Spawn a sidecar on `port` (a fresh one by default). Its stdout and stderr go to files
-    in `log_dir`, so a full pipe can never block it. Its exposure fixture, in `log_dir` too,
-    has every address refuse, unless `overrides` names another (Q14)."""
+    in `log_dir`, so a full pipe can never block it. Its exposure fixture, its own file in
+    `log_dir` too, has every address refuse, unless `overrides` names another (Q14)."""
     port = port or closed_port()
     log_dir.mkdir(parents=True, exist_ok=True)
-    fixture = fixture_file(log_dir / "exposure-refused.json", "refused")
     stem = f"sidecar-{port}-{time.monotonic_ns()}"
+    # One fixture per process, written before its spawn and never again, so no child reads a
+    # file that a later spawn is rewriting (or, on Windows, holds it open against the write).
+    fixture = fixture_file(log_dir / f"{stem}-exposure.json", "refused")
     out = open(log_dir / f"{stem}.out", "wb")  # closed by close_files
     err_path = log_dir / f"{stem}.err"
     err = open(err_path, "wb")  # closed by close_files

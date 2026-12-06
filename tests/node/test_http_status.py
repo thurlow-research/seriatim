@@ -164,6 +164,44 @@ def test_unauthenticated_test_mode_sees_status_in_full(fake_ollama, sidecar, con
     assert contract_bodies.status == [resp.content]
 
 
+# A number that overflows a float is valid JSON, but `json.loads` reads it as an infinity, which
+# `parse_constant` never sees and the route's `JSONResponse` can't serialize.
+OVERFLOWING = [b"1e999", b"-1e999"]
+
+
+@pytest.mark.td("ST1")
+@pytest.mark.parametrize("number", OVERFLOWING)
+def test_a_number_that_overflows_a_float_is_unreadable(number):
+    ps = httpx.Response(200, content=b'{"models": [{"size": %s}]}' % number)
+    assert status_module.loaded_models(ps, None) == (None, status_module.PS_UNREADABLE)
+    version = httpx.Response(200, content=b'{"version": "0.40.19", "x": %s}' % number)
+    assert status_module.ollama_version((version, None)) is None
+
+
+@pytest.mark.td("ST1")
+def test_a_large_integer_and_a_finite_float_are_kept():
+    big = 10**400  # an int of any size serializes; only a float can overflow
+    ps = httpx.Response(200, content=b'{"models": [{"size": %d, "f": 1.5e308}]}' % big)
+    assert status_module.loaded_models(ps, None) == ([{"size": big, "f": 1.5e308}], None)
+
+
+@pytest.mark.td("ST5")
+@pytest.mark.parametrize("number", OVERFLOWING)
+def test_an_overflowing_ps_number_is_a_200_with_an_error(number, fake_ollama, sidecar):
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    body = b'{"models": [{"name": "m", "size": %s}]}' % number
+    fake_ollama.script(
+        "GET", "/api/ps", status(200, body, [(b"content-type", b"application/json")])
+    )
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=KEYS)
+    resp = get_status(car, bearer(ADMIN))
+    assert resp.status_code == 200
+    doc = resp.json()
+    assert doc["loaded_models"] is None
+    assert doc["loaded_models_error"] == "unreadable /api/ps response"
+    assert doc["ollama"]["reachable"] is True
+
+
 # --- ST5: status's own client -----------------------------------------------------------------
 
 

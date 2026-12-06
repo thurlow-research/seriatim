@@ -120,12 +120,24 @@ def _refuse_constant(name: str) -> object:
     raise ValueError(f"{name} is not standard JSON")
 
 
+def _finite_float(text: str) -> float:
+    """A JSON number with a fraction or an exponent, refused if it overflows to an infinity:
+    `1e999` is valid JSON, but `float` reads it as `inf`, which `parse_constant` never sees."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} overflows a float")
+    return value
+
+
 def _json(resp: httpx.Response) -> object:
     """The body as JSON, or None for one that isn't standard UTF-8 JSON (`null` reads as None
     too). As `num_ctx.parse_body`: UTF-8 only, a BOM refused, and so are nesting too deep to
-    parse and `NaN` and the infinities, which the route's `JSONResponse` couldn't serialize."""
+    parse and `NaN` and the infinities, which the route's `JSONResponse` couldn't serialize,
+    whether written as constants or as numbers that overflow a float (`1e999`, `-1e999`).
+    Integers of any size are kept: they serialize."""
     try:
-        doc: object = json.loads(resp.content.decode("utf-8"), parse_constant=_refuse_constant)
+        text = resp.content.decode("utf-8")
+        doc: object = json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
     except (ValueError, RecursionError):  # not UTF-8, a BOM, a constant, not JSON, too deep
         return None
     return doc

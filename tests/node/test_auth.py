@@ -744,6 +744,24 @@ def test_create_app_refuses_no_keys_without_the_flag() -> None:
     assert app.create_app(Settings(keys=(), allow_unauthenticated=True)).keyring is None
 
 
+@pytest.mark.td("X9")
+def test_create_app_refuses_the_exposure_fixture_without_the_flag(tmp_path: Path) -> None:
+    """Fail closed (TD-slice-4a Q14): `Settings` built directly with the fixture and keys, but
+    not in test mode, would let a file stand in for the real exposure check."""
+    fixture = tmp_path / "exposure.json"
+    key = KeyConfig(id="a", scope="infer", sha256=sha(new_key()))
+    with pytest.raises(ConfigError) as e:
+        app.create_app(Settings(keys=(key,), exposure_fixture=fixture))
+    assert str(e.value) == (
+        "SERIATIM_NODE_EXPOSURE_FIXTURE: allowed only with SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true"
+    )
+    assert app.create_app(Settings(keys=(key,))).keyring is not None  # no fixture: served
+    served = app.create_app(
+        Settings(keys=(key,), exposure_fixture=fixture, allow_unauthenticated=True)
+    )
+    assert served.keyring is not None
+
+
 def test_create_app_refuses_keys_the_keyring_refuses() -> None:
     """`Settings` built directly with a repeated key: the keyring's refusal, as a
     `ConfigError` that names the id and never the hash (§2.2)."""

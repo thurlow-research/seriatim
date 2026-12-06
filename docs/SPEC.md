@@ -538,12 +538,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       time, under one deadline of `health_probe_timeout_s` started at the same instant, with
       no cache (TD-slice-4a Q13). It reads through a client of its own, with two
       connections, so proxied traffic and health never delay it, and it never delays
-      health. A body over 1 MiB is an error, and its reading stops there.
+      health. A body over 1 MiB is an error, and its reading stops at the network chunk
+      that crosses 1 MiB, so at most one chunk past it is read (TD-slice-4a §2.2).
     - **Fixed errors.** `loaded_models_error` is one of `ollama unreachable` (a connect
       error or any timeout), `ollama answered <status>`, `unreadable /api/ps response` (not
       strict UTF-8 JSON, compressed, not an object, or `models` missing, not a list, or
-      with an item that isn't an object) and `/api/ps response too large`. `ollama.reachable`
-      and `ollama.version` follow health's rule for `/api/version` (REQ-18).
+      with an item that isn't an object) and `/api/ps response too large`. Strict JSON
+      refuses a BOM, encodings other than UTF-8, `NaN`, the infinities and numbers that
+      overflow a float (`1e999`), since status serializes what it reads. `ollama.reachable`
+      and `ollama.version` follow health's rule for `/api/version` (REQ-18), on a body
+      parsed as strictly: a `/api/version` body that health reads but strict JSON refuses
+      is `reachable: false` in status while health is `ok` (TD-slice-4a §2.3).
     - **Always answered.** Once authorised, status answers 200 whatever Ollama does, during
       the startup quarantine, and whatever the exposure state, which it reports as
       `ollama.exposure` (REQ-19).

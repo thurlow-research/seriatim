@@ -45,6 +45,7 @@ LIMITS_VAR = "SERIATIM_NODE_NUM_CTX_LIMITS"
 FIXTURE_VAR = "SERIATIM_NODE_EXPOSURE_FIXTURE"
 ALLOW_WARNING = ALLOW_VAR + "=true: the sidecar has no authentication (PPE and test mode only)"
 ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode; keys are enforced (PPE and test mode only)"
+FIXTURE_NEEDS_ALLOW = f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
 NO_KEYS = (
     f"{KEYS_VAR}: no keys are configured; add [[keys]] to the {CONFIG_VAR} file"
     f" (seriatim-node keygen), or set {ALLOW_VAR}=true in the PPE and tests only"
@@ -247,7 +248,7 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
             f" unless {ALLOW_VAR}=true"
         )
     if not settings.allow_unauthenticated and settings.exposure_fixture is not None:
-        raise ConfigError(f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true")
+        raise ConfigError(FIXTURE_NEEDS_ALLOW)
 
     # 7. The keys (TD-slice-2 §2.2). Ids may be named here; hashes never are.
     _check_keys(settings)

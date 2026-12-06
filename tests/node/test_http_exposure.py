@@ -216,6 +216,9 @@ def test_no_listener_accepts_until_the_first_check_ends(fake_ollama):
     server.thread.start()  # not `start()`, which waits for `started`
     try:
         assert entered.wait(WAIT_S)
+        # Time for uvicorn to open its listener, had the startup not waited for the check: the
+        # probe below must not merely win a race against a listener that is about to open.
+        time.sleep(0.2)
         assert not server.server.started
         try:
             conn = socket.create_connection((LOOPBACK, server.port), timeout=0.5)
@@ -549,14 +552,15 @@ def test_the_app_reads_the_fixture_at_each_check(fake_ollama, tmp_path):
         assert refused_post(url + "/api/chat").json()["error_code"] == "OLLAMA_EXPOSED"
         resp = httpx.get(url + "/seriatim/health", timeout=WAIT_S)
         assert resp.json() == {"status": "degraded", "reasons": ["ollama_exposed"]}
-        # Rewritten between two checks: the next check reads it again.
+        # Rewritten between two checks: the next check reads it again. Each check runs on the
+        # server's loop, beside `run()`, as the monitor's one-loop contract requires.
         fixture_file(path, "refused")
-        anyio.run(monitor.first_check)
+        server.call(monitor.first_check)
         assert monitor.current() is Exposure.LOCAL_ONLY
         assert httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S).status_code == 200
         assert httpx.get(url + "/seriatim/health", timeout=WAIT_S).status_code == 200
         path.write_text("{", encoding="utf-8")  # malformed: a listing failure, fail closed
-        anyio.run(monitor.first_check)
+        server.call(monitor.first_check)
         assert (monitor.result.state, monitor.result.reason) == (
             Exposure.UNVERIFIED,
             "listing_failed",

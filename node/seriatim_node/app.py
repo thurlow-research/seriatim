@@ -48,6 +48,7 @@ from seriatim_node.auth import Decision, Verdict, authorise, keygen
 from seriatim_node.config import (
     ALLOW_WARNING,
     ALLOW_WITH_KEYS_WARNING,
+    FIXTURE_NEEDS_ALLOW,
     KEYS_VAR,
     LIMITS_VAR,
     NO_KEYS,
@@ -876,9 +877,12 @@ def create_app(
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
     # Fail closed (TD-slice-2 §2.4): `load_settings` never builds these, but `Settings` can be
-    # built directly, and the app must never serve them.
+    # built directly, and the app must never serve them. The exposure fixture replaces the real
+    # check, so it is test mode's alone (TD-slice-4a Q14).
     if not settings.keys and not settings.allow_unauthenticated:
         raise ConfigError(NO_KEYS)
+    if settings.exposure_fixture is not None and not settings.allow_unauthenticated:
+        raise ConfigError(FIXTURE_NEEDS_ALLOW)
     return _Dispatcher(settings, gate, client, warn_every_s, exposure)
 
 
