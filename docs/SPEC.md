@@ -361,11 +361,25 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     (ruling S2-R1).
   - The sidecar MUST refuse a non-loopback listen address unless authentication is configured
     and the exposure check (REQ-19) is active. `ALLOW_UNAUTHENTICATED=true` never relaxes
-    this: with it set, the sidecar listens on loopback only. The PPE reaches its sidecar
-    through container networking, from inside the node's network namespace (ruling S2-R2).
-    In slices S1 to S3 that means loopback only.
+    this: with it set, the sidecar listens on loopback only (ruling S2-R2). The exposure
+    check has no off switch, so from S4a it is active in every sidecar, and the rule is
+    (TD-slice-4a §2.6; ruling S4a-R15):
+    - `SERIATIM_NODE_LISTEN_HOST` MUST be an IP literal, IPv4 or IPv6, without a zone
+      (`%…`). A host name is refused: uvicorn would resolve it after these checks, so they
+      couldn't know what it binds;
+    - a loopback address (`127.0.0.0/8`, `::1`) is accepted in every mode;
+    - any other address, the wildcards `0.0.0.0` and `::` included, is accepted only when
+      keys are configured and `ALLOW_UNAUTHENTICATED` is not set. The refusal names what is
+      missing;
+    - `SERIATIM_NODE_LISTEN_PORT` MUST differ from the port of `SERIATIM_NODE_OLLAMA_URL`, so
+      the exposure check can never mistake the sidecar for Ollama.
 
-  *Tests:* C5; TD-slice-2 §8: A4, A12.
+    Each refusal exits with code 2 (REQ-23). On Windows, `::` listens on IPv6 only; set
+    `0.0.0.0` or a specific address there to reach IPv4 clients. In slices S1 to S3 the
+    sidecar listened on loopback only, and the PPE reached it through container networking
+    (S2-R2).
+
+  *Tests:* C5, C11; TD-slice-2 §8: A4, A12; TD-slice-4a §8: X7.
 
 ### 4.3 Sidecar: status, health, capacity, admin switch and exposure (slices S4a to S4c, as noted)
 

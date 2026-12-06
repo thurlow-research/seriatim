@@ -38,7 +38,7 @@ D7 (standard library only: `json`, `re`).
 - reloading limits without a restart.
 
 **Still not deployed.** S1 to S3 are not deployed to GPU nodes (TD-slice-1, "Exposure before
-S4a").
+S4a"). S4a lifted that barrier (TD-slice-4a, "Deployable after S4a").
 
 ## 1. Files
 
