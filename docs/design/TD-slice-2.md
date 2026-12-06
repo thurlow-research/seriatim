@@ -554,7 +554,7 @@ For each request, in this order. The first rule that applies answers it:
 | 6 | **auth** (§2.1 `authorise`): ambiguous, then missing, then invalid, then scope | 400 `AUTH_AMBIGUOUS`, 401 `AUTH_MISSING`, 401 `AUTH_INVALID`, 403 `FORBIDDEN_SCOPE` | **S2** |
 | 7 | `/seriatim/*`: unknown path, wrong method, health | 404, 405, or health | S1 |
 | 8 | `Content-Length` over the limit (buffered routes) | 413 `BODY_TOO_LARGE` | S1 |
-| 9 | gated: `NODE_OFFLINE` (S4c), the exposure codes (S4a), `NODE_STARTING`, busy | 503 or 429 | S1, S4a, S4c |
+| 9 | gated: `NODE_OFFLINE` (S4c), `OLLAMA_EXPOSED` or `EXPOSURE_UNVERIFIED` (S4a, TD-slice-4a §2.4), `NODE_STARTING`, busy | 503 or 429 | S1, S4a, S4c |
 | 10 | the body, the exchange with Ollama | as TD-slice-1 §5 | S1 |
 
 Consequences:
@@ -581,7 +581,7 @@ with the principal in the scope, and is served as S1 serves it.
 | gated, `infer`: `POST /api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | `infer` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | passes | passes |
 | gated, `admin`, known: `POST /api/create` | `admin` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | 403 `FORBIDDEN_SCOPE` | passes |
 | gated, `admin`, unknown: every other method and path, `OPTIONS` included | `admin` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | 403 `FORBIDDEN_SCOPE` | passes |
-| *S4a:* `GET /seriatim/status` | `infer` | 401 | 401 | passes (redacted) | passes |
+| `GET /seriatim/status` (S4a, TD-slice-4a §2.5) | `infer` | 401 | 401 | passes (redacted) | passes |
 | *S4c:* `POST /seriatim/admin/offline`, `.../online` | `admin` | 401 | 401 | 403 | passes |
 
 An ambiguous `Authorization` gets 400 `AUTH_AMBIGUOUS` on every row but health. In
