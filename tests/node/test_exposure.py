@@ -1016,9 +1016,15 @@ def test_the_real_check_tells_loopback_from_a_wildcard_bind():
             )
         )
         elapsed = time.perf_counter() - t0
-        assert (r.state, r.reason, r.failed) == (Exposure.LOCAL_ONLY, "refused", ()), (
-            f"X8 {sys.platform}: interfaces of the failed addresses: {interfaces_of(r.failed)}"
-        )
+        # S4a-R18: only IPv6 link-local timeouts may be left over (a macOS runner's `utun`s).
+        note = f"X8 {sys.platform}: interfaces of the failed addresses: {interfaces_of(r.failed)}"
+        assert (r.state, r.reason) == (Exposure.LOCAL_ONLY, "refused"), note
+        assert all(
+            o is Outcome.TIMEOUT and a.ip.version == 6 and a.ip.is_link_local
+            for a, o, _ in r.failed
+        ), note
+        if r.failed:
+            print(note)
         rounds = math.ceil(r.probed / PROBE_THREADS)
         assert elapsed < timeout_s * rounds + TIMING_BOUND_S
         first = system_addresses()[0]
