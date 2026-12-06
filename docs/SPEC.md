@@ -544,8 +544,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       error or any timeout), `ollama answered <status>`, `unreadable /api/ps response` (not
       strict UTF-8 JSON, compressed, not an object, or `models` missing, not a list, or
       with an item that isn't an object) and `/api/ps response too large`. Strict JSON
-      refuses a BOM, encodings other than UTF-8, `NaN`, the infinities and numbers that
-      overflow a float (`1e999`), since status serializes what it reads. `ollama.reachable`
+      refuses a BOM, encodings other than UTF-8, `NaN`, the infinities, numbers that
+      overflow a float (`1e999`) and lone surrogate escapes: whatever the response can't
+      serialize, since status serializes what it reads. `ollama.reachable`
       and `ollama.version` follow health's rule for `/api/version` (REQ-18), on a body
       parsed as strictly: a `/api/version` body that health reads but strict JSON refuses
       is `reachable: false` in status while health is `ok` (TD-slice-4a §2.3).

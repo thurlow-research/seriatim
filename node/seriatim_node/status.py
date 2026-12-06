@@ -116,29 +116,18 @@ async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read
     return reads[VERSION_PATH], reads[PS_PATH]
 
 
-def _refuse_constant(name: str) -> object:
-    raise ValueError(f"{name} is not standard JSON")
-
-
-def _finite_float(text: str) -> float:
-    """A JSON number with a fraction or an exponent, refused if it overflows to an infinity:
-    `1e999` is valid JSON, but `float` reads it as `inf`, which `parse_constant` never sees."""
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"{text} overflows a float")
-    return value
-
-
 def _json(resp: httpx.Response) -> object:
     """The body as JSON, or None for one that isn't standard UTF-8 JSON (`null` reads as None
-    too). As `num_ctx.parse_body`: UTF-8 only, a BOM refused, and so are nesting too deep to
-    parse and `NaN` and the infinities, which the route's `JSONResponse` couldn't serialize,
-    whether written as constants or as numbers that overflow a float (`1e999`, `-1e999`).
-    Integers of any size are kept: they serialize."""
+    too). As `num_ctx.parse_body`: UTF-8 only, a BOM refused, and nesting too deep to parse is
+    unreadable. Status serializes what it reads, so a document the route's `JSONResponse`
+    couldn't serialize is unreadable too: `NaN` and the infinities, whether written as
+    constants or as numbers that overflow a float (`1e999`), and a lone surrogate escape
+    (`"\\ud800"`, valid JSON but not encodable as UTF-8). The check is that serialization
+    itself, with `JSONResponse`'s own options, so nothing it would refuse can pass."""
     try:
-        text = resp.content.decode("utf-8")
-        doc: object = json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
-    except (ValueError, RecursionError):  # not UTF-8, a BOM, a constant, not JSON, too deep
+        doc: object = json.loads(resp.content.decode("utf-8"))
+        json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError):  # UnicodeError and JSONDecodeError are ValueErrors
         return None
     return doc
 

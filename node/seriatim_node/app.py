@@ -828,6 +828,10 @@ class _Dispatcher:
         gate, exposure, client = self.gate, self.exposure, self.status_client
         assert gate is not None and exposure is not None and client is not None  # the lifespan
         version_read, ps_read = await st.read_ollama(client, self.settings.health_probe_timeout_s)
+        # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
+        # has no keyring, gives None the full view.
+        principal = request.scope.get(PRINCIPAL_KEY)
+        full = self.keyring is None if principal is None else st.full_view(principal)
         starting = gate.starting()
         slots = gate.slots()
         doc = st.build_status(
@@ -839,7 +843,7 @@ class _Dispatcher:
             version_read=version_read,
             ps_read=ps_read,
             exposure=exposure.current(),
-            full=st.full_view(request.scope.get(PRINCIPAL_KEY)),
+            full=full,
         )
         response = JSONResponse(
             doc,

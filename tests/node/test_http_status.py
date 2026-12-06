@@ -164,18 +164,33 @@ def test_unauthenticated_test_mode_sees_status_in_full(fake_ollama, sidecar, con
     assert contract_bodies.status == [resp.content]
 
 
-# A number that overflows a float is valid JSON, but `json.loads` reads it as an infinity, which
-# `parse_constant` never sees and the route's `JSONResponse` can't serialize.
-OVERFLOWING = [b"1e999", b"-1e999"]
+# Valid JSON the route's `JSONResponse` can't serialize: a number that overflows a float reads
+# as an infinity, and a lone surrogate escape as a string UTF-8 can't encode.
+UNSERIALIZABLE = [b"1e999", b"-1e999", b'"\\ud800"', b'"\\udfff"']
 
 
 @pytest.mark.td("ST1")
-@pytest.mark.parametrize("number", OVERFLOWING)
-def test_a_number_that_overflows_a_float_is_unreadable(number):
+@pytest.mark.parametrize("number", UNSERIALIZABLE)
+def test_a_value_the_route_cant_serialize_is_unreadable(number):
     ps = httpx.Response(200, content=b'{"models": [{"size": %s}]}' % number)
     assert status_module.loaded_models(ps, None) == (None, status_module.PS_UNREADABLE)
     version = httpx.Response(200, content=b'{"version": "0.40.19", "x": %s}' % number)
     assert status_module.ollama_version((version, None)) is None
+
+
+@pytest.mark.td("ST1")
+def test_a_lone_surrogate_in_a_key_is_unreadable():
+    ps = httpx.Response(200, content=b'{"models": [{"\\ud800": 1}]}')
+    assert status_module.loaded_models(ps, None) == (None, status_module.PS_UNREADABLE)
+
+
+@pytest.mark.td("ST1")
+def test_a_surrogate_pair_is_kept():
+    pair = b'{"models": [{"name": "\\ud83d\\ude00"}]}'
+    assert status_module.loaded_models(httpx.Response(200, content=pair), None) == (
+        [{"name": "\U0001f600"}],
+        None,
+    )
 
 
 @pytest.mark.td("ST1")
@@ -186,8 +201,8 @@ def test_a_large_integer_and_a_finite_float_are_kept():
 
 
 @pytest.mark.td("ST5")
-@pytest.mark.parametrize("number", OVERFLOWING)
-def test_an_overflowing_ps_number_is_a_200_with_an_error(number, fake_ollama, sidecar):
+@pytest.mark.parametrize("number", UNSERIALIZABLE)
+def test_an_unserializable_ps_value_is_a_200_with_an_error(number, fake_ollama, sidecar):
     fake_ollama.script("GET", "/api/version", VERSION_OK)
     body = b'{"models": [{"name": "m", "size": %s}]}' % number
     fake_ollama.script(
