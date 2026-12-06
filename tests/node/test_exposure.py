@@ -142,8 +142,9 @@ def test_one_connected_address_makes_the_node_exposed(capsys):
         (B,),
         (),
     )
-    # Exposed wins over uncertain (Q7).
-    r = check(listed(A, B, C), table_probe({B: Outcome.CONNECTED, C: Outcome.TIMEOUT}))
+    # Exposed wins over uncertain (Q7). On the monitor's clock, so the result isn't stale.
+    clock = Clock()
+    r = check(listed(A, B, C), table_probe({B: Outcome.CONNECTED, C: Outcome.TIMEOUT}), clock=clock)
     assert (r.state, r.reason, r.exposed, r.failed) == (
         Exposure.EXPOSED,
         "connected",
@@ -151,7 +152,6 @@ def test_one_connected_address_makes_the_node_exposed(capsys):
         ((C, Outcome.TIMEOUT, ""),),
     )
 
-    clock = Clock()
     monitor = monitor_of([r], clock)
     anyio.run(monitor.first_check)
     assert monitor.current() is Exposure.EXPOSED
@@ -598,8 +598,12 @@ def test_the_probe_maps_each_connect_failure(monkeypatch):
         (None, (Outcome.CONNECTED, "")),
         (ConnectionRefusedError(errno.ECONNREFUSED, "refused"), (Outcome.REFUSED, "")),
         (TimeoutError("timed out"), (Outcome.TIMEOUT, "")),
-        (OSError(errno.EADDRNOTAVAIL, "x"), (Outcome.ERROR, "EADDRNOTAVAIL")),
-        (OSError(errno.ENETUNREACH, "x"), (Outcome.ERROR, "ENETUNREACH")),
+        # The OS's own name: WSAEADDRNOTAVAIL on Windows.
+        (
+            OSError(errno.EADDRNOTAVAIL, "x"),
+            (Outcome.ERROR, errno.errorcode[errno.EADDRNOTAVAIL]),
+        ),
+        (OSError(errno.ENETUNREACH, "x"), (Outcome.ERROR, errno.errorcode[errno.ENETUNREACH])),
         (OSError("no errno"), (Outcome.ERROR, "")),
         (OSError(999999, "unknown"), (Outcome.ERROR, "")),
     ]
@@ -944,6 +948,18 @@ def test_the_real_address_list():
     print(f"X8 {sys.platform}: {len(addresses)} addresses, source {source}")
 
 
+def interfaces_of(failed) -> dict[str, str]:
+    """Each failed address and the adapter `ifaddr` lists it on, for X8's finding (§8.1)."""
+    import ifaddr
+
+    names = {}
+    for adapter in ifaddr.get_adapters():
+        for ip in adapter.ips:
+            text = ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip
+            names[str(text).split("%")[0]] = f"{adapter.nice_name} ({adapter.name})"
+    return {str(a.ip): names.get(str(a.ip), "?") for a, _, _ in failed}
+
+
 @pytest.mark.td("X8")
 def test_the_real_check_tells_loopback_from_a_wildcard_bind():
     timeout_s = 5.0
@@ -964,7 +980,9 @@ def test_the_real_check_tells_loopback_from_a_wildcard_bind():
             )
         )
         elapsed = time.perf_counter() - t0
-        assert (r.state, r.reason, r.failed) == (Exposure.LOCAL_ONLY, "refused", ())
+        assert (r.state, r.reason, r.failed) == (Exposure.LOCAL_ONLY, "refused", ()), (
+            f"X8 {sys.platform}: interfaces of the failed addresses: {interfaces_of(r.failed)}"
+        )
         rounds = math.ceil(r.probed / PROBE_THREADS)
         assert elapsed < timeout_s * rounds + TIMING_BOUND_S
         first = system_addresses()[0]
@@ -978,7 +996,7 @@ def test_the_real_check_tells_loopback_from_a_wildcard_bind():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as wild:
         if sys.platform != "win32":
             wild.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        wild.bind(("0.0.0.0", port))
+        wild.bind(("0.0.0.0", port))  # nosec B104 # X8 binds the wildcard on purpose, briefly
         wild.listen(64)
         r = anyio.run(
             partial(
