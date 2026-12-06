@@ -5,10 +5,13 @@
   body.
 - `RawUpstream`: a plain socket server for the faults an ASGI app can't produce.
 - `start_sidecar`: runs `create_app(settings)` under a real uvicorn server (h11) on
-  127.0.0.1, with `ollama_url` pointing at the fake (or at a port nothing listens on).
-- `start_process`: runs `python -m seriatim_node` as a subprocess (`test_process.py`).
+  127.0.0.1, with `ollama_url` pointing at the fake (or at a port nothing listens on), and a
+  passing exposure monitor unless the test gives its own (TD-slice-4a Appendix B).
+- `start_process`: runs `python -m seriatim_node` as a subprocess (`test_process.py`), with an
+  exposure fixture whose addresses all refuse unless the test names another (Q14).
 - `ContractBodies` and `check_contract_bodies`: every error body, in-stream record and health
-  body the sidecar makes in a test, checked against the contract (K-OAS2; `conftest.py`).
+  body the sidecar makes in a test, checked against the contract (K-OAS2; `conftest.py`), and
+  every status document where a test module collects them (`collect_status_bodies`).
 
 Servers run in their own thread and event loop, so tests stay synchronous and work the same
 on Linux, macOS and Windows. Every socket is bound by the harness to an ephemeral port before
@@ -31,6 +34,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import IO, Any
 
@@ -39,8 +43,16 @@ import jsonschema
 import uvicorn
 import yaml
 
-from seriatim_node.app import create_app
+from seriatim_node.app import RequestLog, _Dispatcher, create_app
 from seriatim_node.config import Settings, load_settings
+from seriatim_node.exposure import (
+    Address,
+    ExposureMonitor,
+    Outcome,
+    Probe,
+    check_bound_s,
+    run_check,
+)
 from seriatim_node.gate import Gate, SlotState
 
 LOOPBACK = "127.0.0.1"
@@ -110,16 +122,26 @@ def closed_port() -> int:
         return sock.getsockname()[1]
 
 
+# How long `ThreadServer.start` waits for uvicorn's startup. The lifespan runs a first exposure
+# check before uvicorn reports it started (TD-slice-4a Q2); a test that builds the app without
+# a monitor or a fixture (A12, A13) runs the real one, whose time depends on the host's
+# interfaces, up to `check_bound_s` at the default probe timeout (16 s). So the wait is that
+# bound plus the 10 s every other startup has, and never depends on the host.
+START_S = 10 + check_bound_s(Settings.model_fields["exposure_probe_timeout_s"].default)
+
+
 class ThreadServer:
     """Runs an ASGI app under uvicorn (h11) on a given socket, in a background thread."""
 
     def __init__(self, app: Any, sock: socket.socket, *, lifespan: str) -> None:
         self.sock = sock
         self.port: int = sock.getsockname()[1]
+        self.loop: asyncio.AbstractEventLoop | None = None  # the server's, from its first call
 
         # uvicorn inspects the app's signature to tell an app from a factory. Under mutmut the
         # app's methods take (*args, **kwargs), so it is always handed a plain 3-argument one.
         async def asgi(scope, receive, send):
+            self.loop = asyncio.get_running_loop()
             await app(scope, receive, send)
 
         config = uvicorn.Config(
@@ -140,12 +162,18 @@ class ThreadServer:
 
     def start(self) -> ThreadServer:
         self.thread.start()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + START_S
         while not self.server.started:
             if not self.thread.is_alive() or time.monotonic() > deadline:
                 raise RuntimeError("the test server did not start")
             time.sleep(0.005)
         return self
+
+    def call(self, fn: Callable[[], Awaitable[object]]) -> object:
+        """Run `fn()` on the server's own event loop and wait for it: the app's objects, such
+        as its exposure monitor, belong to that one loop."""
+        assert self.loop is not None, "the server has not started"
+        return asyncio.run_coroutine_threadsafe(fn(), self.loop).result(WAIT_S)
 
     def stop(self) -> None:
         self.server.should_exit = True
@@ -164,19 +192,26 @@ class ContractBodies:
     errors: list[bytes] = field(default_factory=list)
     records: list[bytes] = field(default_factory=list)
     health: list[bytes] = field(default_factory=list)
+    status: list[bytes] = field(default_factory=list)
 
 
 def contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
-    """Validators for `ErrorEnvelope`, `StreamErrorRecord` and `Health`, whose local `$ref`s
-    resolve within the contract."""
+    """Validators for `ErrorEnvelope`, `StreamErrorRecord`, `Health` and `NodeStatus`, whose
+    local `$ref`s resolve within the contract. `NodeStatus` checks formats too (`date-time`),
+    as ST4 does."""
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
     components = contract["components"]
-    return {
+    validators = {
         name: jsonschema.Draft202012Validator(
             {**components["schemas"][name], "components": components}
         )
         for name in ("ErrorEnvelope", "StreamErrorRecord", "Health")
     }
+    validators["NodeStatus"] = jsonschema.Draft202012Validator(
+        {**components["schemas"]["NodeStatus"], "components": components},
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+    return validators
 
 
 def record_doc(record: bytes) -> object:
@@ -199,6 +234,21 @@ def check_contract_bodies(
         validators["StreamErrorRecord"].validate(record_doc(record))
     for body in bodies.health:
         validators["Health"].validate(json.loads(body))
+    for body in bodies.status:
+        validators["NodeStatus"].validate(json.loads(body))
+
+
+def collect_status_bodies(monkeypatch: Any, bodies: ContractBodies) -> None:
+    """Add every status document the sidecar serves in this test to `bodies`, so the
+    `contract_bodies` fixture validates it against `NodeStatus` at teardown (TD-slice-4a ST5)."""
+    handler = _Dispatcher._status
+
+    async def collect(self, request):
+        result = await handler(self, request)
+        bodies.status.append(result.body)
+        return result
+
+    monkeypatch.setattr(_Dispatcher, "_status", collect)
 
 
 # --- fake_ollama ---------------------------------------------------------------------------
@@ -695,6 +745,50 @@ def make_settings(
         return load_settings(env | {"SERIATIM_NODE_CONFIG": str(path)})
 
 
+# --- the exposure monitor (TD-slice-4a Appendix B) ------------------------------------------
+
+# Two documentation addresses (RFC 5737), both refusing: a check that passes at once.
+PASSING_ADDRESSES = (Address(IPv4Address("192.0.2.10")), Address(IPv4Address("192.0.2.11")))
+
+
+def refusing_probe(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
+    return Outcome.REFUSED, ""
+
+
+def monitor_for(
+    settings: Settings,
+    list_addresses: Callable[[], list[Address]],
+    probe: Probe,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    **kw: Any,
+) -> ExposureMonitor:
+    """A real `ExposureMonitor` over `run_check` with this listing and probe, at the settings'
+    port and probe timeout; `kw` goes to the monitor (`interval_s`, `retry_s`, `sleep`)."""
+    port = settings.ollama_url.port
+    assert port is not None
+    timeout_s = settings.exposure_probe_timeout_s
+
+    async def check():
+        return await run_check(list_addresses, probe, port=port, timeout_s=timeout_s, clock=clock)
+
+    log = RequestLog(settings.log_level, settings.id)
+    return ExposureMonitor(check, log, port=port, probe_timeout_s=timeout_s, clock=clock, **kw)
+
+
+def passing_monitor(settings: Settings) -> ExposureMonitor:
+    """A monitor whose every check passes at once, as every S1 to S3 test assumes."""
+    return monitor_for(settings, lambda: list(PASSING_ADDRESSES), refusing_probe)
+
+
+def fixture_file(path: Path, outcome: str) -> Path:
+    """An exposure fixture (TD-slice-4a §2.1) with the two passing addresses, both giving
+    `outcome`."""
+    entries = [{"address": str(a.ip), "outcome": outcome} for a in PASSING_ADDRESSES]
+    path.write_text(json.dumps({"addresses": entries}), encoding="utf-8")
+    return path
+
+
 @dataclass
 class Sidecar:
     settings: Settings
@@ -718,12 +812,14 @@ def start_sidecar(
     ollama_url: str,
     *,
     gate: Any = None,
+    exposure: Callable[[Settings], ExposureMonitor] = passing_monitor,
     wrap: Callable[[Any], Any] | None = None,
     **overrides: object,
 ) -> Sidecar:
-    """`wrap(app)`, if given, is the ASGI app the server runs (E14 wraps `receive`)."""
+    """`wrap(app)`, if given, is the ASGI app the server runs (E14 wraps `receive`).
+    `exposure(settings)` builds the monitor: by default one that passes (Appendix B)."""
     settings = make_settings(ollama_url, **overrides)
-    app = create_app(settings, gate=gate)
+    app = create_app(settings, gate=gate, exposure=exposure(settings))
     server = ThreadServer(wrap(app) if wrap else app, reserve_socket(), lifespan="on").start()
     return Sidecar(settings, app, server)
 
@@ -807,9 +903,12 @@ sys.exit(run())
 """
 
 
-def process_env(ollama_url: str, lock_dir: Path, port: int, **overrides: object) -> dict[str, str]:
+def process_env(
+    ollama_url: str, lock_dir: Path, port: int, fixture: Path, **overrides: object
+) -> dict[str, str]:
     """The child's environment: this one without any `SERIATIM_NODE_*`, plus test mode (which
-    allows the temporary lock directory), the listen port, the upstream and `overrides`."""
+    allows the temporary lock directory and the exposure fixture), the listen port, the
+    upstream, the exposure `fixture` and `overrides` (TD-slice-4a Appendix B)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(NODE_PREFIX)}
     settings = {
         "listen_port": port,
@@ -817,6 +916,7 @@ def process_env(ollama_url: str, lock_dir: Path, port: int, **overrides: object)
         "lock_dir": lock_dir,
         "allow_unauthenticated": "true",
         "id": "node-a",
+        "exposure_fixture": fixture,
     } | overrides
     env |= {NODE_PREFIX + k.upper(): str(v) for k, v in settings.items()}
     env["PYTHONUNBUFFERED"] = "1"
@@ -893,10 +993,14 @@ def start_process(
     **overrides: object,
 ) -> SidecarProcess:
     """Spawn a sidecar on `port` (a fresh one by default). Its stdout and stderr go to files
-    in `log_dir`, so a full pipe can never block it."""
+    in `log_dir`, so a full pipe can never block it. Its exposure fixture, its own file in
+    `log_dir` too, has every address refuse, unless `overrides` names another (Q14)."""
     port = port or closed_port()
     log_dir.mkdir(parents=True, exist_ok=True)
     stem = f"sidecar-{port}-{time.monotonic_ns()}"
+    # One fixture per process, written before its spawn and never again, so no child reads a
+    # file that a later spawn is rewriting (or, on Windows, holds it open against the write).
+    fixture = fixture_file(log_dir / f"{stem}-exposure.json", "refused")
     out = open(log_dir / f"{stem}.out", "wb")  # closed by close_files
     err_path = log_dir / f"{stem}.err"
     err = open(err_path, "wb")  # closed by close_files
@@ -904,7 +1008,7 @@ def start_process(
     spawned_at = time.perf_counter()
     proc = subprocess.Popen(  # nosec B603 # a fixed argv: this Python and the package
         argv,
-        env=process_env(ollama_url, lock_dir, port, **overrides),
+        env=process_env(ollama_url, lock_dir, port, fixture, **overrides),
         stdin=subprocess.PIPE if gc_hook else subprocess.DEVNULL,
         stdout=out,
         stderr=err,

@@ -1,4 +1,6 @@
-"""TD-slice-1 §8.1: configuration (C1 to C11; C8 is `main([])`, which serves as in S1).
+"""TD-slice-1 §8.1: configuration (C1 to C11; C8 is `main([])`, which serves as in S1), and
+TD-slice-4a's two exposure settings (S4a-3): the probe timeout's range, and X9's refusal of
+the exposure fixture outside test mode.
 
 From S2 the sidecar refuses to start with no keys unless `ALLOW_UNAUTHENTICATED` is set
 (TD-slice-2 Q13). So wherever these tests load settings with neither, `load` and `refused`
@@ -77,6 +79,8 @@ def test_defaults():
         "max_body_bytes": 67108864,
         "body_timeout_s": 30,
         "health_probe_timeout_s": 2,
+        "exposure_probe_timeout_s": 5,  # TD-slice-4a Q4
+        "exposure_fixture": None,  # TD-slice-4a Q14
         "allow_unauthenticated": True,
         "lock_dir": default_lock_dir(),
         "log_level": "INFO",
@@ -241,6 +245,31 @@ def test_lock_dir_needs_allow_unauthenticated(tmp_path):
     assert s.lock_dir == Path(other)
 
 
+@pytest.mark.td("X9")
+def test_the_exposure_fixture_needs_allow_unauthenticated(tmp_path):
+    """TD-slice-4a Q14: the fixture replaces the exposure check, so it is test mode's only."""
+    fixture = str(tmp_path / "exposure.json")
+    err = refused(env(exposure_fixture=fixture), P + "EXPOSURE_FIXTURE")
+    assert str(err) == (
+        "SERIATIM_NODE_EXPOSURE_FIXTURE: allowed only with SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true"
+    )
+    assert config.FIXTURE_VAR == P + "EXPOSURE_FIXTURE"
+    # Keys don't stand in for the flag, and the file need not exist yet: it is read at each check.
+    s = load_settings(env(exposure_fixture=fixture, allow_unauthenticated="true"))
+    assert s.exposure_fixture == Path(fixture)
+    s = load(env(exposure_fixture=fixture, allow_unauthenticated="true"))
+    assert (s.exposure_fixture, len(s.keys)) == (Path(fixture), 1)
+
+
+@pytest.mark.td("X9")
+def test_main_exits_2_on_a_fixture_outside_test_mode(node_env, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(P + "CONFIG", BASELINE[P + "CONFIG"])
+    monkeypatch.setenv(P + "EXPOSURE_FIXTURE", str(tmp_path / "exposure.json"))
+    assert app.main([]) == 2
+    assert capsys.readouterr().err.startswith("seriatim-node: SERIATIM_NODE_EXPOSURE_FIXTURE: ")
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
 @pytest.mark.td("C5")
 def test_the_default_lock_dir_may_be_named():
     assert load(env(lock_dir=default_lock_dir())).lock_dir == default_lock_dir()
@@ -307,6 +336,9 @@ C9_REFUSED = [
     ("BODY_TIMEOUT_S", "3601"),
     ("HEALTH_PROBE_TIMEOUT_S", "0"),
     ("HEALTH_PROBE_TIMEOUT_S", "31"),
+    ("EXPOSURE_PROBE_TIMEOUT_S", "0"),
+    ("EXPOSURE_PROBE_TIMEOUT_S", "-1"),
+    ("EXPOSURE_PROBE_TIMEOUT_S", "30.001"),
     ("LOG_LEVEL", "debug"),
     ("LOG_LEVEL", "TRACE"),
     ("SLOTS", "1.5"),
@@ -330,7 +362,7 @@ def test_floats_must_be_finite(field, value):
     refused({P + field.upper(): value}, P + field.upper())
 
 
-def test_float_fields_are_the_seven_in_the_td():
+def test_float_fields_are_the_eight_in_the_tds():
     assert sorted(FLOAT_FIELDS) == sorted(
         [
             "drain_s",
@@ -340,6 +372,7 @@ def test_float_fields_are_the_seven_in_the_td():
             "ungated_read_timeout_s",
             "body_timeout_s",
             "health_probe_timeout_s",
+            "exposure_probe_timeout_s",  # TD-slice-4a §2.6
         ]
     )
 
@@ -356,6 +389,8 @@ def test_float_fields_are_the_seven_in_the_td():
         ("BODY_TIMEOUT_S", "3600", "body_timeout_s", 3600),
         ("MAX_BODY_BYTES", "1024", "max_body_bytes", 1024),
         ("HEALTH_PROBE_TIMEOUT_S", "30", "health_probe_timeout_s", 30),
+        ("EXPOSURE_PROBE_TIMEOUT_S", "30", "exposure_probe_timeout_s", 30),
+        ("EXPOSURE_PROBE_TIMEOUT_S", "0.001", "exposure_probe_timeout_s", 0.001),
         ("SLOTS", "64", "slots", 64),
         ("RETRY_AFTER_S", "1", "retry_after_s", 1),
         ("RETRY_AFTER_S", "3600", "retry_after_s", 3600),

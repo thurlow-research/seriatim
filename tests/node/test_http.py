@@ -55,6 +55,7 @@ from harness import (
     exchange_body,
     log_lines,
     make_settings,
+    passing_monitor,
     raw_connect,
     raw_exchange,
     read_response,
@@ -320,8 +321,9 @@ def test_node_id_comes_from_the_factory():
 
 HTTP_METHODS = ("get", "head", "post", "put", "delete", "options", "patch", "trace")
 SAMPLE_DIGEST = "sha256:" + "0123456789abcdef" * 4
-# Paths S1 serves itself (TD §2.2 SERIATIM_ROUTES); the rest of /seriatim/* comes later.
-S1_SERIATIM_PATHS = {"/seriatim/health"}
+# Paths the sidecar serves itself (TD §2.2 SERIATIM_ROUTES): health from S1, status from S4a
+# (TD-slice-4a Appendix B); the rest of /seriatim/* comes later.
+S1_SERIATIM_PATHS = {"/seriatim/health", "/seriatim/status"}
 
 
 def _refs(node):
@@ -1840,7 +1842,8 @@ def test_create_app_uses_an_injected_shared_client():
         transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:1"
     )
     gate, _ = ready_gate()
-    app = create_app(make_settings("http://127.0.0.1:1"), client=shared, gate=gate)
+    settings = make_settings("http://127.0.0.1:1")
+    app = create_app(settings, client=shared, gate=gate, exposure=passing_monitor(settings))
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     try:
         resp = httpx.get(f"http://127.0.0.1:{server.port}/api/tags", timeout=WAIT_S)
@@ -3312,9 +3315,8 @@ def test_h26_a_blocked_close_of_the_shared_response_is_bounded(end, fake_ollama,
     shared._transport = _HangingCloses(shared._transport)
     gate, _ = ready_gate()
     acquired = _count_acquires(gate)
-    server = ThreadServer(
-        create_app(settings, client=shared, gate=gate), reserve_socket(), lifespan="on"
-    ).start()
+    app = create_app(settings, client=shared, gate=gate, exposure=passing_monitor(settings))
+    server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     url = f"http://127.0.0.1:{server.port}/api/tags"
     got = b""
     try:
@@ -4313,7 +4315,9 @@ def _dispatcher_reply(version: str, raw_path: bytes, status_: int):
 def _health_ok():
     version = httpx.Response(200, json={"version": "0.40.16"})
     settings = make_settings("http://127.0.0.1:1", log_level="DEBUG")  # health logs at DEBUG
-    app = create_app(settings, gate=ready_gate()[0])
+    exposure = passing_monitor(settings)  # a pass in force (the lifespan would check first)
+    anyio.run(exposure.first_check)
+    app = create_app(settings, gate=ready_gate()[0], exposure=exposure)
     # Ollama answers the probe (the lifespan, not run here, would build this client)
     mock = httpx.MockTransport(lambda _request: version)
     app.health_client = httpx.AsyncClient(transport=mock, base_url="http://myhost:11434")

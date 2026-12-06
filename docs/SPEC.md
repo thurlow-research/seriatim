@@ -177,7 +177,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       full to an `infer` key. On `/seriatim/nodes` the gateway redacts its cached copies,
       fetched with the node's admin key: each `admin_state`, and the embedded status's
       `admin_state` and slots. An `admin` key sees everything. The fields stay present, so the
-      schema is the same for both.
+      schema is the same for both. In unauthenticated test mode, where no key is presented
+      and every route passes, status is shown in full (TD-slice-4a Q11).
   - **Explicit allowlist (ungated).** Exact method and path pairs, each verified to exist in
     the supported Ollama version. S0b probes every listed pair against that version and
     records the result, and a test checks the allowlist against the record:
@@ -524,17 +525,41 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Fixtures, not hardware.** In tests, and only in test mode, probes can replay recorded
     output (`SERIATIM_NODE_PROBE_FIXTURE`, accepted only with `ALLOW_UNAUTHENTICATED`). No
     test needs a real GPU.
+  - **Until S4b** (slice S4a), status reports the staged `capacity`: `source: unavailable`,
+    `usable_bytes` and `basis` null, no devices, the context and cache settings null,
+    `measured_at` the request's time and `error: "capacity probe not built"`, the
+    `unavailable` branch of `Capacity` (TD-slice-4a §2.2).
 
-  *Tests:* M1–M16, with the recorded probe fixtures (§8.1).
+  *Tests:* M1–M16, with the recorded probe fixtures (§8.1); ST4 (S4a: the staged report).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:
   - Ollama's `/api/ps` list, unchanged. If `/api/ps` fails or cannot be parsed, the field is
     `loaded_models: null` with `loaded_models_error`, never an empty list.
+    - **Read on each request.** Status reads `GET /api/version` and `GET /api/ps` at the same
+      time, under one deadline of `health_probe_timeout_s` started at the same instant, with
+      no cache (TD-slice-4a Q13). It reads through a client of its own, with two
+      connections, so proxied traffic and health never delay it, and it never delays
+      health. A body over 1 MiB is an error, and its reading stops at the network chunk
+      that crosses 1 MiB, so at most one chunk past it is read (TD-slice-4a §2.2).
+    - **Fixed errors.** `loaded_models_error` is one of `ollama unreachable` (a connect
+      error or any timeout), `ollama answered <status>`, `unreadable /api/ps response` (not
+      strict UTF-8 JSON, compressed, not an object, or `models` missing, not a list, or
+      with an item that isn't an object) and `/api/ps response too large`. Strict JSON
+      refuses a BOM, encodings other than UTF-8, `NaN`, the infinities, numbers that
+      overflow a float (`1e999`) and lone surrogate escapes: whatever the response can't
+      serialize, since status serializes what it reads. `ollama.reachable`
+      and `ollama.version` follow health's rule for `/api/version` (REQ-18), on a body
+      parsed as strictly: a `/api/version` body that health reads but strict JSON refuses
+      is `reachable: false` in status while health is `ok` (TD-slice-4a §2.3).
+    - **Always answered.** Once authorised, status answers 200 whatever Ollama does, during
+      the startup quarantine, and whatever the exposure state, which it reports as
+      `ollama.exposure` (REQ-19).
   - Each slot's `state` (`free`, `held`, `draining` or `stuck`), and for each holder its
     `path`, its `model` (when known), its `request_id`, `started_at`, `elapsed_s` and
     `drain_remaining_s` (contract `Slot`). `path`, `model` and `request_id` are `null` for
     `infer` keys (REQ-5).
 
-  *Tests:* G6 (S1); ST1–ST3 (S4a: the `/api/ps` error state, slot details, and redaction for `infer` keys).
+  *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
+  `infer` keys, the contract, and the route).
 - **REQ-18. Health (slice S1, extended in S4a and S4c).** `GET /seriatim/health` requires no
   authentication.
   - It returns 200 `{"status":"ok"}` only when all of these hold:
@@ -548,9 +573,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Otherwise it returns 503. The body has `status: offline` whenever the switch is on, and
     `status: degraded` otherwise. `reasons` lists every cause, including `offline_admin`,
     so an offline node with another fault shows both.
+    - **The order of `reasons`:** `ollama_unreachable` or `ollama_bad_response`,
+      `slot_overdue`, `slot_stuck`, `starting`, then `ollama_exposed` or
+      `exposure_unverified` (from S4a, as REQ-19's check reports), then `offline_admin`
+      (from S4c).
   - The body never contains versions, models or addresses.
 
-  *Tests:* HL1–HL9, G11.
+  *Tests:* HL1–HL9, G11; X5 (S4a: the exposure reasons, in this order).
 - **REQ-19. Exposure check (ruling: fail closed).**
   - At startup and every 5 minutes, the sidecar tries to connect to Ollama's port on each of
     the host's non-loopback interface addresses, IPv4 and IPv6. IPv6 link-local addresses are
@@ -561,6 +590,42 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     requests get 503 `EXPOSURE_UNVERIFIED` (`retryable: true`). An uncertain check never
     counts as a pass.
   - There is no warn-only mode.
+  - **The check** (TD-slice-4a §2.1):
+    - **The addresses:** every address of every interface but loopback (`127.0.0.0/8`,
+      `::1`), link-local and unique-local ones included, each once. An IPv6 link-local
+      address without a usable scope id makes the listing fail.
+    - **One probe** per address: a TCP connect to Ollama's port, closed at once, with
+      nothing sent. It ends refused, connected, timed out, or in another error.
+    - **The result,** the first rule that applies: the listing failed or found no address →
+      unverified (Q6); any address connected → exposed, whatever else timed out (Q7); any
+      probe timed out or failed otherwise → unverified (Q5); every probe refused → a pass.
+      One exception (ruling S4a-R18, Q18): a timeout on an IPv6 link-local address doesn't
+      count once another address was definitely refused or connected, as a macOS node's own
+      tunnel addresses never answer. An address whose probe never started always counts.
+    - **The probe timeout** is `SERIATIM_NODE_EXPOSURE_PROBE_TIMEOUT_S`, 5 s by default,
+      because Windows reports a refused connect only after about 2 s (Q4). The listing is
+      bounded by the timeout, and the probes, at most 32 at once, by twice it plus 1 s, so a
+      check ends within three times the timeout plus 1 s (16 s by default), whatever the OS
+      does. A probe still running then counts as timed out.
+  - **The monitor** (TD-slice-4a §2.1, §2.3):
+    - **The first check runs before the listener opens** (Q2), so no request of any kind
+      reaches the sidecar until it has a result. Whatever the result, the sidecar then
+      serves health, status and ungated routes.
+    - **The schedule is measured from each check's start** (Q3): the next check starts
+      300 s after a pass started and 30 s after any other result started, at once if the
+      check took longer. Checks never overlap. Recovery needs no restart.
+    - **Staleness.** A result whose check started more than 300 s plus the check's bound
+      ago counts as unverified, so a stalled loop never leaves a pass in force longer.
+    - **`EXPOSURE_UNVERIFIED`'s `Retry-After`** (Q8) is the whole seconds until the next
+      check is due, at least 1, or the probe timeout rounded up while a check is running or
+      before the first result. `OLLAMA_EXPOSED` has none.
+    - **Admission stays one step.** The exposure refusal is read right before the slot is
+      asked for, with no await between them, after `Content-Length`'s 413 and before
+      `NODE_STARTING` and busy (REQ-19a's precedence). No slot is taken, the body is never
+      read, and Ollama is not contacted.
+    - **The fixture.** In test mode only, `SERIATIM_NODE_EXPOSURE_FIXTURE` replaces the
+      address list and the probes with a JSON file read at each check (Q14, REQ-23). A file
+      that can't be read or parsed is a failed listing.
   - **Limits of the check.** It is a detector, not the enforcement boundary. The boundary is
     the bind address and the firewall (§6.1).
     - **The window.** Between two checks, a rebind can go unnoticed for up to 5 minutes.
@@ -568,8 +633,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       elsewhere.
     - **Deploy order.** The deploy scripts therefore stop the sidecar before they reconfigure
       Ollama, and the check runs again before admission resumes.
+    - **Other blind spots** (TD-slice-4a §2.1): a bind on another port, and a host firewall
+      that rejects the node's connections to its own address while it lets the LAN in.
 
-  *Tests:* X1–X6.
+  *Tests:* X1–X6, X8, X9.
 - **REQ-19a. Admin offline/online switch (slice S4c).** The operator can take a node out of
   service on purpose, and the sidecar owns that state.
   - **Routes**, both in the `admin` scope:
@@ -639,7 +706,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Epoch and revision.** The state carries two persisted values, so an observer can
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
-      every recovery from a lost or unreadable state (below). It is never reused.
+      every recovery from a lost or unreadable state (below). It is never reused, and a
+      random epoch is never the zero epoch (32 zeros), which only the staged state uses.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
 
@@ -660,6 +728,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Visible.** `/seriatim/status` reports `admin_state` (contract `AdminState`:
     `offline`, `reason`, `since`, `changed_by`, the key id that changed it, `epoch` and
     `revision`), and health reports `offline` (REQ-18).
+    - **Until S4c** (slice S4a), status reports the staged state: online, the zero epoch,
+      revision 0, every other field null (TD-slice-4a §2.2).
     Health carries no reason text: it is unauthenticated, and the reason is operator
     text (T12). Every change is logged
     at `WARNING`, with the key id, the reason and the previous state.
@@ -807,8 +877,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Never a request or response body, beyond that `model` value, never a credential, and
     never query values: the `path` field is the path without its query string, so a key put
     in a URL is not logged (REQ-13; ruling S2-R6).
+  - **Exposure** (slice S4a; TD-slice-4a §2.1, §2.4):
+    - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
+    - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal
+      error, so the gateway's polling adds no lines at `INFO` (Q12); a status line has the
+      `infer` scope and the key's `client`;
+    - each check's result is an `event: exposure` line with its state, reason, port, the
+      number of addresses probed, the addresses that accepted and those that timed out or
+      failed: `INFO` for a pass when it is the first result or a change, `ERROR` for an
+      exposed result or a failed check, `WARNING` for any other unverified one. Addresses
+      appear in this local log only, never in health, status, an error body or a metric
+      (Q10; threat T12).
 
-  *Tests:* L1–L3, H18, HL9; TD-slice-2 §8: A11; TD-slice-3 §8: N8, N9.
+  *Tests:* L1–L3, H18, HL9; TD-slice-2 §8: A11; TD-slice-3 §8: N8, N9; TD-slice-4a §8: X1,
+  X5, X6, ST5.
 - **REQ-23. Configuration.**
   - The sidecar reads only `SERIATIM_NODE_*` environment variables, plus an optional TOML file
     named by `SERIATIM_NODE_CONFIG`; environment variables take precedence. The gateway reads
@@ -822,9 +904,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     startup with exit code 2 (TD-slice-3 Q10).
   - An unknown key under the process's own prefix, a value out of range, or a missing config
     file MUST stop startup with exit code 2 and a message that names the key.
+  - **The exposure check's settings** (slice S4a; TD-slice-4a §2.6):
+    `SERIATIM_NODE_EXPOSURE_PROBE_TIMEOUT_S`, a float, `0 < t ≤ 30`, default 5 (Q4); and
+    `SERIATIM_NODE_EXPOSURE_FIXTURE`, a path, accepted only with
+    `ALLOW_UNAUTHENTICATED=true`, like REQ-16's probe fixture; otherwise exit code 2 naming
+    it (Q14). The check's intervals (300 s and 30 s) are not settings.
   - Only `.env.example`, with placeholder values, is committed.
 
-  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5.
+  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
@@ -1669,8 +1756,8 @@ Four independent layers protect the bind:
 3. **Deploy check (REQ-53).** It runs after install, after every model update by
    `update-models`, after every Ollama upgrade, and weekly. The weekly run covers model
    updates the gateway runs (REQ-71).
-4. **Runtime exposure check (REQ-19).** It fails closed: nothing is admitted until the check
-   passes.
+4. **Runtime exposure check (REQ-19).** It fails closed: no gated request is admitted until
+   the check passes.
 
 ### 6.1a The admin switch
 

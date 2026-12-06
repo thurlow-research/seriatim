@@ -9,7 +9,11 @@ line has `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`. TD-slice-2's S2-3 add
 step (`auth.authorise`, `refuse_auth`), `PRINCIPAL_KEY` and the log line's `client`. S2-5 adds
 test mode's hourly warning (`RequestLog.event`, `create_app`'s `warn_every_s`). TD-slice-3's
 S3-3 gives the proxy the `num_ctx` limits, removes S3-2's `main()` guard, and puts `model: null`
-on the lines the dispatcher logs itself after `classify`.
+on the lines the dispatcher logs itself after `classify`. TD-slice-4a's S4a-3 wires the
+exposure monitor (`exposure.py`): its first check before the listener opens, its loop, health's
+exposure reasons and the proxy's refusals; and serves `GET /seriatim/status` (`status.py`)
+through a client of its own (`new_status_client`). Both modules import this one, so they are
+imported where they are used, as the proxy is.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import anyio
 import httpx
@@ -37,13 +41,14 @@ import uvicorn
 from anyio import sleep  # app's own binding, so A12 patches it without touching anyio.sleep
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route as StarletteRoute
 
 from seriatim_node.auth import Decision, Verdict, authorise, keygen
 from seriatim_node.config import (
     ALLOW_WARNING,
     ALLOW_WITH_KEYS_WARNING,
+    FIXTURE_NEEDS_ALLOW,
     KEYS_VAR,
     LIMITS_VAR,
     NO_KEYS,
@@ -54,6 +59,9 @@ from seriatim_node.config import (
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
 from seriatim_node.num_ctx import LimitsError
+
+if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
+    from seriatim_node.exposure import CheckResult, ExposureMonitor
 
 
 class ErrorCode(StrEnum):
@@ -316,6 +324,16 @@ def new_health_client(settings: Settings) -> httpx.AsyncClient:
     )
 
 
+def new_status_client(settings: Settings) -> httpx.AsyncClient:
+    """Status's own client (TD-slice-4a §2.3): two connections, one for each of its reads, so
+    neither proxied traffic nor health can delay status, and status can't delay health."""
+    return new_client(
+        settings,
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+        timeout=httpx.Timeout(settings.health_probe_timeout_s),
+    )
+
+
 # --- The dispatcher and health (TD §2.4, §3.4) -----------------------------------------------
 
 Scope = MutableMapping[str, Any]
@@ -328,8 +346,9 @@ _RID_KEY = "seriatim.request_id"  # where the dispatcher leaves the request id i
 # Where the dispatcher leaves the request's `auth.Principal` (None in test mode and on health)
 # once auth has passed, for the handlers after it (TD-slice-2 §2.4).
 PRINCIPAL_KEY = "seriatim.principal"
-_HEALTH_KEY = "seriatim.health_status"  # where `_health` leaves its status for the log line
-_HEALTH_OUTCOMES: Mapping[int | None, str] = MappingProxyType({200: "ok", 503: "degraded"})
+# Where `_health` and `_status` leave their status for the log line.
+_STATUS_KEY = "seriatim.response_status"
+_SERIATIM_OUTCOMES: Mapping[int | None, str] = MappingProxyType({200: "ok", 503: "degraded"})
 # The log line's gate timing for a request no gate was asked about (TD Appendix A).
 _NO_GATE: Mapping[str, None] = MappingProxyType({"wait_ms": None, "hold_ms": None})
 
@@ -432,6 +451,7 @@ class _Dispatcher:
         gate: Gate | None,
         client: httpx.AsyncClient | None,
         warn_every_s: float,
+        exposure: ExposureMonitor | None,
     ) -> None:
         self.settings = settings
         self.warn_every_s = warn_every_s
@@ -446,12 +466,17 @@ class _Dispatcher:
         self.gate = gate
         self.client = client  # the shared ungated client; the lifespan creates it if None
         self.health_client: httpx.AsyncClient | None = None
+        self.status_client: httpx.AsyncClient | None = None
+        self.exposure = exposure  # the lifespan builds the real monitor if None
         self.errors = ErrorFactory(settings.id)
         self.log = RequestLog(settings.log_level, settings.id)
         self.proxy: Any = None  # set by the lifespan, which runs before any request
         # The dispatcher has already refused every other method (405), so the route lists none.
         self._router = Starlette(
-            routes=[StarletteRoute("/seriatim/health", self._health)],
+            routes=[
+                StarletteRoute("/seriatim/health", self._health),
+                StarletteRoute("/seriatim/status", self._status),
+            ],
             lifespan=self._lifespan,
         )
 
@@ -466,18 +491,47 @@ class _Dispatcher:
         owned = self.client is None
         client = new_ungated_client(s) if self.client is None else self.client
         self.client = client
+        monitor = self.exposure if self.exposure is not None else self._new_monitor()
+        self.exposure = monitor
         self.health_client = new_health_client(s)
-        self.proxy = Proxy(s, self.gate, client, self.log, self.errors, self.limits)
+        self.status_client = new_status_client(s)
+        self.proxy = Proxy(s, self.gate, client, self.log, self.errors, self.limits, monitor)
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
                     tasks.start_soon(self._warn_allow_unauthenticated)
+                # REQ-19 (TD-slice-4a Q2): before `yield`, since uvicorn opens its listener only
+                # once the startup has completed, so no request arrives before a first result.
+                await monitor.first_check()
+                tasks.start_soon(monitor.run)
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
         finally:
             await self.health_client.aclose()
+            await self.status_client.aclose()
             if owned:
                 await client.aclose()
+
+    def _new_monitor(self) -> ExposureMonitor:
+        """The real monitor (TD-slice-4a §2.3): the node's own addresses and TCP probes, or
+        test mode's fixture when one is set (Q14), at the configured probe timeout."""
+        from seriatim_node import exposure as ex  # it imports this module
+
+        s = self.settings
+        port = s.ollama_url.port
+        assert port is not None  # load_settings requires an explicit port; pydantic fills http's
+        timeout_s = s.exposure_probe_timeout_s
+        list_addresses: Callable[[], list[ex.Address]] = ex.system_addresses
+        probe: ex.Probe = ex.probe
+        if s.exposure_fixture is not None:
+            list_addresses, probe = ex.fixture_source(s.exposure_fixture)
+
+        async def check() -> CheckResult:
+            return await ex.run_check(
+                list_addresses, probe, port=port, timeout_s=timeout_s, clock=time.monotonic
+            )
+
+        return ex.ExposureMonitor(check, self.log, port=port, probe_timeout_s=timeout_s)
 
     async def _warn_allow_unauthenticated(self) -> None:
         """Test mode's `WARNING` line, at startup and then every `warn_every_s` until the
@@ -575,13 +629,18 @@ class _Dispatcher:
             model=None,  # the body is never read (TD-slice-3 §2.4)
         )
 
-    async def _health_route(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """`GET /seriatim/health` through Starlette, then its one line, at `DEBUG`, once the
-        response has been sent (or its write has failed): `_health` leaves the status in
-        the scope, and `bytes_out` counts what `send()` took. Only a pure write failure is
-        swallowed: one after `_health` returned. If `_health` itself raised, Starlette's 500
-        is what failed to send, and its send error carries the handler's error as its
-        `__context__`, so that error still propagates, with the write noted on the line."""
+    async def _seriatim_route(
+        self, scope: Scope, receive: Receive, send: Send, where: _Where
+    ) -> None:
+        """`GET /seriatim/health` or `GET /seriatim/status` through Starlette, then its one
+        line, at `DEBUG`, once the response has been sent (or its write has failed): the
+        handler leaves the status in the scope, and `bytes_out` counts what `send()` took.
+        Only a pure write failure is swallowed: one after the handler returned. If the handler
+        itself raised, Starlette's 500 is what failed to send, and its send error carries the
+        handler's error as its `__context__`, so that error still propagates, with the write
+        noted on the line. `where` gives the route's fields: health's `scope` is `none` and
+        its `client` null (it reads no credentials, TD-slice-2 S2-R5); status's are `infer`
+        and the key's id (TD-slice-4a §2.3). Neither reads a body, so `model` is null."""
         sent = SentBytes(send)
         fields: dict[str, object] = {}
         try:
@@ -590,22 +649,18 @@ class _Dispatcher:
             if sent.failed is None:
                 raise
             note_write_failed(fields, sent.failed)  # the client is gone (S1-10)
-            if scope.get(_HEALTH_KEY) is None:  # the handler broke first: keep its traceback
+            if scope.get(_STATUS_KEY) is None:  # the handler broke first: keep its traceback
                 raise
         finally:
-            status = scope.get(_HEALTH_KEY)  # None if `_health` itself failed
-            result = _HEALTH_OUTCOMES.get(status, "internal_error")
+            status = scope.get(_STATUS_KEY)  # None if the handler itself failed
+            result = _SERIATIM_OUTCOMES.get(status, "internal_error")
             self.log.emit(
-                # a load balancer polls this, so DEBUG (REQ-22; HL9), unless it broke
+                # a load balancer polls health, and the gateway status, so DEBUG (REQ-22;
+                # HL9; TD-slice-4a Q12), unless it broke
                 level="ERROR" if result == "internal_error" else "DEBUG",
                 request_id=scope[_RID_KEY],
                 method="GET",
-                path="/seriatim/health",
-                kind="seriatim",
-                scope="none",
-                known=True,
-                client=None,  # health reads no credentials (TD-slice-2 S2-R5)
-                model=None,  # nor a body (TD-slice-3 §2.4)
+                **where,
                 **fields,
                 outcome=result,
                 status=status,
@@ -691,7 +746,7 @@ class _Dispatcher:
                 send, ErrorCode.NOT_FOUND, "no such path", request_id=rid, method=method, **where
             )
         elif route.seriatim_status == 405:
-            allow = ", ".join(sorted(SERIATIM_ROUTES[raw_path])).encode()
+            allow = ", ".join(sorted(SERIATIM_ROUTES[raw_path].methods)).encode()
             await self.reply(
                 send,
                 ErrorCode.METHOD_NOT_ALLOWED,
@@ -703,7 +758,7 @@ class _Dispatcher:
             )
         else:
             scope[_RID_KEY] = rid
-            await self._health_route(scope, receive, send)
+            await self._seriatim_route(scope, receive, send, where)
 
     async def _probe(self) -> str | None:
         """None if Ollama answers well; otherwise the health reason (TD §3.4)."""
@@ -741,12 +796,17 @@ class _Dispatcher:
             reasons.append("slot_stuck")
         if gate.starting():
             reasons.append("starting")
+        exposure = self.exposure
+        assert exposure is not None  # set at construction or by the lifespan
+        exposed = exposure.health_reason()  # REQ-18's order: after `starting`
+        if exposed is not None:
+            reasons.append(exposed)
         doc: dict[str, object] = {"status": "ok"}
         status = 200
         if reasons:
             doc = {"status": "degraded", "reasons": reasons}
             status = 503
-        request.scope[_HEALTH_KEY] = status  # logged by `_health_route`, after the send
+        request.scope[_STATUS_KEY] = status  # logged by `_seriatim_route`, after the send
         return Response(
             json.dumps(doc, separators=(",", ":")).encode(),
             status_code=status,
@@ -758,6 +818,44 @@ class _Dispatcher:
             },
         )
 
+    async def _status(self, request: Request) -> Response:
+        """`GET /seriatim/status` (TD-slice-4a §2.3; REQ-17): Ollama's `/api/version` and
+        `/api/ps`, read at once through `status_client` under one deadline, then the gate's
+        slots and the exposure state. Once authorised it answers 200 whatever Ollama does: a
+        failure is in the document. `full` follows the key the dispatcher left (REQ-5, Q11)."""
+        from seriatim_node import status as st  # it imports this module, through exposure.py
+
+        gate, exposure, client = self.gate, self.exposure, self.status_client
+        assert gate is not None and exposure is not None and client is not None  # the lifespan
+        version_read, ps_read = await st.read_ollama(client, self.settings.health_probe_timeout_s)
+        # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
+        # has no keyring, gives None the full view.
+        principal = request.scope.get(PRINCIPAL_KEY)
+        full = self.keyring is None if principal is None else st.full_view(principal)
+        starting = gate.starting()
+        slots = gate.slots()
+        doc = st.build_status(
+            node=self.settings.id,
+            starting=starting,
+            slots=slots,
+            now=gate.now(),  # after the slots, so `elapsed_s` is never negative
+            wall=time.time(),
+            version_read=version_read,
+            ps_read=ps_read,
+            exposure=exposure.current(),
+            full=full,
+        )
+        response = JSONResponse(
+            doc,
+            headers={
+                "x-seriatim-gate": "ungated",
+                "x-seriatim-node": self.settings.id,
+                "x-request-id": request.scope[_RID_KEY],
+            },
+        )
+        request.scope[_STATUS_KEY] = 200  # logged by `_seriatim_route`, after the send
+        return response
+
 
 WARN_EVERY_S = 3600.0  # test mode's warning, every hour (REQ-15; TD-slice-2 Q14)
 
@@ -768,9 +866,11 @@ def create_app(
     client: httpx.AsyncClient | None = None,
     gate: Gate | None = None,
     warn_every_s: float = WARN_EVERY_S,
+    exposure: ExposureMonitor | None = None,
 ) -> ASGIApp:
-    """The sidecar's ASGI app (TD §2.4). Tests may inject the shared ungated `client` and the
-    `gate`; otherwise the lifespan creates them (a new gate starts in its startup quarantine).
+    """The sidecar's ASGI app (TD §2.4). Tests may inject the shared ungated `client`, the
+    `gate` and the `exposure` monitor (TD-slice-4a §2.3); otherwise the lifespan creates them
+    (a new gate starts in its startup quarantine, and the real monitor checks the node).
     `warn_every_s` is how often test mode's `WARNING` line repeats: an argument for tests, not
     a setting, so a deployment can't change it (TD-slice-2 §2.4).
 
@@ -781,10 +881,13 @@ def create_app(
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
     # Fail closed (TD-slice-2 §2.4): `load_settings` never builds these, but `Settings` can be
-    # built directly, and the app must never serve them.
+    # built directly, and the app must never serve them. The exposure fixture replaces the real
+    # check, so it is test mode's alone (TD-slice-4a Q14).
     if not settings.keys and not settings.allow_unauthenticated:
         raise ConfigError(NO_KEYS)
-    return _Dispatcher(settings, gate, client, warn_every_s)
+    if settings.exposure_fixture is not None and not settings.allow_unauthenticated:
+        raise ConfigError(FIXTURE_NEEDS_ALLOW)
+    return _Dispatcher(settings, gate, client, warn_every_s, exposure)
 
 
 # Libraries whose own log records can carry a secret (a query string, a `Set-Cookie`).

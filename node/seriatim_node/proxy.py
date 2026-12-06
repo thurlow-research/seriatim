@@ -16,7 +16,8 @@ once bytes may have reached Ollama. S1-13 completes the request's log line (TD A
 `wait_ms`, `hold_ms`, `bytes_in` and `bytes_out`, on every path. TD-slice-2's S2-3 adds
 `client`, the id of the key the dispatcher authenticated. TD-slice-3's S3-3 adds the `num_ctx`
 step between reading the body and sending it (`_check_body`, `BodyRefused`), and the line's
-`model`, cut to `num_ctx.MODEL_SHOWN_MAX` characters.
+`model`, cut to `num_ctx.MODEL_SHOWN_MAX` characters. TD-slice-4a's S4a-3 adds the exposure
+refusals, in the same synchronous step as admission, right before it (§2.4).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, MutableMapping
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 import anyio.lowlevel
@@ -48,6 +49,9 @@ from seriatim_node.num_ctx import (
     parse_body,
     shown_model,
 )
+
+if TYPE_CHECKING:  # exposure.py imports app.py, as this module does; no cycle at runtime
+    from seriatim_node.exposure import ExposureMonitor
 
 Scope = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
@@ -492,6 +496,7 @@ class Proxy:
         log: RequestLog,
         errors: ErrorFactory,
         limits: Limits | None = None,
+        exposure: ExposureMonitor | None = None,
     ) -> None:
         self.settings = settings
         self.gate = gate
@@ -499,6 +504,9 @@ class Proxy:
         self.log = log
         self.errors = errors
         self.limits = limits  # `settings.limits()`, built once by the app; None: no limits
+        # The exposure monitor (TD-slice-4a §2.4). The app always passes its own; None, for a
+        # proxy a test builds alone, has no exposure step.
+        self.exposure = exposure
 
     async def _reply(
         self,
@@ -582,6 +590,22 @@ class Proxy:
             )
             return
         if route.kind is Kind.GATED:
+            # The exposure refusal, then admission: one synchronous step, with no await
+            # between them, so S4c can put NODE_OFFLINE first (TD-slice-4a §2.4, REQ-19a).
+            refusal = None if self.exposure is None else self.exposure.refusal()
+            if refusal is not None:  # the body is never read (B3); no slot is asked for
+                outcome.wait_ms = _ms(time.perf_counter() - arrived)
+                await self._refuse(
+                    send,
+                    where,
+                    outcome,
+                    "exposure",
+                    refusal.code,
+                    refusal.message,
+                    close=outcome.body_pending,
+                    retry_after=refusal.retry_after,
+                )
+                return
             r = self.gate.try_acquire(where["path"], rid)
             answered = time.perf_counter()
             outcome.wait_ms = _ms(answered - arrived)
