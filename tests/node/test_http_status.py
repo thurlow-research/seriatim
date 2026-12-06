@@ -18,6 +18,7 @@ import httpx
 import pytest
 from harness import (
     PASSING_ADDRESSES,
+    PROCESS_S,
     TIMING_BOUND_S,
     WAIT_S,
     FakeClock,
@@ -32,6 +33,7 @@ from harness import (
     stall_headers,
     status,
     timer_slack,
+    wait_for,
 )
 
 from seriatim_node import status as status_module
@@ -251,8 +253,12 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
     fake_ollama.script("GET", "/api/tags", hold)
     ollama_ok(fake_ollama)
     car = sidecar(fake_ollama.url, gate=ready_gate()[0])
-    tags = [in_background(httpx.get, car.url + "/api/tags", timeout=WAIT_S) for _ in range(16)]
-    hold.wait_entered(16)  # the pool's 16 connections (proxy.new_ungated_client)
+    # One client for the 16 requests: a client per thread builds 16 TLS contexts at once,
+    # which a Windows runner can take seconds over. Filling the pool is setup, not the
+    # measurement, so it gets the process wait; only status's answer below is timed.
+    many = httpx.Client(timeout=WAIT_S, limits=httpx.Limits(max_connections=16))
+    tags = [in_background(many.get, car.url + "/api/tags") for _ in range(16)]
+    wait_for(lambda: hold.entered >= 16, PROCESS_S)  # the pool's 16 (proxy.new_ungated_client)
     try:
         started = time.perf_counter()
         resp = get_status(car)
@@ -265,7 +271,10 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
         assert hold.entered == 16 and not any(f.done() for f in tags)
     finally:
         hold.release_all()
-    assert [f.result(WAIT_S).status_code for f in tags] == [200] * 16
+    try:
+        assert [f.result(WAIT_S).status_code for f in tags] == [200] * 16
+    finally:
+        many.close()
 
 
 @pytest.mark.td("ST5")
