@@ -275,7 +275,8 @@ def test_an_exposed_node_refuses_a_gated_request_before_its_body(fake_ollama, si
     (line,) = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "x5-exposed"]
     del line["ts"]
     wait_ms = line.pop("wait_ms")
-    assert isinstance(wait_ms, float) and wait_ms >= 0
+    # From the request's arrival to the refusal: no longer than the test's own wait.
+    assert isinstance(wait_ms, float) and 0 <= wait_ms <= WAIT_S * 1000
     assert line == {
         "level": "INFO",
         "event": "request",
