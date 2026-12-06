@@ -212,9 +212,17 @@ def combine(
     exposed = tuple(a for a, o, _ in outcomes if o is Outcome.CONNECTED)
     failed = tuple((a, o, n) for a, o, n in outcomes if o in (Outcome.TIMEOUT, Outcome.ERROR))
     kinds = {o for _, o, _ in outcomes}
+    # S4a-R18 (Q18): an IPv6 link-local TIMEOUT (a macOS `utun` address, say) doesn't make
+    # the check uncertain once another address has answered definitely. It stays in `failed`.
+    definite = bool(kinds & {Outcome.REFUSED, Outcome.CONNECTED})
+    timeouts = [
+        a
+        for a, o, _ in outcomes
+        if o is Outcome.TIMEOUT and not (definite and a.ip.version == 6 and a.ip.is_link_local)
+    ]
     if exposed:
         state, reason = Exposure.EXPOSED, "connected"
-    elif Outcome.TIMEOUT in kinds:
+    elif timeouts:
         state, reason = Exposure.UNVERIFIED, "probe_timeout"
     elif Outcome.ERROR in kinds:
         state, reason = Exposure.UNVERIFIED, "probe_error"

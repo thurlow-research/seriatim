@@ -3,7 +3,7 @@
 **Status:** ruled; Revision 4. **Date:** 2026-12-05. The design for ADR-001 §10's S4a row. The maintainer
 ruled on all 17 questions of §10 on #37 (issuecomment-7444414522), taking every
 recommendation. The rulings are recorded as S4a-R1 to S4a-R17: S4a-Rn rules Qn, with its
-recommendation (§10).
+recommendation (§10). Q18, raised by S4a-1's CI, is ruled (a) on #156 (S4a-R18).
 
 Enforced: no
 
@@ -240,9 +240,14 @@ monitor").
 |---|---|---|
 | the listing failed, or was empty (Q6) | `unverified` | `listing_failed` |
 | any probe `CONNECTED` (Q7) | `exposed` | `connected` |
-| any probe `TIMEOUT` | `unverified` | `probe_timeout` |
+| any probe `TIMEOUT`, except as S4a-R18 allows | `unverified` | `probe_timeout` |
 | any probe `ERROR` (Q5) | `unverified` | `probe_error` |
 | every probe `REFUSED` | `local_only` | `refused` |
+
+**S4a-R18 (Q18):** a `TIMEOUT` on an IPv6 link-local address doesn't count once any other
+address got a definite `REFUSED` or `CONNECTED`. It stays in `failed`, so the line lists it.
+A macOS node's own `utun` link-local addresses never answer (§8.1). A timeout on any other
+address, IPv4 link-local included, still counts, and so does an `ERROR` anywhere.
 
 `run_check` never raises: an unexpected exception inside it is caught and gives
 `unverified` with the reason `check_failed`, and an `ERROR` line with its type (never a
@@ -660,7 +665,7 @@ issuecomment-7444376370):
 - **S4a-3:**
   - **SPEC REQ-19, the check.** Which addresses are probed (every non-loopback address, IPv4
     and IPv6, link-local with its scope id), how each probe ends, the combining rule (Q5,
-    Q6, Q7), the probe timeout (Q4) and the check's bound.
+    Q6, Q7, Q18), the probe timeout (Q4) and the check's bound.
   - **SPEC REQ-19, the monitor.** The first check runs before the listener opens (Q2); the
     schedule, from each check's start (Q3); the staleness rule, 300 s plus the check's
     bound; `EXPOSURE_UNVERIFIED`'s `Retry-After` (Q8). Tests: X1 to X6, X8, X9.
@@ -687,7 +692,8 @@ issuecomment-7444376370):
   - **ADR-001 §10, the S4a row.** Its tests become X1 to X9, ST1 to ST5 and P10, P11; X7 to
     X9, ST4, ST5, P10 and P11 are this TD's additions (health and the listen address had no
     ID in the row).
-  - **SPEC §9.** The rulings on #37 (issuecomment-7444414522), as rows S4a-R1 to S4a-R17,
+  - **SPEC §9.** The rulings on #37 (issuecomment-7444414522) and Q18's on #156
+    (issuecomment-7449179975), as rows S4a-R1 to S4a-R18,
     in S4a's last code PR, as S3's rulings went in with S3's last.
 
 ## 8. Tests to write (exact)
@@ -696,7 +702,7 @@ issuecomment-7444376370):
 |---|---|---|
 | X1 | `run_check` with fakes: one address of three `CONNECTED` → `exposed`, reason `connected`, that address in `exposed`; the same with another address `TIMEOUT` → still `exposed` (Q7). The monitor's `refusal()` → `OLLAMA_EXPOSED` with no `retry_after`; `health_reason()` → `ollama_exposed`; the `exposure` line is `ERROR` and names the address | 19 |
 | X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing that blocks past the deadline (its thread held on a `threading.Event` that is set only after the check has returned, so the check ends before the timeout plus `TIMING_BOUND_S`, not when the listing does); an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified` | 19 |
-| X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `2 × timeout + 1` s after its listing (plus `TIMING_BOUND_S`), the probe counted as `TIMEOUT`. The combined bound: a listing that is slow but succeeds, returning its addresses at `timeout_s − 2 × TIMING_BOUND_S` or earlier (so CI's timer slip can't turn it into `listing_failed`), then a probe that blocks past `2 × timeout + 1`: the whole check ends within `check_bound_s` (`3 × timeout + 1`) plus `TIMING_BOUND_S`, with the probe counted as `TIMEOUT` (a listing that blocks past `timeout_s` never reaches the probes, X2). With 70 addresses, at most 32 probes run at once | 19 |
+| X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `2 × timeout + 1` s after its listing (plus `TIMING_BOUND_S`), the probe counted as `TIMEOUT`. The combined bound: a listing that is slow but succeeds, returning its addresses at `timeout_s − 2 × TIMING_BOUND_S` or earlier (so CI's timer slip can't turn it into `listing_failed`), then a probe that blocks past `2 × timeout + 1`: the whole check ends within `check_bound_s` (`3 × timeout + 1`) plus `TIMING_BOUND_S`, with the probe counted as `TIMEOUT` (a listing that blocks past `timeout_s` never reaches the probes, X2). With 70 addresses, at most 32 probes run at once. S4a-R18: IPv6 link-local timeouts with every other address refused → `local_only`, the timeouts in `failed`; with another `CONNECTED` → `exposed`; with nothing definite → `unverified`; plus a timeout on a global IPv6, an IPv4 or an IPv4 link-local address → `unverified`; a link-local `ERROR` → `unverified` | 19 |
 | X4 | Incomplete checks → `unverified`: a probe `ERROR` (`EADDRNOTAVAIL`, reason `probe_error`, the errno name in `failed`; Q5); a probe that raises; `run_check`'s own failure (`check_failed`, and the line has the exception's type only). The staleness bound, with an injected clock: a `local_only` result whose check started `interval_s + check_bound_s` ago (316 s at the defaults) → `current()` is still `local_only`, and one tick later → `unverified`, measured from the check's **start**, not its end (a check that took 10 s goes stale at the same instant as one that took 0 s); `refusal()` then gives `EXPOSURE_UNVERIFIED` | 19 |
 | X5 | HTTP, first-check gating and the refusals. The lifespan doesn't complete while the first check is blocked (driven by hand, with a probe held on an event), and completes once it ends. The listener's ordering, with a `ThreadServer` (not waited on) over an app whose exposed first check is held on an event: while it is held, uvicorn's `started` is false and no listener accepts, so a connect to the reserved port with a 0.5 s timeout is not accepted (refused on Linux and Windows, unanswered on macOS, per `reserve_socket`; either passes, an accepted connection fails); once released, the lifespan completes, `started` turns true and a gated request gets 503 `OLLAMA_EXPOSED`. Nothing is asserted about uvicorn's internals beyond `started`. Then: exposed → a gated `POST /api/chat` with a body → 503 `OLLAMA_EXPOSED`, no `Retry-After`, `X-Seriatim-Gate: refused`, `Connection: close`, the body never read, `fake_ollama` never contacted, the slot free, the line `outcome: exposure`; unverified → 503 `EXPOSURE_UNVERIFIED` with `Retry-After` equal to the body's `retry_after`. Both bodies validate against `ErrorEnvelope`. During the quarantine, exposed → `OLLAMA_EXPOSED`, not `NODE_STARTING`. Ungated `GET /api/tags`, `POST /api/pull` (admin), health and status are served while exposed. Health: 503 `degraded` with `ollama_exposed`, then `exposure_unverified`; with Ollama down and the quarantine too, `reasons` is exactly `["ollama_unreachable", "starting", "ollama_exposed"]` | 19, 18, 19a |
 | X6 | Recovery, with an injected sleep and clock: exposed → the next check passes → the gated request is admitted, with no restart. The schedule is measured from each check's start: with checks that take 10 s on the injected clock, a pass's next check starts 300 s after that check started (the sleep is 290 s), and a non-pass's 30 s after (sleep 20 s); a check that outlasts `retry_s` is followed at once (sleep 0); over a simulated hour of passes, every gap between check starts is exactly `interval_s`, so no pass is ever in force longer than `interval_s + check_bound_s`; checks never overlap. The `Retry-After` follows the time to the next check. Lines: one `INFO` line for the first `local_only`, none for an unchanged pass, one `ERROR` per exposed check, one `WARNING` per unverified one | 19, 22 |
@@ -722,6 +728,9 @@ issuecomment-7444376370):
 - X8 passes on all three operating systems. If a runner's interfaces make the `127.0.0.1`
   case `unverified`, that is a finding about real nodes: S4a-1 records the addresses and
   errors here ("Fixed by S4a-1"), and the rule is not loosened without a ruling.
+  **Found by S4a-1** (#156, `macos-latest`): the node's own IPv6 link-local addresses on
+  `utun0` to `utun3` time out, and every other address refuses. Q18 was ruled (a), as
+  S4a-R18 (§2.1).
 
 ## 9. Delivery: the S4a PR series
 
@@ -752,7 +761,8 @@ S4a-4, which already changes `test_config.py`. S4a-1 is now five files.
 
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
 comment on #37 (issuecomment-7444414522) takes every R. Each ruling is recorded as S4a-Rn
-for Qn, in the Ruling column. SPEC §9's rulings table for S4a-R1 to S4a-R17 goes in with
+for Qn, in the Ruling column. Q18 came later, from S4a-1's CI, and the maintainer ruled it (a)
+on #156 (issuecomment-7449179975). SPEC §9's rulings table for S4a-R1 to S4a-R18 goes in with
 S4a's last code PR (S4a-5), with the rest of §7, as S3's went in with S3-4. Revision 2's
 other changes answer #148's pre-review (issuecomment-7444376370); they are review fixes
 within these rulings, not rulings: Q3 (a)'s intervals are now measured from each check's
@@ -778,6 +788,7 @@ the second pre-review (pullrequestreview-6206021376), within the same rulings.
 | Q15 | S4a-R15: (a) | Which non-loopback listen addresses are accepted? | (a) IP literals only, the wildcards included, without a zone, and never the upstream's port; (b) also host names | **a.** A name is resolved by uvicorn after the checks, so the check can't know what it binds; today's rule already takes literals only |
 | Q16 | S4a-R16: (a) | How does the PPE run from S4a? | (a) as a node: keys generated by `ppe/ppe up` and never committed, no test mode, `node-a` on `0.0.0.0:11436` in the namespace, `fwd-a` removed (§6); (b) keys, but still test mode, so loopback and `fwd-a`; (c) unchanged, unauthenticated test mode | **a.** S4a is the first deployable slice, and TD-slice-2's Q16 put the PPE's keys here. Only (a) runs the non-loopback listen address, keys and the real check together, against real Ollama. Its cost is one PR (S4a-5) and a key on every P request |
 | Q17 | S4a-R17: (a) | How does the PPE show an exposed node? | (a) P11: a `socat` listener on the namespace's address at Ollama's port, started and stopped with `docker compose exec` in `dbg-a`, with `node-a` restarted around it, as P7 restarts it; (b) a compose service for the listener, stopped by default; (c) no PPE case: the component tests only | **a.** It changes no compose configuration the guard checks, uses an image the PPE already pins, and proves the real check on a real bind. (b) adds a service the guard must allow; (c) leaves the real probe untested against a real exposure |
+| Q18 | S4a-R18: (a) | A macOS node's own IPv6 link-local addresses on `utun0` to `utun3` time out (#156's CI), so under Q5 every check is `unverified` and a Mac node can't serve gated work. What counts? | (a) an IPv6 link-local `TIMEOUT` doesn't count once another address answered `REFUSED` or `CONNECTED`, and it stays in `failed`; (b) skip adapters named `utun*`; (c) never probe IPv6 link-local addresses; (d) keep the rule | **a.** A wildcard bind accepts on every address, so it still shows as `exposed`. The only bind it misses is one on a single tunnel's link-local address, which the LAN can't reach. No OS branch. (b) is an OS-specific name list; (c) drops the definite answers Linux and Windows give; (d) rules out Mac nodes |
 
 ## Appendix A — Data shapes
 

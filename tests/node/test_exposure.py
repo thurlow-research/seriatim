@@ -388,6 +388,42 @@ def test_one_probe_timing_out_makes_the_check_unverified():
     )
 
 
+@pytest.mark.td("X3")
+def test_a_link_local_timeout_is_discounted_once_another_address_answers():
+    # S4a-R18 (Q18): a macOS node's own `utun` link-local addresses never answer.
+    l1 = Address(IPv6Address(LINK_LOCAL | 0x10), 4)
+    l2 = Address(IPv6Address(LINK_LOCAL | 0x11), 5)
+    doc = Address(
+        IPv6Address((0x20010DB8 << 96) | 1)
+    )  # in the IPv6 documentation prefix, not link-local
+    v4_link_local = Address(IPV4_LINK_LOCAL)
+    ll_timeouts = {l1: Outcome.TIMEOUT, l2: Outcome.TIMEOUT}
+
+    # Every other address refused: a pass, with the timeouts still listed.
+    r = check(listed(A, l1, l2), table_probe(ll_timeouts))
+    assert (r.state, r.reason, r.probed, r.exposed, r.failed) == (
+        Exposure.LOCAL_ONLY,
+        "refused",
+        3,
+        (),
+        ((l1, Outcome.TIMEOUT, ""), (l2, Outcome.TIMEOUT, "")),
+    )
+    # Another address accepted: still exposed (Q7).
+    r = check(listed(A, l1), table_probe({A: Outcome.CONNECTED, l1: Outcome.TIMEOUT}))
+    assert (r.state, r.reason, r.exposed) == (Exposure.EXPOSED, "connected", (A,))
+    # Nothing answered definitely: unverified.
+    r = check(listed(l1, l2), table_probe(ll_timeouts))
+    assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_timeout")
+    # Only IPv6 link-local timeouts are discounted: an IPv6 or IPv4 address that isn't
+    # link-local, or an IPv4 link-local one, still makes the check unverified.
+    for other in (doc, v4_link_local, B):
+        r = check(listed(A, l1, other), table_probe({**ll_timeouts, other: Outcome.TIMEOUT}))
+        assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_timeout"), other
+    # An ERROR on a link-local address is not discounted (Q5).
+    r = check(listed(A, l1), table_probe({l1: Outcome.ERROR}))
+    assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_error")
+
+
 def blocking_probe(blocked: Address, release: threading.Event):
     def fake(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
         if address == blocked:
