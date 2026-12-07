@@ -514,8 +514,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
          hw.memsize)`, with `basis: wired_limit`. This applies even when Metal can't be read,
          as can happen under a LaunchDaemon.
       2. **Metal's recommendation.** `MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize`,
-         read through the optional `pyobjc-framework-Metal` dependency, which the macOS install
-         script adds (`basis: recommended_working_set`). It is Apple's *recommended* budget
+         read through the `pyobjc-framework-Metal` dependency, which every macOS install
+         has (its marker is `sys_platform == 'darwin'`; `basis: recommended_working_set`). It is Apple's *recommended* budget
          for keeping performance, not a measurement of free memory, and not a hard cap.
       3. **Neither** (no raised limit, and Metal unavailable): the probe reports `unavailable`
          with an error. There is no fallback to a fraction of RAM.
@@ -1982,8 +1982,6 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - creates `/Library/Application Support/seriatim/run` and `.../state` owned by that
     account (mode 0700), with every parent owned by `root:wheel`, then runs
     `seriatim-node init-state` as that account (REQ-12b, REQ-19a);
-  - installs the `macos` extra, which adds `pyobjc-framework-Metal` for the capacity probe
-    (REQ-16);
   - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`;
   - removes the Ollama.app login item;
   - adds an application-firewall rule;
@@ -2650,7 +2648,10 @@ command output, and never just says "tests pass".
       - **pip-audit**, on the locked third-party dependencies (`uv export --frozen
         --no-emit-workspace --format requirements-txt`, then `pip-audit --strict --no-deps
         --disable-pip -r` on that file): `--strict`, so a
-        package that cannot be audited fails too. Fails on any known vulnerability.
+        package that cannot be audited fails too. Fails on any known vulnerability. It runs
+        on Ubuntu, macOS and Windows, since `uv export` writes only the packages whose
+        platform markers match the runner (`pyobjc-framework-Metal` on macOS alone), so each
+        OS's install is audited.
       - **Trivy**: `trivy fs --scanners vuln,misconfig,secret` on the repository and, from
         S10, `trivy image` on the gateway image. Each runs twice on the same cached
         database:

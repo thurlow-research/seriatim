@@ -26,6 +26,8 @@ dev = [
     "mutmut>=3.9.0,<4",
     "ruff",
     "mypy",
+    # psutil ships no types; mypy --strict needs them (TD-slice-4b Q15).
+    "types-psutil==7.2.2.20261206",
     # Security scanners (SPEC REQ-63): exact versions, hash-verified through uv.lock.
     "bandit==1.9.4",
     "pip-audit==2.10.1",
