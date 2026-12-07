@@ -30,14 +30,28 @@ refuses to start if any of these holds:
 - a Docker socket mount, or a bind mount (including a bind-backed named volume, a config or a
   secret file) whose real path is outside ppe/, or contains `$` (Compose interpolates the
   checked file again at `up`);
-- ppe/data, ppe/data/ollama or ppe/data/capture is a symlink or resolves outside ppe/
-  (checked before anything is created; capture/ is opened up only after the guard passes);
+- ppe/data, ppe/data/ollama, ppe/data/capture or ppe/data/config is a symlink or resolves
+  outside ppe/ (checked before anything is created; capture/ is opened up only after the
+  guard passes);
 - a Docker endpoint (`DOCKER_HOST`, or the current Docker context) that is not a local unix
   socket.
 `up` writes the configuration it checked, with the resolved bind sources, to a file of mode
 0600 in a fresh private temporary directory, checks the file's hash again just before
 `compose up`, and starts the PPE from that file. Docker therefore gets the real paths the guard
 checked, not paths a symlink could redirect after the check.
+
+**The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
+test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
+format, before it renders the configuration:
+- `ppe/data/keys.json` (mode 0600) holds the two keys, for the PPE tests to send;
+- `ppe/data/config/node.toml` is ppe/node.toml with the two `[[keys]]` tables (their SHA-256
+  digests, never the keys) appended; compose.yaml binds it read-only into node-a. It is mode
+  0644: node-a runs as root with every capability dropped, so without CAP_DAC_OVERRIDE it
+  can read only what any user can.
+Both live under the gitignored ppe/data/, so no key is ever committed. Each file is written
+to a new temporary file beside it and renamed over the old one, so a symlink left there is
+replaced, never followed. `up` recreates the containers, since node-a reads its keys only
+when it starts.
 """
 
 from __future__ import annotations
@@ -46,6 +60,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -60,6 +75,8 @@ PPE_DIR = Path(__file__).resolve().parent.parent / "ppe"
 COMPOSE_FILE = PPE_DIR / "compose.yaml"
 DATA_DIR = PPE_DIR / "data"
 ALLOWED_HOST = PPE_DIR / ".allowed-host"
+KEY_PREFIX = "seriatim_"  # seriatim-node keygen's format (TD-slice-2 §7, Q2)
+KEY_IDS = {"infer": "ppe-infer", "admin": "ppe-admin"}  # scope: key id
 PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
@@ -323,6 +340,33 @@ def check_endpoint(env: dict[str, str], context_host: str) -> None:
         raise GuardError(f"the Docker context's endpoint {context_host} is not the local socket")
 
 
+def _replace(path: Path, data: bytes, mode: int) -> None:
+    """Write `path` as a new file of `mode`, renamed over whatever was there."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def write_keys(ppe_dir: Path, data_dir: Path) -> None:
+    """New `infer` and `admin` keys: the keys in data/keys.json, their tables in
+    data/config/node.toml after ppe/node.toml's own settings (the module's docstring)."""
+    keys = {scope: KEY_PREFIX + secrets.token_urlsafe(32) for scope in KEY_IDS}
+    tables = "".join(
+        f'\n[[keys]]\nid = "{KEY_IDS[scope]}"\nscope = "{scope}"\n'
+        f'sha256 = "{hashlib.sha256(key.encode("ascii")).hexdigest()}"\n'
+        for scope, key in keys.items()
+    )
+    config = (ppe_dir / "node.toml").read_text(encoding="utf-8") + tables
+    _replace(data_dir / "keys.json", json.dumps(keys, indent=1).encode("utf-8"), 0o600)
+    _replace(data_dir / "config" / "node.toml", config.encode("utf-8"), 0o644)
+
+
 def run(*cmd: str, capture: bool = False) -> str:
     r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
     if r.returncode != 0:
@@ -360,10 +404,12 @@ def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
     capture = DATA_DIR / "capture"
-    check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture))
-    # Created before rendering, so the bind sources resolve to directories that exist.
+    check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture, DATA_DIR / "config"))
+    # Created before rendering, so the bind sources resolve to paths that exist.
     (DATA_DIR / "ollama").mkdir(parents=True, exist_ok=True)
     capture.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "config").mkdir(parents=True, exist_ok=True)
+    write_keys(PPE_DIR, DATA_DIR)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
     problems = refusals(config)
     if problems:
@@ -373,7 +419,8 @@ def up(ci: bool) -> None:
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
         check_unchanged(effective, digest)
-        compose("up", "-d", "--wait", file=effective)
+        # Recreated, so node-a reads the keys just written (it reads them only at its start).
+        compose("up", "-d", "--wait", "--force-recreate", file=effective)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
