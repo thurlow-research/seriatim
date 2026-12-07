@@ -1,9 +1,10 @@
 # TD — Slice 4b: capacity reporting
 
-**Status:** proposed; Revision 3. **Date:** 2026-12-07. The design for ADR-001 §10's S4b row
-(issue #38, part of #30). Nothing here is ruled yet: §10 has 21 questions, each with options
-and a recommendation, for the maintainer. Q1 is SPEC §10's open question S4b-Q1, carried over
-with its options. Once ruled, the rulings are recorded as S4b-R1 to S4b-R21: S4b-Rn rules Qn.
+**Status:** ruled; Revision 4. **Date:** 2026-12-07. The design for ADR-001 §10's S4b row
+(issue #38, part of #30). Every question of §10 is ruled, each with its recommendation: the
+maintainer ruled Q13 (a) and Q16 (a) himself, and the review proxy decided the other 19 on
+PR #170, which he left standing. The rulings are recorded as S4b-R1 to S4b-R21: S4b-Rn rules
+Qn (§10). Q1 is SPEC §10's open question S4b-Q1, so S4b-R1 rules it (a).
 
 Enforced: no
 
@@ -12,51 +13,22 @@ Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<
 **last** one, S4b-5, sets this line to `yes`, so from then on every ID of §8 must have a
 passing test: M1 to M17, K-CAP1 and CP1 to CP8 in the `test` job, P12 in the `ppe` job.)
 
-**Revision 3** answers the review of revision 2 on #170 and the scenario pass #171, as
-review fixes, not rulings:
-- **A module for the raw calls, in S4b-1:** `probe_raw.py` holds the query argv, the row
-  parsers, the `CUDA_VISIBLE_DEVICES` grammar, Ollama's executable names and the service
-  default, imports the standard library only, and has its own test, M17. The capture tool
-  and `config.py` import it; `capacity.py` imports `app` for typing only, so nothing
-  cycles (§1, §2.1, §2.2, §2.6, §2.7, §9, Q9).
-- **The tree is read in each attempt**, after the process query, so a runner a model load
-  starts during the measurement is found on the retry (§2.1, §2.2, §2.7, Appendix A, M2).
-- **The attribution checks run only where attribution is available** (tree read, process
-  query succeeded, the tree's rows numeric), so WDDM's `[N/A]` and a missing service give the
-  fallback from the first attempt; each fixture case's `attempts_used` is stated (§2.2, §7,
-  M3, M6).
-- **The real tree and `/api/ps` are tested:** CP7 runs `RealHost.service_tree` over a fake
-  `psutil`, `/proc` and `/sys/fs/cgroup`; CP8 runs `RealHost.api_ps` against a local server;
-  CP4 gains `run`'s refusal. `Tree.warnings` carries the cgroup v1 warning; `service_tree`
-  takes a timeout, and a `systemctl` that doesn't answer is a tree error, not an `nvidia-smi`
-  one; `run`'s refusal has its own error (§2.1, §2.4, §4, Q8).
-- **Timing:** after a kill, `run`'s reader and `wait()` share one `KILL_WAIT_S`, and
-  `GRACE_S` is `KILL_WAIT_S` plus 0.5 s, so a cut command's late return still beats the
-  waiters (§2.1, §2.4, §2.5, Q3); a measurement's give-up instant is its own, so a late
-  waiter and a cancelled one are defined (§2.1, M14).
-- **`/api/ps`'s client** is built as `app.new_client`'s, and its read is bounded as a whole;
-  `size_vram` is validated by the probe (§2.2, §2.4, M3).
-- **The sanitiser** keeps a basename only when it is one of Ollama's executables (§2.7,
-  M15, CP5). The name cross-check log compares the process rows' names, and `Measured`
-  carries them to the sampler that logs; which names is new Q20 (§2.1, §2.2, §2.8).
-- **M16** scans `config.py`'s S4b settings only; it also scans `probe_raw.py` (§8).
-- **P12** allows a report another PPE test's status request left in the cache (§8).
-- **The SPEC changes** gain REQ-16's unmatched-entry sentence (S4b-2) and §8.1's memory
-  sizes (S4b-3, Q13); Appendix B lists the four S4a tests that change; §9's three
-  contradictions are fixed; K-CAP1's status part moves to S4b-4.
-- **Questions:** Q5, Q15, Q16 and Q18 reworded and their risks completed; Q13 gains the
-  memory-size part; Q16 gains option (c); new Q20 (which names the tree log compares) and
-  Q21 (auditing the macOS-only wheels: `pip-audit` on `ubuntu` skips them).
-- **#171's 27 scenarios** are mapped to test IDs in Appendix C: 26 mapped, one dropped with
-  its reason; new M17, CP7 and CP8, and new cases in M1 to M7, M10, M13 to M15, CP3 to CP5
-  and P12.
-- **Its second review round:** the `/api/ps` helper checks the deadline between chunks and
-  closes its per-call client (§2.4, CP8); malformed rows and names holding a comma are
-  M17's or written in the test, never committed, so M15 holds (§8); CP5's wording; §9 says
-  how S4b-2 splits if `nvidia.json` passes the size gate, and Q13 states that cost.
-- **Its third review round:** §9's split puts each part of `nvidia.py` in the PR with the tests
-  that cover it (S4b-2a: M1 to M4 and M7; S4b-2b: M5, M6 and M8), gives each half's rough
-  bytes and a fallback if one still passes the gate, and M15 and Q14 count the split's files.
+**Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
+text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
+ADR T12's edit records Q16 (a) as a risk the maintainer accepted (§7). Q13 (a) came with a
+condition, that a recording costs the maintainer one command per machine and nothing else,
+so the capture tool moves into the node package as `seriatim_node/capture.py`, with the
+console script `seriatim-capture`, run with `uvx` from S4b-1's merge commit; the files reach
+the repository through #38, committed by the dev session (§1, §2.7, §9, Q13).
+
+**Revision 3** answered the review of revision 2 on #170 and the scenario pass #171, as
+review fixes: the module `probe_raw.py` for the raw calls, in S4b-1, with M17; the tree read
+in each attempt; the attribution checks only where attribution is available; the real tree
+and `/api/ps` tested (CP7, CP8) and `run`'s refusal (CP4); the timing of `KILL_WAIT_S` and
+`GRACE_S`; the sanitiser keeping only Ollama's executable names; M16's and P12's scope; the
+SPEC changes completed; new Q20 and Q21; #171's 27 scenarios mapped (Appendix C). Its
+second and third review rounds bounded the `/api/ps` helper, kept malformed rows out of the
+committed fixtures, and gave §9's split of S4b-2 with its fallback.
 
 **Revision 2** answered the pre-review of revision 1: the capture tool's fixed raw-call
 script and replay by recorded attempts; hidden GPUs; the deadline (Q3, Q19); `host.run`'s
@@ -105,8 +77,8 @@ of S5 (Windows) or S6 (macOS). S4b changes no admission rule, so it adds no barr
 | 6 | `node/seriatim_node/app.py` | the sampler in the lifespan; status reads it beside Ollama (§2.5) |
 | 7 | `node/seriatim_node/config.py` | the S4b settings and their load step (§2.6) |
 | 8 | `node/pyproject.toml`, `pyproject.toml` and `uv.lock` | `psutil`, and `pyobjc-framework-Metal` on macOS, which brings `pyobjc-core` and `pyobjc-framework-Cocoa` into the lock (Q15); `types-psutil` in the root's `dev` group, for `mypy --strict` |
-| 9 | `tools/capture_probes.py` (new), `tests/tools/test_capture_probes.py` (new) | records a node's raw calls by a fixed script and sanitises them (§2.7) |
-| 9a | `.github/workflows/security.yml` | `pip-audit` also on `macos` and `windows`, so the platform-marked wheels are audited (Q21 (a)) |
+| 9 | `node/seriatim_node/capture.py` (new), its console script `seriatim-capture` in `node/pyproject.toml`'s `[project.scripts]`, `tests/node/test_capture.py` (new) | records a node's raw calls by a fixed script and sanitises them (§2.7) |
+| 9a | `.github/workflows/security.yml` | `pip-audit` also on `macos` and `windows`, so the platform-marked wheels are audited (Q21) |
 | 10 | `tests/fixtures/probes/nvidia.json`, `apple.json`, `none.json`, `failure.json` (new) | the recorded fixtures, one file per group (Q14) |
 | 11 | `tests/node/test_capacity.py`, `test_probe_raw.py`, `test_nvidia.py`, `test_apple.py`, `test_host.py` (new) | M1 to M17, K-CAP1, CP4, CP6 to CP8 |
 | 12 | `tests/node/test_status.py`, `test_http_status.py`, `test_config.py`, `test_process.py`, `harness.py` | ST4's capacity half, CP1 to CP3; the harness's replayed probe (Appendix B) |
@@ -122,7 +94,7 @@ branch S4b fills: the four sources, the five bases, `devices`, `transition`, `wa
 source. The arithmetic JSON Schema can't express (each device's `free_bytes` and
 `usable_bytes` at most its `total_bytes`, and NVIDIA's top-level `usable_bytes` equal to the
 largest device's) is the contract test K-CAP the schema's description names; this TD gives it
-the ID K-CAP1. If Q16 is ruled (b), the contract changes after all (§10).
+the ID K-CAP1. Q16 is ruled (a): capacity is not redacted, so the contract stays as it is.
 
 ## 2. Modules and functions
 
@@ -276,7 +248,7 @@ a fixture measures the same thing every time. `ReplayError` becomes `unavailable
 fixture (M15). A replayed timeout (`exit_code: null`) returns at once: a fixture never
 sleeps; whether it was a cut or a timeout is told by the injected clock, as in M7.
 
-**The recording doesn't depend on the probes.** `tools/capture_probes.py` (§2.7) records a
+**The recording doesn't depend on the probes.** `seriatim_node/capture.py` (§2.7) records a
 fixed script of raw calls, not what a probe asks for, so it works from S4b-1, before
 `nvidia.py` and `apple.py` exist. A probe that stops early (the first attempt agrees, or an
 inventory fails) uses a prefix of the recorded attempts; the rest are left unused, which
@@ -564,7 +536,7 @@ shortens the retries; it never turns a measured disagreement into a failure, nor
 command into a tool failure. One attempt is three `nvidia-smi` runs, a tree read and an
 `/api/ps` read: at
 about 0.7 s per run, as some Windows drivers take, an attempt needs over 2 s, which is why
-Q3's recommended default is 10 s.
+the default is 10 s (Q3).
 
 ### 2.3 `apple.py` (REQ-16, Apple Silicon)
 
@@ -668,7 +640,7 @@ made **per call** and closed when the read ends, so no connection outlives a rea
     hierarchy (cgroup v1) gets the tree without the cgroup's PIDs and, in `Tree.warnings`,
     `cgroup v1: re-parented runners are not found`, which the probe copies into the
     report's warnings;
-  - **macOS:** not built under Q8 (a): the Apple probe never reads a tree, and the NVIDIA
+  - **macOS:** not built (Q8): the Apple probe never reads a tree, and the NVIDIA
     probe is never selected on macOS by `auto`. A pinned `nvidia-smi` on macOS gets the error
     `service lookup is not supported on this platform`, so attribution is unavailable;
   - **the tree:** that PID, plus `psutil.Process(pid).children(recursive=True)`, plus the
@@ -736,24 +708,27 @@ Load step 6 (test mode only) gains `probe_fixture`; a new step 6a checks the S4b
   `-` (exit 2: it is passed to `systemctl`, §2.4), checked by `probe_raw.check_service`. The
   default, `probe_raw.default_service(sys.platform)`, is the service the install script
   creates, as REQ-16 names it: `seriatim-ollama` on Windows, `ollama.service` on Linux
-  and, on macOS, S6's launchd label `org.seriatim.ollama` (SPEC §7.4). On macOS it depends on
-  Q8: under (b) the launchd lookup reads it; under (a) no probe reads it, and it stays only
-  as the copy REQ-53's check compares with the installed service, which a default of
-  `ollama.service` would fail on every Mac;
+  and, on macOS, S6's launchd label `org.seriatim.ollama` (SPEC §7.4). On macOS no probe
+  reads it (Q8): it stays only as the copy REQ-53's check compares with the installed
+  service, which a default of `ollama.service` would fail on every Mac;
 - **`capacity_probe`:** `auto`, `nvidia-smi`, `apple-metal` or `none`; default `auto` (Q2);
-- **`capacity_probe_timeout_s`:** a float, `0 < t ≤ 30`, default 10 (Q3 (d); 2 under (c)).
+- **`capacity_probe_timeout_s`:** a float, `0 < t ≤ 30`, default 10 (Q3).
   It is the ninth float setting, so C9's finiteness test covers it and
   `test_float_fields_are_the_eight_in_the_tds` becomes nine (Appendix B).
 
 The settings arrive in S4b-4, the PR that reads them (§9), as S4a's did.
 
-### 2.7 `tools/capture_probes.py` (Q13)
+### 2.7 `capture.py` and `seriatim-capture` (Q13)
 
-Run by the operator on a node with the sidecar's package installed (`seriatim-node`'s venv),
-never by CI against hardware:
+The capture tool ships inside the node package, as `node/seriatim_node/capture.py`, with the
+console script `seriatim-capture = "seriatim_node.capture:main"` in `node/pyproject.toml`'s
+`[project.scripts]`, so a node can run it from the repository with one command (below,
+S4b-R13's condition). It is a module beside Q9's five, the tool and not a probe. Being under
+`node/`, it is mutation-tested with the package (§8.1), and CP5, in `tests/node/test_capture.py`,
+is its test. It runs on a node, never by CI against hardware:
 
 ```
-python tools/capture_probes.py --out <file> [--attempts N] [--service NAME]
+seriatim-capture --out <file> [--attempts N] [--service NAME]
 ```
 
 It drives `RealHost` through a `RecordingHost` by a **fixed raw-call script**, chosen by
@@ -794,8 +769,7 @@ tool with an error naming the call, and nothing is written:
   it (one of `OLLAMA_EXECUTABLES`, compared as the probe compares it). Every other basename
   becomes `proc-0`, `proc-1`, … in order of first appearance, one map across every attempt,
   so the same program keeps one placeholder; the process query lists every compute process
-  on the GPU, and another program's name must not reach a public repository. (Under Q20
-  (b), `Tree.names` would go through the same map);
+  on the GPU, and another program's name must not reach a public repository;
 - the directories of a path become a fixed placeholder, `C:\placeholder\` for a drive path
   and `/placeholder/` otherwise, always lower-case whatever the original's case, so no user
   name's spelling or case pattern survives; `which`'s path the same way (its basename,
@@ -814,10 +788,45 @@ id, device name, model name, PID and path directory in them is of the placeholde
 above, every process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`, and every failed
 run's `stdout` is empty.
 
-It prints the sanitised file and a summary for the operator to check before it is committed.
-The recording goes into a fixture file as one case, with an `expected` report the PR's author
-writes by hand from the raw figures (SPEC §8.1, "Independent expectations"), never from the
-probe under test.
+It prints the sanitised file and a summary, so whoever runs it can look before handing it
+over. The recording goes into a fixture file as one case, with an `expected` report the PR's
+author writes by hand from the raw figures (SPEC §8.1, "Independent expectations"), never
+from the probe under test.
+
+#### Recording on the nodes (S4b-R13's condition)
+
+S4b-R13 rules (a) on a condition: a recording costs the maintainer one command per machine
+and nothing else.
+- **The one command.** The repository is public, so nothing is cloned or set up. On each
+  machine the maintainer runs
+
+  ```
+  uvx --from "git+https://github.com/thurlow-research/seriatim@<sha>#subdirectory=node" seriatim-capture --out <file>
+  ```
+
+  where `<sha>` is S4b-1's merge commit, which the dev session gives him in its request. uv
+  builds a throwaway environment with the package and its dependencies as
+  `node/pyproject.toml` declares them, `psutil` everywhere and the Metal binding on macOS by
+  its marker. No environment is set up by hand, and nothing is left installed but uv's
+  cache. (`uvx` resolves from `node/pyproject.toml`, not from `uv.lock`: the direct
+  dependencies are exact pins, theirs are resolved at the run. The tool runs once and serves
+  nothing; a node's service installs from the lock, S5 and S6.)
+- **The prerequisites** are uv itself and the `git` command, which uv calls to fetch a
+  `git+` source. Installing them is the one possible extra step, stated as such: before
+  asking for recordings, the dev session asks the maintainer which machines have both, and
+  its request for a machine without one gives that tool's one-line installer (uv's own
+  installer; git from the platform's package manager).
+- **Handing the files over.** The maintainer attaches the written file to a comment on #38
+  (drag and drop). The dev session downloads it, runs M15's sanitising check on it, and
+  commits it in S4b-2 or S4b-3 as a fixture case with its hand-written `expected`. He never
+  edits or commits anything. If the check finds anything unsanitised, the file is not
+  committed, the tool is fixed (with a CP5 case for what got through) and the recording is
+  asked for again at the fixed commit; since an attachment on #38 is public once posted, the
+  dev session also asks him to delete it.
+- **Which recordings the dev session makes itself.** The CPU-only one: the dev session's
+  own Linux host has no NVIDIA device, so it runs the same command there and records `none`.
+  The maintainer is asked only for the GPU node (Windows, NVIDIA) and the Apple Silicon
+  node, which the dev session cannot reach.
 
 ### 2.8 Logging (REQ-22; Q17)
 
@@ -910,8 +919,8 @@ mapped`, `pressure level unreadable`.
 | key | rule |
 |---|---|
 | `capacity_probe` | `auto` (default), `nvidia-smi`, `apple-metal` or `none` (Q2) |
-| `capacity_probe_timeout_s` | float, `0 < t ≤ 30`, default 10 (2 if Q3 is ruled (c)): the whole measurement, retries included; each command also stops at 2 s (Q3) |
-| `ollama_service` | the Ollama service's name, not beginning with `-`; default `seriatim-ollama` on Windows, `ollama.service` on Linux, `org.seriatim.ollama` on macOS, where under Q8 (a) only REQ-53's check reads it (Q8, §2.6) |
+| `capacity_probe_timeout_s` | float, `0 < t ≤ 30`, default 10: the whole measurement, retries included; each command also stops at 2 s (Q3) |
+| `ollama_service` | the Ollama service's name, not beginning with `-`; default `seriatim-ollama` on Windows, `ollama.service` on Linux, `org.seriatim.ollama` on macOS, where only REQ-53's check reads it (Q8, §2.6) |
 | `cuda_visible_devices` | unset, empty, `-1`, full UUIDs and `MIG-` entries, or indices; equal to the service's `CUDA_VISIBLE_DEVICES` (REQ-53); otherwise exit 2 (Q10) |
 | `cuda_device_order` | unset, `PCI_BUS_ID` or `FASTEST_FIRST`; indices need `PCI_BUS_ID` (Q11) |
 | `ollama_context_length` | integer ≥ 1, or unset; reported as `default_num_ctx` |
@@ -942,7 +951,7 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
     of them macOS-only wheels, hash-locked in `uv.lock` like the rest and updated only by
     reviewed Dependabot PRs; its residual risk gains "native-code wheels run inside the
     sidecar's process on every node (`psutil`; PyObjC on macOS)".
-  - **SPEC REQ-16, Apple, and §7.4** if Q15 is ruled (a): REQ-16's "the optional
+  - **SPEC REQ-16, Apple, and §7.4** (Q15): REQ-16's "the optional
     `pyobjc-framework-Metal` dependency, which the macOS install script adds" becomes a
     dependency of every macOS install, and §7.4's "installs the `macos` extra" line goes. The
     lock makes it a dependency in S4b-1, so the text changes with it (docs with the code).
@@ -950,7 +959,7 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
     the tree read in each sample, the sanitiser keeping only Ollama's executable names, the
     fixtures' layout as one file per group (Q14), and derived and trimmed cases marked as
     such (Q13, §2.1).
-  - **SPEC §7.9, pip-audit**, if Q21 is ruled (a): the job runs on `ubuntu`, `macos` and
+  - **SPEC §7.9, pip-audit** (Q21): the job runs on `ubuntu`, `macos` and
     `windows`, because `pip-audit` skips a requirement whose marker doesn't match its
     runner, and S4b-1's lock adds three `sys_platform == 'darwin'` packages.
 - **S4b-2:**
@@ -966,15 +975,15 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
     compared are the process rows' of tree PIDs (Q20).
   - **SPEC REQ-16, "Which devices".** "So is an entry that matches nothing" becomes: an
     entry that matches nothing is found by the probe, which reports `unavailable` with
-    `CUDA_VISIBLE_DEVICES entry matches no device` (Q10 (a)); load refuses only the forms.
+    `CUDA_VISIBLE_DEVICES entry matches no device` (Q10); load refuses only the forms.
     Tests: M1 to M8.
 - **S4b-3:**
   - **SPEC REQ-16, Apple and `none`.** A failed `hw.optional.arm64` read (not a missing OID)
     with Metal unreadable is `unavailable`. The selection (Q2). Tests: M9 to M13, M15, M16,
     K-CAP1, CP6.
-  - **SPEC §8.1, "each shape is recorded at more than one memory size"**, as Q13's second
-    part is ruled: under (a), "each shape whose expected report carries a memory figure".
-    M15 starts to check it here, so the text changes here.
+  - **SPEC §8.1, "each shape is recorded at more than one memory size"** becomes "each
+    shape whose expected report carries a memory figure" (Q13's second part). M15 starts
+    to check it here, so the text changes here.
 - **S4b-4:**
   - **SPEC REQ-16.** "Until S4b" becomes history; the freshness rule as §2.1 gives it (Q5);
     the timeout as a setting bounding the whole measurement, with REQ-16's 2 s kept per
@@ -986,14 +995,16 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
   - **SPEC REQ-53.** The local-only check also compares `CUDA_DEVICE_ORDER` (Q11) and the
     sidecar's `ollama_service` with the installed service's name. S5 and S6 build it.
   - **ADR-001 §7, T12** (information disclosure). Its mitigation gains "capacity is shown
-    whole to every key (TD-slice-4b Q16)", and, under Q16 (a), its residual risk gains "an
-    `infer` key sees each GPU's UUID, model name and per-device used memory, so it can watch
-    other programs' GPU use on the node over time". Status starts serving the report in
-    S4b-4, so the row changes with it.
+    whole to every key (S4b-R16)", and its residual risk gains, as a risk the maintainer
+    accepted: "an `infer` key can read a GPU's stable identifier (its UUID, with its model
+    name) and, by polling status, watch other programs' GPU memory use on the node over
+    time. Accepted for phase 1 (S4b-R16)." Status starts serving the report in S4b-4, so the
+    row changes with it.
   - **TD-slice-4a:** ST4's row and §2.2's `staged_capacity` say "until S4b-4" (Appendix B).
 - **S4b-5:**
-  - **SPEC §8.3 "Models" and §10.** S4b-Q1 is ruled (Q1): the PPE reports `source: none`
-    from the real probes; P12 joins the suites and REQ-16's tests.
+  - **SPEC §8.3 "Models" and §10.** S4b-Q1, ruled (a) by S4b-R1, leaves §10 for §9's
+    rulings: the PPE reports `source: none` from the real probes; P12 joins the suites and
+    REQ-16's tests.
   - **ADR-001 §10, the S4b row.** Its tests become M1 to M17, K-CAP1, CP1 to CP8 and P12;
     M17, K-CAP1, CP1 to CP8 and P12 are this TD's additions (the row names K-CAP without an
     ID, and had no parser, settings, wiring, runner, real-host or PPE test).
@@ -1033,7 +1044,7 @@ the context settings and `measured_at` aside.
 | CP2 | HTTP, `GET /seriatim/status` with a replayed sampler: `capacity` is the fixture's report, the same for an `infer` and an `admin` key (Q16), validated against `NodeStatus`; two requests within 5 s show the same `measured_at`; with the sampler held, status answers within `capacity_probe_timeout_s + GRACE_S` plus `TIMING_BOUND_S` with `capacity probe timed out`, and with Ollama stalled as well, within the larger bound, not the sum; health answers at once throughout and its reasons never change with capacity; a gated request is admitted while a measurement runs | 16, 17, 5 |
 | CP3 | Process: a sidecar started with `SERIATIM_NODE_PROBE_FIXTURE` (test mode) reports the fixture's capacity in status; the harness's default fixture (`none.json`'s case) gives every process test a known report, so a development host with a GPU doesn't change R1 to R9; a fixture path that doesn't exist, and a file that isn't a valid recording → the sidecar starts and is healthy, and status reports `unavailable`, `capacity probe failed: ReplayError` | 16, 23 |
 | CP4 | The real host on each OS of the test matrix, no probe involved: `which` of the test's Python returns an absolute path, `which` of a name found only in the current directory returns None; `run` of a command that sleeps past its timeout returns `Ran(None, "")` within the timeout plus `KILL_WAIT_S` plus `TIMING_BOUND_S`, and the child is gone; `run` of a child that starts a grandchild holding the pipe and sleeping, then exits, returns within the same bound with both gone; `run` of a child writing 2 × `OUTPUT_CAP` returns `overflow=True` without holding more than the cap plus a chunk; `run` while an abandoned child lives (the test makes the kill a no-op, so a sleeping child outlives `KILL_WAIT_S` and is abandoned) → `Ran(None, "", refused=True)` at once and no process started (a `Popen` spy), and once that child exits `run` starts commands again; Metal is read and printed (`macos`), so its behaviour on the runner is on record; on `macos`, `sysctl("hw.memsize")` is a positive integer and an unknown OID is `SysctlMissing` | 16, 46 |
-| CP5 | The capture tool, no probe involved: driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing | 16 |
+| CP5 | The capture tool (`seriatim_node.capture`, in `tests/node/test_capture.py`, so the mutation gate runs it), no probe involved: `node/pyproject.toml`'s `seriatim-capture` names `seriatim_node.capture:main`; driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing | 16 |
 | CP6 | The real probes on each OS of the test matrix: `auto` measures through `RealHost` and the report validates against `Capacity` (on a runner with no GPU: `none` on `ubuntu` and `windows`; `apple-metal` or `unavailable` on `macos`, printed with its error, so Metal's behaviour under the runner is on record) | 16, 46 |
 | CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform` | 16 |
 | CP8 | `RealHost.api_ps`, no probe involved, against a local server on loopback: a 200 → its models; nothing listening → `ollama unreachable`; a 500 → S4a's fixed error for it; a body past `PS_BODY_CAP` → `/api/ps response too large`, read no further than the cap plus a chunk; a body dripped a few bytes at a time, each inside the read timeout → `ollama unreachable` within the time left plus `TIMING_BOUND_S`, and within one read timeout after that the helper thread has ended and the server has seen the connection close; a second `api_ps` right after it gets its models; `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to an address where nothing listens → the read still reaches the server; a redirect → not followed; a `Content-Encoding` other than `identity` → unreadable, its body unread | 16 |
@@ -1046,7 +1057,9 @@ the context settings and `measured_at` aside.
 - Combined line and branch coverage is at least 80 %.
 - The mutation score on the changed files is at least 75 %, with every survivor explained.
   `nvidia.py`, `apple.py` and `capacity.py` are pure over the `Host` interface, and
-  `probe_raw.py` is pure, so the ubuntu run can kill their mutants. `service_tree`'s
+  `probe_raw.py` is pure, so the ubuntu run can kill their mutants. `capture.py` is under
+  `node/`, so the gate covers it too, and CP5, which drives it over a fake host, is the test
+  that kills its mutants. `service_tree`'s
   branches for every platform run on ubuntu through CP7's injected `psutil` and roots;
   `run`'s, `sysctl`'s and `metal`'s Windows and macOS branches can't be reached there, and
   each survivor is listed by line in S4b-1's PR.
@@ -1062,8 +1075,8 @@ the context settings and `measured_at` aside.
 
 | PR | Scope | IDs | Needs |
 |---|---|---|---|
-| S4b-1 | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `host.py`, `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `tools/capture_probes.py` and its test, `test_capacity.py` (M14), `test_host.py` (CP4, CP7, CP8), `security.yml` under Q21 (a); ADR D7 and T14, SPEC §8.1, §7.9 under Q21 (a), and REQ-16's and §7.4's Metal text under Q15 (a) (§7) | M14, M17, CP4, CP5, CP7, CP8 | this TD merged |
-| — | **The maintainer records** with the capture tool's fixed scripts (§2.7), on a GPU node, an Apple Silicon node and a CPU-only host, and hands over the sanitised files (Q13). No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1 |
+| S4b-1 | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `host.py`, `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `capture.py` with its console script `seriatim-capture` in `node/pyproject.toml` and its test `test_capture.py` (CP5), `test_capacity.py` (M14), `test_host.py` (CP4, CP7, CP8), `security.yml` (Q21); ADR D7 and T14, SPEC §8.1, §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17, CP4, CP5, CP7, CP8 | this TD merged |
+| — | **The recordings** (§2.7, "Recording on the nodes"; S4b-R13): the maintainer runs one `uvx … seriatim-capture` command at S4b-1's merge commit on the GPU node and on the Apple Silicon node, and attaches each file to a comment on #38; the dev session records the CPU-only host itself, runs M15's sanitising check on every file, and commits them with S4b-2 and S4b-3. No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1 |
 | S4b-2 | `nvidia.py`, `tests/fixtures/probes/nvidia.json`, `test_nvidia.py`; SPEC REQ-16's NVIDIA text (§7) | M1–M8 | S4b-1, the GPU recording |
 | S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1, S4b-2, the Apple and CPU-only recordings |
 | S4b-4 | the wiring: `status.py`, `app.py`, `config.py` and `.env.example`, the harness, `test_status.py`, `test_http_status.py` (CP2 and K-CAP1's status part), `test_config.py`, `test_process.py`, M16's scan extended to `config.py`'s S4b settings in `test_capacity.py`; the S4a tests of Appendix B; SPEC REQ-5, REQ-16, REQ-22, REQ-23, REQ-53; ADR T12; TD-slice-4a's ST4 (§7) | CP1–CP3, K-CAP1 (the status documents) | S4b-2, S4b-3 |
@@ -1091,15 +1104,15 @@ makes 14: `status.py`, `app.py`, `config.py`, `.env.example`, the harness, five 
 carry Appendix B's changed S4a tests, and `test_capacity.py` for M16's `config.py` part),
 `SPEC.md`, the ADR (T12), `TD-slice-4a.md` and this TD. S4b-1 makes 14 too (`uv.lock` is
 excluded from both counts): `capacity.py`, `probe_raw.py`, `host.py`, the two
-`pyproject.toml` files, the tool and its test, `test_capacity.py`, `test_probe_raw.py`,
-`test_host.py`, `security.yml`, `SPEC.md`, the ADR and this TD; 13 if Q21 is not ruled (a).
-On bytes, the fixtures are the risk: S4b-2's `nvidia.json` and S4b-3's three files, with
-two memory sizes per shape that has a figure. Each committed case drops the recorded
-attempts its replay never reaches (`trimmed`, §2.1), which keeps a case to its
-`attempts_used` samples. If S4b-3's fixtures still pass 100 KB, `failure.json` moves to
-S4b-2, whose NVIDIA failures it mostly holds. **If S4b-2 passes the gate** (an estimate of
-`nvidia.json` under Q13's second part (a) is 155 to 185 KB, unmeasured), S4b-2 splits in two,
-each PR adding code together with every test that covers it, so `tools/ci/mutation.py`
+`pyproject.toml` files (the node's gains `seriatim-capture` too), `capture.py`,
+`test_capture.py`, `test_capacity.py`, `test_probe_raw.py`, `test_host.py`, `security.yml`,
+`SPEC.md`, the ADR and this TD. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
+and S4b-3's three files, with two memory sizes per shape that has a figure. Each committed
+case drops the recorded attempts its replay never reaches (`trimmed`, §2.1), which keeps a
+case to its `attempts_used` samples. If S4b-3's fixtures still pass 100 KB, `failure.json`
+moves to S4b-2, whose NVIDIA failures it mostly holds. **If S4b-2 passes the gate** (an
+estimate of `nvidia.json` with two memory sizes per shape is 155 to 185 KB, unmeasured),
+S4b-2 splits in two, each PR adding code together with every test that covers it, so `tools/ci/mutation.py`
 mutates each part of `nvidia.py` in the PR that tests it:
 - **S4b-2a:** `nvidia.py`'s sample (A, apps, `/api/ps`, B), attribution through a tree that
   reads, the multi-device paths, and the consistency check with its retry loop and the
@@ -1122,33 +1135,37 @@ file. The splits need no new mechanism: S4b-5 stays the last, and the design is 
 
 ## 10. Questions for the maintainer
 
-Each has options and a recommendation (**R**). None is ruled. The Ruling column is filled in
-as S4b-Rn when the maintainer rules on #38; SPEC §9's rows go in with S4b-5, as S4a's went in
-with S4a-5.
+Each has options and a recommendation (**R**). **Every question is ruled,** each with its R.
+Under the maintainer's rule that a question with a clear best answer is decided without him,
+the review proxy decided Q1 to Q12, Q13's second part and Q14 to Q21 on PR #170; the
+maintainer ruled Q13 (a) and Q16 (a) himself and overruled none of the others. Each ruling is
+recorded as S4b-Rn for Qn, in the Ruling column. Q16 (a) is a risk he accepted (§7, T12);
+Q13 (a) came with a condition on the recordings (its R, §2.7). SPEC §9's rows go in with
+S4b-5, as S4a's went in with S4a-5.
 
 | Q | Ruling | Question | Options | R |
 |---|---|---|---|---|
-| Q1 | — | **SPEC S4b-Q1.** What capacity does the PPE report from S4b? A probe fixture needs test mode, which the PPE no longer runs in (S4a-R16) | (a) the real probes: the PPE's nodes have no GPU, so each reports `source: none`; (b) a probe fixture, which needs test mode; (c) accept `SERIATIM_NODE_PROBE_FIXTURE` outside test mode in the PPE only | **a.** Pros: no test mode, so the PPE stays a node as S4a-R16 ruled; it runs the probe selection a CPU-only host really runs, and P12 checks a configured setting end to end. Cons: the PPE never shows a GPU's figures; they stay with the recorded fixtures (M1 to M13) and CP2. (b) gives a GPU-shaped report end to end, but undoes S4a-R16's "as a node": with the flag, a non-loopback listen address is refused whatever the keys (S2-R2), so `node-a` goes back to loopback behind a forwarder (`fwd-a`), and the hourly test-mode `WARNING` returns (keys and the exposure check stay). (c) gives a GPU-shaped report with keys and the real check, but a production sidecar could then report a capacity it never measured, which REQ-16's "none is ever estimated or invented" forbids. **Risk** of (a): a fault only a GPU-shaped report shows (in the gateway's `/seriatim/nodes`, S8) reaches no end-to-end test; S10's two-node PPE can revisit it |
-| Q2 | — | Which probe runs on a host? REQ-16 names the probes and `none` but not how one is chosen | (a) by platform alone: macOS → Apple, elsewhere → NVIDIA if `nvidia-smi` is on PATH, else `none`; (b) as (a) by default (`auto`), plus a setting `SERIATIM_NODE_CAPACITY_PROBE` (`auto`, `nvidia-smi`, `apple-metal`, `none`) that pins one; a pinned probe that can't run is `unavailable` | **b.** With (a) alone, a GPU node whose service account's PATH lost `nvidia-smi` reports `none` ("no GPU"), which reads as a measurement and isn't one. Pinning lets S5's installer say "this is an NVIDIA node", so the same fault is `unavailable` with `nvidia-smi not found`. `auto` keeps REQ-44 (no hardware assumption in defaults). **Risk:** a setting more to get wrong; a wrong pin shows as `unavailable`, never as a figure |
-| Q3 | — | REQ-16's "times out (2 s)": per command or for the whole measurement, and fixed or a setting? One NVIDIA measurement is up to 4 attempts of 3 `nvidia-smi` runs and an `/api/ps` read | (a) a fixed 2 s for the whole measurement, retries included; (b) 2 s per command, the whole bounded only by the attempts (up to 24 s and more); (c) a setting, `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`, `0 < t ≤ 30`, bounding the whole measurement, default 2 s; (d) as (c), default 10 s, and each command also stopped at REQ-16's 2 s | **d.** Status waits for the probe, so only a whole-measurement bound keeps status's time bounded and known (§2.5). But the deadline can't cut inside an attempt and still report: an attempt cut short is incomplete (§2.2), and with no complete attempt the report is `capacity probe timed out`. At about 0.7 s per `nvidia-smi` run, as some Windows drivers take, one attempt needs over 2 s, so under (a) or (c)'s 2 s default such a node **never completes an attempt** and always reports `capacity probe timed out`. 10 s holds four such attempts (about 9 s), and the per-command 2 s keeps REQ-16's figure where it is meant, so one hung `nvidia-smi` is `nvidia-smi timed out` after 2 s, not a silent wait. A setting follows S4a-R4's precedent for Windows' slow probes. **Risk** of (d): on a slow node whose attempts keep disagreeing, or one whose probe stalls in a call no timeout reaches (Q6), status takes up to 11.5 s (`timeout_s + GRACE_S`, §2.1), at most once per 5 s cache (every report, a timeout included, is cached), and the gateway's status poll (S8) must allow it; a fast node is unaffected, since the deadline only bounds retries. (c) keeps status within 3.5 s but leaves a slow node `unavailable` until its operator raises the setting |
-| Q4 | — | REQ-16's "the probe retries, up to 3 times": three attempts in all, or three retries after the first? | (a) three retries: at most 4 attempts, within the deadline; (b) three attempts in all | **a.** It is the plain reading of "retries … up to 3 times", and the deadline (Q3) bounds the cost either way. The SPEC text is made explicit in S4b-2 |
-| Q5 | — | How is REQ-16's "measures again on each status request, caching for at most 5 s" built? | (a) on demand: a cache of at most 5 s from the end of the measurement, one measurement at a time shared by concurrent requests, failures cached too; (b) a background sampler every 5 s whatever the requests; (c) as (a), but a failure is not cached, so the next request measures again | **a.** It is REQ-16's rule, measures only when someone asks, and bounds the node to one measurement per 5 s (up to 12 `nvidia-smi` runs) however hard status is polled. (b) runs the tools for ever on an idle node. (c) lets a failing node run its probe on every poll, which is when it is slowest. **For S4d:** its metrics can call `get()`, which measures at most once per 5 s whoever asks, or `last()`, which never measures but is None until the first status request and goes stale when nobody polls status (§2.1); S4d's TD chooses, and nothing in S4b depends on which. **Risk:** when the last complete attempt is followed by a retry the deadline cuts, the reported figures are up to `timeout_s` old when the 5 s cache starts, so a report can describe a moment up to `timeout_s + 5` s past; `measured_at` gives that moment (§2.1), so a reader can see the age |
-| Q6 | — | How does the probe run without blocking the event loop? | (a) synchronous probe code in a daemon thread per measurement, with `host.run`'s bounded `Popen` (§2.4) and a synchronous `httpx.Client` of its own for `/api/ps`; (b) async probes: `anyio.run_process` and the status client | **a.** Asyncio's subprocess support depends on the loop: on Windows a selector loop has none, and the sidecar must not depend on which loop uvicorn picks. `psutil`, `sysctl` and Metal are blocking calls anyway. Synchronous probes are simple to replay and to mutate. Its own client keeps the probe off the status, health and ungated pools (TD-slice-4a §2.3's reasons). The daemon thread and its hand-back follow #159 and #164. **Risk:** a call that never returns (a Metal call, or an in-process read of a process in uninterruptible sleep) pins the measurement's thread for good; the sampler then answers `capacity probe timed out` at once, starts no other thread, and stays so until the sidecar restarts (§2.1). A child process no kill reaches is abandoned by `run` instead (§2.4), costing one stuck process and its reader thread, not the measurement. (b) has the same limits for Metal and `psutil`, which have no async form |
-| Q7 | — | Does the NVIDIA probe read `/api/ps` itself, or reuse the read status already makes? | (a) its own read, at step 3 of each attempt; (b) status's read, passed in | **a.** REQ-16 orders the steps (A, processes, `/api/ps`, B) so the consistency check brackets `/api/ps`; status's read happens at another moment, and the sampler's cached report would otherwise mix two moments. The cost is one more loopback read per measurement, at most one per 5 s |
-| Q8 | — | Which service managers does S4b's process-tree lookup support? REQ-16 names three, but only the NVIDIA probe reads the tree, and NVIDIA nodes are Windows or Linux | (a) the Service Control Manager and systemd; launchd not built; `SERIATIM_NODE_OLLAMA_SERVICE` keeps REQ-16's macOS default `org.seriatim.ollama`, read by no probe, only by REQ-53's check; (b) all three, as REQ-16 lists | **a.** No supported Mac has an NVIDIA GPU, and the Apple probe never attributes (REQ-16, "The limitation"), so launchd code would have no caller and no test that means anything. **Consequence for the default:** revision 1 set the macOS default to `ollama.service` and proposed dropping the macOS default from REQ-16. S6 installs the launchd label `org.seriatim.ollama` (SPEC §7.4), and REQ-53's local-only check compares the sidecar's `ollama_service` with the installed service's name, so that default would fail the check on every Mac. Under either option the macOS default is `org.seriatim.ollama` (§2.6, §6). **Risk:** a Linux NVIDIA node is supported by the probe but has no install script (S5 is Windows, S6 macOS); its systemd lookup is tested by CP7 over a fake `psutil`, `/proc` and `/sys/fs/cgroup`, and the probe by replayed trees (M2, M6), but no CI host runs a real systemd unit for Ollama; a setting on macOS that no probe reads can drift unnoticed until S6's check |
-| Q9 | — | Where does S4b's code live? | (a) five new modules: `capacity.py` (interface, sampler), `probe_raw.py` (the query argv, the parsers, the settings' grammar and the service default; standard library only), `nvidia.py`, `apple.py`, `host.py` (all OS calls); (b) one `capacity.py`; (c) a `seriatim_node/capacity/` package | **a.** The probes stay pure and fast to mutate, and every OS call sits in one small module whose unkillable survivors are easy to list. `probe_raw.py` is separate so that the capture tool can parse and sanitise in S4b-1, before any probe, and `config.py` can import the grammar without importing `app` (§2.1, "Imports"). (b) makes one large module mutmut rescores whole on every change. (c) works, but `[tool.mutmut]`'s `only_mutate = ["seriatim_node/*"]` and the import layout assume flat modules |
-| Q10 | — | When is `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` checked? REQ-16 calls bad forms "configuration errors", but an entry that matches nothing can only be found by the probe | (a) its form at load (exit 2, REQ-23's rule), and what needs the hardware (an unmatched entry, a `MIG-` entry) at probe time (`unavailable`); (b) everything at probe time: never an exit, always `unavailable` with an error | **a.** REQ-23 stops startup on a value out of range, and a mistyped setting is caught at install, when S5's installer starts the sidecar. **Risk:** an information-only setting can then stop the gate from starting; (b) avoids that, at the cost of a fault that only shows as `unavailable` in `/seriatim/nodes` |
-| Q11 | — | Indices in `CUDA_VISIBLE_DEVICES` are accepted "only if the Ollama service also sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`" (REQ-16), but the sidecar can't read the service's environment, and the ADR row wants tests "with and without `PCI_BUS_ID`" | (a) a sidecar copy, `SERIATIM_NODE_CUDA_DEVICE_ORDER`, like the other copies, checked against the service by REQ-53; indices without `PCI_BUS_ID` in it → exit 2; (b) no copy: indices are always mapped by bus id, and only REQ-53 checks the service | **a.** The rule becomes something the sidecar enforces and CP1 tests, and REQ-53 already compares copies of the service's settings. (b) relies on S5's check alone, and its "without `PCI_BUS_ID`" case has nothing to test in S4b |
-| Q12 | — | Two NVIDIA parsing details REQ-16 leaves open: where the bus id comes from, and what bracketed values other than `[N/A]` mean | (a) `pci.bus_id` appended to both inventory queries; any bracketed `used_memory` (`[N/A]`, `[Insufficient Permissions]`, `[Not Supported]`) is unknown, and any bracketed inventory memory field is malformed; (b) a separate bus-id query, only when indices are used; only `[N/A]` is unknown, other bracketed values are malformed | **a.** One query keeps the bus ids in the same sample as the inventory, with no fourth command to time out. Every bracketed value says "no figure", so treating them alike keeps attribution's fallback, rather than discarding the sample on a driver's wording |
-| Q13 | — | Where do the fixtures come from? SPEC §8.1: "recorded from real tools, then sanitised", but no node can produce some shapes (two devices, MIG, a transition, a failure, a second memory size) | (a) recorded with `tools/capture_probes.py` on real nodes for every shape the fleet has; the others **derived** from a recording by a stated edit, each case naming its source and its edit (M15); (b) everything hand-written; (c) wait for hardware that shows every shape | **a.** Real output where it exists (formats, spacing, Windows paths, real figures), and honest provenance where it can't. (b) loses the real formats §8.1 asks for; (c) blocks S4b indefinitely. **Cost:** a recording step by the maintainer between S4b-1 and S4b-2 (§9), with the tool's fixed scripts, which need no probe (§2.7) **Second part.** SPEC §8.1 says "each shape is recorded at more than one memory size, so no size is special". Which shapes? (a) each shape whose expected report carries a memory figure (the NVIDIA and Apple reports, not `none` or `unavailable`); (b) only the shapes of M1, M9 and M10, as revision 2 had it; (c) every shape, failures included. **R: a.** A `none` or `unavailable` report has no figure, so a second size can't show that a size is special there, and (c) doubles `failure.json` for nothing; (b) leaves M3 to M8's arithmetic at one size each, where a size-dependent branch could hide. Under (a) or (b), §8.1's sentence is narrowed in S4b-3, when M15 starts to check it (§7). **Cost** of (a): more fixture bytes in S4b-2 and S4b-3; `nvidia.json` alone is estimated at 155 to 185 KB, which would split S4b-2 into two PRs (§9) |
-| Q14 | — | SPEC §8.1 asks for "one directory per shape" under `tests/fixtures/probes/`; about 30 cases as files would exceed the 15-file gate on their own | (a) one JSON file per group (`nvidia.json`, `apple.json`, `none.json`, `failure.json`; `nvidia.json` becomes `nvidia_a.json` and `nvidia_b.json` if S4b-2 splits, §9), each a map of named cases (Appendix A); (b) a file per case, in directories, shipped in PRs of their own | **a.** The groups are §8.1's directories, the cases its shapes, and each probe PR stays within the gate. (b) adds fixture-only PRs a reviewer can't check against the code that reads them |
-| Q15 | — | How are the two new dependencies added? REQ-16 names `psutil`; SPEC §7.4 has `pyobjc-framework-Metal` as an optional `macos` extra the installer adds | (a) `psutil` pinned and hash-locked for every platform; `pyobjc-framework-Metal` as a dependency with the marker `sys_platform == 'darwin'`, so every macOS install has it; it brings `pyobjc-core` and `pyobjc-framework-Cocoa`, locked the same way; (b) `psutil` as (a), Metal as the `macos` extra, per §7.4; (c) no `psutil`: our own process-tree code per OS. Under each, `types-psutil` (or nothing, under (c)) joins the root's `dev` group, since `psutil` ships no types and `mypy --strict` needs them | **a.** An extra the installer forgets degrades every Mac to "Metal can't be read" (`wired_limit` or `unavailable`) without an error, and CI's `macos` leg would only test the real Metal path if it remembered the extra too. The marker keeps it off Linux and Windows. (c) is `psutil`'s code, ours to maintain, with Windows branches ubuntu's mutation run can't kill (S4a-R1's reasoning). **Docs with the code:** under (a) Metal is a dependency from S4b-1's lock, so SPEC REQ-16's "optional … dependency, which the macOS install script adds" and §7.4's "installs the `macos` extra" change in S4b-1 (§7), not later. **Risk:** PyObjC adds three macOS-only wheels with native code to the lock, and `psutil` one on every platform (T14). Dependabot's weekly `uv` updates move all four, since they read `uv.lock` whole. But the `pip-audit` job runs on `ubuntu-latest` only (security.yml:59), and it skips a requirement whose marker is false there: `uv export` keeps the three packages with `; sys_platform == 'darwin'`, and pip-audit's requirement source drops them on evaluating the marker (checked against pip-audit 2.10's `requirement.py`). So no gate audits them for known vulnerabilities; the same already holds for `colorama` on Windows. Q21 asks what to do |
-| Q16 | — | Is `capacity` redacted for `infer` keys? REQ-5 redacts holders and the admin reason, and says nothing of capacity; a device's `uuid` and `name` identify hardware, and its `used_bytes` shows memory every program uses | (a) no: the whole report for every key; (b) `uuid` and `name` null for `infer` keys; (c) `infer` keys see the node's figures only (`source`, `usable_bytes`, `basis`, the context settings, `measured_at`) and no per-device figures | **a.** The report is information for operators, the gateway reads it with the node's admin key anyway (REQ-5), and a GPU's model name and UUID give an `infer` holder nothing to act on. No contract change. **Cons and risk:** an `infer` key sees each GPU's UUID (a stable hardware identifier) and, per device, `used_bytes` and `free_bytes`, which include memory other programs on the node use: by polling status, a key holder can watch other programs' GPU use over time. T12's residual risk says so (§7, S4b-4). (b) hides the identifiers but not the used memory, and is a contract change: `uuid` and `name` are non-null strings today, so they become nullable, and a client that reads them as strings must handle null; it is cheaper before S8's gateway reads them than after. (c) hides the identifiers and the other programs' use, leaving an `infer` key the node's own figure; it is a contract change too, since `nvidia-smi`'s branch requires at least one device (`minItems: 1`), and it makes the shape depend on the key, against REQ-5's rule that the shape never does (§5), unless `devices` stays present and empty for `infer` keys under its own branch |
-| Q17 | — | How does the sidecar log capacity, and how does it read `sysctl`? | Logging: (a) an `event: capacity` line on change only, `WARNING` for `unavailable` or a transition, plus a once-per-PID line for an unexpected name in the tree; (b) a line per measurement at `DEBUG`; (c) none. `sysctl`: (a) `sysctlbyname` through `ctypes`, an unknown OID as `ENOENT`; (b) the `sysctl -n` command, an unknown OID from its error text | **a, a.** On change only, a healthy node writes one line, as S4a-R10 did for the exposure check, and a failing one says so once per change rather than every 5 s of polling. REQ-16 requires the name line. `ctypes` gives the errno, where `sysctl`'s error text varies by macOS version, and spawns no process for the four reads each measurement makes |
-| Q18 | — | REQ-16 counts a failed cross-check (`size_vram` with no tree memory; `ollama_used` above `used`) as a transition, but the contract's `transition` means "inventories disagreed on every retry". What is reported when the check fails on every attempt while the inventories agree? | (a) the last attempt with attribution unavailable (the fallback: `free_plus_ps` on one device, `free_only` on several), the warning `attribution cross-check failed`, `transition` unset; (b) the transition rule: `min`/`max`, `free_only`, `transition: true`; (c) `unavailable` | **a.** The inventories agree, so their figures are sound; only attribution is in doubt, and the fallback is REQ-16's own answer to doubtful attribution. (b) misreports a stable sample as a transition; (c) throws a sound measurement away **Risk** of (a): a check that fails on every attempt can mean that `/api/ps` or the tree is wrong (a wrong `SERIATIM_NODE_OLLAMA_SERVICE`, say), not the attribution alone; the fallback then credits `min(Σ size_vram, total − free)`, which may include another program's memory, so `usable_bytes` can be too high by that much. REQ-16 prescribes that fallback; the warning `attribution cross-check failed` tells the operator to look |
-| Q19 | — | REQ-16 says what is reported when the figures differ on every attempt, or a check fails on every attempt, but not when no attempt agreed and the outcomes are mixed: figures differ on some attempts and a check fails on others, or figures differ and then the device lists differ on the last | (a) the last complete attempt decides: its outcome picks the rule (lists differ → `inventory changed`; figures differ → the transition rule; check failed → Q18's fallback), from that attempt's figures; (b) the worst outcome over all complete attempts decides, in the order lists differ, figures differ, check failed, with the last attempt's figures; (c) any mixture is `unavailable`, `inventory changed` | **a.** The last attempt is the newest view of the device, and the reported figures already come from it (inventory B); it needs no memory of earlier attempts, and each mixture has one defined answer (§2.2, M7). (b) lets one early hot-plug blip turn a later stable sample into `inventory changed`. (c) throws away a measurement every time the load shifts during a retry. **Risk:** with (a), lists that differ only on the last attempt give `inventory changed` even if the three before only had figures differing; the next measurement, 5 s later, retries |
-| Q20 | — | Which names does REQ-16's name cross-check compare? "A PID in the tree whose basename is not one of Ollama's executables is logged", but on Windows the service's main PID is the WinSW wrapper (SPEC §7.3), and the tree holds other helpers that never touch the GPU | (a) the process rows' `process_name` for tree PIDs that have a row in the process query: the processes whose memory is credited to Ollama; `Tree` holds PIDs only, and `Measured.unexpected_names` carries `(pid, basename)` to the sampler, which logs; (b) every tree PID's own name (`psutil`'s `Process.name()`), as REQ-16 reads, with the wrapper's name added to the expected ones; `Tree.names` carries them, and the sanitiser maps them as it maps the rows' | **a.** The check exists to catch memory credited to a process that isn't Ollama, and only processes with a GPU row are credited. (b) logs the wrapper on every Windows node unless its name is listed, and the wrapper's executable name is the install script's choice (WinSW is usually renamed after its service), so the list would track S5's choices; it also puts every tree process's name into the fixtures. REQ-16's sentence changes in S4b-2 under (a) (§7). **Risk** of (a): a non-Ollama process in the tree that holds no GPU memory is never named; it costs nothing, since nothing of it is credited |
-| Q21 | — | How are the platform-marked wheels audited? `pip-audit` runs on `ubuntu-latest` only and skips a requirement whose marker is false there, so S4b-1's three `sys_platform == 'darwin'` packages (and `colorama` on Windows, already) are never audited (Q15) | (a) the `pip-audit` job runs on `ubuntu`, `macos` and `windows`, each auditing the export as its own platform installs it; (b) one `ubuntu` run on an export with the platform markers removed, so every locked package is audited; (c) accept the gap: Dependabot's updates move the packages, and a known vulnerability reaches us only through its update or an advisory read by hand | **a.** Each leg audits exactly what that platform installs, with no rewriting of the export; the `security` roll-up waits for all three. (b) is one job, but a script rewrites the requirements file, and two pins of one package under different markers would then collide (pip-audit refuses a repeated requirement). (c) leaves native code in the sidecar's process on every Mac unaudited. **Cost** of (a): two more jobs per PR, the `macos` one at the higher runner rate; `security.yml` and SPEC §7.9's pip-audit text change in S4b-1, with the lock that adds the packages (§7, §9) |
+| Q1 | S4b-R1: (a) | **SPEC S4b-Q1.** What capacity does the PPE report from S4b? A probe fixture needs test mode, which the PPE no longer runs in (S4a-R16) | (a) the real probes: the PPE's nodes have no GPU, so each reports `source: none`; (b) a probe fixture, which needs test mode; (c) accept `SERIATIM_NODE_PROBE_FIXTURE` outside test mode in the PPE only | **a.** Pros: no test mode, so the PPE stays a node as S4a-R16 ruled; it runs the probe selection a CPU-only host really runs, and P12 checks a configured setting end to end. Cons: the PPE never shows a GPU's figures; they stay with the recorded fixtures (M1 to M13) and CP2. (b) gives a GPU-shaped report end to end, but undoes S4a-R16's "as a node": with the flag, a non-loopback listen address is refused whatever the keys (S2-R2), so `node-a` goes back to loopback behind a forwarder (`fwd-a`), and the hourly test-mode `WARNING` returns (keys and the exposure check stay). (c) gives a GPU-shaped report with keys and the real check, but a production sidecar could then report a capacity it never measured, which REQ-16's "none is ever estimated or invented" forbids. **Risk** of (a): a fault only a GPU-shaped report shows (in the gateway's `/seriatim/nodes`, S8) reaches no end-to-end test; S10's two-node PPE can revisit it |
+| Q2 | S4b-R2: (b) | Which probe runs on a host? REQ-16 names the probes and `none` but not how one is chosen | (a) by platform alone: macOS → Apple, elsewhere → NVIDIA if `nvidia-smi` is on PATH, else `none`; (b) as (a) by default (`auto`), plus a setting `SERIATIM_NODE_CAPACITY_PROBE` (`auto`, `nvidia-smi`, `apple-metal`, `none`) that pins one; a pinned probe that can't run is `unavailable` | **b.** With (a) alone, a GPU node whose service account's PATH lost `nvidia-smi` reports `none` ("no GPU"), which reads as a measurement and isn't one. Pinning lets S5's installer say "this is an NVIDIA node", so the same fault is `unavailable` with `nvidia-smi not found`. `auto` keeps REQ-44 (no hardware assumption in defaults). **Risk:** a setting more to get wrong; a wrong pin shows as `unavailable`, never as a figure |
+| Q3 | S4b-R3: (d) | REQ-16's "times out (2 s)": per command or for the whole measurement, and fixed or a setting? One NVIDIA measurement is up to 4 attempts of 3 `nvidia-smi` runs and an `/api/ps` read | (a) a fixed 2 s for the whole measurement, retries included; (b) 2 s per command, the whole bounded only by the attempts (up to 24 s and more); (c) a setting, `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`, `0 < t ≤ 30`, bounding the whole measurement, default 2 s; (d) as (c), default 10 s, and each command also stopped at REQ-16's 2 s | **d.** Status waits for the probe, so only a whole-measurement bound keeps status's time bounded and known (§2.5). But the deadline can't cut inside an attempt and still report: an attempt cut short is incomplete (§2.2), and with no complete attempt the report is `capacity probe timed out`. At about 0.7 s per `nvidia-smi` run, as some Windows drivers take, one attempt needs over 2 s, so under (a) or (c)'s 2 s default such a node **never completes an attempt** and always reports `capacity probe timed out`. 10 s holds four such attempts (about 9 s), and the per-command 2 s keeps REQ-16's figure where it is meant, so one hung `nvidia-smi` is `nvidia-smi timed out` after 2 s, not a silent wait. A setting follows S4a-R4's precedent for Windows' slow probes. **Risk** of (d): on a slow node whose attempts keep disagreeing, or one whose probe stalls in a call no timeout reaches (Q6), status takes up to 11.5 s (`timeout_s + GRACE_S`, §2.1), at most once per 5 s cache (every report, a timeout included, is cached), and the gateway's status poll (S8) must allow it; a fast node is unaffected, since the deadline only bounds retries. (c) keeps status within 3.5 s but leaves a slow node `unavailable` until its operator raises the setting |
+| Q4 | S4b-R4: (a) | REQ-16's "the probe retries, up to 3 times": three attempts in all, or three retries after the first? | (a) three retries: at most 4 attempts, within the deadline; (b) three attempts in all | **a.** It is the plain reading of "retries … up to 3 times", and the deadline (Q3) bounds the cost either way. The SPEC text is made explicit in S4b-2 |
+| Q5 | S4b-R5: (a) | How is REQ-16's "measures again on each status request, caching for at most 5 s" built? | (a) on demand: a cache of at most 5 s from the end of the measurement, one measurement at a time shared by concurrent requests, failures cached too; (b) a background sampler every 5 s whatever the requests; (c) as (a), but a failure is not cached, so the next request measures again | **a.** It is REQ-16's rule, measures only when someone asks, and bounds the node to one measurement per 5 s (up to 12 `nvidia-smi` runs) however hard status is polled. (b) runs the tools for ever on an idle node. (c) lets a failing node run its probe on every poll, which is when it is slowest. **For S4d:** its metrics can call `get()`, which measures at most once per 5 s whoever asks, or `last()`, which never measures but is None until the first status request and goes stale when nobody polls status (§2.1); S4d's TD chooses, and nothing in S4b depends on which. **Risk:** when the last complete attempt is followed by a retry the deadline cuts, the reported figures are up to `timeout_s` old when the 5 s cache starts, so a report can describe a moment up to `timeout_s + 5` s past; `measured_at` gives that moment (§2.1), so a reader can see the age |
+| Q6 | S4b-R6: (a) | How does the probe run without blocking the event loop? | (a) synchronous probe code in a daemon thread per measurement, with `host.run`'s bounded `Popen` (§2.4) and a synchronous `httpx.Client` of its own for `/api/ps`; (b) async probes: `anyio.run_process` and the status client | **a.** Asyncio's subprocess support depends on the loop: on Windows a selector loop has none, and the sidecar must not depend on which loop uvicorn picks. `psutil`, `sysctl` and Metal are blocking calls anyway. Synchronous probes are simple to replay and to mutate. Its own client keeps the probe off the status, health and ungated pools (TD-slice-4a §2.3's reasons). The daemon thread and its hand-back follow #159 and #164. **Risk:** a call that never returns (a Metal call, or an in-process read of a process in uninterruptible sleep) pins the measurement's thread for good; the sampler then answers `capacity probe timed out` at once, starts no other thread, and stays so until the sidecar restarts (§2.1). A child process no kill reaches is abandoned by `run` instead (§2.4), costing one stuck process and its reader thread, not the measurement. (b) has the same limits for Metal and `psutil`, which have no async form |
+| Q7 | S4b-R7: (a) | Does the NVIDIA probe read `/api/ps` itself, or reuse the read status already makes? | (a) its own read, at step 3 of each attempt; (b) status's read, passed in | **a.** REQ-16 orders the steps (A, processes, `/api/ps`, B) so the consistency check brackets `/api/ps`; status's read happens at another moment, and the sampler's cached report would otherwise mix two moments. The cost is one more loopback read per measurement, at most one per 5 s |
+| Q8 | S4b-R8: (a) | Which service managers does S4b's process-tree lookup support? REQ-16 names three, but only the NVIDIA probe reads the tree, and NVIDIA nodes are Windows or Linux | (a) the Service Control Manager and systemd; launchd not built; `SERIATIM_NODE_OLLAMA_SERVICE` keeps REQ-16's macOS default `org.seriatim.ollama`, read by no probe, only by REQ-53's check; (b) all three, as REQ-16 lists | **a.** No supported Mac has an NVIDIA GPU, and the Apple probe never attributes (REQ-16, "The limitation"), so launchd code would have no caller and no test that means anything. **Consequence for the default:** revision 1 set the macOS default to `ollama.service` and proposed dropping the macOS default from REQ-16. S6 installs the launchd label `org.seriatim.ollama` (SPEC §7.4), and REQ-53's local-only check compares the sidecar's `ollama_service` with the installed service's name, so that default would fail the check on every Mac. The macOS default is therefore `org.seriatim.ollama` (§2.6, §6). **Risk:** a Linux NVIDIA node is supported by the probe but has no install script (S5 is Windows, S6 macOS); its systemd lookup is tested by CP7 over a fake `psutil`, `/proc` and `/sys/fs/cgroup`, and the probe by replayed trees (M2, M6), but no CI host runs a real systemd unit for Ollama; a setting on macOS that no probe reads can drift unnoticed until S6's check |
+| Q9 | S4b-R9: (a) | Where does S4b's code live? | (a) five new modules: `capacity.py` (interface, sampler), `probe_raw.py` (the query argv, the parsers, the settings' grammar and the service default; standard library only), `nvidia.py`, `apple.py`, `host.py` (all OS calls); (b) one `capacity.py`; (c) a `seriatim_node/capacity/` package | **a.** The probes stay pure and fast to mutate, and every OS call sits in one small module whose unkillable survivors are easy to list. `probe_raw.py` is separate so that the capture tool can parse and sanitise in S4b-1, before any probe, and `config.py` can import the grammar without importing `app` (§2.1, "Imports"). (b) makes one large module mutmut rescores whole on every change. (c) works, but `[tool.mutmut]`'s `only_mutate = ["seriatim_node/*"]` and the import layout assume flat modules |
+| Q10 | S4b-R10: (a) | When is `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` checked? REQ-16 calls bad forms "configuration errors", but an entry that matches nothing can only be found by the probe | (a) its form at load (exit 2, REQ-23's rule), and what needs the hardware (an unmatched entry, a `MIG-` entry) at probe time (`unavailable`); (b) everything at probe time: never an exit, always `unavailable` with an error | **a.** REQ-23 stops startup on a value out of range, and a mistyped setting is caught at install, when S5's installer starts the sidecar. **Risk:** an information-only setting can then stop the gate from starting; (b) avoids that, at the cost of a fault that only shows as `unavailable` in `/seriatim/nodes` |
+| Q11 | S4b-R11: (a) | Indices in `CUDA_VISIBLE_DEVICES` are accepted "only if the Ollama service also sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`" (REQ-16), but the sidecar can't read the service's environment, and the ADR row wants tests "with and without `PCI_BUS_ID`" | (a) a sidecar copy, `SERIATIM_NODE_CUDA_DEVICE_ORDER`, like the other copies, checked against the service by REQ-53; indices without `PCI_BUS_ID` in it → exit 2; (b) no copy: indices are always mapped by bus id, and only REQ-53 checks the service | **a.** The rule becomes something the sidecar enforces and CP1 tests, and REQ-53 already compares copies of the service's settings. (b) relies on S5's check alone, and its "without `PCI_BUS_ID`" case has nothing to test in S4b |
+| Q12 | S4b-R12: (a) | Two NVIDIA parsing details REQ-16 leaves open: where the bus id comes from, and what bracketed values other than `[N/A]` mean | (a) `pci.bus_id` appended to both inventory queries; any bracketed `used_memory` (`[N/A]`, `[Insufficient Permissions]`, `[Not Supported]`) is unknown, and any bracketed inventory memory field is malformed; (b) a separate bus-id query, only when indices are used; only `[N/A]` is unknown, other bracketed values are malformed | **a.** One query keeps the bus ids in the same sample as the inventory, with no fourth command to time out. Every bracketed value says "no figure", so treating them alike keeps attribution's fallback, rather than discarding the sample on a driver's wording |
+| Q13 | S4b-R13: (a), on a condition; second part (a) | Where do the fixtures come from? SPEC §8.1: "recorded from real tools, then sanitised", but no node can produce some shapes (two devices, MIG, a transition, a failure, a second memory size) | (a) recorded with the capture tool (`seriatim-capture`, §2.7) on real nodes for every shape the fleet has; the others **derived** from a recording by a stated edit, each case naming its source and its edit (M15); (b) everything hand-written; (c) wait for hardware that shows every shape | **a.** Real output where it exists (formats, spacing, Windows paths, real figures), and honest provenance where it can't. (b) loses the real formats §8.1 asks for; (c) blocks S4b indefinitely. **Cost:** a recording step by the maintainer between S4b-1 and S4b-2 (§9), with the tool's fixed scripts, which need no probe (§2.7) **Second part.** SPEC §8.1 says "each shape is recorded at more than one memory size, so no size is special". Which shapes? (a) each shape whose expected report carries a memory figure (the NVIDIA and Apple reports, not `none` or `unavailable`); (b) only the shapes of M1, M9 and M10, as revision 2 had it; (c) every shape, failures included. **R: a.** A `none` or `unavailable` report has no figure, so a second size can't show that a size is special there, and (c) doubles `failure.json` for nothing; (b) leaves M3 to M8's arithmetic at one size each, where a size-dependent branch could hide. §8.1's sentence is narrowed in S4b-3, when M15 starts to check it (§7). **Cost** of (a): more fixture bytes in S4b-2 and S4b-3; `nvidia.json` alone is estimated at 155 to 185 KB, which would split S4b-2 into two PRs (§9). **S4b-R13's condition:** a recording costs the maintainer one command per machine and nothing else. So the tool ships in the node package (`seriatim_node/capture.py`, console script `seriatim-capture`), and he runs `uvx --from "git+https://github.com/thurlow-research/seriatim@<sha>#subdirectory=node" seriatim-capture --out <file>` at S4b-1's merge commit, on the GPU node and the Apple Silicon node only; he attaches each file to a comment on #38, and the dev session runs M15's sanitising check on it and commits it (an unsanitised file is not committed, and the tool is fixed). The dev session records the CPU-only host itself. The one possible extra step is installing uv, or git, which uv needs for a `git+` source, on a machine that lacks it; the dev session asks first (§2.7, §9) |
+| Q14 | S4b-R14: (a) | SPEC §8.1 asks for "one directory per shape" under `tests/fixtures/probes/`; about 30 cases as files would exceed the 15-file gate on their own | (a) one JSON file per group (`nvidia.json`, `apple.json`, `none.json`, `failure.json`; `nvidia.json` becomes `nvidia_a.json` and `nvidia_b.json` if S4b-2 splits, §9), each a map of named cases (Appendix A); (b) a file per case, in directories, shipped in PRs of their own | **a.** The groups are §8.1's directories, the cases its shapes, and each probe PR stays within the gate. (b) adds fixture-only PRs a reviewer can't check against the code that reads them |
+| Q15 | S4b-R15: (a) | How are the two new dependencies added? REQ-16 names `psutil`; SPEC §7.4 has `pyobjc-framework-Metal` as an optional `macos` extra the installer adds | (a) `psutil` pinned and hash-locked for every platform; `pyobjc-framework-Metal` as a dependency with the marker `sys_platform == 'darwin'`, so every macOS install has it; it brings `pyobjc-core` and `pyobjc-framework-Cocoa`, locked the same way; (b) `psutil` as (a), Metal as the `macos` extra, per §7.4; (c) no `psutil`: our own process-tree code per OS. Under each, `types-psutil` (or nothing, under (c)) joins the root's `dev` group, since `psutil` ships no types and `mypy --strict` needs them | **a.** An extra the installer forgets degrades every Mac to "Metal can't be read" (`wired_limit` or `unavailable`) without an error, and CI's `macos` leg would only test the real Metal path if it remembered the extra too. The marker keeps it off Linux and Windows. (c) is `psutil`'s code, ours to maintain, with Windows branches ubuntu's mutation run can't kill (S4a-R1's reasoning). **Docs with the code:** Metal is a dependency from S4b-1's lock, so SPEC REQ-16's "optional … dependency, which the macOS install script adds" and §7.4's "installs the `macos` extra" change in S4b-1 (§7), not later. **Risk:** PyObjC adds three macOS-only wheels with native code to the lock, and `psutil` one on every platform (T14). Dependabot's weekly `uv` updates move all four, since they read `uv.lock` whole. But the `pip-audit` job runs on `ubuntu-latest` only (security.yml:59), and it skips a requirement whose marker is false there: `uv export` keeps the three packages with `; sys_platform == 'darwin'`, and pip-audit's requirement source drops them on evaluating the marker (checked against pip-audit 2.10's `requirement.py`). So no gate audits them for known vulnerabilities; the same already holds for `colorama` on Windows. Q21 settles it |
+| Q16 | S4b-R16: (a) | Is `capacity` redacted for `infer` keys? REQ-5 redacts holders and the admin reason, and says nothing of capacity; a device's `uuid` and `name` identify hardware, and its `used_bytes` shows memory every program uses | (a) no: the whole report for every key; (b) `uuid` and `name` null for `infer` keys; (c) `infer` keys see the node's figures only (`source`, `usable_bytes`, `basis`, the context settings, `measured_at`) and no per-device figures | **a.** The report is information for operators, the gateway reads it with the node's admin key anyway (REQ-5), and a GPU's model name and UUID give an `infer` holder nothing to act on. No contract change. **Cons and risk:** an `infer` key sees each GPU's UUID (a stable hardware identifier) and, per device, `used_bytes` and `free_bytes`, which include memory other programs on the node use: by polling status, a key holder can watch other programs' GPU use over time. The maintainer accepted this risk for phase 1 (S4b-R16), and T12's residual risk records it (§7, S4b-4). **Rejected:** the redactions (b), which hid the identifiers only, and (c), which hid the per-device figures too; each was a contract change |
+| Q17 | S4b-R17: (a), (a) | How does the sidecar log capacity, and how does it read `sysctl`? | Logging: (a) an `event: capacity` line on change only, `WARNING` for `unavailable` or a transition, plus a once-per-PID line for an unexpected name in the tree; (b) a line per measurement at `DEBUG`; (c) none. `sysctl`: (a) `sysctlbyname` through `ctypes`, an unknown OID as `ENOENT`; (b) the `sysctl -n` command, an unknown OID from its error text | **a, a.** On change only, a healthy node writes one line, as S4a-R10 did for the exposure check, and a failing one says so once per change rather than every 5 s of polling. REQ-16 requires the name line. `ctypes` gives the errno, where `sysctl`'s error text varies by macOS version, and spawns no process for the four reads each measurement makes |
+| Q18 | S4b-R18: (a) | REQ-16 counts a failed cross-check (`size_vram` with no tree memory; `ollama_used` above `used`) as a transition, but the contract's `transition` means "inventories disagreed on every retry". What is reported when the check fails on every attempt while the inventories agree? | (a) the last attempt with attribution unavailable (the fallback: `free_plus_ps` on one device, `free_only` on several), the warning `attribution cross-check failed`, `transition` unset; (b) the transition rule: `min`/`max`, `free_only`, `transition: true`; (c) `unavailable` | **a.** The inventories agree, so their figures are sound; only attribution is in doubt, and the fallback is REQ-16's own answer to doubtful attribution. (b) misreports a stable sample as a transition; (c) throws a sound measurement away **Risk** of (a): a check that fails on every attempt can mean that `/api/ps` or the tree is wrong (a wrong `SERIATIM_NODE_OLLAMA_SERVICE`, say), not the attribution alone; the fallback then credits `min(Σ size_vram, total − free)`, which may include another program's memory, so `usable_bytes` can be too high by that much. REQ-16 prescribes that fallback; the warning `attribution cross-check failed` tells the operator to look |
+| Q19 | S4b-R19: (a) | REQ-16 says what is reported when the figures differ on every attempt, or a check fails on every attempt, but not when no attempt agreed and the outcomes are mixed: figures differ on some attempts and a check fails on others, or figures differ and then the device lists differ on the last | (a) the last complete attempt decides: its outcome picks the rule (lists differ → `inventory changed`; figures differ → the transition rule; check failed → Q18's fallback), from that attempt's figures; (b) the worst outcome over all complete attempts decides, in the order lists differ, figures differ, check failed, with the last attempt's figures; (c) any mixture is `unavailable`, `inventory changed` | **a.** The last attempt is the newest view of the device, and the reported figures already come from it (inventory B); it needs no memory of earlier attempts, and each mixture has one defined answer (§2.2, M7). (b) lets one early hot-plug blip turn a later stable sample into `inventory changed`. (c) throws away a measurement every time the load shifts during a retry. **Risk:** with (a), lists that differ only on the last attempt give `inventory changed` even if the three before only had figures differing; the next measurement, 5 s later, retries |
+| Q20 | S4b-R20: (a) | Which names does REQ-16's name cross-check compare? "A PID in the tree whose basename is not one of Ollama's executables is logged", but on Windows the service's main PID is the WinSW wrapper (SPEC §7.3), and the tree holds other helpers that never touch the GPU | (a) the process rows' `process_name` for tree PIDs that have a row in the process query: the processes whose memory is credited to Ollama; `Tree` holds PIDs only, and `Measured.unexpected_names` carries `(pid, basename)` to the sampler, which logs; (b) every tree PID's own name (`psutil`'s `Process.name()`), as REQ-16 reads, with the wrapper's name added to the expected ones; `Tree.names` carries them, and the sanitiser maps them as it maps the rows' | **a.** The check exists to catch memory credited to a process that isn't Ollama, and only processes with a GPU row are credited. (b) logs the wrapper on every Windows node unless its name is listed, and the wrapper's executable name is the install script's choice (WinSW is usually renamed after its service), so the list would track S5's choices; it also puts every tree process's name into the fixtures. REQ-16's sentence changes in S4b-2 (§7). **Risk** of (a): a non-Ollama process in the tree that holds no GPU memory is never named; it costs nothing, since nothing of it is credited |
+| Q21 | S4b-R21: (a) | How are the platform-marked wheels audited? `pip-audit` runs on `ubuntu-latest` only and skips a requirement whose marker is false there, so S4b-1's three `sys_platform == 'darwin'` packages (and `colorama` on Windows, already) are never audited (Q15) | (a) the `pip-audit` job runs on `ubuntu`, `macos` and `windows`, each auditing the export as its own platform installs it; (b) one `ubuntu` run on an export with the platform markers removed, so every locked package is audited; (c) accept the gap: Dependabot's updates move the packages, and a known vulnerability reaches us only through its update or an advisory read by hand | **a.** Each leg audits exactly what that platform installs, with no rewriting of the export; the `security` roll-up waits for all three. (b) is one job, but a script rewrites the requirements file, and two pins of one package under different markers would then collide (pip-audit refuses a repeated requirement). (c) leaves native code in the sidecar's process on every Mac unaudited. **Cost** of (a): two more jobs per PR, the `macos` one at the higher runner rate; `security.yml` and SPEC §7.9's pip-audit text change in S4b-1, with the lock that adds the packages (§7, §9) |
 
 ## Appendix A — Data shapes
 
@@ -1191,10 +1208,8 @@ expectation.
 are §2.1's kinds: `once` holds `which`, `sysctl` (keyed by OID name) and `metal`; each
 attempt holds `inventory_a`, `apps`, `service_tree`, `api_ps` and `inventory_b`. A raw
 recording holds `--attempts` attempts; this case's first agrees, so `attempts_used` is 1, and
-the case is `trimmed` to it. Under Q20 (b), `service_tree` would also hold `names`. An
-Apple case has `once` only: `metal` (`{"has_unified_memory": true,
-"recommended_max_working_set": …}` or null) and `sysctl` (`{"hw.memsize": 137438953472,
-"iogpu.wired_limit_mb": {"missing": true}, …}`, a failed read as `{"failed": true}`), and an
+the case is `trimmed` to it. An Apple case has `once` only: `metal`
+XX: {"missing": true}, …}`, a failed read as `{"failed": true}`), and an
 empty `attempts`.)
 
 A status document's `capacity` on an Apple Silicon node with a raised wired limit:
