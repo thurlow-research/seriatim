@@ -490,7 +490,9 @@ class Spy:
 
 
 @pytest.mark.td("N10")
-def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, monkeypatch):
+def test_n10_health_answers_while_the_parse_call_for_a_32_mib_body_is_open(
+    fake_ollama, sidecar, monkeypatch
+):
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
     answers while a 32 MiB body's parse is in progress (#164). The spy parses once `go` is
     set, then holds its call open (GIL released) until `hold` is: health is asked just after

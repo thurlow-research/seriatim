@@ -476,21 +476,35 @@ NEITHER = f"neither global unicast ({net(0x2000 << 112, 3, 6)})" + (
 )
 LINK_LOCAL6 = f"a link-local address ({net(0xFE80 << 112, 10, 6)})"
 MAPPED = "an IPv4-mapped address (::ffff:0:0/96)"
+LINK_LOCAL4 = f"a link-local address ({net(0xA9FE << 16, 16, 4)})"
+MULTICAST6 = f"a multicast address ({net(0xFF00 << 112, 8, 6)})"
 # (host, why) for each form the ruling on #164 refuses in every mode
 REFUSED_FORMS = [
+    (v4(224 << 24), MULTICAST4),
     (v4((224 << 24) | 1), MULTICAST4),
     (v4((240 << 24) - 1), MULTICAST4),
     (v4(2**32 - 1), "the broadcast address"),
     (v4(240 << 24), RESERVED4),
     (v4(2**32 - 2), RESERVED4),
-    (v4((169 << 24) | (254 << 16) | 0x0101), f"a link-local address ({net(0xA9FE << 16, 16, 4)})"),
+    (v4((169 << 24) | (254 << 16)), LINK_LOCAL4),
+    (v4((169 << 24) | (254 << 16) | 0x0101), LINK_LOCAL4),
+    (v4((169 << 24) | (254 << 16) | 0xFFFF), LINK_LOCAL4),
     (v4(1), THIS_NETWORK),
     (v4((1 << 24) - 1), THIS_NETWORK),
     ("::ffff:127.0.0.1", MAPPED),  # accepted as non-loopback before #164
     ("::ffff:192.0.2.10", MAPPED),
+    (v6(0xFFFF << 32), MAPPED),  # the mapped /96's first address
+    (v6(0xFFFF << 32 | 0xFFFFFFFF), MAPPED),  # and its last
+    (v6((0xFFFF << 32) - 1), NEITHER),  # just below it
+    (v6(1 << 48), NEITHER),  # just above it
+    (v6(0xFE80 << 112), LINK_LOCAL6),
     (v6(0xFE80 << 112 | 1), LINK_LOCAL6),
     (v6((0xFEC0 << 112) - 1), LINK_LOCAL6),
-    (v6(0xFF02 << 112 | 1), f"a multicast address ({net(0xFF00 << 112, 8, 6)})"),
+    (v6((0xFE80 << 112) - 1), NEITHER),  # just below link-local
+    (v6(0xFF00 << 112), MULTICAST6),
+    (v6(0xFF02 << 112 | 1), MULTICAST6),
+    (v6(2**128 - 1), MULTICAST6),
+    (v6((0xFF00 << 112) - 1), NEITHER),  # just below multicast
     (v6(0xFEC0 << 112 | 1), NEITHER),  # the old site-local prefix
     (v6((0x2000 << 112) - 1), NEITHER),
     (v6(0x4000 << 112), NEITHER),
