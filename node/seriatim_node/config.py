@@ -301,12 +301,14 @@ def _refused_form(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | No
     if int(ip) in (0, 1) or ip in V6_GLOBAL or ip in V6_UNIQUE_LOCAL:  # ::, ::1
         return None
     for net6, what in (
-        (V6_MAPPED, "an IPv4-mapped address"),
-        (V6_LINK_LOCAL, "a link-local address"),
-        (V6_MULTICAST, "a multicast address"),
+        # Written out: Python versions print this prefix differently (`::ffff:0:0/96` or
+        # `::ffff:0.0.0.0/96`), and the message must be the same everywhere.
+        (V6_MAPPED, "an IPv4-mapped address (::ffff:0:0/96)"),
+        (V6_LINK_LOCAL, f"a link-local address ({V6_LINK_LOCAL})"),
+        (V6_MULTICAST, f"a multicast address ({V6_MULTICAST})"),
     ):
         if ip in net6:
-            return f"{what} ({net6})"
+            return what
     return f"neither global unicast ({V6_GLOBAL}) nor unique local ({V6_UNIQUE_LOCAL})"
 
 

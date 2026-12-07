@@ -749,8 +749,8 @@ timeout and the fixture path as arguments and reads no setting.
     reserved and `0/8` means "this network", so neither is a unicast address a node should
     be reached at. Linux will still bind an address in either if one is configured, so this
     refusal is a policy, not a guard against a failing bind;
-  - IPv6: IPv4-mapped (`::ffff:0:0`/96, which the message prints as Python does,
-    `::ffff:0.0.0.0/96`), link-local (`fe80`/10), multicast (`ff00`/8), and
+  - IPv6: IPv4-mapped (`::ffff:0:0`/96, written out in the message, since Python
+    versions print this prefix differently), link-local (`fe80`/10), multicast (`ff00`/8), and
     anything else outside the global-unicast `2000`/3 and unique-local `fc00`/7 prefixes,
     `::` and `::1` apart (the old site-local `fec0`/10 and the discard-only `100`/64
     included). The check compares `::` and `::1` by value: newer Pythons answer

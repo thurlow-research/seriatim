@@ -780,7 +780,7 @@ def test_main_exits_2_on_a_listen_host_the_ruling_refuses(
         monkeypatch.setenv(name, value)
     assert app.main([]) == 2
     assert capsys.readouterr().err == (
-        f"seriatim-node: {P}LISTEN_HOST: {host!r} is an IPv4-mapped address (::ffff:0.0.0.0/96);"
+        f"seriatim-node: {P}LISTEN_HOST: {host!r} is an IPv4-mapped address (::ffff:0:0/96);"
         " listen on loopback, a wildcard (0.0.0.0 or ::) or a unicast address\n"
     )
     assert node_env == [] and app._SINGLETON_FD is None

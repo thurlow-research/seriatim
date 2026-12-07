@@ -475,7 +475,7 @@ NEITHER = f"neither global unicast ({net(0x2000 << 112, 3, 6)})" + (
     f" nor unique local ({net(0xFC00 << 112, 7, 6)})"
 )
 LINK_LOCAL6 = f"a link-local address ({net(0xFE80 << 112, 10, 6)})"
-MAPPED = "an IPv4-mapped address (::ffff:0.0.0.0/96)"
+MAPPED = "an IPv4-mapped address (::ffff:0:0/96)"
 # (host, why) for each form the ruling on #164 refuses in every mode
 REFUSED_FORMS = [
     (v4((224 << 24) | 1), MULTICAST4),
