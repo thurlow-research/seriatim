@@ -635,13 +635,15 @@ class Answers:
         return "/placeholder/nvidia-smi" if name == "nvidia-smi" else None
 
     def run(self, argv, timeout_s: float) -> Ran:
-        self.asked.append(argv[1])
+        self.asked.append(f"{argv[1]} {timeout_s}")
         return next(self.runs)
 
     def api_ps(self, timeout_s: float) -> capacity.PsRead:
+        self.asked.append(f"api_ps {timeout_s}")
         return PS
 
     def service_tree(self, service: str, timeout_s: float) -> Tree:
+        self.asked.append(f"service_tree {service} {timeout_s}")
         return TREE
 
     def find_ollama_service(self, default: str) -> Found:
@@ -690,6 +692,15 @@ def test_a_recording_host_passes_through_and_records_each_kind():
         found=Found("d", "default"),
         attempts=(ATTEMPT, ATTEMPT),
     )
+    one = [f"{INVENTORY[1]} 2", f"{APPS[1]} 2", "service_tree s 2", "api_ps 2"]
+    assert [a for a in inner.asked if a != "which"] == [*one, f"{INVENTORY[1]} 2"] * 2
+
+
+def test_a_recording_host_with_no_once_calls_records_none():
+    r = RecordingHost(Answers()).recording("GPU-x", None, "s")
+    assert r == Recording("linux", "GPU-x", None, "s")
+    assert (r.metal_recorded, r.metal, r.found) == (False, None, None)
+    assert parse_recording(recording_json(r)) == r  # the settings survive the JSON
 
 
 def test_a_recording_host_refuses_calls_out_of_order_and_an_incomplete_attempt():
