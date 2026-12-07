@@ -1,15 +1,23 @@
-"""S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), and S3's, P8 and P9 (TD-slice-3 §8),
-run only by the `ppe` job against a PPE started with `ppe/ppe up --ci`.
+"""S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), S3's, P8 and P9 (TD-slice-3 §8), and
+S4a's, P10 and P11 (TD-slice-4a §8), run only by the `ppe` job against a PPE started with
+`ppe/ppe up --ci`.
 
 Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
 - the sidecar, node-a, at SERIATIM_BASE_URL;
 - plain Ollama, through the PPE's debug port, at SERIATIM_PPE_URL, for comparison;
 - the capture of the bytes Ollama receives (cap-a's pcap, SERIATIM_PPE_PCAP);
-- for P7 only, `docker compose kill` and `start` on node-a.
+- the keys `ppe/ppe up` generated, from SERIATIM_PPE_KEYS (TD-slice-4a §6, S4a-R16). node-a
+  runs with keys and without test mode, so every request to it but health carries one,
+  except P10's two refusal requests (no key, and a key no table holds): the `infer` key, or
+  the `admin` key on the admin routes (P4's pull and delete) and on the gate probe, an
+  unknown gated pair, which needs `admin` (REQ-5);
+- the contract, `contract/openapi.yaml`, for P10's status documents;
+- for P7 and P11 only, `docker compose` on node-a (kill or stop, then start) and, for P11, `exec`
+  in dbg-a.
 
 node-a's drain_s is read from `ppe/compose.yaml`, and its num_ctx limit from `ppe/node.toml`,
 so the bounds follow the PPE's own settings. They run in this file's order, after S0b's
-checks: P7 restarts the sidecar, so it is last.
+checks: P11 and P7 restart the sidecar, so they are last.
 """
 
 from __future__ import annotations
@@ -19,6 +27,7 @@ import http.client
 import json
 import math
 import os
+import secrets
 import socket
 import statistics
 import struct
@@ -28,10 +37,12 @@ import tomllib
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+import jsonschema
 import pytest
 import yaml
 
@@ -45,13 +56,19 @@ DIRECT_URL = os.environ.get("SERIATIM_PPE_URL", "http://127.0.0.1:11434").rstrip
 PCAP = Path(
     os.environ.get("SERIATIM_PPE_PCAP", str(ROOT / "ppe" / "data" / "capture" / "ollama-a.pcap"))
 )
+# Written by `ppe/ppe up` (mode 0600, gitignored): {"infer": <key>, "admin": <key>}.
+KEYS_FILE = Path(os.environ.get("SERIATIM_PPE_KEYS", str(ROOT / "ppe" / "data" / "keys.json")))
+CONTRACT = ROOT / "contract" / "openapi.yaml"
 NODE_ENV = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]["node-a"]["environment"]
 DRAIN_S = float(NODE_ENV["SERIATIM_NODE_DRAIN_S"])
 NODE_ID = NODE_ENV["SERIATIM_NODE_ID"]
 BODY_TIMEOUT_S = float(NODE_ENV["SERIATIM_NODE_BODY_TIMEOUT_S"])  # bounds P4's held request
+# Ollama's port inside ollama-a's namespace, which node-a's exposure check probes (P11).
+OLLAMA_PORT = urlsplit(NODE_ENV["SERIATIM_NODE_OLLAMA_URL"]).port
 MODEL = "qwen2.5:0.5b"
 EMBED_MODEL = "all-minilm:22m"
-# node-a's num_ctx limits (TD-slice-3 §6): ppe/node.toml, which compose.yaml mounts for it.
+# node-a's num_ctx limits (TD-slice-3 §6), read from ppe/node.toml. compose.yaml mounts
+# ppe/data/config/node.toml, the copy `ppe/ppe up` writes with the keys' tables appended.
 NODE_TOML = ROOT / "ppe" / "node.toml"
 LIMITS = {
     t["pattern"]: t["max"]
@@ -94,6 +111,25 @@ LONG_PROMPT = "Count from 1 to 5000, one number per line, with no other text."
 SERIATIM_HEADERS = frozenset({"x-seriatim-gate", "x-seriatim-node", "x-request-id"})
 
 
+@cache
+def _keys() -> dict[str, str]:
+    """Read when first needed, so the `test` job, which collects this file without a PPE, never
+    looks for the file."""
+    keys = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+    assert set(keys) == {"infer", "admin"}, f"{KEYS_FILE} holds {sorted(keys)}"
+    return keys
+
+
+def infer() -> dict[str, str]:
+    """The `Authorization` header of the PPE's `infer` key."""
+    return {"authorization": f"Bearer {_keys()['infer']}"}
+
+
+def admin() -> dict[str, str]:
+    """The `Authorization` header of the PPE's `admin` key."""
+    return {"authorization": f"Bearer {_keys()['admin']}"}
+
+
 def rid(label: str) -> str:
     """A valid `X-Request-Id` (TD §2.4 step 2), which the sidecar keeps and sends upstream."""
     return f"{label}-{uuid.uuid4().hex}"
@@ -109,7 +145,7 @@ def chat(prompt: str, num_predict: int, *, stream: bool = True, **options: objec
 
 
 def gated_probe() -> httpx.Response:
-    return httpx.get(f"{BASE_URL}{GATE_PROBE}", timeout=10)
+    return httpx.get(f"{BASE_URL}{GATE_PROBE}", headers=admin(), timeout=10)
 
 
 def wait_free() -> None:
@@ -124,11 +160,11 @@ def wait_free() -> None:
     deadline = time.monotonic() + DRAIN_S + WAIT_S
     with httpx.Client(timeout=10) as client:
         while True:
-            r = client.get(f"{BASE_URL}{GATE_PROBE}")
+            r = client.get(f"{BASE_URL}{GATE_PROBE}", headers=admin())
             if r.status_code not in (429, 503):
                 assert r.status_code == 404, r.text  # Ollama's answer: the probe was admitted
                 assert r.headers["x-seriatim-gate"] == "acquired"
-                assert client.get(f"{BASE_URL}/api/version").status_code == 200
+                assert client.get(f"{BASE_URL}/api/version", headers=infer()).status_code == 200
                 return
             assert r.json()["error_code"] in ("GPU_BUSY", "NODE_STARTING"), r.text
             assert time.monotonic() < deadline, f"the gate stayed closed: {r.text}"
@@ -156,25 +192,27 @@ class Raw:
     body: bytes
 
 
-def raw_get(base: str, path: str) -> Raw:
+def raw_get(base: str, path: str, headers: dict[str, str] | None = None) -> Raw:
     """One GET with http.client, so the headers and body bytes are exactly what was sent."""
     u = urlsplit(base)
     conn = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=headers or {})
         resp = conn.getresponse()
         return Raw(resp.status, resp.getheaders(), resp.read())
     finally:
         conn.close()
 
 
-def compose(*args: str) -> None:
-    subprocess.run(
+def compose(*args: str, check: bool = True) -> str:
+    """Run `docker compose` on the PPE's project; its standard output."""
+    return subprocess.run(
         ["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE), *args],
-        check=True,
+        check=check,
         capture_output=True,
+        text=True,
         timeout=120,
-    )
+    ).stdout
 
 
 def summary(text: str) -> None:
@@ -387,18 +425,20 @@ def wait_captured(ids: set[str], *, bodies: bool = False) -> dict[str, list[Capt
 # --- The tests --------------------------------------------------------------------------------
 
 
+def healthy() -> bool:
+    """Health answers 200 `ok`: Ollama answers, the quarantine has passed and the exposure
+    check passed. False while node-a doesn't answer at all."""
+    try:
+        r = httpx.get(f"{BASE_URL}/seriatim/health", timeout=10)
+    except httpx.TransportError:
+        return False
+    return r.status_code == 200 and r.json() == {"status": "ok"}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def sidecar_up() -> None:
     """node-a answers its health check: Ollama answers it, and the quarantine has passed."""
-
-    def ok() -> bool:
-        try:
-            r = httpx.get(f"{BASE_URL}/seriatim/health", timeout=10)
-        except httpx.TransportError:
-            return False
-        return r.status_code == 200 and r.json() == {"status": "ok"}
-
-    wait_for("node-a's health check", ok, timeout=DRAIN_S + WAIT_S)
+    wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
     assert httpx.get(f"{BASE_URL}/seriatim/health").headers["x-seriatim-node"] == NODE_ID
 
 
@@ -427,7 +467,7 @@ def test_p5_listings_through_the_sidecar_equal_plain_ollama():
         # must hold the same content.
         for rounds in range(1, P5_ROUNDS + 1):  # noqa: B007 (reported below)
             direct = raw_get(DIRECT_URL, path)
-            side = raw_get(BASE_URL, path)
+            side = raw_get(BASE_URL, path, infer())
             assert direct.status == side.status == 200, path
             assert comparable(side) == comparable(direct), path
             assert canonical(side.body) == canonical(direct.body), path
@@ -456,7 +496,7 @@ def test_p1_the_bytes_ollama_receives_are_the_bytes_sent_and_num_ctx_is_loaded()
         r = httpx.post(
             f"{BASE_URL}/api/generate",
             content=body,
-            headers={"content-type": "application/json", "x-request-id": request_id},
+            headers={"content-type": "application/json", "x-request-id": request_id, **infer()},
             timeout=GENERATION_TIMEOUT,
         )
         assert r.status_code == 200, r.text
@@ -466,6 +506,7 @@ def test_p1_the_bytes_ollama_receives_are_the_bytes_sent_and_num_ctx_is_loaded()
         assert (wire.method, wire.target) == (b"POST", b"/api/generate")
         assert wire.body == body
         assert wire.headers["content-length"] == [str(len(body)).encode()]
+        assert "authorization" not in wire.headers  # the key never reaches Ollama (ADR §5.3)
         ps = {m["name"]: m for m in httpx.get(f"{DIRECT_URL}/api/ps", timeout=30).json()["models"]}
         assert ps[MODEL]["context_length"] == num_ctx, ps[MODEL]
         print(f"P1 num_ctx {num_ctx}: {len(body)} bytes on the wire, equal; context_length ok")
@@ -482,6 +523,7 @@ def test_p3_a_stream_arrives_as_ndjson_before_it_ends():
         "POST",
         f"{BASE_URL}/api/chat",
         json=chat("Write three short sentences about the sea.", 48),
+        headers=infer(),
         timeout=GENERATION_TIMEOUT,
     ) as r:
         assert r.status_code == 200
@@ -515,7 +557,10 @@ def test_p3_a_stream_arrives_as_ndjson_before_it_ends():
 def test_p2_an_overlapping_request_gets_429_fast_and_never_reaches_ollama():
     trials = 20
     latencies, windows, ids = [], [], []
-    with httpx.Client(timeout=GENERATION_TIMEOUT) as first, httpx.Client(timeout=10) as second:
+    with (
+        httpx.Client(timeout=GENERATION_TIMEOUT, headers=infer()) as first,
+        httpx.Client(timeout=10, headers=infer()) as second,
+    ):
         for trial in range(trials):
             wait_free()
             one, two = rid(f"p2-{trial}-one"), rid(f"p2-{trial}-two")
@@ -570,7 +615,8 @@ def test_p4_a_pull_completes_while_a_gated_request_is_held():
     held_id = rid("p4-held")
     head = (
         f"POST /api/chat HTTP/1.1\r\nHost: {u.netloc}\r\nContent-Type: application/json\r\n"
-        f"Content-Length: {len(body)}\r\nX-Request-Id: {held_id}\r\n\r\n"
+        f"Content-Length: {len(body)}\r\nX-Request-Id: {held_id}\r\n"
+        f"Authorization: {infer()['authorization']}\r\n\r\n"
     ).encode()
 
     def busy() -> bool:
@@ -599,12 +645,14 @@ def test_p4_a_pull_completes_while_a_gated_request_is_held():
         wait_for("the held request to take the slot", busy, timeout=10)
 
         def tags() -> set[str]:
-            r = httpx.get(f"{BASE_URL}/api/tags", timeout=30)
+            r = httpx.get(f"{BASE_URL}/api/tags", headers=infer(), timeout=30)
             assert r.status_code == 200 and r.headers["x-seriatim-gate"] == "ungated"
             return {m["name"] for m in r.json()["models"]}
 
         # So that /api/tags listing the model proves the pull installed it.
-        r = httpx.request("DELETE", f"{BASE_URL}/api/delete", json={"model": EMBED_MODEL})
+        r = httpx.request(
+            "DELETE", f"{BASE_URL}/api/delete", json={"model": EMBED_MODEL}, headers=admin()
+        )
         assert r.status_code == 200, r.text
         assert EMBED_MODEL not in tags()
         progress = b""
@@ -613,6 +661,7 @@ def test_p4_a_pull_completes_while_a_gated_request_is_held():
             "POST",
             f"{BASE_URL}/api/pull",
             json={"model": EMBED_MODEL},
+            headers=admin(),
             timeout=httpx.Timeout(budget, connect=5.0),
         ) as r:
             assert r.status_code == 200 and r.headers["x-seriatim-gate"] == "ungated"
@@ -666,7 +715,7 @@ def test_p6_a_disconnect_lets_the_next_generation_start_soon():
     wait_free()
     ttft(DIRECT_URL, "Hi.")  # loads the model with the options every probe here uses
     baseline = statistics.median(ttft(DIRECT_URL, "Hi.") for _ in range(3))
-    with httpx.Client(timeout=GENERATION_TIMEOUT) as client:
+    with httpx.Client(timeout=GENERATION_TIMEOUT, headers=infer()) as client:
         with client.stream(
             "POST",
             f"{BASE_URL}/api/generate",
@@ -711,7 +760,9 @@ def assert_never_captured(request_id: str) -> None:
     file is read only after everything sent before it has been written."""
     wait_free()
     marker = rid("marker")
-    r = httpx.get(f"{BASE_URL}{GATE_PROBE}", headers={"x-request-id": marker}, timeout=10)
+    r = httpx.get(
+        f"{BASE_URL}{GATE_PROBE}", headers={"x-request-id": marker, **admin()}, timeout=10
+    )
     assert r.status_code == 404 and r.headers["x-seriatim-gate"] == "acquired", r.text
     wait_captured({marker})
     assert request_id not in {c.request_id for c in captured()}
@@ -741,7 +792,7 @@ def test_p8_a_body_within_the_limit_is_sent_unchanged_and_one_over_it_never_reac
     r = httpx.post(
         f"{BASE_URL}/api/chat",
         content=body,
-        headers={"content-type": "application/json", "x-request-id": request_id},
+        headers={"content-type": "application/json", "x-request-id": request_id, **infer()},
         timeout=GENERATION_TIMEOUT,
     )
     assert r.status_code == 200, r.text
@@ -758,7 +809,7 @@ def test_p8_a_body_within_the_limit_is_sent_unchanged_and_one_over_it_never_reac
     r = httpx.post(
         f"{BASE_URL}/api/chat",
         content=p8_body(OVER_LIMIT),
-        headers={"content-type": "application/json", "x-request-id": refused_id},
+        headers={"content-type": "application/json", "x-request-id": refused_id, **infer()},
         timeout=30,
     )
     assert_over_limit(r, OVER_LIMIT)
@@ -803,12 +854,201 @@ def test_p9_ollama_reads_a_folded_options_key_and_the_sidecar_checks_it():
     r = httpx.post(
         f"{BASE_URL}/api/generate",
         content=folded_body(LONG_S_OPTIONS, OVER_LIMIT),
-        headers={"content-type": "application/json", "x-request-id": refused_id},
+        headers={"content-type": "application/json", "x-request-id": refused_id, **infer()},
         timeout=30,
     )
     assert_over_limit(r, OVER_LIMIT)
     assert_never_captured(refused_id)
     print(f"P9 {LONG_S_OPTIONS!r} through the sidecar, num_ctx {OVER_LIMIT}: 422")
+
+
+# --- S4a: status and exposure (TD-slice-4a §8) -------------------------------------------------
+
+
+@cache
+def contract_schema(name: str) -> jsonschema.Draft202012Validator:
+    """A schema of the contract, whose local `$ref`s resolve within the contract, with formats
+    checked, as ST4 does."""
+    components = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))["components"]
+    return jsonschema.Draft202012Validator(
+        {**components["schemas"][name], "components": components},
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+
+
+def node_status() -> jsonschema.Draft202012Validator:
+    """The contract's `NodeStatus`."""
+    return contract_schema("NodeStatus")
+
+
+def status(headers: dict[str, str]) -> dict:
+    """`GET /seriatim/status` with a key: a 200, ungated, that validates against the contract."""
+    r = httpx.get(f"{BASE_URL}/seriatim/status", headers=headers, timeout=30)
+    assert r.status_code == 200, r.text
+    assert r.headers["x-seriatim-gate"] == "ungated"
+    assert r.headers["x-seriatim-node"] == NODE_ID
+    doc = r.json()
+    node_status().validate(doc)
+    return doc
+
+
+def by_name(models: list[dict]) -> list[dict]:
+    """Ollama lists `/api/ps` in no fixed order (a Go map; P5), so lists compare sorted."""
+    return sorted(models, key=lambda m: m.get("name", ""))
+
+
+HOLDER = ("path", "model", "request_id")  # the fields an `infer` key sees as null (REQ-5)
+
+
+def assert_unauthorized(headers: dict[str, str], code: str, message: str) -> None:
+    """A gated request without a valid key, in the deployed topology: the contract's
+    `Unauthorized` response (SPEC REQ-13), as A6 asserts it in process."""
+    request_id = rid(f"p10-{code.lower()}")
+    r = httpx.post(
+        f"{BASE_URL}/api/chat",
+        json=chat("Say hi.", 4, stream=False),
+        headers={**headers, "x-request-id": request_id},
+        timeout=30,
+    )
+    assert r.status_code == 401, r.text
+    assert r.headers.get_list("www-authenticate") == ["Bearer"]
+    assert r.headers.get_list("x-seriatim-gate") == ["ungated"]
+    assert r.headers.get_list("x-seriatim-node") == [NODE_ID]
+    assert r.headers.get_list("x-request-id") == [request_id]
+    doc = r.json()
+    contract_schema("ErrorEnvelope").validate(doc)
+    assert doc["error_code"] == code and doc["error"] == message
+    assert (doc["retryable"], doc["replay_safe"]) == (False, True)
+    assert (doc["source"], doc["node"]) == ("sidecar", NODE_ID)
+    assert "hint" not in doc
+
+
+@pytest.mark.td("P10")
+def test_p10_status_through_the_sidecar_for_the_infer_and_the_admin_key():
+    wait_free()
+    # With keys configured, a gated request needs one (REQ-13): none, or a key in keygen's
+    # format that no table holds, gets 401 before the gate, through the published port.
+    assert_unauthorized({}, "AUTH_MISSING", "a Bearer key is required")
+    wrong = {"authorization": f"Bearer seriatim_{secrets.token_urlsafe(32)}"}
+    assert wrong != infer() and wrong != admin()
+    assert_unauthorized(wrong, "AUTH_INVALID", "the key is not valid")
+    request_id = rid("p10-held")
+    with httpx.Client(timeout=GENERATION_TIMEOUT, headers=infer()) as client:
+        with client.stream(
+            "POST",
+            f"{BASE_URL}/api/chat",
+            json=chat(LONG_PROMPT, 128),
+            headers={"x-request-id": request_id},
+        ) as r:
+            assert r.status_code == 200 and r.headers["x-seriatim-gate"] == "acquired"
+            lines = r.iter_lines()
+            assert json.loads(next(lines))["done"] is False  # the slot is held now
+            full, redacted = status(admin()), status(infer())
+            rest = [json.loads(line) for line in lines if line]
+            assert rest and rest[-1]["done"] is True  # a clean end, so the slot is freed
+    for doc in (full, redacted):
+        assert doc["node"] == NODE_ID and doc["starting"] is False
+        assert doc["ollama"]["exposure"] == "local_only"
+    [held] = [slot for slot in full["slots"] if slot["state"] == "held"]
+    assert (held["path"], held["model"], held["request_id"]) == ("/api/chat", MODEL, request_id)
+    [seen] = [slot for slot in redacted["slots"] if slot["state"] == "held"]
+    assert set(seen) == set(held)  # every field is present for both keys
+    assert all(seen[k] is None for k in HOLDER), seen
+    assert seen["started_at"] == held["started_at"] is not None
+    assert seen["elapsed_s"] is not None
+    assert set(redacted) == set(full)
+    print(f"P10 held slot: admin sees {held['path']} {held['model']}; infer sees nulls")
+
+    # Once the slot is free again, with the stream's model loaded, each key's status is
+    # compared with Ollama's own /api/version and /api/ps, read straight from Ollama just
+    # before. wait_free's probe reaches Ollama as a 404 and loads nothing.
+    wait_free()
+    for name, key in (("infer", infer()), ("admin", admin())):
+        version = httpx.get(f"{DIRECT_URL}/api/version", timeout=30).json()["version"]
+        ps = httpx.get(f"{DIRECT_URL}/api/ps", timeout=30).json()["models"]
+        doc = status(key)
+        assert doc["ollama"] == {"reachable": True, "version": version, "exposure": "local_only"}
+        assert "loaded_models_error" not in doc, doc["loaded_models_error"]
+        assert by_name(doc["loaded_models"]) == by_name(ps), name
+        assert MODEL in {m["name"] for m in doc["loaded_models"]}
+        assert all(slot["state"] == "free" for slot in doc["slots"]), doc["slots"]
+        print(f"P10 {name}: Ollama {version}, {len(ps)} loaded, equal; exposure local_only")
+
+
+def namespace_address() -> str:
+    """The IPv4 address of ollama-a's namespace, as dbg-a, which shares it, sees it: the
+    address the exposure check probes. Read, never written here (no address literal)."""
+    out = compose("exec", "-T", "dbg-a", "ip", "-o", "-4", "addr", "show", "scope", "global")
+    found = []
+    for line in out.splitlines():
+        words = line.split()
+        if "inet" in words:
+            found.append(words[words.index("inet") + 1].split("/")[0])
+    assert found, f"no global IPv4 address in ollama-a's namespace: {out!r}"
+    return found[0]
+
+
+def listening(where: str) -> bool:
+    """A TCP listener on `where` (address:port) in ollama-a's namespace."""
+    out = compose("exec", "-T", "dbg-a", "ss", "-H", "-l", "-t", "-n")
+    return any(where in line.split() for line in out.splitlines())
+
+
+def stop_exposure(listen: str) -> None:
+    """Stop P11's listener, and every connection it forked. dbg-a's own forwarder listens on
+    another port, so the pattern never matches it. pkill's 1 (nothing matched) is fine."""
+    compose("exec", "-T", "dbg-a", "pkill", "-f", listen, check=False)
+
+
+def restart_node() -> float:
+    """Restart node-a, as P7 restarts it; the time just before it starts again."""
+    compose("stop", "node-a")
+    t_start = time.monotonic()
+    compose("start", "node-a")
+    return t_start
+
+
+@pytest.mark.td("P11")
+def test_p11_a_listener_on_ollama_s_port_beyond_loopback_makes_node_a_refuse_gated_work():
+    wait_free()
+    address = namespace_address()
+    where = f"{address}:{OLLAMA_PORT}"
+    # Q17: the same port as Ollama, on the namespace's own address, forwarding to Ollama: the
+    # bind a mistaken OLLAMA_HOST would make, seen by node-a's real check.
+    listen = f"TCP-LISTEN:{OLLAMA_PORT},bind={address},fork,reuseaddr"
+    try:
+        compose("exec", "-d", "dbg-a", "socat", listen, f"TCP:127.0.0.1:{OLLAMA_PORT}")
+        wait_for(f"a listener on {where}", lambda: listening(where), timeout=10)
+        restart_node()  # the first check runs before node-a listens (S4a-R2)
+
+        first = wait_for("node-a to accept again", gated_answer, timeout=WAIT_S)
+        assert first.status == 503, first.body
+        assert first.headers["x-seriatim-gate"] == "refused"
+        assert "retry-after" not in first.headers
+        doc = json.loads(first.body)
+        assert doc["error_code"] == "OLLAMA_EXPOSED", doc
+        assert doc["retryable"] is False and doc["replay_safe"] is True
+        assert doc["source"] == "sidecar" and doc["node"] == NODE_ID
+
+        health = httpx.get(f"{BASE_URL}/seriatim/health", timeout=10)
+        assert health.status_code == 503, health.text
+        assert health.json()["status"] == "degraded"
+        assert "ollama_exposed" in health.json()["reasons"], health.text
+        assert status(infer())["ollama"]["exposure"] == "exposed"
+        print(f"P11 exposed: OLLAMA_EXPOSED, health {health.json()['reasons']}")
+    finally:
+        # Whatever happened above: the listener stopped and node-a restarted without it, so
+        # a failure here never leaves an exposed node for P7.
+        stop_exposure(listen)
+        wait_for(f"the listener on {where} to stop", lambda: not listening(where), timeout=10)
+        t_start = restart_node()
+        wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
+    wait_free()  # the gate probe is admitted: 404 from Ollama, `acquired`
+    assert status(infer())["ollama"]["exposure"] == "local_only"
+    summary(
+        f"P11: exposed while a listener held {OLLAMA_PORT} on the namespace's address; "
+        f"served again {time.monotonic() - t_start:.1f} s after the restart without it"
+    )
 
 
 @dataclass
@@ -825,7 +1065,11 @@ def gated_answer() -> Answer | None:
     try:
         # Streamed, so Ollama sends the headers with the first token, not after the answer.
         with httpx.stream(
-            "POST", f"{BASE_URL}/api/chat", json=chat("Say hi.", 4, stream=True), timeout=60
+            "POST",
+            f"{BASE_URL}/api/chat",
+            json=chat("Say hi.", 4, stream=True),
+            headers=infer(),
+            timeout=60,
         ) as r:
             at = time.monotonic()
             return Answer(r.status_code, r.headers, at, r.read())
@@ -838,7 +1082,11 @@ def test_p7_a_restart_mid_generation_aborts_the_stream_and_starts_in_quarantine(
     wait_free()
     records = []
     with httpx.stream(
-        "POST", f"{BASE_URL}/api/chat", json=chat(LONG_PROMPT, 4096), timeout=GENERATION_TIMEOUT
+        "POST",
+        f"{BASE_URL}/api/chat",
+        json=chat(LONG_PROMPT, 4096),
+        headers=infer(),
+        timeout=GENERATION_TIMEOUT,
     ) as r:
         assert r.status_code == 200
         lines = r.iter_lines()

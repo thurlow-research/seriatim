@@ -8,12 +8,15 @@ forms the earlier denylist let through (issue #28, items 1-5).
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -462,7 +465,19 @@ def isolated(monkeypatch, ppe):
     monkeypatch.setattr(g, "wait_for_ollama", lambda: "0.40.16")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.delenv("DOCKER_HOST", raising=False)
+    (ppe / "node.toml").write_text(NODE_TOML, encoding="utf-8")
     return ppe
+
+
+NODE_TOML = '# limits\n\n[[num_ctx_limits]]\npattern = "qwen2.5:0.5b"\nmax = 32768\n'
+KEY_RE = re.compile(r"^seriatim_[A-Za-z0-9_-]{43}$")  # seriatim-node keygen's format
+
+
+def written_keys(data: Path) -> tuple[dict, dict]:
+    """keys.json, and the node.toml `up` wrote beside it, parsed."""
+    keys = json.loads((data / "keys.json").read_text(encoding="utf-8"))
+    config = tomllib.loads((data / "config" / "node.toml").read_text(encoding="utf-8"))
+    return keys, config
 
 
 def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, monkeypatch):
@@ -470,6 +485,9 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
+    up = next(c for c in docker.calls if c[6:7] == ("up",))
+    # node-a reads the new keys; an older PPE's fwd-a is removed.
+    assert up[7:] == ("-d", "--wait", "--force-recreate", "--remove-orphans")
     started = docker.started
     assert started["config"] == g.resolve_binds(good)
     for c in docker.calls[-len(g.MODELS) :]:
@@ -534,7 +552,7 @@ def test_up_refuses_before_starting_anything(isolated, good, monkeypatch, capsys
     assert list(isolated.parent.glob("seriatim-ppe-*")) == []  # nothing written
 
 
-@pytest.mark.parametrize("which", ["data", "data/ollama", "data/capture"])
+@pytest.mark.parametrize("which", ["data", "data/ollama", "data/capture", "data/config"])
 def test_up_refuses_a_symlinked_data_directory_before_touching_it(
     isolated, good, monkeypatch, capsys, tmp_path, which
 ):
@@ -651,6 +669,190 @@ def test_wait_for_ollama_times_out(monkeypatch):
         g.wait_for_ollama(timeout=0)
 
 
+def test_up_writes_new_keys_and_node_a_s_config(isolated, good, monkeypatch):
+    """TD-slice-4a §6 (S4a-R16): an infer and an admin key in keys.json (0600), and their
+    tables, digests only, after ppe/node.toml's own settings in data/config/node.toml."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    keys, config = written_keys(data)
+    assert set(keys) == {"infer", "admin"}
+    assert all(KEY_RE.fullmatch(k) for k in keys.values()) and keys["infer"] != keys["admin"]
+    text = (data / "config" / "node.toml").read_text(encoding="utf-8")
+    assert text.startswith(NODE_TOML)
+    assert config["num_ctx_limits"] == [{"pattern": "qwen2.5:0.5b", "max": 32768}]
+    assert config["keys"] == [
+        {
+            "id": f"ppe-{scope}",
+            "scope": scope,
+            "sha256": hashlib.sha256(keys[scope].encode("ascii")).hexdigest(),
+        }
+        for scope in ("infer", "admin")
+    ]
+    assert not any(k in text for k in keys.values())  # the digests only, never a key
+    assert sorted(p.name for p in (data / "config").iterdir()) == ["node.toml"]  # no temp left
+    if os.name != "nt":
+        assert (data / "keys.json").stat().st_mode & 0o777 == 0o600
+        assert (data / "config" / "node.toml").stat().st_mode & 0o777 == 0o644
+
+
+def test_each_up_makes_new_keys(isolated, good, monkeypatch):
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    first, _ = written_keys(isolated / "data")
+    assert g.main(["up", "--ci"]) == 0
+    second, config = written_keys(isolated / "data")
+    assert set(first.values()).isdisjoint(second.values())
+    assert len(config["keys"]) == 2  # replaced, not appended to
+
+
+def test_node_a_s_config_exists_key_less_when_the_configuration_is_rendered(
+    isolated, good, monkeypatch
+):
+    """So its bind source resolves to a real file; the keys come only after the guard."""
+    docker = FakeDocker(good)
+    seen = []
+
+    def run(*cmd, capture=False):
+        if "config" in cmd:
+            path = isolated / "data" / "config" / "node.toml"
+            seen.append((path.is_file(), path.read_text(encoding="utf-8")))
+            assert not (isolated / "data" / "keys.json").exists()
+        return docker(*cmd, capture=capture)
+
+    monkeypatch.setattr(g, "run", run)
+    assert g.main(["up", "--ci"]) == 0
+    assert seen == [(True, NODE_TOML)]
+    written_keys(isolated / "data")
+
+
+def test_a_refused_up_leaves_the_running_ppe_s_keys_as_they_were(isolated, good, monkeypatch):
+    """A second `up` that the guard refuses changes neither keys.json nor node-a's config, so
+    a PPE still running keeps answering the keys the tests read."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    before = [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")]
+    bad = change(good, lambda c: c[S]["dbg-a"].update(privileged=True))
+    monkeypatch.setattr(g, "run", FakeDocker(bad))
+    assert g.main(["up", "--ci"]) == 1
+    assert [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")] == before
+
+
+def test_a_symlink_where_a_key_file_goes_is_replaced_not_followed(isolated, good, monkeypatch):
+    data = isolated / "data"
+    (data / "config").mkdir()
+    target = isolated.parent / "elsewhere.txt"
+    target.write_text("untouched", encoding="utf-8")
+    try:
+        (data / "keys.json").symlink_to(target)
+        (data / "config" / "node.toml").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks need privileges on this platform")
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert not (data / "keys.json").is_symlink()
+    assert not (data / "config" / "node.toml").is_symlink()
+    written_keys(data)
+
+
+def test_a_check_unchanged_refusal_leaves_the_running_ppe_s_keys_as_they_were(
+    isolated, good, monkeypatch, capsys
+):
+    """The keys are written after the hash check, so its refusal changes neither file."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    before = [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")]
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    write = g.write_checked
+
+    def tampered(config):
+        path, digest = write(config)
+        path.write_text(json.dumps({**config, "x": 1}))
+        return path, digest
+
+    monkeypatch.setattr(g, "write_checked", tampered)
+    assert g.main(["up", "--ci"]) == 1
+    assert "changed after the guard checked it" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config"]
+    assert [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")] == before
+
+
+def test_a_failed_first_key_write_leaves_no_temporary_file(isolated, monkeypatch):
+    """node.toml is written first; its failure writes nothing and leaves no temporary file."""
+    (isolated / "data" / "config").mkdir(parents=True)
+
+    def fail(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(g.os, "replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        g.write_keys(isolated, isolated / "data")
+    assert list((isolated / "data" / "config").iterdir()) == []
+    assert list((isolated / "data").glob(".keys.json.*")) == []
+    assert not (isolated / "data" / "keys.json").exists()
+
+
+def test_a_failed_keys_json_write_leaves_the_old_keys_json(isolated, good, monkeypatch):
+    """A failure on the second replace (keys.json) leaves the old keys.json, which the running
+    node-a's keys still match, and no temporary file."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    old_keys = (data / "keys.json").read_bytes()
+    old_toml = (data / "config" / "node.toml").read_bytes()
+    replace = os.replace
+    calls = []
+
+    def fail_second(src, dst):
+        calls.append(Path(dst).name)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        replace(src, dst)
+
+    monkeypatch.setattr(g.os, "replace", fail_second)
+    with pytest.raises(OSError, match="disk full"):
+        g.write_keys(isolated, data)
+    assert calls == ["node.toml", "keys.json"]
+    assert (data / "keys.json").read_bytes() == old_keys
+    assert (data / "config" / "node.toml").read_bytes() != old_toml  # replaced first
+    assert sorted(p.name for p in data.iterdir()) == ["capture", "config", "keys.json", "ollama"]
+    assert sorted(p.name for p in (data / "config").iterdir()) == ["node.toml"]
+
+
+def test_up_refuses_a_file_where_the_config_directory_goes(isolated, good, monkeypatch, capsys):
+    """A regular file at data/config is a refusal naming it, not a traceback from lstat."""
+    (isolated / "data").mkdir(exist_ok=True)
+    (isolated / "data" / "config").write_text("", encoding="utf-8")
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert (
+        f"{isolated / 'data' / 'config'} exists but is not a directory" in capsys.readouterr().err
+    )
+    assert docker.compose_verbs() == []
+
+
+@pytest.mark.parametrize("which", ["data/keys.json", "data/config/node.toml"])
+def test_up_refuses_a_key_file_path_that_is_a_directory(isolated, good, monkeypatch, capsys, which):
+    """Docker makes a directory at a missing bind source; `up` refuses it before writing."""
+    (isolated / which).mkdir(parents=True)
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert f"{isolated / which} exists but is neither a regular file nor a symlink" in (
+        capsys.readouterr().err
+    )
+    assert docker.compose_verbs() == []
+    data = isolated / "data"
+    assert not (data / "ollama").exists() and not (data / "capture").exists()
+    assert not (data / "keys.json").is_file()
+    assert not (data / "config" / "node.toml").is_file()
+
+
 def test_the_committed_compose_file_uses_only_allowed_keys():
     """Without Docker: every service key in the real compose.yaml is on the allowlist."""
     compose = yaml.safe_load((ROOT / "ppe/compose.yaml").read_text(encoding="utf-8"))
@@ -676,7 +878,7 @@ def test_the_committed_compose_file_passes_the_guard():
         pytest.skip(f"docker compose is unavailable: {r.stderr.strip()[:200]}")
     config = g.resolve_binds(json.loads(r.stdout))
     assert g.refusals(config, ROOT / "ppe") == []
-    assert set(config["services"]) == {"ollama-a", "cap-a", "dbg-a", "fwd-a", "node-a"}
+    assert set(config["services"]) == {"ollama-a", "cap-a", "dbg-a", "node-a"}
     env = config["services"]["ollama-a"]["environment"]
     assert env == {
         "OLLAMA_HOST": "127.0.0.1:11435",
@@ -684,20 +886,18 @@ def test_the_committed_compose_file_passes_the_guard():
         "OLLAMA_CONTEXT_LENGTH": "2048",
     }
     assert "tcp dst port 11435" in config["services"]["cap-a"]["command"]
-    # The sidecar (TD-slice-1 §6, S1-14): in Ollama's namespace, with no capability, test
-    # mode, its lock directory on a tmpfs, its code mounted read-only from ppe/data/node. It
-    # listens on loopback, reached through fwd-a (TD-slice-2 §6, S2-R2).
+    # The sidecar (TD-slice-1 §6, S1-14): in Ollama's namespace, with no capability, its lock
+    # directory on a tmpfs, its code mounted read-only from ppe/data/node. From S4a-5 it runs
+    # as a node runs (TD-slice-4a §6, S4a-R16): not in test mode, with keys, listening on every
+    # address of the namespace at the port ollama-a publishes; there is no forwarder.
     node = config["services"]["node-a"]
     assert node["network_mode"] == "service:ollama-a"
     assert node["cap_drop"] == ["ALL"] and not node.get("cap_add")
     node_env = node["environment"]
-    assert node_env["SERIATIM_NODE_LISTEN_HOST"] == "127.0.0.1"
-    assert node_env["SERIATIM_NODE_LISTEN_PORT"] == "11437"
-    fwd = config["services"]["fwd-a"]
-    assert fwd["network_mode"] == "service:ollama-a"
-    assert fwd["cap_drop"] == ["ALL"] and not fwd.get("cap_add")
-    assert fwd["command"] == ["socat", "TCP-LISTEN:11436,fork,reuseaddr", "TCP:127.0.0.1:11437"]
-    assert node_env["SERIATIM_NODE_ALLOW_UNAUTHENTICATED"] == "true"
+    assert node_env["SERIATIM_NODE_LISTEN_HOST"] == ANY_ADDRESS
+    assert node_env["SERIATIM_NODE_LISTEN_PORT"] == "11436"
+    assert "SERIATIM_NODE_ALLOW_UNAUTHENTICATED" not in node_env
+    assert not any(k.startswith("SERIATIM_NODE_KEYS") for k in node_env)  # the file only
     assert node_env["SERIATIM_NODE_OLLAMA_URL"] == "http://127.0.0.1:11435"
     assert node_env["SERIATIM_NODE_LOCK_DIR"] == "/run/seriatim"
     assert node_env["SERIATIM_NODE_DRAIN_S"] == "10"
@@ -705,13 +905,14 @@ def test_the_committed_compose_file_passes_the_guard():
     assert mounts["/run/seriatim"]["type"] == "tmpfs"
     assert mounts["/opt/seriatim"]["read_only"] is True
     assert mounts["/opt/seriatim"]["source"] == os.path.realpath(ROOT / "ppe/data/node")
-    # Its num_ctx limits (TD-slice-3 §6, Q13): ppe/node.toml, read-only, named by the config
-    # variable; the limits themselves are never in the environment (SPEC REQ-23).
+    # Its keys and num_ctx limits (TD-slice-3 §6, Q13; TD-slice-4a §6): the copy of
+    # ppe/node.toml that `ppe/ppe up` writes with the keys' tables, read-only, named by the
+    # config variable; neither is ever in the environment (SPEC REQ-23).
     config_file = "/opt/seriatim-config/node.toml"
     assert node_env["SERIATIM_NODE_CONFIG"] == config_file
     assert "SERIATIM_NODE_NUM_CTX_LIMITS" not in node_env
     assert mounts[config_file]["type"] == "bind" and mounts[config_file]["read_only"] is True
-    assert mounts[config_file]["source"] == os.path.realpath(ROOT / "ppe/node.toml")
+    assert mounts[config_file]["source"] == os.path.realpath(ROOT / "ppe/data/config/node.toml")
     published = {
         (p["host_ip"], int(p["published"]), p["target"])
         for p in config["services"]["ollama-a"]["ports"]

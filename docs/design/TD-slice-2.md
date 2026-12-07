@@ -649,6 +649,9 @@ REQ-16). The rulings keep it as it is; renaming it is not part of S2.
 **Rotation** (SPEC §6.2): add the new key's table, restart the sidecar, move the client over,
 remove the old table, restart again. Several keys can be valid at once.
 
+*From here to the end of §6, the PPE's layout is replaced by TD-slice-4a §6 from S4a-5:
+`node-a` runs as a node, and `fwd-a` is gone.*
+
 **The PPE (S2-R2).** It stays in unauthenticated test mode (`ALLOW_UNAUTHENTICATED=true`, no
 keys; Q16), but S2-R2 breaks its current layout. S1-14's `node-a` sets
 `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT: "11436"` in `ollama-a`'s network
