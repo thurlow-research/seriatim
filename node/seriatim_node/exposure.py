@@ -16,11 +16,12 @@ forwarding done elsewhere are outside it.
   else);
 - `fixture_source`: test mode's replacement for the listing and the probes (Q14).
 
-S4a-1 adds the module; nothing calls it until S4a-3 wires it into `app.py`.
+S4a-1 added the module; S4a-3 wired it into `app.py`, which runs the monitor in every sidecar.
 """
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import math
@@ -35,8 +36,6 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-import anyio.from_thread
-import anyio.lowlevel
 import anyio.to_thread
 import ifaddr
 
@@ -253,13 +252,21 @@ async def _list_in_daemon(list_addresses: Callable[[], list[Address]]) -> list[A
     hold up the interpreter's exit, as an abandoned anyio worker thread would (#159). While an
     earlier call of the same listing still runs, raises `ListingError` at once rather than
     starting another thread: a hung listing costs one thread, not one per retry. The thread
-    hands its result back through an event; if the caller has gone, nothing waits for it."""
+    hands its result back through an event and never waits for the loop to take it (#164):
+    if the caller has gone, nothing waits for it.
+
+    The sidecar runs on asyncio (uvicorn), so the hand-back is `call_soon_threadsafe` on the
+    running loop. It never blocks: anyio's `from_thread.run_sync` would wait for the loop to
+    run the call, and a loop that has stopped but isn't yet closed never does, so the thread
+    would hang there for ever. On a stopped loop the call is queued and dropped when the loop
+    closes; on a closed loop it raises `RuntimeError`, and the result is dropped."""
+    # Both before the entry is added (#164): if either raised, nothing would clear it.
+    loop = asyncio.get_running_loop()
+    done = anyio.Event()
     with _LISTING_LOCK:
         if list_addresses in _LISTING:
             raise ListingError("an earlier listing is still running")
         _LISTING.add(list_addresses)
-    token = anyio.lowlevel.current_token()
-    done = anyio.Event()
     box: list[list[Address] | Exception] = []
 
     def work() -> None:
@@ -270,8 +277,8 @@ async def _list_in_daemon(list_addresses: Callable[[], list[Address]]) -> list[A
         finally:
             with _LISTING_LOCK:
                 _LISTING.discard(list_addresses)
-            try:
-                anyio.from_thread.run_sync(done.set, token=token)
+            try:  # queued, never awaited: a stopped loop would never run it (#164)
+                loop.call_soon_threadsafe(done.set)
             except RuntimeError:  # the event loop has closed: the check ended long ago
                 pass
 
