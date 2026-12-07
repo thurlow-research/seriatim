@@ -2536,7 +2536,8 @@ command output, and never just says "tests pass".
       `[[keys]]` tables (digests only), to `ppe/data/config/node.toml`, which the sidecar
       mounts read-only. Both are under the gitignored `ppe/data/`; no key is ever committed.
       `up` recreates the containers, so the sidecar always starts with the keys just written.
-    - **Every P request carries a key:** the `infer` key, or the `admin` key on the admin
+    - **Every P request carries a key,** except P10's two refusal requests (one with no key,
+      one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.
   - A packet-capture container records the raw bytes Ollama receives.
   - `/api/ps` `context_length`, read directly, shows the `num_ctx` that was loaded.
@@ -2924,7 +2925,11 @@ TD-slice-4b. Named for its slice, so it is not taken for a TD's own Q12.)
     component tests (M1–M16).
 - (b) A probe fixture, which needs test mode.
   - Pros: a GPU-shaped report end to end.
-  - Cons: undoes S4a-R16: no keys, a loopback listen address, no real exposure check.
+  - Cons: undoes S4a-R16's "as a node": with the flag, a non-loopback listen address is
+    refused whatever the keys (S2-R2), so node-a goes back to loopback behind a forwarder
+    (`fwd-a`), and the hourly test-mode `WARNING` returns. Keys and the real exposure check
+    stay: with keys configured the flag does not disable authentication, and the check has
+    no off switch (REQ-15).
 - (c) Accept `SERIATIM_NODE_PROBE_FIXTURE` outside test mode in the PPE only.
   - Pros: a GPU-shaped report with keys and the real check.
   - Cons: a production sidecar could then report a capacity it never measured, which

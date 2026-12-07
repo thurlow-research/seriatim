@@ -86,7 +86,7 @@ class Settings(BaseSettings):            # pydantic-settings; env prefix SERIATI
     body_timeout_s: float = 30           # (0, 3600]
     health_probe_timeout_s: float = 2    # (0, 30]
     allow_unauthenticated: bool = False
-    lock_dir: Path = default_lock_dir()  # overridable only in PPE/test mode (step 6)
+    lock_dir: Path = default_lock_dir()  # overridable only in test mode (step 6)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     model_config = SettingsConfigDict(env_prefix="SERIATIM_NODE_", extra="forbid")
 
@@ -135,7 +135,8 @@ in `gate.py` and checked against the route probe (K3).
    literal without a zone; loopback in every mode; any other address only with keys and
    without the flag; and `listen_port` never the upstream's port.
 6. **Lock directory.** A `lock_dir` other than `default_lock_dir()` is accepted only when
-   `allow_unauthenticated` is true, which is the PPE and test mode. Otherwise it raises
+   `allow_unauthenticated` is true, which is test mode (the PPE's too, until S4a-5; from
+   S4a-5 the PPE runs as a node with the default, TD-slice-4a §6). Otherwise it raises
    `ConfigError`. Two production sidecars therefore always meet at the same lock file, and
    cannot be configured apart (REQ-12b).
 
@@ -1514,7 +1515,9 @@ tests and `Enforced: yes`.
     node-a runs as root, but with every capability dropped, so it can't change user, and
     its code mount is read-only.
   - `tests/tools/test_ppe_guard.py` checks the rendered node-a (namespace, no capability,
-    test mode, the tmpfs, the read-only mount and the two loopback ports).
+    test mode, the tmpfs, the read-only mount and the two loopback ports) (until S4a-5; from
+    S4a-5 it checks that `ALLOW_UNAUTHENTICATED` is unset and that node-a listens on
+    `0.0.0.0:11436`, TD-slice-4a §6).
 - **The capture.** `test_sidecar.py` reads cap-a's pcap (`ppe/data/capture/ollama-a.pcap`)
   with the standard library. It reassembles each client-to-Ollama connection by sequence
   number, splitting on each SYN (in case a port is reused) and dropping retransmissions, then

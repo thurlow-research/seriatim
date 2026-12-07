@@ -7,9 +7,10 @@ Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
 - plain Ollama, through the PPE's debug port, at SERIATIM_PPE_URL, for comparison;
 - the capture of the bytes Ollama receives (cap-a's pcap, SERIATIM_PPE_PCAP);
 - the keys `ppe/ppe up` generated, from SERIATIM_PPE_KEYS (TD-slice-4a §6, S4a-R16). node-a
-  runs with keys and without test mode, so every request to it but health carries one: the
-  `infer` key, or the `admin` key on the admin routes (P4's pull and delete) and on the gate
-  probe, an unknown gated pair, which needs `admin` (REQ-5);
+  runs with keys and without test mode, so every request to it but health carries one,
+  except P10's two refusal requests (no key, and a key no table holds): the `infer` key, or
+  the `admin` key on the admin routes (P4's pull and delete) and on the gate probe, an
+  unknown gated pair, which needs `admin` (REQ-5);
 - the contract, `contract/openapi.yaml`, for P10's status documents;
 - for P7 and P11 only, `docker compose` on node-a (kill or stop, then start) and, for P11, `exec`
   in dbg-a.
