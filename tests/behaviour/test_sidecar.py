@@ -11,7 +11,7 @@ Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
   `infer` key, or the `admin` key on the admin routes (P4's pull and delete) and on the gate
   probe, an unknown gated pair, which needs `admin` (REQ-5);
 - the contract, `contract/openapi.yaml`, for P10's status documents;
-- for P7 and P11 only, `docker compose` on node-a (kill, start, restart) and, for P11, `exec`
+- for P7 and P11 only, `docker compose` on node-a (kill or stop, then start) and, for P11, `exec`
   in dbg-a.
 
 node-a's drain_s is read from `ppe/compose.yaml`, and its num_ctx limit from `ppe/node.toml`,
