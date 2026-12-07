@@ -2,8 +2,8 @@
 
 **Status:** ruled; Revision 4. **Date:** 2026-12-07. The design for ADR-001 §10's S4b row
 (issue #38, part of #30). Every question of §10 is ruled, each with its recommendation: the
-maintainer ruled Q13 (a) and Q16 (a) himself, and the review proxy decided the other 19 on
-PR #170, which he left standing. The rulings are recorded as S4b-R1 to S4b-R21: S4b-Rn rules
+maintainer ruled Q13 (a) and Q16 (a) himself, and the review proxy decided the other 19 in
+its comment on #38 (7492508863), about PR #170, which he left standing. The rulings are recorded as S4b-R1 to S4b-R21: S4b-Rn rules
 Qn (§10). Q1 is SPEC §10's open question S4b-Q1, so S4b-R1 rules it (a).
 
 Enforced: no
@@ -18,10 +18,20 @@ text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7,
 ADR T12's edit records Q16 (a) as a risk the maintainer accepted (§7). Q13 (a) came with a
 condition, that a recording costs the maintainer one command per machine and nothing else,
 so the capture tool moves into the node package as `seriatim_node/capture.py`, with the
-console script `seriatim-capture`; a recording script per platform (S4b-1r) installs uv if
-needed and runs it from an archive of a fixed commit, so the maintainer pastes one line per
+console script `seriatim-capture`; a recording script per platform (S4b-1r) fetches a pinned
+uv and runs the tool from an archive of a fixed commit, so the maintainer pastes one line per
 machine and nothing else; the tool finds the Ollama service itself; the files reach the
 repository through #38, committed by the dev session (§1, §2.7, §8 CP9, §9, Q13).
+- **Revision 4, review fixes** (the proxy's send-back of `1f17c70`): the commit hash is an
+  argument of the pasted line, not written into the script; the script runs nothing unpinned
+  (a uv binary checked against its SHA-256, the dependencies from `uv.lock` with hashes, no
+  build backend) and §7's T14 edit says what runs on the maintainer's machine; the sanitising
+  check is a function, `capture.check_sanitised`, that the tool runs on its own output before
+  writing, and M15, CP9 and the dev session call; CP9 per OS, offline, from the checkout, with
+  a path-filtered workflow for the archive URL and the real uv download; the service lookup is
+  a `Host` method, `find_ollama_service`, matching a service by the Ollama process in its
+  tree, tested in CP5 and CP7; Appendix A's Apple sentence restored; §8.1, §9, §10 and Q13
+  updated for S4b-1r and CP9.
 
 **Revision 3** answered the review of revision 2 on #170 and the scenario pass #171, as
 review fixes: the module `probe_raw.py` for the raw calls, in S4b-1, with M17; the tree read
@@ -74,13 +84,14 @@ of S5 (Windows) or S6 (macOS). S4b changes no admission rule, so it adds no barr
 | 1a | `node/seriatim_node/probe_raw.py` (new) | the raw calls: the NVIDIA query argv and their row parsers, the `CUDA_VISIBLE_DEVICES` grammar, Ollama's executable names, the per-platform service default; standard library only (§2.2, §2.6) |
 | 2 | `node/seriatim_node/nvidia.py` (new) | the NVIDIA probe: attribution, the fallbacks, the consistency check, the `CUDA_VISIBLE_DEVICES` filter (§2.2) |
 | 3 | `node/seriatim_node/apple.py` (new) | the Apple Silicon probe: unified memory, the budget, pressure (§2.3) |
-| 4 | `node/seriatim_node/host.py` (new) | the real host: commands, the service's process tree, `sysctl`, Metal, `/api/ps` (§2.4) |
+| 4 | `node/seriatim_node/host.py` (new) | the real host: commands, the service's process tree, the capture tool's service lookup, `sysctl`, Metal, `/api/ps` (§2.4) |
 | 5 | `node/seriatim_node/status.py` | `build_status` takes the measured `capacity`; the staged report goes (§2.5) |
 | 6 | `node/seriatim_node/app.py` | the sampler in the lifespan; status reads it beside Ollama (§2.5) |
 | 7 | `node/seriatim_node/config.py` | the S4b settings and their load step (§2.6) |
 | 8 | `node/pyproject.toml`, `pyproject.toml` and `uv.lock` | `psutil`, and `pyobjc-framework-Metal` on macOS, which brings `pyobjc-core` and `pyobjc-framework-Cocoa` into the lock (Q15); `types-psutil` in the root's `dev` group, for `mypy --strict` |
-| 9 | `node/seriatim_node/capture.py` (new), its console script `seriatim-capture` in `node/pyproject.toml`'s `[project.scripts]`, `tests/node/test_capture.py` (new); `tools/record_capacity.sh` and `tools/record_capacity.ps1` (new), `tests/tools/test_record_capacity.py` (new) | records a node's raw calls by a fixed script and sanitises them; the two scripts install uv if needed and run it, one pasted line per machine (§2.7, S4b-1r) |
+| 9 | `node/seriatim_node/capture.py` (new), its console script `seriatim-capture` in `node/pyproject.toml`'s `[project.scripts]`, `tests/node/test_capture.py` (new); `tools/record_capacity.sh` and `tools/record_capacity.ps1` (new), `tests/tools/test_record_capacity.py` (new) | records a node's raw calls by a fixed script, sanitises them and checks the result (`check_sanitised`) before writing; the two scripts fetch a pinned uv and run the tool from the commit's archive with `uv.lock`'s hashes, one pasted line per machine (§2.7, S4b-1r) |
 | 9a | `.github/workflows/security.yml` | `pip-audit` also on `macos` and `windows`, so the platform-marked wheels are audited (Q21) |
+| 9b | `.github/workflows/record-capacity.yml` (new) | the scripts' real-network check: the pasted lines at the pull request's head commit and the real uv download, only when the scripts change, and on manual dispatch (CP9, S4b-1r) |
 | 10 | `tests/fixtures/probes/nvidia.json`, `apple.json`, `none.json`, `failure.json` (new) | the recorded fixtures, one file per group (Q14) |
 | 11 | `tests/node/test_capacity.py`, `test_probe_raw.py`, `test_nvidia.py`, `test_apple.py`, `test_host.py` (new) | M1 to M17, K-CAP1, CP4, CP6 to CP8 |
 | 12 | `tests/node/test_status.py`, `test_http_status.py`, `test_config.py`, `test_process.py`, `harness.py` | ST4's capacity half, CP1 to CP3; the harness's replayed probe (Appendix B) |
@@ -170,6 +181,7 @@ class Host(Protocol):
     def run(self, argv: Sequence[str], timeout_s: float) -> Ran  # argv[0]: a path `which` gave
     def api_ps(self, timeout_s: float) -> PsRead  # Ollama's /api/ps, read now
     def service_tree(self, service: str, timeout_s: float) -> Tree  # the service's process tree
+    def find_ollama_service(self, default: str) -> Found  # the capture tool's lookup only (§2.4)
     def sysctl(self, name: str) -> int | SysctlMissing | SysctlFailed
     def metal(self) -> Metal | None  # None: Metal can't be read
 
@@ -193,6 +205,12 @@ class Tree:
 class Metal:
     has_unified_memory: bool
     recommended_max_working_set: int
+
+
+@dataclass(frozen=True)
+class Found:  # which service runs Ollama; read by the capture tool, never by a probe
+    service: str | None  # None: not found
+    reason: Literal["default", "only match", "no match", "several match", "not supported"]
 ```
 
 `PsRead` is `status.loaded_models`'s result, `(list | None, error | None)`, so the probe
@@ -233,7 +251,8 @@ A **recording** is JSON (Appendix A): the `platform`, the settings in force
 (`cuda_visible_devices`, `cuda_device_order` and `ollama_service`), and the answers in two
 parts, named by the kinds of call:
 - **`once`**, the calls a measurement makes at most once, keyed: `which` by command name,
-  `sysctl` by OID name, and `metal`;
+  `sysctl` by OID name, `metal`, and the capture tool's `find_ollama_service` (§2.7), which
+  no probe asks for;
 - **`attempts`**, a list of whole samples, each the five calls of one NVIDIA attempt in
   §2.2's order: `inventory_a` (a `run` of `INVENTORY`), `apps` (a `run` of `APPS`),
   `service_tree`, `api_ps` and `inventory_b` (a `run` of `INVENTORY`). A `run` is named by
@@ -652,6 +671,26 @@ made **per call** and closed when the read ends, so no connection outlives a rea
   - **For tests,** `RealHost` takes the `psutil` module, the `/proc` and `/sys/fs/cgroup`
     roots and the platform as constructor arguments, defaulting to the real ones, so CP7
     runs every branch above, Windows' and macOS' included, on any OS.
+- **`find_ollama_service(default)`**: the capture tool's lookup (§2.7); no probe and no
+  sidecar calls it, so it is outside the deadline. In this order:
+  - **the default:** if the service `default` exists and runs (Windows: `win_service_get`
+    gives a PID; Linux: `systemctl show`'s `MainPID` is not 0, as `service_tree` reads it),
+    it is `Found(default, "default")`;
+  - **else a match:** a service matches when its process tree holds a process whose
+    basename `probe_raw.is_ollama` accepts, not only when its own executable is one of
+    `OLLAMA_EXECUTABLES`, so a WinSW wrapper (Q20) whose child is `ollama.exe` matches. On
+    Windows, each running service's PID from `psutil.win_service_iter()`, and each Ollama
+    process's ancestors through `parents()`: a service whose PID is an ancestor of one
+    matches. On Linux, each Ollama process's `/proc/<pid>/cgroup` unified line: a path ending
+    in `<unit>.service` names the unit, which holds its whole tree. Exactly one service
+    matched → `Found(<it>, "only match")`; none → `Found(None, "no match")`; more than one →
+    `Found(None, "several match")`. `NoSuchProcess` skips a process; `AccessDenied` skips
+    it too, so an unreadable process can only lose a match, never invent one;
+  - **`darwin`:** `Found(None, "not supported")`, with no call (S4b-R8); the tool never asks
+    on `darwin` (§2.7).
+
+  It takes the same injected `psutil`, `/proc` root and platform as `service_tree`, so CP7
+  runs every branch on any OS.
 - **`sysctl`** (Q17): `sysctlbyname` through `ctypes` on macOS, reading an integer of the
   size the OID gives (4 or 8 bytes). `ENOENT` is `SysctlMissing`; any other errno or size
   is `SysctlFailed`. On other platforms every call is `SysctlFailed`.
@@ -724,7 +763,8 @@ The settings arrive in S4b-4, the PR that reads them (§9), as S4a's did.
 
 The capture tool ships inside the node package, as `node/seriatim_node/capture.py`, with the
 console script `seriatim-capture = "seriatim_node.capture:main"` in `node/pyproject.toml`'s
-`[project.scripts]`, so a node can run it from the repository with one command (below,
+`[project.scripts]`, so a node can run it from the repository with one command, and as
+`python -m seriatim_node.capture`, which is how the recording script runs it (below,
 S4b-R13's condition). It is a module beside Q9's five, the tool and not a probe. Being under
 `node/`, it is mutation-tested with the package (§8.1), and CP5, in `tests/node/test_capture.py`,
 is its test. It runs on a node, never by CI against hardware:
@@ -738,8 +778,10 @@ platform alone, with no probe logic, so it runs from S4b-1 (§9). What it shares
 probe, the query argv, the row parsers, the settings' rules and the service default, it
 imports from `probe_raw` (§2.2), which is in S4b-1 too:
 - **every platform:** `which("nvidia-smi")`;
-- **NVIDIA** (not `darwin`, `nvidia-smi` found): `--attempts` whole samples (default 8, at
-  most 32), each `inventory_a`, `apps`, `service_tree(--service, 2)`, `api_ps`,
+- **NVIDIA** (not `darwin`, `nvidia-smi` found): without `--service`, first
+  `find_ollama_service(probe_raw.default_service(platform))` (§2.4, "The Ollama service's
+  name" below); then `--attempts` whole samples (default 8, at most 32), each `inventory_a`,
+  `apps`, `service_tree(<the service>, 2)`, `api_ps`,
   `inventory_b` in §2.2's order with REQ-16's 2 s per call, so a transition, if one happens,
   is caught inside an attempt as the probe would see it;
 - **Apple** (`darwin`): `metal()`, then `sysctl` of `hw.optional.arm64`, `hw.memsize`,
@@ -747,9 +789,11 @@ imports from `probe_raw` (§2.2), which is in S4b-1 too:
 - **neither** (no `nvidia-smi` off `darwin`): nothing more; the recording is the CPU-only
   host's `none`.
 
-The recording's settings are `--service` (by default `probe_raw.default_service`, §2.6) and
-the `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` and `SERIATIM_NODE_CUDA_DEVICE_ORDER` of the tool's
-environment, checked by `probe_raw`'s `check_service`, `parse_visible` and `DEVICE_ORDERS`
+The service whose tree is read, and the recording's `ollama_service`, is `--service` when it
+is given (no lookup is made); otherwise the lookup's service, or, when it found none, the
+platform's default (`probe_raw.default_service`, §2.6), which then answers `Ollama service
+not found`. The other settings are the `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` and `SERIATIM_NODE_CUDA_DEVICE_ORDER` of the tool's
+environment; all are checked by `probe_raw`'s `check_service`, `parse_visible` and `DEVICE_ORDERS`
 (§2.6's rules). The script records every device unfiltered; the probe
 applies the filter on replay.
 
@@ -763,7 +807,8 @@ tool with an error naming the call, and nothing is written:
   position as 12 hex digits (`…-00000000000a` for the eleventh), so every placeholder is a
   valid 8-4-4-4-12 UUID at any device count; `MIG-` UUIDs the same way under `MIG-`. One map
   serves every call **and the recording's settings**: the UUIDs in `cuda_visible_devices`
-  go through it, and `ollama_service` becomes `ollama-service`;
+  go through it, and `ollama_service` and `find_ollama_service`'s `service` become
+  `ollama-service`;
 - bus ids become `00000000:<nn>:00.0`, `<nn>` two hex digits in the original bus-id order, so
   the placeholders sort as the originals did up to 256 devices, as text and as numbers;
 - PIDs become small integers, consistently, so tree membership survives;
@@ -783,12 +828,26 @@ tool with an error naming the call, and nothing is written:
   is free-form, so it can't be sanitised by rule;
 - memory figures are kept: they are the data.
 
-**Checking the sanitising.** CP5 drives the tool over a fake host whose answers hold known
-names, UUIDs, paths, user names, model names and a GPU process that is not Ollama, and
-checks that none survives. M15 checks the **committed** fixtures themselves: every UUID, bus
-id, device name, model name, PID and path directory in them is of the placeholder forms
-above, every process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`, and every failed
-run's `stdout` is empty.
+**Checking the sanitising.** A function ships with the tool in S4b-1:
+
+```python
+def check_sanitised(recording: Mapping[str, object]) -> list[str]  # problems; []: sanitised
+```
+
+It returns one problem per field that is not of the forms above, naming the field: every
+UUID, bus id, device name, model name, PID and path directory, including the settings'
+`cuda_visible_devices` and `ollama_service` and `find_ollama_service`'s `service`; every
+process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`; every failed run's `stdout` is
+empty; and no key outside Appendix A's shape is present, so a field the sanitiser never
+learned of is a problem, not a pass. **The tool runs it on its own output** before writing:
+any problem → nothing is written, each problem is printed, and the tool exits non-zero. So a
+file that exists has passed the check on the machine it came from, before anyone is told to
+attach it. The same function is M15's check of the committed fixtures, CP9's of the scripts'
+output, and the dev session's of each file handed over. CP5 tests the function and the tool:
+the tool's output over a fake host whose answers hold known names, UUIDs, paths, user names,
+model names and a GPU process that is not Ollama has no problem and none of them survives;
+each unsanitised form, put back one at a time, is one problem naming its field; and the tool,
+with its sanitiser made to miss one form, writes nothing and prints the problem.
 
 It prints the sanitised file and a summary, so whoever runs it can look before handing it
 over. The recording goes into a fixture file as one case, with an `expected` report the PR's
@@ -802,48 +861,81 @@ and nothing else.
 - **One command, through a recording script.** Prerequisites are done by a script, not by
   instructions. S4b-1r (§9) adds `tools/record_capacity.sh` (macOS, Linux) and
   `tools/record_capacity.ps1` (Windows). The repository is public, so on each machine the
-  maintainer pastes the one line the dev session's request gives him, at a fixed commit
-  `<sha>` (S4b-1r's merge):
+  maintainer pastes the one line the dev session's request gives him. `<sha>` is S4b-1r's
+  merge commit, a real commit pushed to `main`, which the dev session writes into its
+  request; the raw URL and the argument are the same `<sha>`:
 
   ```
-  curl -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.sh | sh
-  powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.ps1 | iex"
+  curl -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.sh | sh -s -- <sha>
+  powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.ps1))) <sha>"
   ```
 
-  The script, which has `<sha>` written into it at that commit:
-  1. finds `uv` on PATH or in uv's install directory; if it is missing, installs a pinned
-     uv version with uv's own installer, into the user's directory, with no admin rights
-     and no change to the shell's profile (`UV_NO_MODIFY_PATH=1`), and uses it by its full
-     path;
-  2. runs `uvx --from "https://github.com/thurlow-research/seriatim/archive/<sha>.zip#subdirectory=node" seriatim-capture --out <file>`.
-     The source is an archive URL, not `git+`, so `git` is not needed (checked: `uvx`
-     builds `seriatim-node` from the archive's `node/` directory). uv builds a throwaway
-     environment with the package and its dependencies as `node/pyproject.toml` declares
-     them, `psutil` everywhere and the Metal binding on macOS by its marker; nothing is left
-     installed but uv and its cache. (`uvx` resolves from `node/pyproject.toml`, not from
-     `uv.lock`: the direct dependencies are exact pins, theirs are resolved at the run. The
-     tool runs once and serves nothing; a node's service installs from the lock, S5 and S6.)
-  3. writes `<file>` as `capacity-<platform>-<UTC time>.json` in the current directory, and
-     prints its full path, the tool's summary, and the one next step: attach this file to a
-     comment on #38.
+  `sh -s -- <sha>` runs the script from standard input with `<sha>` as its first argument;
+  the PowerShell line makes a script block of the fetched text and calls it with `<sha>`,
+  which its `param` block takes (checked: the form runs, passes the argument and the named
+  overrides, and refuses with no argument, in PowerShell 7.7). The script has no hash
+  written in: with no argument, or one that is not 40 lower-case hex digits, it prints one
+  sentence and stops. Its overrides, for CP9 only, are `--source <dir>` (a source tree in
+  place of the archive) and `--uv-archive <file> --uv-sha256 <hex>` (a uv archive and its
+  checksum in place of the download); `-Source`, `-UvArchive` and `-UvSha256` in PowerShell.
+  The script:
+  1. makes a temporary directory, which it removes when it ends, whatever the outcome.
+     `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` point into it unless already set (CP9 sets
+     them), so nothing is left behind but the recording;
+  2. **fetches a pinned uv**, never uv's installer script, and never a `uv` already on PATH:
+     the release archive `https://github.com/astral-sh/uv/releases/download/<V>/uv-<target>`
+     of version `<V>`, written in the script (`ci.yml`'s `UV_VERSION` when S4b-1r is
+     written, 0.11.19 today), for one of four
+     targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
+     `aarch64-apple-darwin` (`.tar.gz`), and `x86_64-pc-windows-msvc` (`.zip`). It checks
+     the archive's SHA-256 (`sha256sum`, `shasum -a 256` or `Get-FileHash`) against the
+     value written in the script for that target, and unpacks it into the temporary
+     directory. Another platform, or a checksum that differs, is one sentence, and nothing
+     is run;
+  3. **fetches the source**, `https://github.com/thurlow-research/seriatim/archive/<sha>.tar.gz`
+     (`.zip` on Windows), and unpacks it into the temporary directory, so `git` is not
+     needed;
+  4. **installs from the lock:** `uv sync --locked --no-dev --package seriatim-node
+     --no-install-workspace --project <src>`. uv installs `seriatim-node`'s dependencies, and
+     no others, from `uv.lock` with its hashes (`psutil` everywhere, the Metal binding on
+     macOS by its marker), and `--locked` refuses a lock that doesn't match the
+     `pyproject.toml` files. `--no-install-workspace` leaves `seriatim-node` itself unbuilt,
+     so no build backend runs: checked with uv 0.11.19, a `uv run` that installs the package
+     fetches `hatchling` and its unpinned dependencies from PyPI with no hashes, and this
+     command fetches neither. Python is the machine's own 3.12 or later, or a CPython uv
+     downloads and checks against the checksum built into the pinned uv;
+  5. **runs the tool** from the archive's source, `uv run --no-sync --project <src> python
+     -m seriatim_node.capture --out <file>`, with `PYTHONPATH` set to `<src>/node`. The tool
+     records, sanitises, runs `check_sanitised` and writes `<file>`,
+     `capacity-<platform>-<UTC time>.json` in the current directory, only if it passes;
+     the script prints its full path, the tool's summary, and the one next step: attach this
+     file to a comment on #38.
 
-  The script does nothing else: no service is touched, no setting changed, nothing run as
-  administrator. It stops with one plain sentence on any failure (no network, uv's installer
-  refused, the tool's own error), and writes no partial file.
-- **The Ollama service's name** is found by the tool, not asked of the maintainer. With no
-  `--service`, `seriatim-capture` tries the platform's default (§2.6); if that is not found,
-  it looks for the one service whose executable is one of `OLLAMA_EXECUTABLES` (the Service
-  Control Manager on Windows, systemd's units on Linux; not on macOS, which has no service
-  lookup, S4b-R8) and uses it, naming it in its summary. None or more than one → it records
-  the tree as `Ollama service not found` and says so in the summary; such a node's cases show
-  the fallback, and its attribution cases are derived (S4b-R13).
-- **Handing the files over.** The maintainer attaches the written file to a comment on #38
-  (drag and drop). The dev session downloads it, runs M15's sanitising check on it, and
-  commits it in S4b-2 or S4b-3 as a fixture case with its hand-written `expected`. He never
-  edits or commits anything. If the check finds anything unsanitised, the file is not
-  committed, the tool is fixed (with a CP5 case for what got through) and the recording is
-  asked for again at the fixed commit; since an attachment on #38 is public once posted, the
-  dev session also asks him to delete it.
+  The script does nothing else: no service is touched, no setting changed, no shell profile
+  or PATH changed, nothing run as administrator. It stops with one plain sentence on any
+  failure (no network, a checksum that differs, the lock refused, the tool's own error or
+  its check's problems), and writes no partial file. What this runs on his machine, and what
+  stays unchecked, is in §7's T14 edit (S4b-1r).
+- **The Ollama service's name** is found by the tool, not asked of the maintainer, through
+  `Host.find_ollama_service` (§2.4), recorded in `once` and replayed like the other calls:
+  the platform's default if it runs; else the one service whose process tree holds an
+  Ollama process, so a WinSW-wrapped service (Q20) matches. None or more than one → the
+  lookup is recorded as not found, the tool reads the default's tree, which records `Ollama
+  service not found`, and the summary says why (no service runs Ollama, or which several do);
+  `--service NAME` skips the lookup. On `darwin` there is no lookup (S4b-R8). **If the GPU
+  node runs Ollama as no service at all** (started by hand or at logon), its recording has no
+  tree: its cases show the fallback, and every attribution case is derived (S4b-R13).
+- **Handing the files over.** Only a file that passed `check_sanitised` on its machine
+  exists to hand over. The maintainer attaches it to a comment on #38 (drag and drop). The
+  dev session downloads it, runs `check_sanitised` on it again, reads it, and commits it in
+  S4b-2 or S4b-3 as a fixture case with its hand-written `expected`. He never edits or
+  commits anything. If the second check, or the reading, finds anything unsanitised, the
+  file is not committed, the tool and its check are fixed (with a CP5 case for what got
+  through) and the recording is asked for again at the fix's merge commit. **Residual
+  risk:** an attachment on #38 is public once posted, so a form neither the sanitiser nor the
+  check knows is published before anyone reads it. The dev session asks him to delete such a
+  comment, but whether that removes the attachment is not known, so nothing relies on it;
+  the on-machine check is the defence.
 - **Which recordings the dev session makes itself.** The CPU-only one: the dev session's
   own Linux host has no NVIDIA device, so it runs the same command there and records `none`.
   The maintainer is asked only for the GPU node (Windows, NVIDIA) and the Apple Silicon
@@ -977,12 +1069,25 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
     dependency of every macOS install, and §7.4's "installs the `macos` extra" line goes. The
     lock makes it a dependency in S4b-1, so the text changes with it (docs with the code).
   - **SPEC §8.1, "Probe fixtures".** The capture tool and its fixed raw-call script (§2.7),
-    the tree read in each sample, the sanitiser keeping only Ollama's executable names, the
+    its service lookup, `check_sanitised` run by the tool before it writes and again on
+    every file handed over, the tree read in each sample, the sanitiser keeping only Ollama's executable names, the
     fixtures' layout as one file per group (Q14), and derived and trimmed cases marked as
     such (Q13, §2.1).
   - **SPEC §7.9, pip-audit** (Q21): the job runs on `ubuntu`, `macos` and
     `windows`, because `pip-audit` skips a requirement whose marker doesn't match its
     runner, and S4b-1's lock adds three `sys_platform == 'darwin'` packages.
+- **S4b-1r:**
+  - **ADR-001 §7, T14** (supply chain), for what the recording line runs on the
+    maintainer's machines, as his user: the recording script, fetched by its raw URL at
+    `<sha>`; a uv release binary of the version the script pins, checked against the SHA-256 written
+    in the script for its platform; the repository's archive at `<sha>`; a Python (the
+    machine's own, or a CPython uv checks against the checksum built into it); and
+    `seriatim-node`'s dependencies, installed from `uv.lock` with their hashes, with no build
+    backend run (§2.7). Everything it runs is pinned, and all but the script and the archive
+    is hashed. **Residual risk:** GitHub serving the script and the archive as the commit
+    `<sha>` holds them; the commit is content-addressed, but the archive's bytes are made by
+    GitHub and checked against no hash. A sanitiser miss on a public attachment is §2.7's
+    residual risk, not a supply-chain one.
 - **S4b-2:**
   - **SPEC REQ-16, NVIDIA.** The inventory query with `pci.bus_id` (Q12); bracketed values
     (Q12); "up to 3 times" read as three retries within the deadline (Q4); the last complete
@@ -1057,7 +1162,7 @@ the context settings and `measured_at` aside.
 | M12 | Selection (Q2): `auto` on a `darwin` recording → the Apple probe; on `win32` and `linux` with `nvidia-smi` → NVIDIA, without → `none` (nothing run); pinned `nvidia-smi` without the tool → `unavailable`, `nvidia-smi not found`; pinned `none` → `none` with no call; `apple-metal` pinned on `linux` → the Apple probe, whose failed `sysctl`s give `unavailable` | 16 |
 | M13 | Failures (`failure.json`): inventory non-zero exit, timeout, an inventory `parse_inventory` refuses (one case, its row written in the test), output past `OUTPUT_CAP`, no rows → `unavailable` with the fixed errors of §4, `usable_bytes` and `basis` null, no devices; the row-level parsing (field counts, integers, signs, `[N/A]`, figures above `memory.total`, repeats, a `name` holding a comma) is M17's; a refused inventory → `an abandoned probe command is still running`; a probe that raises → `capacity probe failed: <type>` and an `ERROR` line with the type only | 16, 22 |
 | M14 | The sampler (fake measure, injected clocks): a second `get()` within 5 s returns the cached report without measuring, and one after 5 s measures, the age read from the monotonic clock (a wall clock stepped back or forward changes nothing); ten concurrent `get()`s start one measurement; a cancelled waiter doesn't stop it, and the next `get()` gets its result; a waiter that joins a running measurement late waits only until that measurement's give-up instant; an `unavailable` report is cached too; a measurement held past `timeout_s + GRACE_S` → `capacity probe timed out`, cached, and while its thread is still held a later `get()` answers the same at once and starts no thread; with its only waiter cancelled and the thread never returning, the first `get()` after the give-up instant answers `capacity probe timed out` at once; when a held thread finally returns, its late result is dropped (the cached `capacity probe timed out` stays until it ages out) and the next `get()` past the cache measures afresh; the thread is a daemon thread, and a result handed back after the loop has stopped or closed is dropped without blocking; `GRACE_S` is `KILL_WAIT_S + 0.5`; `last()` is None before the first measurement, and after the cache ages out returns the last report without measuring; the context settings appear in every report, null when unset; `measured_at` is the probe's `at` when set (a fake NVIDIA result whose `at` is earlier than the measurement's end reports `at`), else the end of the measurement. The logs: the `capacity` line once for an unchanged report, again on a change, `WARNING` for `unavailable` and for `transition: true`; `capacity_tree_name` once per PID of `unexpected_names`, with the basename only; a fake report full of PIDs, paths, device names and UUIDs, and a fake `stderr` and `/api/ps` body, leave none of them in any line | 16, 22 |
-| M15 | The fixtures themselves: every case of the fixture files (four, or more if S4b-2 splits, §9) loads strictly; its replay makes no call without a recorded answer, uses its recorded attempts as a prefix of exactly `attempts_used` (unused attempts only after it, or none in a case marked `trimmed`), and takes every call of an attempt in §2.2's order, `service_tree` included; the committed fixtures are sanitised (§2.7, "Checking the sanitising"): every UUID, bus id, device name, model name, PID and path directory is of §2.7's placeholder forms, including the settings' `cuda_visible_devices` and `ollama_service`, every process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`, and every failed run's `stdout` is empty; each shape whose expected report carries a memory figure appears at two memory sizes (Q13, second part (a)); a derived case names the recording it came from and its edit (Q13) | 16 |
+| M15 | The fixtures themselves: every case of the fixture files (four, or more if S4b-2 splits, §9) loads strictly; its replay makes no call without a recorded answer, uses its recorded attempts as a prefix of exactly `attempts_used` (unused attempts only after it, or none in a case marked `trimmed`), and takes every call of an attempt in §2.2's order, `service_tree` included; the committed fixtures are sanitised: `capture.check_sanitised` (§2.7, "Checking the sanitising") finds no problem in any case's `recorded`; each shape whose expected report carries a memory figure appears at two memory sizes (Q13, second part (a)); a derived case names the recording it came from and its edit (Q13) | 16 |
 | M16 | No memory size in the probes or their defaults (REQ-44): an AST scan finds no integer of 1 MiB or more other than `MIB`'s own definition, counting both literals and constant expressions folded from literals alone (`1024 * 1024`, `1 << 20`, `2 ** 20`, `0x100000`); a size written through `MIB` (`1 * MIB`) passes. **What it scans:** `capacity.py`, `probe_raw.py`, `nvidia.py`, `apple.py` and `host.py` whole (from S4b-3), and in `config.py` (from S4b-4) only the S4b settings' fields, found by name (`capacity_probe`, `capacity_probe_timeout_s`, `ollama_service`, `cuda_visible_devices`, `cuda_device_order`, `ollama_context_length`, `ollama_kv_cache_type`, `ollama_flash_attention`, `probe_fixture`): their defaults and `Field` bounds. The rest of `config.py` is S1's to S4a's and not a capacity default (`max_body_bytes`'s `64 * 2**20`, the address constants such as `0xFE80 << 112`). The scan fails if a named field is missing, so a rename can't empty it. **Its limit:** a size computed from a non-constant name or read from a string (`int("1048576")`) is not seen; review covers those | 16, 44 |
 | M17 | `probe_raw.py`, no probe involved: `parse_inventory` (field counts; a `name` holding commas; integers; a sign, `[N/A]` or `[Not Supported]` in a memory field, `memory.used` or `memory.free` above `memory.total`, a repeated UUID or index → `Malformed`; empty output → no rows); `parse_apps` (a `process_name` holding commas; a non-integer `pid`, an unbracketed non-integer or signed `used_memory`, too few fields → `Malformed`; any bracketed `used_memory` → unknown); `parse_visible`, the grammar of §2.6 at the function (each form CP1 lists, accepted and refused); `is_ollama` (each of `OLLAMA_EXECUTABLES`, as a Windows full path in mixed case and a POSIX path; `ollama-helper` and `ollama.exe.bak` refused); `default_service` on `win32`, `linux` and `darwin`; `check_service`'s refusals | 16 |
 | K-CAP1 | The arithmetic of every report every M test produces (S4b-3), and of every status document of CP2 (added with CP2 in S4b-4): each device's `free_bytes` and `usable_bytes` at most its `total_bytes`; on NVIDIA the node's `usable_bytes` equals the largest device's, and its `basis` that device's, the lowest index on a tie. Every report validates against `Capacity` with `jsonschema`, its `allOf` branches included | 16 |
@@ -1065,11 +1170,11 @@ the context settings and `measured_at` aside.
 | CP2 | HTTP, `GET /seriatim/status` with a replayed sampler: `capacity` is the fixture's report, the same for an `infer` and an `admin` key (Q16), validated against `NodeStatus`; two requests within 5 s show the same `measured_at`; with the sampler held, status answers within `capacity_probe_timeout_s + GRACE_S` plus `TIMING_BOUND_S` with `capacity probe timed out`, and with Ollama stalled as well, within the larger bound, not the sum; health answers at once throughout and its reasons never change with capacity; a gated request is admitted while a measurement runs | 16, 17, 5 |
 | CP3 | Process: a sidecar started with `SERIATIM_NODE_PROBE_FIXTURE` (test mode) reports the fixture's capacity in status; the harness's default fixture (`none.json`'s case) gives every process test a known report, so a development host with a GPU doesn't change R1 to R9; a fixture path that doesn't exist, and a file that isn't a valid recording → the sidecar starts and is healthy, and status reports `unavailable`, `capacity probe failed: ReplayError` | 16, 23 |
 | CP4 | The real host on each OS of the test matrix, no probe involved: `which` of the test's Python returns an absolute path, `which` of a name found only in the current directory returns None; `run` of a command that sleeps past its timeout returns `Ran(None, "")` within the timeout plus `KILL_WAIT_S` plus `TIMING_BOUND_S`, and the child is gone; `run` of a child that starts a grandchild holding the pipe and sleeping, then exits, returns within the same bound with both gone; `run` of a child writing 2 × `OUTPUT_CAP` returns `overflow=True` without holding more than the cap plus a chunk; `run` while an abandoned child lives (the test makes the kill a no-op, so a sleeping child outlives `KILL_WAIT_S` and is abandoned) → `Ran(None, "", refused=True)` at once and no process started (a `Popen` spy), and once that child exits `run` starts commands again; Metal is read and printed (`macos`), so its behaviour on the runner is on record; on `macos`, `sysctl("hw.memsize")` is a positive integer and an unknown OID is `SysctlMissing` | 16, 46 |
-| CP5 | The capture tool (`seriatim_node.capture`, in `tests/node/test_capture.py`, so the mutation gate runs it), no probe involved: `node/pyproject.toml`'s `seriatim-capture` names `seriatim_node.capture:main`; driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing | 16 |
+| CP5 | The capture tool (`seriatim_node.capture`, in `tests/node/test_capture.py`, so the mutation gate runs it), no probe involved: `node/pyproject.toml`'s `seriatim-capture` names `seriatim_node.capture:main`; driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing. **The check:** `check_sanitised` finds no problem in the tool's output, and one problem naming its field for each unsanitised form put back one at a time (a real UUID, in a row and in `cuda_visible_devices`; a bus id, a device name, a model name, a PID, a path directory, a basename that is neither Ollama's nor `proc-<n>`, a failed run's `stdout`, an `ollama_service` or a lookup's `service` that is not `ollama-service`, a key outside Appendix A's shape); the tool with its sanitiser made to miss one form writes nothing, prints the problem and exits non-zero. **The lookup's use** (a fake `find_ollama_service`): with `--service`, no lookup and that service's tree; without, on `win32` and `linux`, one lookup before the first attempt, its service's tree read, and the summary naming it (default, or the only match); not found (no match; several) → each tree read is the default's, recorded as `Ollama service not found`, and the summary says which; on `darwin`, no lookup | 16 |
 | CP6 | The real probes on each OS of the test matrix: `auto` measures through `RealHost` and the report validates against `Capacity` (on a runner with no GPU: `none` on `ubuntu` and `windows`; `apple-metal` or `unavailable` on `macos`, printed with its error, so Metal's behaviour under the runner is on record) | 16, 46 |
-| CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform` | 16 |
+| CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform`. **`RealHost.find_ollama_service`**, over the same fakes: `win32` — the default running → `default`; the default missing, or stopped, and one service whose tree holds `ollama.exe` under a wrapper of another name (WinSW, Q20) → `only match`; none → `no match`; two → `several match`; a process raising `NoSuchProcess` or `AccessDenied` while its parents are read is skipped; `linux` — the default's `MainPID` not 0 → `default`; else one Ollama process whose unified cgroup line ends in `<unit>.service` → that unit; none, or two units → `no match`, `several match`; `darwin` → `not supported`, with no call to the fakes | 16 |
 | CP8 | `RealHost.api_ps`, no probe involved, against a local server on loopback: a 200 → its models; nothing listening → `ollama unreachable`; a 500 → S4a's fixed error for it; a body past `PS_BODY_CAP` → `/api/ps response too large`, read no further than the cap plus a chunk; a body dripped a few bytes at a time, each inside the read timeout → `ollama unreachable` within the time left plus `TIMING_BOUND_S`, and within one read timeout after that the helper thread has ended and the server has seen the connection close; a second `api_ps` right after it gets its models; `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to an address where nothing listens → the read still reaches the server; a redirect → not followed; a `Content-Encoding` other than `identity` → unreadable, its body unread | 16 |
-| CP9 | The recording scripts (`tests/tools/test_record_capacity.py`, in the `test` job on all three operating systems; each runs the platform's script with `<sha>` the commit under test, whose archive GitHub serves once it is pushed): on a runner with `uv` removed from PATH, the script installs the pinned uv into a temporary user directory and the shell's profile is unchanged; on a runner with `uv`, it installs nothing; either way it writes one `capacity-<platform>-*.json` in the current directory, which loads as a recording and passes M15's sanitising check (a runner has no NVIDIA device, so it is `none`), and prints that file's path and #38; with the network to the archive blocked (an unroutable proxy), it prints one sentence and writes no file; `shellcheck` passes on the `.sh` | 16 |
+| CP9 | The recording scripts (`tests/tools/test_record_capacity.py`, in the `test` job on all three operating systems, **with no network**): the platform's script (`.sh` on `ubuntu` and `macos`, run as `sh -s -- <args> < record_capacity.sh`; `.ps1` on `windows`, run as `& ([scriptblock]::Create((Get-Content -Raw record_capacity.ps1))) <args>`, the pasted lines' forms without the fetch) is run with the checkout's `HEAD` hash, `--source` a copy of the checkout's tracked files (`git archive HEAD`), and `--uv-archive` an archive the test builds in the release's layout from the job's own `uv`, with its `--uv-sha256`; under `UV_OFFLINE=1`, `UV_CACHE_DIR` the job's cache (filled by its `uv sync --frozen`), `UV_PYTHON` the test's interpreter and `HOME` (`USERPROFILE`) a temporary directory, so neither GitHub's archive nor a merge commit is needed, and no outside outage can fail it. It writes one `capacity-<platform>-*.json` in the current directory, which loads as a recording, in which `capture.check_sanitised` finds no problem, and which is what the platform's script records: on `ubuntu` and `windows` (no NVIDIA device), `once` holding only `which` with `nvidia-smi` not found and no attempts, the recording the probes read as `none`; on `macos`, `once` holding `metal` and the four `sysctl`s and no attempts, the recording the Apple probe reads as `apple-metal` or `unavailable` (CP6). It prints that file's path and #38; afterwards its temporary directory is gone and the home directory's profile files are unchanged. **Refusals,** each one sentence, a non-zero exit and no file: no hash, a hash of 39 digits, an upper-case hash (nothing fetched); a `--uv-sha256` that differs from the archive's (the archive's `uv`, here a fake that leaves a marker, never runs); a `--source` whose `uv.lock` doesn't match its `pyproject.toml` (`--locked` refuses). `shellcheck` passes on the `.sh`, run on `ubuntu`, where it is preinstalled (the test fails there, never skips, if it is missing). **Not CP9's:** the archive URL and the real uv download. `.github/workflows/record-capacity.yml` runs the two pasted lines as written at the pull request's head commit (a pushed commit, unlike its merge commit), on the three operating systems, with the real download and the scripts' real checksums, and checks the scripts' four checksums against uv's published `.sha256` files. It runs only on a pull request that changes the scripts, `capture.py`, `uv.lock` or itself (a path filter), and on manual dispatch; it is not a required check and has no ID, since `td-test-ids` reads only the ubuntu `test` leg's and the `ppe` job's JUnit | 16 |
 | P12 | PPE: status through the sidecar with the `infer` key → `capacity` is `source: none`, `usable_bytes` and `basis` null, no devices, `default_num_ctx` 2048 (compose's value), `kv_cache_type` and `flash_attention` null; it validates against `NodeStatus`. **The cache:** P10 and P11 call status on the same node, so P12's first request may get their cached report: its `measured_at` is no earlier than 5 s (`max_age_s`) before the request was sent and no later than its response, each rounded outward to the millisecond. A second status is sent at once; its `measured_at` is the first's, or, if the cache aged out in between, later than the first's and inside the second request's own window | 16, 17 |
 
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)
@@ -1089,7 +1194,8 @@ the context settings and `measured_at` aside.
   dev dependency pinned in the root `pyproject.toml` (S4b-1), gives them. PyObjC has no type
   stubs: `host.py` imports `Metal` under a typed wrapper with one `type: ignore` naming the
   reason.
-- CP4, CP6 and CP7 pass on all three operating systems. If the `macos` runner's report is
+- CP4, CP6, CP7 and CP9 pass on all three operating systems; `td-test-ids` reads the
+  `ubuntu` leg's JUnit, and the `macos` and `windows` legs fail the `test` job on their own. If the `macos` runner's report is
   neither `apple-metal` nor `unavailable`, that is a finding recorded here before the assertion
   changes.
 
@@ -1097,9 +1203,9 @@ the context settings and `measured_at` aside.
 
 | PR | Scope | IDs | Needs |
 |---|---|---|---|
-| S4b-1 | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `host.py`, `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `capture.py` with its console script `seriatim-capture` in `node/pyproject.toml` and its test `test_capture.py` (CP5), `test_capacity.py` (M14), `test_host.py` (CP4, CP7, CP8), `security.yml` (Q21); ADR D7 and T14, SPEC §8.1, §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17, CP4, CP5, CP7, CP8 | this TD merged |
-| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, this TD (the scripts' pinned uv version) | CP9 | S4b-1 |
-| — | **The recordings** (§2.7, "Recording on the nodes"; S4b-R13): the maintainer pastes one line, the recording script at S4b-1r's merge commit, on the GPU node and on the Apple Silicon node, and attaches each file to a comment on #38; the dev session records the CPU-only host itself, runs M15's sanitising check on every file, and commits them with S4b-2 and S4b-3. No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1 |
+| S4b-1 | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `host.py` (with `find_ollama_service`), `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `capture.py` with `check_sanitised` and its console script `seriatim-capture` in `node/pyproject.toml`, and its test `test_capture.py` (CP5), `test_capacity.py` (M14), `test_host.py` (CP4, CP7, CP8), `security.yml` (Q21); ADR D7 and T14, SPEC §8.1, §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17, CP4, CP5, CP7, CP8 | this TD merged |
+| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, `.github/workflows/record-capacity.yml`; ADR T14 (§7); this TD (the scripts' pinned uv version and checksums) | CP9 | S4b-1 |
+| — | **The recordings** (§2.7, "Recording on the nodes"; S4b-R13): the maintainer pastes one line, the recording script at S4b-1r's merge commit, on the GPU node and on the Apple Silicon node, and attaches each file, which passed `check_sanitised` on its machine, to a comment on #38; the dev session records the CPU-only host itself, runs `check_sanitised` again on every file, and commits them with S4b-2 and S4b-3. No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1r |
 | S4b-2 | `nvidia.py`, `tests/fixtures/probes/nvidia.json`, `test_nvidia.py`; SPEC REQ-16's NVIDIA text (§7) | M1–M8 | S4b-1, the GPU recording |
 | S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1, S4b-2, the Apple and CPU-only recordings |
 | S4b-4 | the wiring: `status.py`, `app.py`, `config.py` and `.env.example`, the harness, `test_status.py`, `test_http_status.py` (CP2 and K-CAP1's status part), `test_config.py`, `test_process.py`, M16's scan extended to `config.py`'s S4b settings in `test_capacity.py`; the S4a tests of Appendix B; SPEC REQ-5, REQ-16, REQ-22, REQ-23, REQ-53; ADR T12; TD-slice-4a's ST4 (§7) | CP1–CP3, K-CAP1 (the status documents) | S4b-2, S4b-3 |
@@ -1129,7 +1235,9 @@ carry Appendix B's changed S4a tests, and `test_capacity.py` for M16's `config.p
 excluded from both counts): `capacity.py`, `probe_raw.py`, `host.py`, the two
 `pyproject.toml` files (the node's gains `seriatim-capture` too), `capture.py`,
 `test_capture.py`, `test_capacity.py`, `test_probe_raw.py`, `test_host.py`, `security.yml`,
-`SPEC.md`, the ADR and this TD. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
+`SPEC.md`, the ADR and this TD. S4b-1r makes 6: the two scripts, `test_record_capacity.py`,
+`record-capacity.yml`, the ADR and this TD. The series is six PRs (S4b-1, S4b-1r and S4b-2
+to S4b-5), or seven if S4b-2 splits (below), and one more for each further split. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
 and S4b-3's three files, with two memory sizes per shape that has a figure. Each committed
 case drops the recorded attempts its replay never reaches (`trimmed`, §2.1), which keeps a
 case to its `attempts_used` samples. If S4b-3's fixtures still pass 100 KB, `failure.json`
@@ -1160,8 +1268,8 @@ file. The splits need no new mechanism: S4b-5 stays the last, and the design is 
 
 Each has options and a recommendation (**R**). **Every question is ruled,** each with its R.
 Under the maintainer's rule that a question with a clear best answer is decided without him,
-the review proxy decided Q1 to Q12, Q13's second part and Q14 to Q21 on PR #170; the
-maintainer ruled Q13 (a) and Q16 (a) himself and overruled none of the others. Each ruling is
+the review proxy decided Q1 to Q12, Q13's second part, Q14, Q15 and Q17 to Q21 in its
+comment on #38 (7492508863), about PR #170; the maintainer ruled Q13 (a) and Q16 (a) himself and overruled none of the others. Each ruling is
 recorded as S4b-Rn for Qn, in the Ruling column. Q16 (a) is a risk he accepted (§7, T12);
 Q13 (a) came with a condition on the recordings (its R, §2.7). SPEC §9's rows go in with
 S4b-5, as S4a's went in with S4a-5.
@@ -1180,7 +1288,7 @@ S4b-5, as S4a's went in with S4a-5.
 | Q10 | S4b-R10: (a) | When is `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` checked? REQ-16 calls bad forms "configuration errors", but an entry that matches nothing can only be found by the probe | (a) its form at load (exit 2, REQ-23's rule), and what needs the hardware (an unmatched entry, a `MIG-` entry) at probe time (`unavailable`); (b) everything at probe time: never an exit, always `unavailable` with an error | **a.** REQ-23 stops startup on a value out of range, and a mistyped setting is caught at install, when S5's installer starts the sidecar. **Risk:** an information-only setting can then stop the gate from starting; (b) avoids that, at the cost of a fault that only shows as `unavailable` in `/seriatim/nodes` |
 | Q11 | S4b-R11: (a) | Indices in `CUDA_VISIBLE_DEVICES` are accepted "only if the Ollama service also sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`" (REQ-16), but the sidecar can't read the service's environment, and the ADR row wants tests "with and without `PCI_BUS_ID`" | (a) a sidecar copy, `SERIATIM_NODE_CUDA_DEVICE_ORDER`, like the other copies, checked against the service by REQ-53; indices without `PCI_BUS_ID` in it → exit 2; (b) no copy: indices are always mapped by bus id, and only REQ-53 checks the service | **a.** The rule becomes something the sidecar enforces and CP1 tests, and REQ-53 already compares copies of the service's settings. (b) relies on S5's check alone, and its "without `PCI_BUS_ID`" case has nothing to test in S4b |
 | Q12 | S4b-R12: (a) | Two NVIDIA parsing details REQ-16 leaves open: where the bus id comes from, and what bracketed values other than `[N/A]` mean | (a) `pci.bus_id` appended to both inventory queries; any bracketed `used_memory` (`[N/A]`, `[Insufficient Permissions]`, `[Not Supported]`) is unknown, and any bracketed inventory memory field is malformed; (b) a separate bus-id query, only when indices are used; only `[N/A]` is unknown, other bracketed values are malformed | **a.** One query keeps the bus ids in the same sample as the inventory, with no fourth command to time out. Every bracketed value says "no figure", so treating them alike keeps attribution's fallback, rather than discarding the sample on a driver's wording |
-| Q13 | S4b-R13: (a), on a condition; second part (a) | Where do the fixtures come from? SPEC §8.1: "recorded from real tools, then sanitised", but no node can produce some shapes (two devices, MIG, a transition, a failure, a second memory size) | (a) recorded with the capture tool (`seriatim-capture`, §2.7) on real nodes for every shape the fleet has; the others **derived** from a recording by a stated edit, each case naming its source and its edit (M15); (b) everything hand-written; (c) wait for hardware that shows every shape | **a.** Real output where it exists (formats, spacing, Windows paths, real figures), and honest provenance where it can't. (b) loses the real formats §8.1 asks for; (c) blocks S4b indefinitely. **Cost:** a recording step by the maintainer between S4b-1 and S4b-2 (§9), with the tool's fixed scripts, which need no probe (§2.7) **Second part.** SPEC §8.1 says "each shape is recorded at more than one memory size, so no size is special". Which shapes? (a) each shape whose expected report carries a memory figure (the NVIDIA and Apple reports, not `none` or `unavailable`); (b) only the shapes of M1, M9 and M10, as revision 2 had it; (c) every shape, failures included. **R: a.** A `none` or `unavailable` report has no figure, so a second size can't show that a size is special there, and (c) doubles `failure.json` for nothing; (b) leaves M3 to M8's arithmetic at one size each, where a size-dependent branch could hide. §8.1's sentence is narrowed in S4b-3, when M15 starts to check it (§7). **Cost** of (a): more fixture bytes in S4b-2 and S4b-3; `nvidia.json` alone is estimated at 155 to 185 KB, which would split S4b-2 into two PRs (§9). **S4b-R13's condition:** a recording costs the maintainer one command per machine and nothing else. So the tool ships in the node package (`seriatim_node/capture.py`, console script `seriatim-capture`), and he runs `curl … record_capacity.sh | sh` (or the PowerShell line) at S4b-1r's merge commit, a script that installs uv if needed and runs the tool, on the GPU node and the Apple Silicon node only; he attaches each file to a comment on #38, and the dev session runs M15's sanitising check on it and commits it (an unsanitised file is not committed, and the tool is fixed). The dev session records the CPU-only host itself. The script does the prerequisites: uv is installed if missing, `git` is not needed, and the tool finds the Ollama service itself (§2.7, §9) |
+| Q13 | S4b-R13: (a), on a condition; second part (a) | Where do the fixtures come from? SPEC §8.1: "recorded from real tools, then sanitised", but no node can produce some shapes (two devices, MIG, a transition, a failure, a second memory size) | (a) recorded with the capture tool (`seriatim-capture`, §2.7) on real nodes for every shape the fleet has; the others **derived** from a recording by a stated edit, each case naming its source and its edit (M15); (b) everything hand-written; (c) wait for hardware that shows every shape | **a.** Real output where it exists (formats, spacing, Windows paths, real figures), and honest provenance where it can't. (b) loses the real formats §8.1 asks for; (c) blocks S4b indefinitely. **Cost:** a recording step by the maintainer between S4b-1r and S4b-2 (§9), with the tool's fixed scripts, which need no probe (§2.7) **Second part.** SPEC §8.1 says "each shape is recorded at more than one memory size, so no size is special". Which shapes? (a) each shape whose expected report carries a memory figure (the NVIDIA and Apple reports, not `none` or `unavailable`); (b) only the shapes of M1, M9 and M10, as revision 2 had it; (c) every shape, failures included. **R: a.** A `none` or `unavailable` report has no figure, so a second size can't show that a size is special there, and (c) doubles `failure.json` for nothing; (b) leaves M3 to M8's arithmetic at one size each, where a size-dependent branch could hide. §8.1's sentence is narrowed in S4b-3, when M15 starts to check it (§7). **Cost** of (a): more fixture bytes in S4b-2 and S4b-3; `nvidia.json` alone is estimated at 155 to 185 KB, which would split S4b-2 into two PRs (§9). **S4b-R13's condition:** a recording costs the maintainer one command per machine and nothing else. So the tool ships in the node package (`seriatim_node/capture.py`, console script `seriatim-capture`), and he runs `curl … record_capacity.sh | sh -s -- <sha>` (or the PowerShell line), `<sha>` S4b-1r's merge commit, a script that fetches a pinned, checksum-checked uv and runs the tool from that commit's archive with `uv.lock`'s hashes, on the GPU node and the Apple Silicon node only. The tool writes a file only if `check_sanitised` passes on it there; he attaches each file to a comment on #38, and the dev session runs `check_sanitised` again and commits it (an unsanitised file is not committed, and the tool is fixed). The dev session records the CPU-only host itself. The script does the prerequisites: uv is fetched, `git` is not needed, and the tool finds the Ollama service itself (§2.7, §9) |
 | Q14 | S4b-R14: (a) | SPEC §8.1 asks for "one directory per shape" under `tests/fixtures/probes/`; about 30 cases as files would exceed the 15-file gate on their own | (a) one JSON file per group (`nvidia.json`, `apple.json`, `none.json`, `failure.json`; `nvidia.json` becomes `nvidia_a.json` and `nvidia_b.json` if S4b-2 splits, §9), each a map of named cases (Appendix A); (b) a file per case, in directories, shipped in PRs of their own | **a.** The groups are §8.1's directories, the cases its shapes, and each probe PR stays within the gate. (b) adds fixture-only PRs a reviewer can't check against the code that reads them |
 | Q15 | S4b-R15: (a) | How are the two new dependencies added? REQ-16 names `psutil`; SPEC §7.4 has `pyobjc-framework-Metal` as an optional `macos` extra the installer adds | (a) `psutil` pinned and hash-locked for every platform; `pyobjc-framework-Metal` as a dependency with the marker `sys_platform == 'darwin'`, so every macOS install has it; it brings `pyobjc-core` and `pyobjc-framework-Cocoa`, locked the same way; (b) `psutil` as (a), Metal as the `macos` extra, per §7.4; (c) no `psutil`: our own process-tree code per OS. Under each, `types-psutil` (or nothing, under (c)) joins the root's `dev` group, since `psutil` ships no types and `mypy --strict` needs them | **a.** An extra the installer forgets degrades every Mac to "Metal can't be read" (`wired_limit` or `unavailable`) without an error, and CI's `macos` leg would only test the real Metal path if it remembered the extra too. The marker keeps it off Linux and Windows. (c) is `psutil`'s code, ours to maintain, with Windows branches ubuntu's mutation run can't kill (S4a-R1's reasoning). **Docs with the code:** Metal is a dependency from S4b-1's lock, so SPEC REQ-16's "optional … dependency, which the macOS install script adds" and §7.4's "installs the `macos` extra" change in S4b-1 (§7), not later. **Risk:** PyObjC adds three macOS-only wheels with native code to the lock, and `psutil` one on every platform (T14). Dependabot's weekly `uv` updates move all four, since they read `uv.lock` whole. But the `pip-audit` job runs on `ubuntu-latest` only (security.yml:59), and it skips a requirement whose marker is false there: `uv export` keeps the three packages with `; sys_platform == 'darwin'`, and pip-audit's requirement source drops them on evaluating the marker (checked against pip-audit 2.10's `requirement.py`). So no gate audits them for known vulnerabilities; the same already holds for `colorama` on Windows. Q21 settles it |
 | Q16 | S4b-R16: (a) | Is `capacity` redacted for `infer` keys? REQ-5 redacts holders and the admin reason, and says nothing of capacity; a device's `uuid` and `name` identify hardware, and its `used_bytes` shows memory every program uses | (a) no: the whole report for every key; (b) `uuid` and `name` null for `infer` keys; (c) `infer` keys see the node's figures only (`source`, `usable_bytes`, `basis`, the context settings, `measured_at`) and no per-device figures | **a.** The report is information for operators, the gateway reads it with the node's admin key anyway (REQ-5), and a GPU's model name and UUID give an `infer` holder nothing to act on. No contract change. **Cons and risk:** an `infer` key sees each GPU's UUID (a stable hardware identifier) and, per device, `used_bytes` and `free_bytes`, which include memory other programs on the node use: by polling status, a key holder can watch other programs' GPU use over time. The maintainer accepted this risk for phase 1 (S4b-R16), and T12's residual risk records it (§7, S4b-4). **Rejected:** the redactions (b), which hid the identifiers only, and (c), which hid the per-device figures too; each was a contract change |
@@ -1231,8 +1339,12 @@ expectation.
 are §2.1's kinds: `once` holds `which`, `sysctl` (keyed by OID name) and `metal`; each
 attempt holds `inventory_a`, `apps`, `service_tree`, `api_ps` and `inventory_b`. A raw
 recording holds `--attempts` attempts; this case's first agrees, so `attempts_used` is 1, and
-the case is `trimmed` to it. An Apple case has `once` only: `metal`
-XX: {"missing": true}, …}`, a failed read as `{"failed": true}`), and an
+the case is `trimmed` to it. A recording on an NVIDIA node also holds, in `once`, the capture
+tool's lookup, `"find_ollama_service": {"service": "ollama-service", "reason": "default"}`
+(`service` null when the reason is `no match` or `several match`), which no probe reads. An
+Apple case has `once` only: `metal` (`{"has_unified_memory": true,
+"recommended_max_working_set": …}` or null) and `sysctl` (`{"hw.memsize": 137438953472,
+"iogpu.wired_limit_mb": {"missing": true}, …}`, a failed read as `{"failed": true}`), and an
 empty `attempts`.)
 
 A status document's `capacity` on an Apple Silicon node with a raised wired limit:
