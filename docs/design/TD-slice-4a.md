@@ -5,11 +5,11 @@ ruled on all 17 questions of §10 on #37 (issuecomment-7444414522), taking every
 recommendation. The rulings are recorded as S4a-R1 to S4a-R17: S4a-Rn rules Qn, with its
 recommendation (§10). Q18, raised by S4a-1's CI, is ruled (a) on #156 (S4a-R18).
 
-Enforced: no
+Enforced: yes
 
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4a's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
-**last** one, S4a-5, sets this line to `yes`, so every ID of §8 must then have a passing test:
+**last** one, S4a-5, set this line to `yes`, so every ID of §8 must now have a passing test:
 X1 to X9 and ST1 to ST5 in the `test` job, P10 and P11 in the `ppe` job.)
 
 **Revision 2** records those rulings and answers #148's pre-review
@@ -34,8 +34,8 @@ back into the first 20 lines; ST5's reverse case asserts that health answers whi
 listing returns at `timeout_s − 2 × TIMING_BOUND_S` or earlier.
 
 S4a-1 records the details its code fixes in §2.1 ("Fixed by S4a-1"), S4a-2 in §2.2
-("Fixed by S4a-2"), S4a-3 in §2.3 ("Fixed by S4a-3"), and S4a-4 in §2.6 ("Fixed by
-S4a-4").
+("Fixed by S4a-2"), S4a-3 in §2.3 ("Fixed by S4a-3"), S4a-4 in §2.6 ("Fixed by
+S4a-4"), and S4a-5 in §6 ("Fixed by S4a-5"). **All five PRs of §9 are done.**
 
 **Implements:**
 - SPEC REQ-19: the fail-closed exposure check, at startup and every 5 minutes;
@@ -869,6 +869,50 @@ and the second only shortens the time to recovery (Q3). Tests change both throug
 So the PPE runs a non-loopback listen address with keys and the real exposure check, with
 Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
 
+**Fixed by S4a-5** (§1 rows 14, 15 and 17 to 19):
+- **The files `ppe/ppe up` writes,** before it renders the configuration, so the bind source
+  exists when the guard resolves it (`tools/ppe_guard.py`'s `write_keys`):
+  - `ppe/data/keys.json`, mode 0600: `{"infer": <key>, "admin": <key>}`. Each key is
+    `seriatim_` and 43 base64url characters, `keygen`'s format; the guard is standard library
+    only, so it makes them itself rather than running `seriatim-node keygen`;
+  - `ppe/data/config/node.toml`: `ppe/node.toml` as it is, then one `[[keys]]` table per key,
+    with the ids `ppe-infer` and `ppe-admin`, the scope and the SHA-256 digest, as `keygen`
+    prints them. The key itself is never in it. It is mode **0644**, not 0600: `node-a` runs
+    as root with every capability dropped, so without `CAP_DAC_OVERRIDE` it can read only
+    what any user can, and the file is owned by whoever ran `up`.
+  - Each file is written to a new temporary file in its directory and renamed over the old,
+    so a symlink left in its place is replaced, never followed, and a failed write leaves
+    nothing behind. `ppe/data/config` joins the data directories the guard refuses as
+    symlinks (SPEC §8.3).
+- **New keys on every `up`,** and `compose up` gains `--force-recreate`: a running `node-a`
+  read its keys when it started, so without the recreate a second `up` would leave it on the
+  old keys while the tests read the new ones. `purge` deletes them with `ppe/data/`; `down`
+  leaves them, unused and gitignored.
+- **compose.yaml.** `node-a` sets `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT:
+  "11436"`, drops `ALLOW_UNAUTHENTICATED`, and mounts `./data/config/node.toml` read-only
+  where it mounted `./node.toml`. `fwd-a` is gone, and its 0.1 CPU and 64 MiB are left free,
+  not given to another service: 3.9 CPUs and 5,888 MiB in all. `ollama-a` still publishes
+  `127.0.0.1:11436`, now `node-a` itself.
+- **The keys in the tests** come from `SERIATIM_PPE_KEYS` (default `ppe/data/keys.json`),
+  read when a test first needs them, so the `test` job, which collects the file without a
+  PPE, never looks for it. P5 sends the `infer` key to the sidecar only, never to plain
+  Ollama. P4's held request writes `Authorization` in its raw head.
+- **P10's comparison.** The held-slot views are read with both keys during one stream of
+  P10's own. The comparison with Ollama comes after that stream, once `wait_free` shows the
+  slot free, so the stream's model is loaded and every slot is `free`. `/api/ps` lists models
+  in no fixed order (a Go map, as P5 found), so both lists are compared sorted by name; each
+  entry is compared whole, as JSON.
+- **P11's address** is read in `dbg-a` with `ip -o -4 addr show scope global` (the first
+  IPv4 address; no address is written in the test), and the listener is
+  `socat TCP-LISTEN:<port>,bind=<address>,fork,reuseaddr TCP:127.0.0.1:<port>`, so it binds
+  beside Ollama's `127.0.0.1` socket on the same port. The test waits for it in `ss`'s
+  listening sockets before it restarts `node-a` (`stop`, then `start`), stops it with
+  `pkill -f` on that exact `TCP-LISTEN` argument in a `finally` (`dbg-a`'s own forwarder
+  listens on another port, so it never matches), and waits for it to be gone. Recovery is
+  health's 200 `ok` (the quarantine over and the check passed), then the gate probe admitted.
+- **The order.** P10 and P11 run after P9; P7 stays last. P11 leaves `node-a` serving, so P7
+  starts as before.
+
 ## 7. SPEC and ADR changes (with the code)
 
 Following S3-R17, each PR carries the SPEC text for what it starts to enforce. S4a-1 adds a
@@ -904,8 +948,10 @@ issuecomment-7444376370):
     (Q15). "In slices S1 to S3 that means loopback only" becomes history. Tests: add X7.
   - **TD-slice-1, TD-slice-2 and TD-slice-3:** "Exposure before S4a" and "Still not
     deployed" say S4a lifted the barrier (Appendix B).
-- **S4a-5:**
-  - **SPEC §8.3.** The topology (Q16) and the suites: P10 and P11 from S4a.
+- **S4a-5** (**done**):
+  - **SPEC §8.3.** The topology (Q16) and the suites: P10 and P11 from S4a. S4a-5 also added
+    `ppe/data/config` to the guard's data directories, P10 and P11 to the tests of REQ-17,
+    REQ-18 and REQ-19, and to REQ-15 that the PPE no longer runs in test mode.
   - **ADR-001 §10, the S4a row.** Its tests become X1 to X9, ST1 to ST5 and P10, P11; X7 to
     X9, ST4, ST5, P10 and P11 are this TD's additions (health and the listen address had no
     ID in the row).
@@ -957,7 +1003,7 @@ issuecomment-7444376370):
 | S4a-2 | `status.py`: the document, `/api/ps`, slots, redaction, the staged placeholders | ST1–ST4 | this TD merged |
 | S4a-3 | the wiring: `app.py` (first check, loop, health, the status route), `proxy.py` (the refusals), `gate.py` (the status scope), `config.py`'s two settings and `.env.example`, the harness, the process tests' fixture; SPEC REQ-5, REQ-16, REQ-17, REQ-18, REQ-19 (the check and the monitor), REQ-19a, REQ-22, REQ-23, §6.1 (§7) | X5, X6, X9, ST5 | S4a-1, S4a-2 |
 | S4a-4 | REQ-15 lifted: load step 5 (§2.6); C5 and A4 (Appendix B); SPEC REQ-15; the "Exposure before S4a" notes; TD-slice-2's two table rows (from S4a-3); the listing's daemon thread (#159, §2.1) | X7 (and X2's #159 case) | S4a-3 |
-| S4a-5 | the PPE with keys and a non-loopback listen address (Q16), P10 and P11 (Q17); SPEC §8.3, the ADR §10 row, SPEC §9's rulings; `Enforced: yes`. Closes #37 | P10, P11 | S4a-4 |
+| S4a-5 | the PPE with keys and a non-loopback listen address (Q16), P10 and P11 (Q17); SPEC §8.3, the ADR §10 row, SPEC §9's rulings; `Enforced: yes`. Closes #37. **Done** | P10, P11 | S4a-4 |
 
 **Why this split.** mutmut mutates every changed Python file whole, and `proxy.py` and
 `app.py` are the two largest modules, so the slowest runs. Only S4a-3 changes them, once each.
@@ -980,7 +1026,7 @@ S4a-4, which already changes `test_config.py`. S4a-1 is now five files.
 Each has options and a recommendation (**R**). **Every question is ruled:** the maintainer's
 comment on #37 (issuecomment-7444414522) takes every R. Each ruling is recorded as S4a-Rn
 for Qn, in the Ruling column. Q18 came later, from S4a-1's CI, and the maintainer ruled it (a)
-on #156 (issuecomment-7449179975). SPEC §9's rulings table for S4a-R1 to S4a-R18 goes in with
+on #156 (issuecomment-7449179975). SPEC §9's rulings table for S4a-R1 to S4a-R18 went in with
 S4a's last code PR (S4a-5), with the rest of §7, as S3's went in with S3-4. Revision 2's
 other changes answer #148's pre-review (issuecomment-7444376370); they are review fixes
 within these rulings, not rulings: Q3 (a)'s intervals are now measured from each check's

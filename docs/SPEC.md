@@ -353,8 +353,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   *Tests:* TD-slice-2 §8: A2, A7.
 - **REQ-15. Fail closed on missing keys.**
   - With no keys configured, the sidecar MUST refuse to start, unless
-    `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true` is set. That setting exists for the PPE and
-    tests; it logs a `WARNING` at startup and, from S2, every hour, whether or not keys are
+    `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true` is set. That setting exists for tests (and, until
+    S4a, for the PPE, which runs with keys from S4a-5, §8.3); it logs a `WARNING` at startup and, from S2, every hour, whether or not keys are
     configured (ruling S2-R1). The hourly `WARNING` line is written whatever
     `SERIATIM_NODE_LOG_LEVEL` says (TD-slice-2 §2.4).
   - When keys are configured, `ALLOW_UNAUTHENTICATED=true` MUST NOT disable authentication
@@ -384,7 +384,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     Each refusal exits with code 2 (REQ-23). `::` listens on IPv6 only, on every platform;
     set `0.0.0.0` or a specific address to reach IPv4 clients. In slices S1 to S3 the
     sidecar listened on loopback only, and the PPE reached it through container networking
-    (S2-R2).
+    (S2-R2). From S4a-5 the PPE's sidecar listens on `0.0.0.0` with keys, as a node does
+    (§8.3; ruling S4a-R16).
 
   *Tests:* C5, C11; TD-slice-2 §8: A4, A12; TD-slice-4a §8: X7.
 
@@ -580,7 +581,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `infer` keys (REQ-5).
 
   *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
-  `infer` keys, the contract, and the route).
+  `infer` keys, the contract, and the route); P10 (S4a: status in the PPE, for both keys,
+  against Ollama's own answers).
 - **REQ-18. Health (slice S1, extended in S4a and S4c).** `GET /seriatim/health` requires no
   authentication.
   - It returns 200 `{"status":"ok"}` only when all of these hold:
@@ -600,7 +602,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (from S4c).
   - The body never contains versions, models or addresses.
 
-  *Tests:* HL1–HL9, G11; X5 (S4a: the exposure reasons, in this order).
+  *Tests:* HL1–HL9, G11; X5 (S4a: the exposure reasons, in this order); P11 (S4a:
+  `ollama_exposed` in the PPE).
 - **REQ-19. Exposure check (ruling: fail closed).**
   - At startup and every 5 minutes, the sidecar tries to connect to Ollama's port on each of
     the host's non-loopback interface addresses, IPv4 and IPv6. IPv6 link-local addresses are
@@ -657,7 +660,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Other blind spots** (TD-slice-4a §2.1): a bind on another port, and a host firewall
       that rejects the node's connections to its own address while it lets the LAN in.
 
-  *Tests:* X1–X6, X8, X9.
+  *Tests:* X1–X6, X8, X9; P10 and P11 (the real check in the PPE: `local_only`, then
+  `exposed` while a listener holds Ollama's port on the namespace's own address).
 - **REQ-19a. Admin offline/online switch (slice S4c).** The operator can take a node out of
   service on purpose, and the sidecar owns that state.
   - **Routes**, both in the `admin` scope:
@@ -2486,9 +2490,10 @@ command output, and never just says "tests pass".
     mount, or a bind mount outside `ppe/`;
   - a resolved host path (bind source, bind device, config or secret file) that contains
     `$`, because Compose interpolates the checked file again when `up` loads it;
-  - a `ppe/data`, `ppe/data/ollama` or `ppe/data/capture` that is a symlink or resolves
-    outside `ppe/`. This is checked before anything is created, and `ppe/data/capture` is
-    made writable for the capture container only after the guard passes;
+  - a `ppe/data`, `ppe/data/ollama`, `ppe/data/capture` or `ppe/data/config` that is a
+    symlink or resolves outside `ppe/`. This is checked before anything is created, and
+    `ppe/data/capture` is made writable for the capture container only after the guard
+    passes;
   - a Docker context or `DOCKER_HOST` that is not the local socket.
 
   **No gap between the check and the start.** The guard resolves every bind source to its
@@ -2518,11 +2523,27 @@ command output, and never just says "tests pass".
 - **Topology.**
   - Each node is an Ollama container with the sidecar in its network namespace. Ollama binds
     `127.0.0.1:11435` inside that namespace, as in production.
+  - **The sidecar runs as a node runs** (from S4a-5; TD-slice-4a §6, ruling S4a-R16): with
+    keys and not in test mode, listening on `0.0.0.0:11436` inside the namespace, which the
+    host publishes on `127.0.0.1:11436` only. So the PPE runs a non-loopback listen address
+    (REQ-15), keys and the real exposure check (REQ-19) together, against real Ollama.
+    - **The keys.** Each `ppe/ppe up` generates an `infer` key and an `admin` key in
+      `seriatim-node keygen`'s format. It writes the keys to `ppe/data/keys.json` (mode 0600)
+      for the PPE tests, and the sidecar's settings file, `ppe/node.toml` with the keys'
+      `[[keys]]` tables (digests only), to `ppe/data/config/node.toml`, which the sidecar
+      mounts read-only. Both are under the gitignored `ppe/data/`; no key is ever committed.
+      `up` recreates the containers, so the sidecar always starts with the keys just written.
+    - **Every P request carries a key:** the `infer` key, or the `admin` key on the admin
+      routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.
   - A packet-capture container records the raw bytes Ollama receives.
   - `/api/ps` `context_length`, read directly, shows the `num_ctx` that was loaded.
-- **Suites.** P1–P7 cover the sidecar (from S1), and P8–P9 its `num_ctx` limits (from S3,
-  with `ppe/node.toml`'s limit for `qwen2.5:0.5b`). P-GW1–P-GW7 cover the gateway (from
-  S10).
+- **Suites.** P1–P7 cover the sidecar (from S1), P8–P9 its `num_ctx` limits (from S3,
+  with `ppe/node.toml`'s limit for `qwen2.5:0.5b`), and P10–P11 its status and exposure
+  check (from S4a): P10 reads status with both keys, while a stream holds the slot and
+  against Ollama's own `/api/version` and `/api/ps`; P11 starts a `socat` listener on the
+  namespace's own address at Ollama's port, with `docker compose exec` in the debug
+  container, restarts the sidecar around it, and always stops it (ruling S4a-R17).
+  P-GW1–P-GW7 cover the gateway (from S10).
 
 ### 8.4 CI checks (rules as checks, not prose)
 
@@ -2854,6 +2875,34 @@ Qn. They are applied as follows:
 | S3-R15 | Q15: A. The 422's log `outcome` is `num_ctx_limit` | TD-slice-3 §2.4, N8 |
 | S3-R16 | Q16: A. Only the seven gated inference routes are inspected | TD-slice-3 §3 |
 | S3-R17 | Q17: A. S3-3, which starts enforcing the limits, carries the SPEC text for the setting (REQ-8, REQ-23); S3-4 the rest of TD-slice-3 §7 | REQ-8, REQ-23; TD-slice-3 §7, §9 |
+
+**Issue #37 (2026-12-05), slice S4a.** The maintainer ruled on the questions of TD-slice-4a
+§10, taking every recommendation
+(https://github.com/thurlow-research/seriatim/issues/37#issuecomment-7444414522). Q18, raised
+by S4a-1's CI, was ruled (a)
+(https://github.com/thurlow-research/seriatim/pull/156#issuecomment-7449179975). S4a-Rn rules
+Qn. They are applied as follows:
+
+| # | ruling | where applied |
+|---|---|---|
+| S4a-R1 | Q1: A. The interface addresses are listed with `ifaddr`, pinned and hash-locked | REQ-19, ADR-001 D7; TD-slice-4a §2.1, X8 |
+| S4a-R2 | Q2: A. The first exposure check runs in the lifespan, before the listener opens, so nothing is served until it ends | REQ-19; TD-slice-4a §2.3, X5 |
+| S4a-R3 | Q3: A. After a result that isn't a pass the check is repeated after 30 s, after a pass every 300 s, each measured from the check's start | REQ-19; TD-slice-4a §2.1, X6 |
+| S4a-R4 | Q4: A. The probe timeout is a setting, `SERIATIM_NODE_EXPOSURE_PROBE_TIMEOUT_S`, default 5 s, at most 30 | REQ-19, REQ-23; TD-slice-4a §2.1, §2.6, X8 |
+| S4a-R5 | Q5: A. A probe that fails for any reason other than a refusal or a timeout makes the check incomplete: `unverified` | REQ-19; TD-slice-4a §2.1, X4 |
+| S4a-R6 | Q6: A. No non-loopback address at all is a listing failure: `unverified` | REQ-19; TD-slice-4a §2.1, X2 |
+| S4a-R7 | Q7: A. One address that accepts makes the node `exposed`, even if another timed out | REQ-19; TD-slice-4a §2.1, X1 |
+| S4a-R8 | Q8: A. `EXPOSURE_UNVERIFIED`'s `Retry-After` is the seconds until the next check is due, at least 1 | REQ-19; TD-slice-4a §2.1, X6 |
+| S4a-R9 | Q9: A. Both exposure refusals log `outcome: exposure` | REQ-22; TD-slice-4a §2.4, X5 |
+| S4a-R10 | Q10: A. The node's `exposure` log lines name the addresses that accepted or failed, in the local log only | REQ-22, ADR-001 T12; TD-slice-4a §2.1, X1 |
+| S4a-R11 | Q11: A. Unauthenticated test mode sees status in full | REQ-5, REQ-17; TD-slice-4a §2.2, ST3 |
+| S4a-R12 | Q12: A. A status line is `DEBUG` for a 200, like health's, and `ERROR` for an internal error | REQ-22; TD-slice-4a §2.3, ST5 |
+| S4a-R13 | Q13: A. Status reads `/api/version` and `/api/ps` on each request, at once, each bounded by `health_probe_timeout_s` | REQ-17; TD-slice-4a §2.2, §2.3, ST5 |
+| S4a-R14 | Q14: A. Process tests get a known result from `SERIATIM_NODE_EXPOSURE_FIXTURE`, test mode only | REQ-23; TD-slice-4a §2.1, §2.6, X9 |
+| S4a-R15 | Q15: A. A non-loopback listen address is an IP literal, the wildcards included, without a zone, and never the upstream's port | REQ-15; TD-slice-4a §2.6, X7 |
+| S4a-R16 | Q16: A. The PPE runs `node-a` as a node: keys generated by `ppe/ppe up` and never committed, no test mode, `0.0.0.0:11436` in the namespace, `fwd-a` removed | §8.3 (Topology); TD-slice-4a §6, P1–P11 |
+| S4a-R17 | Q17: A. P11 shows an exposed node with a `socat` listener on the namespace's address at Ollama's port, started and stopped with `docker compose exec` in `dbg-a`, with `node-a` restarted around it | §8.3 (Suites); TD-slice-4a §8, P11 |
+| S4a-R18 | Q18: A. An IPv6 link-local `TIMEOUT` doesn't count once another address answered `REFUSED` or `CONNECTED`; it stays in `failed` | REQ-19; TD-slice-4a §2.1, X3, X8 |
 
 ## 10. Open questions
 
