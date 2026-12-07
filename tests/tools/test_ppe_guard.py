@@ -823,6 +823,19 @@ def test_a_failed_keys_json_write_leaves_the_old_keys_json(isolated, good, monke
     assert sorted(p.name for p in (data / "config").iterdir()) == ["node.toml"]
 
 
+def test_up_refuses_a_file_where_the_config_directory_goes(isolated, good, monkeypatch, capsys):
+    """A regular file at data/config is a refusal naming it, not a traceback from lstat."""
+    (isolated / "data").mkdir(exist_ok=True)
+    (isolated / "data" / "config").write_text("", encoding="utf-8")
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert (
+        f"{isolated / 'data' / 'config'} exists but is not a directory" in capsys.readouterr().err
+    )
+    assert docker.compose_verbs() == []
+
+
 @pytest.mark.parametrize("which", ["data/keys.json", "data/config/node.toml"])
 def test_up_refuses_a_key_file_path_that_is_a_directory(isolated, good, monkeypatch, capsys, which):
     """Docker makes a directory at a missing bind source; `up` refuses it before writing."""

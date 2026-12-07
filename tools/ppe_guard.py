@@ -55,7 +55,7 @@ of ppe/node.toml stands in when node.toml is missing or a symlink, so the bind s
 when the guard resolves it.
 
 The keys are written last, after the guard and the hash check, just before `compose up`: an
-`up` refused by either changes neither file, so a running PPE keeps the keys keys.json holds.
+`up` refused by either changes neither file's keys, so a running PPE keeps the keys keys.json holds.
 node.toml is written before keys.json. Each is written to a new temporary file beside it and
 renamed over the old one, so a symlink left there is replaced, never followed, and a failed
 write removes its temporary file and leaves the file it was to replace as it was. If keys.json
@@ -397,6 +397,8 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
             continue
+        except NotADirectoryError:  # a file where data/config should be a directory
+            raise GuardError(f"{path.parent} exists but is not a directory; remove it") from None
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             raise GuardError(
                 f"{path} exists but is neither a regular file nor a symlink; remove it, and "
