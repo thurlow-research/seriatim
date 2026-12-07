@@ -22,6 +22,13 @@ what shape the node now has (§2.7, "When hardware changes"; §9, Q13).
 **Hand-over:** the recordings go to the dev session privately, never attached to a public
 thread, so nothing is published before the dev session has checked and read it; a form
 every check misses is still a residual risk once committed (§2.7).
+- **S4b-1 in two** (§9): its measured diff was about 270 KB, so S4b-1a carries the
+  dependencies, `probe_raw.py` and `capacity.py` (M14, M17), and S4b-1b `host.py` and the
+  capture tool (CP4, CP5, CP7, CP8).
+- **S4b-1a's details** (what the code fixed): `COMMAND_TIMEOUT_S`, `KILL_WAIT_S` and
+  `GRACE_S` live in `capacity.py`; the selection's skeleton takes the two probes as
+  arguments, and the replay API is spelled out (§2.1); the report's key order, the `ERROR`
+  line and the name line's field (§2.1, §2.8).
 
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
@@ -165,15 +172,19 @@ def unavailable(error: str) -> Measured  # source unavailable, no figures, the f
 def report(m: Measured, context: Context, measured_at: str) -> dict[str, object]
 ```
 
-`report` builds the `Capacity` document in the contract's order. A key whose branch the
-contract doesn't name is left out (`transition` unless true, `warnings` unless any, the Apple
-fields unless `apple-metal`), so every report validates against `Capacity` (CP2's check) and
-K-CAP1. **`unavailable` is one shape** on every platform: `usable_bytes` and `basis` null, no
+`report` builds the `Capacity` document in the order S4a's staged report and Appendix A use:
+`source`, `usable_bytes`, `basis`, `transition`, `devices`, the Apple fields
+(`total_bytes`, `wired_limit_mb`, `memory_pressure`, `pressure_error`), the three settings,
+`measured_at`, `error`, `warnings`. A key whose branch the contract doesn't name is left out
+(`transition` unless true, `warnings` unless any, the Apple fields unless `apple-metal`,
+`pressure_error` and `error` unless set), so every report validates against `Capacity`
+(CP2's check) and K-CAP1. **`unavailable` is one shape** on every platform: `usable_bytes` and `basis` null, no
 devices, an `error` from §4's fixed list. `Context` is the three settings of REQ-16
 (`default_num_ctx`, `kv_cache_type`, `flash_attention`), reported in every report, the
 `unavailable` and `none` ones included, null when unset (§2.6).
 
-**Imports.** `capacity.py` imports `probe_raw` and the standard library; it names
+**Imports.** `capacity.py` imports `probe_raw`, `anyio` (the sampler's event) and the
+standard library; it names
 `app.RequestLog` in annotations only, under `TYPE_CHECKING`, so it never imports `app`.
 `config.py` imports `probe_raw` alone (§2.6), which imports nothing of the package. `app.py`
 imports `capacity` at its top, and `host`, `nvidia` and `apple` inside the function that
@@ -254,9 +265,18 @@ answers `capacity probe timed out` from then on, at once and without starting an
 
 ```python
 class RecordingHost:  # wraps a Host, and records each call's answer under its kind
-class ReplayHost:  # answers each call from a recording
-def load_recording(path: Path) -> Recording  # strict; a malformed file is a ReplayError
+    def recording(self, cuda_visible_devices, cuda_device_order, ollama_service) -> Recording
+class ReplayHost:  # answers each call from a recording; single use
+    calls: list[str]  # the calls made, by kind, for the tests (M8, M12)
+    attempts_used: int  # the recorded attempts the replay reached (M15)
+def parse_recording(doc: object) -> Recording  # strict; any other shape is a ReplayError
+def load_recording(path: Path) -> Recording  # parse_recording of a file; unreadable: ReplayError
+def recording_json(r: Recording) -> dict[str, object]  # Appendix A's JSON, as parse_recording reads it
 ```
+
+`Recording` is a frozen dataclass of the JSON's parts: the platform, the three settings,
+`which`, `sysctl`, `metal` (with `metal_recorded`, since a recorded `null` differs from no
+answer), `found` and the `Attempt`s, each the five answers of one attempt.
 
 A **recording** is JSON (Appendix A): the `platform`, the settings in force
 (`cuda_visible_devices`, `cuda_device_order` and `ollama_service`), and the answers in two
@@ -293,8 +313,14 @@ never serves them; it says so (`"trimmed": true`), so the 15-file and byte gates
 #### Which probe runs (Q2)
 
 ```python
-def select(host: Host, choice: ProbeChoice) -> Probe
+Probe = Callable[[Host, float], Measured]  # (host, deadline)
+NvidiaProbe = Callable[[Host, str, float], Measured]  # (host, nvidia-smi's path, deadline)
+def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe) -> Probe
 ```
+
+S4b-1a builds the skeleton: the rules below, with the two probes passed in, so it is tested
+with fakes before they exist. S4b-2 and S4b-3 pass `nvidia.probe` and `apple.probe` (each
+bound to its settings and clock), and M12 tests the selection with them.
 
 `SERIATIM_NODE_CAPACITY_PROBE` is `auto` (the default), `nvidia-smi`, `apple-metal` or
 `none` (Q2):
@@ -327,7 +353,7 @@ class CapacitySampler:
     def last(self) -> dict[str, object] | None  # the last report, never measuring (Q5)
 ```
 
-`GRACE_S` is `KILL_WAIT_S` (1 s, §2.4) plus 0.5 s: 1.5 s. A command cut at the deadline can
+`GRACE_S` is `KILL_WAIT_S` (1 s, §2.4) plus 0.5 s: 1.5 s. The three constants, with `COMMAND_TIMEOUT_S`, live in `capacity.py`, which `host.py` imports for them and for the `Host` types. A command cut at the deadline can
 take `KILL_WAIT_S` after it to return (§2.4), and the 0.5 s is for the probe's own work, so
 a measurement whose last command was cut still hands its result back before the waiters
 give up, and an earlier complete attempt is reported, not lost (§2.2, "The deadline").
@@ -1015,9 +1041,12 @@ and nothing else.
   `error`, `warnings` and `usable_bytes`; no PIDs, paths or device names.
 - **`event: capacity_tree_name`**, `INFO`, once per PID per process lifetime: a process row
   whose PID is in Ollama's tree and whose basename is not one of `OLLAMA_EXECUTABLES`
-  (§2.2, Q20), with that basename only: no PID, no path. The sampler writes it from
-  `Measured.unexpected_names` (§2.1).
-- **A probe that raised:** `ERROR`, `event: capacity`, with the exception's type only.
+  (§2.2, Q20), with that basename only, in the field `basename`: no PID, no path. The
+  sampler writes it from `Measured.unexpected_names` (§2.1).
+- **A probe that raised:** `ERROR`, `event: capacity`, with the exception's type only, in
+  the field `exception`, beside the line's usual fields (its `error` is `capacity probe
+  failed: <type>`). It is written on every such measurement, not only on a change, since
+  each is a fault; at most one per 5 s cache.
 - The probe's commands, their `stderr`, and the `/api/ps` body are never logged; nor are
   device names, UUIDs, PIDs or paths, in any line (M14).
 
@@ -1121,7 +1150,7 @@ keys, mounts and limits, not variables.
 
 Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
 
-- **S4b-1:**
+- **S4b-1a:**
   - **ADR-001 D7.** `psutil` (the service's process tree, REQ-16; the alternatives in Q15)
     and `pyobjc-framework-Metal` (macOS only, Q15), with the `pyobjc-core` and
     `pyobjc-framework-Cocoa` it brings, join the libraries; `types-psutil` joins the dev
@@ -1133,15 +1162,16 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
   - **SPEC REQ-16, Apple, and §7.4** (Q15): REQ-16's "the optional
     `pyobjc-framework-Metal` dependency, which the macOS install script adds" becomes a
     dependency of every macOS install, and §7.4's "installs the `macos` extra" line goes. The
-    lock makes it a dependency in S4b-1, so the text changes with it (docs with the code).
+    lock makes it a dependency in S4b-1a, so the text changes with it (docs with the code).
+  - **SPEC §7.9, pip-audit** (Q21): the job runs on `ubuntu`, `macos` and
+    `windows`, because `pip-audit` skips a requirement whose marker doesn't match its
+    runner, and S4b-1a's lock adds three `sys_platform == 'darwin'` packages.
+- **S4b-1b:**
   - **SPEC §8.1, "Probe fixtures".** The capture tool and its fixed raw-call script (§2.7),
     its service lookup, `check_sanitised` run by the tool before it writes and again on
     every file handed over, the tree read in each sample, the sanitiser keeping only Ollama's executable names, the
     fixtures' layout as one file per group (Q14), and derived and trimmed cases marked as
     such (Q13, §2.1).
-  - **SPEC §7.9, pip-audit** (Q21): the job runs on `ubuntu`, `macos` and
-    `windows`, because `pip-audit` skips a requirement whose marker doesn't match its
-    runner, and S4b-1's lock adds three `sys_platform == 'darwin'` packages.
 - **S4b-1r:**
   - **ADR-001 §7, T14** (supply chain), for what the recording line runs on the
     maintainer's machines, as his user: the recording script, fetched by its raw URL at
@@ -1268,11 +1298,12 @@ the context settings and `measured_at` aside.
 
 | PR | Scope | IDs | Needs |
 |---|---|---|---|
-| S4b-1 | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `host.py` (with `find_ollama_service`), `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `capture.py` with `check_sanitised` and its console script `seriatim-capture` in `node/pyproject.toml`, and its test `test_capture.py` (CP5), `test_capacity.py` (M14), `test_host.py` (CP4, CP7, CP8), `security.yml` (Q21); ADR D7 and T14, SPEC §8.1, §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17, CP4, CP5, CP7, CP8 | this TD merged |
-| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, `.github/workflows/record-capacity.yml`; ADR T14 (§7); this TD (the scripts' pinned uv version and checksums) | CP9 | S4b-1 |
+| S4b-1a | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `test_capacity.py` (M14), `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `security.yml` (Q21); ADR D7 and T14, SPEC §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17 | this TD merged |
+| S4b-1b | `host.py` (with `find_ollama_service`) and `test_host.py` (CP4, CP7, CP8), `capture.py` with `check_sanitised` and its console script `seriatim-capture` in `node/pyproject.toml`, and its test `test_seriatim_capture.py` (CP5); SPEC §8.1 (§7); this TD (the details the code fixed) | CP4, CP5, CP7, CP8 | S4b-1a |
+| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, `.github/workflows/record-capacity.yml`; ADR T14 (§7); this TD (the scripts' pinned uv version and checksums) | CP9 | S4b-1b |
 | — | **The recordings** (§2.7, "Recording on the nodes"; S4b-R13): the recording script at S4b-1r's merge commit is run on each node there is, by the dev session where it can reach the node and by the maintainer (one pasted line) where it can't; he hands each file, which passed `check_sanitised` on its machine, to the dev session privately; it runs `check_sanitised` again on every file, and commits them with S4b-2 and S4b-3. The same step repeats whenever a node's hardware changes (§2.7). No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1r |
-| S4b-2 | `nvidia.py`, `tests/fixtures/probes/nvidia.json`, `test_nvidia.py`; SPEC REQ-16's NVIDIA text (§7) | M1–M8 | S4b-1, an NVIDIA recording |
-| S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1, S4b-2, an Apple recording and a `none` one |
+| S4b-2 | `nvidia.py`, `tests/fixtures/probes/nvidia.json`, `test_nvidia.py`; SPEC REQ-16's NVIDIA text (§7) | M1–M8 | S4b-1b, an NVIDIA recording |
+| S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1b, S4b-2, an Apple recording and a `none` one |
 | S4b-4 | the wiring: `status.py`, `app.py`, `config.py` and `.env.example`, the harness, `test_status.py`, `test_http_status.py` (CP2 and K-CAP1's status part), `test_config.py`, `test_process.py`, M16's scan extended to `config.py`'s S4b settings in `test_capacity.py`; the S4a tests of Appendix B; SPEC REQ-5, REQ-16, REQ-22, REQ-23, REQ-53; ADR T12; TD-slice-4a's ST4 (§7) | CP1–CP3, K-CAP1 (the status documents) | S4b-2, S4b-3 |
 | S4b-5 | the PPE (Q1): `compose.yaml`'s one variable, P12 in `test_sidecar.py`; SPEC §8.3, §9's rulings, §10's S4b-Q1; the ADR §10 row; `Enforced: yes`. Closes #38 | P12 | S4b-4 |
 
@@ -1296,13 +1327,22 @@ PR reports a measured figure before the code that measures it is reviewed.
 makes 14: `status.py`, `app.py`, `config.py`, `.env.example`, the harness, five test files
 (`test_status.py`, `test_http_status.py`, `test_config.py` and `test_process.py`, which also
 carry Appendix B's changed S4a tests, and `test_capacity.py` for M16's `config.py` part),
-`SPEC.md`, the ADR (T12), `TD-slice-4a.md` and this TD. S4b-1 makes 14 too (`uv.lock` is
-excluded from both counts): `capacity.py`, `probe_raw.py`, `host.py`, the two
-`pyproject.toml` files (the node's gains `seriatim-capture` too), `capture.py`,
-`test_capture.py`, `test_capacity.py`, `test_probe_raw.py`, `test_host.py`, `security.yml`,
-`SPEC.md`, the ADR and this TD. S4b-1r makes 6: the two scripts, `test_record_capacity.py`,
-`record-capacity.yml`, the ADR and this TD. The series is six PRs (S4b-1, S4b-1r and S4b-2
-to S4b-5), or seven if S4b-2 splits (below), and one more for each further split. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
+`SPEC.md`, the ADR (T12), `TD-slice-4a.md` and this TD. S4b-1 was one PR of 14 files, but
+its measured diff was about 270 KB, so it is two, split by module (`uv.lock` is excluded
+from every count); elsewhere in this TD, S4b-1 names the two together. **S4b-1a** makes 11: `capacity.py`, `probe_raw.py`, `test_capacity.py`,
+`test_probe_raw.py`, the two `pyproject.toml` files, `security.yml`, `SPEC.md`, the ADR and
+this TD (§9's split and its details). This TD's revision 5 merges first, as a docs PR of its
+own, since with it S4b-1a measured 151.6 KB. **S4b-1b** makes 7: `host.py`, `capture.py`,
+`test_host.py`, `test_seriatim_capture.py`, the node's `pyproject.toml` (`seriatim-capture`),
+`SPEC.md` and this TD. The split needs no new mechanism, unlike S4b-2's (below): no code is
+half-written across it. S4b-1a's modules are whole and import nothing of S4b-1b's
+(`capacity.py` imports `probe_raw` alone of the package, §2.1), so `tools/ci/mutation.py`
+mutates each module in the PR that tests it; `host.py` and `capture.py` arrive whole with
+all their tests in S4b-1b, which only adds to S4b-1a. No setting, route or report reads
+either before S4b-4, so neither PR changes what the sidecar does. S4b-1r makes 6: the two
+scripts, `test_record_capacity.py`, `record-capacity.yml`, the ADR and this TD. The series
+is seven PRs (S4b-1a, S4b-1b, S4b-1r and S4b-2 to S4b-5), or eight if S4b-2 splits (below),
+and one more for each further split. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
 and S4b-3's three files, with two memory sizes per shape that has a figure. Each committed
 case drops the recorded attempts its replay never reaches (`trimmed`, §2.1), which keeps a
 case to its `attempts_used` samples. If S4b-3's fixtures still pass 100 KB, `failure.json`
