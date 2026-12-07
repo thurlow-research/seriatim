@@ -2916,7 +2916,8 @@ None remain from revision 1. New questions found during implementation are raise
 slice's TD, with a recommendation, the options and the risks.
 
 **S4b-Q1. What capacity does the PPE report from S4b?** (Found in S4a-5; for
-TD-slice-4b. Named for its slice, so it is not taken for a TD's own Q12.)
+TD-slice-4b. Named for its slice, so it is not taken for a TD's own Q12. TD-slice-4b §10
+carries it as its Q1, for ruling with the slice's other questions.)
 *Recommendation: (a), the real probes.*
 - (a) The real probes. The PPE's nodes have no GPU, so each reports `source: none`.
   - Pros: no test mode, so the PPE stays a node as S4a-R16 ruled; it runs the probe
