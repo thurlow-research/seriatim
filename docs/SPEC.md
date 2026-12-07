@@ -367,6 +367,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `SERIATIM_NODE_LISTEN_HOST` MUST be an IP literal, IPv4 or IPv6, without a zone
       (`%…`). A host name is refused: uvicorn would resolve it after these checks, so they
       couldn't know what it binds;
+    - it MUST be loopback, a wildcard (`0.0.0.0` or `::`), a unicast IPv4 address, or a
+      global-unicast or unique-local (ULA) IPv6 address (ruling on #164). Link-local,
+      multicast and IPv4-mapped addresses are refused in every mode, as are the IPv4
+      broadcast address, the reserved `240/4` block, the "this network" `0/8` block other
+      than `0.0.0.0`, and any other IPv6 address outside the global `2000`/3 and
+      unique-local `fc00`/7 prefixes (TD-slice-4a §2.6 gives each prefix). Keys stay required for anything that isn't
+      loopback: trust rests on the keys, not on the network;
     - a loopback address (`127.0.0.0/8`, `::1`) is accepted in every mode;
     - any other address, the wildcards `0.0.0.0` and `::` included, is accepted only when
       keys are configured and `ALLOW_UNAUTHENTICATED` is not set. The refusal names what is

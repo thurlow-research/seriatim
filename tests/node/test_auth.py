@@ -743,6 +743,49 @@ def test_main_exits_2_on_a_listen_host_that_is_not_a_literal(
     assert node_env == [] and app._SINGLETON_FD is None
 
 
+@pytest.mark.td("X7")
+@pytest.mark.parametrize(
+    ("in_file", "in_env", "port"),
+    [
+        ("", {P + "LISTEN_PORT": "11435"}, 11435),  # the upstream's default port
+        ('listen_port = 12000\nollama_url = "http://127.0.0.1:12000"\n', {}, 12000),  # the file
+    ],
+)
+def test_main_exits_2_when_the_listen_port_is_the_upstreams(
+    node_env, monkeypatch, tmp_path, capsys, in_file, in_env, port
+) -> None:
+    """TD-slice-4a §2.6: `main()` refuses the upstream's port, whether it is the default one
+    set in the environment or both ports come from the file, and serves nothing."""
+    text = in_file + key_tables([("client-a", "infer", new_key())])
+    environ = config_file(tmp_path, text) | in_env
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    assert app.main([]) == 2
+    assert capsys.readouterr().err == (
+        f"seriatim-node: {P}LISTEN_PORT: {port} is the port of {P}OLLAMA_URL; listen on another\n"
+    )
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
+@pytest.mark.td("X7")
+def test_main_exits_2_on_a_listen_host_the_ruling_refuses(
+    node_env, monkeypatch, tmp_path, capsys
+) -> None:
+    """The ruling on #164: an IPv4-mapped address, which keys used to let through, now exits
+    2 with keys, naming the variable and why."""
+    host = "::ffff:192.0.2.10"
+    environ = config_file(tmp_path, key_tables([("client-a", "infer", new_key())]))
+    environ[P + "LISTEN_HOST"] = host
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    assert app.main([]) == 2
+    assert capsys.readouterr().err == (
+        f"seriatim-node: {P}LISTEN_HOST: {host!r} is an IPv4-mapped address (::ffff:0:0/96);"
+        " listen on loopback, a wildcard (0.0.0.0 or ::) or a unicast address\n"
+    )
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
 @pytest.mark.td("A4")
 @pytest.mark.parametrize("allow", [False, True])
 def test_configured_keys_start_with_a_keyring(

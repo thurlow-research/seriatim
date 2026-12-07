@@ -454,11 +454,18 @@ class Spy:
     """Wraps `proxy.parse_body`: records the thread and times of each parse. With `first`,
     parses that body before the request's own. With `gate`, waits (GIL released) until the test
     sets it before parsing: once the C scanner runs it holds the GIL, so the test thread may not
-    run again until the parse ends."""
+    run again until the scan ends. With `hold`, waits again (GIL released) after parsing, until
+    the test sets it, so the parse call is still in progress while the test asks health."""
 
-    def __init__(self, first: bytes | None = None, gate: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        first: bytes | None = None,
+        gate: threading.Event | None = None,
+        hold: threading.Event | None = None,
+    ) -> None:
         self.first = first
         self.gate = gate
+        self.hold = hold
         self.threads: list[int] = []
         self.started = threading.Event()
         self.ended = threading.Event()
@@ -473,37 +480,47 @@ class Spy:
         try:
             if self.first is not None:
                 parse_body(self.first)
-            return parse_body(body)
+            parsed = parse_body(body)
+            if self.hold is not None:
+                assert self.hold.wait(WAIT_S * 2)
+            return parsed
         finally:
             self.times.append((start, time.perf_counter()))
             self.ended.set()
 
 
 @pytest.mark.td("N10")
-def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, monkeypatch):
+def test_n10_health_answers_while_the_parse_call_for_a_32_mib_body_is_open(
+    fake_ollama, sidecar, monkeypatch
+):
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
-    answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
-    stalled for one whole parse at most (§2.4). Health is asked only once the parse call has
-    begun, just after `go` lets the spy parse, so it is very likely asked during the parse but
-    not certainly: a fast parse may end first. What this proves for certain is that the parse
-    runs off the server's thread, and that health answers within `WAIT_S` around it."""
+    answers while a 32 MiB body's parse is in progress (#164). The spy parses once `go` is
+    set, then holds its call open (GIL released) until `hold` is: health is asked just after
+    `go`, and answered before the parse call returns, which the loop couldn't do if it ran the
+    parse. The scan itself holds the GIL, so it may stall the loop for one scan (§2.4); health
+    is likely asked during the scan, and answers once it ends, within `WAIT_S`."""
     big = _big_body()
     assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
     _script_ok(fake_ollama)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    go = threading.Event()
-    spy = Spy(gate=go)
+    go, hold = threading.Event(), threading.Event()
+    spy = Spy(gate=go, hold=hold)
     monkeypatch.setattr(proxy, "parse_body", spy)
     gate, _ = ready_gate()
     car = sidecar(fake_ollama.url, gate=gate, num_ctx_limits=LIMITS)
     sent = _in_background(_post, car, "/api/chat", big, "n10-big")
-    assert spy.started.wait(WAIT_S * 2)
-    asked = time.perf_counter()
-    go.set()
-    health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
-    answered = time.perf_counter()
-    assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
-    assert answered - asked < WAIT_S
+    try:
+        assert spy.started.wait(WAIT_S * 2)
+        asked = time.perf_counter()
+        go.set()
+        health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+        answered = time.perf_counter()
+        assert (health.status_code, health.content) == (200, b'{"status":"ok"}')
+        assert answered - asked < WAIT_S
+        assert not spy.ended.is_set() and not sent.done()  # the parse call hasn't returned
+    finally:
+        go.set()
+        hold.set()
     resp = sent.result(WAIT_S * 2)
     assert (resp.status_code, resp.content) == (200, OK)
     assert len(spy.times) == 1  # one parse, of the request's own body

@@ -225,6 +225,13 @@ async def run_check(
    worker threads aren't daemon threads, so a listing that never returned would have held up
    the interpreter's exit, and each 30 s retry would have abandoned another. While an
    earlier listing still runs, the check starts no other and is `listing_failed` at once.
+   The thread hands its result back with the event loop's `call_soon_threadsafe` and never
+   waits for the loop to take it (#164). Three cases: the loop is still running, so the
+   hand-back sets an event nobody waits for, and the next check lists again; the loop has
+   **stopped but is not yet closed**, so the call is queued and dropped when the loop closes
+   (anyio's `from_thread.run_sync`, used before #164, waited for it, and would have blocked
+   the thread for ever); the loop has closed, so the call raises `RuntimeError` and the
+   result is dropped. The sidecar runs on asyncio (uvicorn), so this is asyncio's call.
 2. **Probe every address at once,** each in a worker thread with
    `abandon_on_cancel=True`, under a `CapacityLimiter(32)` of the check's own, so a node with
    many addresses never takes the threads S3's body parse uses.
@@ -680,6 +687,9 @@ timeout and the fixture path as arguments and reads no setting.
 - **Load step 5, lifted in S4a-4** (REQ-15; Q15). The listen address:
   - must be an IP literal, IPv4 or IPv6, without a zone (`%…`). A host name is refused, as
     today;
+  - must be loopback, a wildcard, a unicast IPv4 address, or a global-unicast or
+    unique-local IPv6 address (the ruling on #164; "Fixed after S4a-4" below lists what is
+    refused);
   - **loopback** (`127.0.0.0/8`, `::1`) is always accepted;
   - **anything else**, the wildcards `0.0.0.0` and `::` included, is accepted only when keys
     are configured and `ALLOW_UNAUTHENTICATED` is not set. With the flag set it is refused
@@ -708,20 +718,60 @@ timeout and the fixture path as arguments and reads no setting.
   and a loopback one by step 7's `SERIATIM_NODE_KEYS` refusal. The literal check comes first,
   then the loopback rule, then the port.
 - **`::ffff:127.0.0.1`** (IPv4-mapped) is not loopback to the rule, as before: it needs keys
-  and no flag, like any other non-loopback literal.
+  and no flag, like any other non-loopback literal. (Superseded by #164: every IPv4-mapped
+  address is now refused, below.)
 - **`create_app` doesn't check the listen address:** it never binds one. `main()` passes
   `listen_host` and `listen_port` to uvicorn as loaded.
 - **The tests.** X7's load cases are in `test_config.py`, beside C5 and C11, which now carry
   the rule as lifted; its `main()` cases are in `test_auth.py`, beside A4, whose
   "always refused" case became X7's refusals with what is missing.
 - **#159 (§2.1, step 1).** The listing runs in a daemon thread and hands its result back
-  through an `anyio.Event`, set from the thread with the event loop's token; a thread that
-  ends after its loop has closed drops the result. The probes keep anyio's worker threads:
-  each ends within its socket timeout, so none can hold up the exit for long. X2 gains the
-  case.
+  through an `anyio.Event`, set from the thread; a thread that ends after its loop has
+  closed drops the result. (#164 made the hand-back one that never waits: §2.1, step 1.)
+  The probes keep anyio's worker threads: each ends within its socket timeout, so none can
+  hold up the exit for long. X2 gains the case.
 - **Carried over from S4a-3.** TD-slice-2's §3 step 9 and §4 status row (Appendix B), and
   N10's `began < asked < ended` assertion dropped: the spy's gate makes it hold by
   construction.
+
+**Fixed after S4a-4 (#164)** (§2.1, §2.6; X2, X7):
+- **The listen host's form.** The maintainer's ruling on #164
+  ([issuecomment-7472767378](https://github.com/thurlow-research/seriatim/issues/164#issuecomment-7472767378)):
+  "the listen host is loopback, a wildcard (0.0.0.0 or ::), or a specific global-unicast or
+  ULA ([the `fc00`/7 prefix]) IPv6 address, or a unicast IPv4 address. Refuse link-local, multicast and
+  IPv4-mapped at load step 5 with exit 2. Keys stay required for anything that isn't
+  loopback; trust rests on keys, not the network." Load step 5 checks the form after the
+  literal check and before the loopback rule, in every mode, so keys and the flag never
+  change the answer. Refused:
+  - IPv4: multicast (`224/4`), the broadcast address (all ones), the rest of the reserved
+    `240/4` block, link-local (`169.254/16`), and "this network" (`0/8`) other than the
+    wildcard `0.0.0.0`. "Unicast" is read as the assignable unicast space: `240/4` is
+    reserved and `0/8` means "this network", so neither is a unicast address a node should
+    be reached at. Linux will still bind an address in either if one is configured, so this
+    refusal is a policy, not a guard against a failing bind;
+  - IPv6: IPv4-mapped (`::ffff:0:0`/96, written out in the message, since Python
+    versions print this prefix differently), link-local (`fe80`/10), multicast (`ff00`/8), and
+    anything else outside the global-unicast `2000`/3 and unique-local `fc00`/7 prefixes,
+    `::` and `::1` apart (the old site-local `fec0`/10 and the discard-only `100`/64
+    included). The check compares `::` and `::1` by value: newer Pythons answer
+    `is_loopback` for an IPv4-mapped address from the address it maps.
+
+  The message names the variable, the form and its prefix, then what is allowed:
+  `SERIATIM_NODE_LISTEN_HOST: '<host>' is <form> (<prefix>); listen on loopback, a wildcard
+  (0.0.0.0 or ::) or a unicast address`, where `<form>` is `a multicast address`, `a
+  link-local address`, `an IPv4-mapped address`, `a reserved address`, `a 'this network'
+  address`, or `neither global unicast (<prefix>) nor unique local (<prefix>)` (with no
+  prefix after it), and the broadcast address is `the broadcast address` (no prefix).
+  **IPv4-mapped addresses were accepted as non-loopback (with keys and no flag) before
+  #164; they are now refused.** The order is now: the literal check, the form, the
+  loopback rule, the port.
+- **The listing's hand-back (§2.1, step 1)** never waits for the loop, so a listing that
+  ends after its loop has stopped but before it is closed no longer blocks its thread for
+  ever; the loop and the event are taken before the listing is marked as running.
+- **Tests.** X2 gains the stopped-loop case and the recovery path, and waits on a
+  `started` event rather than assuming the thread ran within the first check. X7 gains
+  the refused forms in every mode, with their boundaries, and `main()` cases for the port
+  (the upstream's default port, and both ports from the file) and for a refused form.
 
 ## 3. Request flow
 
@@ -796,7 +846,7 @@ never an address. Health's reasons:
 |---|---|
 | `exposure_probe_timeout_s` | float, `0 < t ≤ 30`, default 5 (Q4) |
 | `exposure_fixture` | a path, test mode only (`ALLOW_UNAUTHENTICATED=true`); otherwise exit 2 (Q14) |
-| `listen_host` | an IP literal without a zone; non-loopback only with keys and without `ALLOW_UNAUTHENTICATED` (S4a-4; Q15) |
+| `listen_host` | an IP literal without a zone, in a form §2.6 allows (loopback, a wildcard, a unicast IPv4 address, or a global-unicast or unique-local IPv6 address; #164); non-loopback only with keys and without `ALLOW_UNAUTHENTICATED` (S4a-4; Q15) |
 | `listen_port` | 1 to 65535, and not the upstream's port (S4a-4) |
 
 The interval (300 s) and the retry interval (30 s) are not settings: REQ-19 fixes the first,
@@ -868,12 +918,12 @@ issuecomment-7444376370):
 | id | test | REQ |
 |---|---|---|
 | X1 | `run_check` with fakes: one address of three `CONNECTED` → `exposed`, reason `connected`, that address in `exposed`; the same with another address `TIMEOUT` → still `exposed` (Q7). The monitor's `refusal()` → `OLLAMA_EXPOSED` with no `retry_after`; `health_reason()` → `ollama_exposed`; the `exposure` line is `ERROR` and names the address | 19 |
-| X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing that blocks past the deadline (its thread held on a `threading.Event` that is set only after the check has returned, so the check ends before the timeout plus `TIMING_BOUND_S`, not when the listing does); an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified`. From S4a-4 (#159): the listing's thread is a daemon thread; a check that comes while an earlier listing still runs is `listing_failed` at once and starts no thread; a listing that raises a `BaseException` → `listing_failed` | 19 |
+| X2 | Unverifiable listings → `unverified`, reason `listing_failed`: `ListingError`; any other exception; a listing that blocks past the deadline (its thread held on a `threading.Event` that is set only after the check has returned, so the check ends before the timeout plus `TIMING_BOUND_S`, not when the listing does); an empty list (Q6); only loopback addresses; an IPv6 link-local address with scope id 0; a KAME-form address whose embedded index differs from its scope id. A KAME-form address with scope id 0 is normalised (the index moves to `scope_id`, the group is cleared) and probed. `refusal()` → `EXPOSURE_UNVERIFIED` with `retry_after`; `health_reason()` → `exposure_unverified`. From S4a-4 (#159): the listing's thread is a daemon thread; a check that comes while an earlier listing still runs is `listing_failed` at once and starts no thread; a listing that raises a `BaseException` → `listing_failed`. From #164: a hung listing that ends while the same loop still runs, after which the next check lists again; one that ends after its loop has stopped but before it is closed, whose thread still ends at once | 19 |
 | X3 | Timeouts: one probe of three `TIMEOUT` → `unverified`, reason `probe_timeout`. A probe that never returns: the check still ends within `2 × timeout + 1` s after its listing (plus `TIMING_BOUND_S`), the probe counted as `TIMEOUT`. The combined bound: a listing that is slow but succeeds, returning its addresses at `timeout_s − 2 × TIMING_BOUND_S` or earlier (so CI's timer slip can't turn it into `listing_failed`), then a probe that blocks past `2 × timeout + 1`: the whole check ends within `check_bound_s` (`3 × timeout + 1`) plus `TIMING_BOUND_S`, with the probe counted as `TIMEOUT` (a listing that blocks past `timeout_s` never reaches the probes, X2). With 70 addresses, at most 32 probes run at once. S4a-R18: IPv6 link-local timeouts with every other address refused → `local_only`, the timeouts in `failed`; with another `CONNECTED` → `exposed`; with nothing definite → `unverified`; plus a timeout on a global IPv6, an IPv4 or an IPv4 link-local address → `unverified`; a link-local `ERROR` → `unverified`; with one probe thread, a refused address, then a link-local probe held past the deadline, then a link-local address never started → `unverified`, the last marked `not_started` (and without the unstarted one, `local_only`) | 19 |
 | X4 | Incomplete checks → `unverified`: a probe `ERROR` (`EADDRNOTAVAIL`, reason `probe_error`, the errno name in `failed`; Q5); a probe that raises; `run_check`'s own failure (`check_failed`, and the line has the exception's type only). The staleness bound, with an injected clock: a `local_only` result whose check started `interval_s + check_bound_s` ago (316 s at the defaults) → `current()` is still `local_only`, and one tick later → `unverified`, measured from the check's **start**, not its end (a check that took 10 s goes stale at the same instant as one that took 0 s); `refusal()` then gives `EXPOSURE_UNVERIFIED` | 19 |
 | X5 | HTTP, first-check gating and the refusals. The lifespan doesn't complete while the first check is blocked (driven by hand, with a probe held on an event), and completes once it ends. The listener's ordering, with a `ThreadServer` (not waited on) over an app whose exposed first check is held on an event: while it is held, uvicorn's `started` is false and no listener accepts, so a connect to the reserved port with a 0.5 s timeout is not accepted (refused on Linux and Windows, unanswered on macOS, per `reserve_socket`; either passes, an accepted connection fails); once released, the lifespan completes, `started` turns true and a gated request gets 503 `OLLAMA_EXPOSED`. Nothing is asserted about uvicorn's internals beyond `started`. Then: exposed → a gated `POST /api/chat` with a body → 503 `OLLAMA_EXPOSED`, no `Retry-After`, `X-Seriatim-Gate: refused`, `Connection: close`, the body never read, `fake_ollama` never contacted, the slot free, the line `outcome: exposure`; unverified → 503 `EXPOSURE_UNVERIFIED` with `Retry-After` equal to the body's `retry_after`. Both bodies validate against `ErrorEnvelope`. During the quarantine, exposed → `OLLAMA_EXPOSED`, not `NODE_STARTING`. Ungated `GET /api/tags`, `POST /api/pull` (admin), health and status are served while exposed. Health: 503 `degraded` with `ollama_exposed`, then `exposure_unverified`; with Ollama down and the quarantine too, `reasons` is exactly `["ollama_unreachable", "starting", "ollama_exposed"]` | 19, 18, 19a |
 | X6 | Recovery, with an injected sleep and clock: exposed → the next check passes → the gated request is admitted, with no restart. The schedule is measured from each check's start: with checks that take 10 s on the injected clock, a pass's next check starts 300 s after that check started (the sleep is 290 s), and a non-pass's 30 s after (sleep 20 s); a check that outlasts `retry_s` is followed at once (sleep 0); over a simulated hour of passes, every gap between check starts is exactly `interval_s`, so no pass is ever in force longer than `interval_s + check_bound_s`; checks never overlap. The `Retry-After` follows the time to the next check. Lines: one `INFO` line for the first `local_only`, none for an unchanged pass, one `ERROR` per exposed check, one `WARNING` per unverified one | 19, 22 |
-| X7 | Config, REQ-15 lifted: `0.0.0.0`, `::` and `192.0.2.10` are accepted with keys and without the flag; refused with no keys, and with the flag whatever the keys (S2-R2), each exit 2 naming `SERIATIM_NODE_LISTEN_HOST` and what is missing. `127.0.0.1` and `::1` are accepted in every mode. `localhost`, `example.com` and an IPv6 literal with a zone → exit 2. `LISTEN_PORT` equal to the upstream's port → exit 2. `main()` with keys and `0.0.0.0` passes that host to `uvicorn.run` (patched, as A4 does) | 15, 23 |
+| X7 | Config, REQ-15 lifted: `0.0.0.0`, `::` and `192.0.2.10` are accepted with keys and without the flag; refused with no keys, and with the flag whatever the keys (S2-R2), each exit 2 naming `SERIATIM_NODE_LISTEN_HOST` and what is missing. `127.0.0.1` and `::1` are accepted in every mode. `localhost`, `example.com` and an IPv6 literal with a zone → exit 2. `LISTEN_PORT` equal to the upstream's port → exit 2. `main()` with keys and `0.0.0.0` passes that host to `uvicorn.run` (patched, as A4 does). From #164 (§2.6, "Fixed after S4a-4"): each refused form (IPv4 multicast, broadcast, reserved, link-local and "this network"; IPv6 IPv4-mapped, link-local, multicast and outside the global and unique-local prefixes), at its prefix's first and last addresses (and an interior one), with the addresses just outside each bound accepted or refused as their own form, → exit 2 in every mode, naming `SERIATIM_NODE_LISTEN_HOST` and the form; the global and unique-local prefixes' first and last addresses are accepted with keys. `main()` exits 2 on the upstream's default port in the environment, on both ports from the file, and on an IPv4-mapped host with keys | 15, 23 |
 | X8 | The real address list and probe, on each OS of the test matrix (`ubuntu`, `windows`, `macos`): `system_addresses()` has no loopback address and no duplicate; every IPv6 link-local address has a scope id above 0 and its second group cleared; it contains the address the OS picks as the source of a UDP socket connected to `192.0.2.1` (which sends nothing), when the runner has a route. `run_check` with the real probe: a listener on `127.0.0.1` → `local_only`, within the probe timeout per round of 32 plus `TIMING_BOUND_S`, with nothing in `failed` but IPv6 link-local `TIMEOUT`s (S4a-R18; a macOS runner's `utun0` to `utun3`, which run to the full timeout), printed with their interfaces; the same port listening on `0.0.0.0` → `exposed`, with that source address among the accepting ones. The time of a refused probe is printed, so Windows' delay is on record | 19, 46 |
 | X9 | The fixture: `SERIATIM_NODE_EXPOSURE_FIXTURE` without `ALLOW_UNAUTHENTICATED` → exit 2 naming it. A sidecar process with a fixture that says `connected` → `OLLAMA_EXPOSED` on a gated request and `ollama_exposed` in health; with `refused` everywhere, R1's `NODE_STARTING` and then 200 hold. A fixture rewritten between two checks (component level) changes the next result; a malformed one → `listing_failed` | 19, 23 |
 | ST1 | `loaded_models`: the `/api/ps` response captured in `tests/fixtures/ollama-0.40.19.json` → its `models` list, equal as JSON; an empty `models` list → `[]` with no error. `(None, error)` for a connect error, a timeout, 500, a body that isn't JSON, a number that overflows a float (`1e999`) or a lone surrogate escape (S4a-3), `[]`, `{}`, `{"models": {}}`, `{"models": [1]}` and a body over 1 MiB, each with its fixed error string; never `[]` | 17 |

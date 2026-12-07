@@ -1,7 +1,7 @@
 """TD-slice-1 §8.1: configuration (C1 to C11; C8 is `main([])`, which serves as in S1), and
 TD-slice-4a's two exposure settings (S4a-3): the probe timeout's range, and X9's refusal of
 the exposure fixture outside test mode; and X7, REQ-15 lifted (S4a-4): the listen address
-and port.
+and port, and the forms of address the ruling on #164 refuses.
 
 From S2 the sidecar refuses to start with no keys unless `ALLOW_UNAUTHENTICATED` is set
 (TD-slice-2 Q13). So wherever these tests load settings with neither, `load` and `refused`
@@ -15,6 +15,7 @@ import inspect
 import logging
 import os
 import sys
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from pathlib import Path
 
 import anyio
@@ -26,7 +27,8 @@ from seriatim_node.auth import new_key
 from seriatim_node.config import ConfigError, Settings, default_lock_dir, load_settings
 
 P = "SERIATIM_NODE_"
-# The tests feed this to the validator to check it is refused; nothing binds to it.
+# A listen-address input: refused with the flag or with no keys, accepted with keys and no
+# flag (X7). These tests only load settings; nothing binds to it.
 ALL_INTERFACES = "0.0.0.0"  # nosec B104 # a test input for the listen-address check, never bound
 FLOAT_FIELDS = [name for name, f in Settings.model_fields.items() if f.annotation is float]
 BASELINE: dict[str, str] = {}  # SERIATIM_NODE_CONFIG: a file with one key (`_baseline`)
@@ -433,7 +435,84 @@ def test_dotenv_is_ignored(tmp_path, monkeypatch):
 
 
 NOT_LITERALS = ["example.com", "localhost", "", " 127.0.0.1", "127.1", "::%eth0", "::1%1"]
-NON_LOOPBACK = [ALL_INTERFACES, "::", "192.0.2.10", "::ffff:127.0.0.1", "::ffff:192.0.2.10"]
+
+
+def v4(n: int) -> str:
+    return str(IPv4Address(n))
+
+
+def v6(n: int) -> str:
+    """An IPv6 address from its integer: the repository allows no IPv6 literal but `::1`."""
+    return str(IPv6Address(n))
+
+
+DOC6 = 0x20010DB8 << 96  # the IPv6 documentation prefix (RFC 3849), inside the global /3
+NON_LOOPBACK = [
+    ALL_INTERFACES,
+    "::",
+    "192.0.2.10",
+    v4((223 << 24) | 0xFFFFFF),  # the last address below multicast
+    v4((169 << 24) | (253 << 16) | 0xFFFF),  # just below IPv4 link-local
+    v4((169 << 24) | (255 << 16)),  # just above it
+    v4(1 << 24),  # just above 0/8
+    v6(DOC6 | 1),
+    v6(0x2000 << 112),  # the global /3's first address
+    v6((0x4000 << 112) - 1),  # and its last
+    v6(0xFC00 << 112),  # the unique-local /7's first
+    v6((0xFE00 << 112) - 1),  # and its last
+]
+
+
+def net(first: int, prefix: int, version: int) -> str:
+    """A prefix's text, built from integers as `v6` builds an address."""
+    return str(IPv4Network((first, prefix)) if version == 4 else IPv6Network((first, prefix)))
+
+
+MULTICAST4 = f"a multicast address ({net(224 << 24, 4, 4)})"
+RESERVED4 = f"a reserved address ({net(240 << 24, 4, 4)})"
+THIS_NETWORK = f"a 'this network' address ({net(0, 8, 4)})"
+NEITHER = f"neither global unicast ({net(0x2000 << 112, 3, 6)})" + (
+    f" nor unique local ({net(0xFC00 << 112, 7, 6)})"
+)
+LINK_LOCAL6 = f"a link-local address ({net(0xFE80 << 112, 10, 6)})"
+MAPPED = "an IPv4-mapped address (::ffff:0:0/96)"
+LINK_LOCAL4 = f"a link-local address ({net(0xA9FE << 16, 16, 4)})"
+MULTICAST6 = f"a multicast address ({net(0xFF00 << 112, 8, 6)})"
+# (host, why) for each form the ruling on #164 refuses in every mode
+REFUSED_FORMS = [
+    (v4(224 << 24), MULTICAST4),
+    (v4((224 << 24) | 1), MULTICAST4),
+    (v4((240 << 24) - 1), MULTICAST4),
+    (v4(2**32 - 1), "the broadcast address"),
+    (v4(240 << 24), RESERVED4),
+    (v4(2**32 - 2), RESERVED4),
+    (v4((169 << 24) | (254 << 16)), LINK_LOCAL4),
+    (v4((169 << 24) | (254 << 16) | 0x0101), LINK_LOCAL4),
+    (v4((169 << 24) | (254 << 16) | 0xFFFF), LINK_LOCAL4),
+    (v4(1), THIS_NETWORK),
+    (v4((1 << 24) - 1), THIS_NETWORK),
+    ("::ffff:127.0.0.1", MAPPED),  # accepted as non-loopback before #164
+    ("::ffff:192.0.2.10", MAPPED),
+    (v6(0xFFFF << 32), MAPPED),  # the mapped /96's first address
+    (v6(0xFFFF << 32 | 0xFFFFFFFF), MAPPED),  # and its last
+    (v6((0xFFFF << 32) - 1), NEITHER),  # just below it
+    (v6(1 << 48), NEITHER),  # just above it
+    (v6(0xFE80 << 112), LINK_LOCAL6),
+    (v6(0xFE80 << 112 | 1), LINK_LOCAL6),
+    (v6((0xFEC0 << 112) - 1), LINK_LOCAL6),
+    (v6((0xFE80 << 112) - 1), NEITHER),  # just below link-local
+    (v6(0xFF00 << 112), MULTICAST6),
+    (v6(0xFF02 << 112 | 1), MULTICAST6),
+    (v6(2**128 - 1), MULTICAST6),
+    (v6((0xFF00 << 112) - 1), NEITHER),  # just below multicast
+    (v6(0xFEC0 << 112 | 1), NEITHER),  # the old site-local prefix
+    (v6((0x2000 << 112) - 1), NEITHER),
+    (v6(0x4000 << 112), NEITHER),
+    (v6((0xFC00 << 112) - 1), NEITHER),
+    (v6(0xFE00 << 112), NEITHER),
+    (v6(2), NEITHER),
+    (v6(0x0100 << 112 | 1), NEITHER),  # the discard-only prefix
+]
 NEEDS_KEYS = "keys ([[keys]] in the SERIATIM_NODE_CONFIG file)"
 NEEDS_NO_FLAG = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED unset"
 
@@ -499,6 +578,26 @@ def test_a_non_loopback_listen_host_names_what_is_missing(host, keys, allow, mis
         f"SERIATIM_NODE_LISTEN_HOST: {host!r} is not a loopback address, so it needs {missing}"
     )
     assert warnings_in(caplog) == []  # a refused start logs no startup warning
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("keys", [False, True])
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize(("host", "why"), REFUSED_FORMS)
+def test_a_listen_host_that_is_not_loopback_a_wildcard_or_unicast_is_refused(
+    host, why, allow, keys, caplog
+):
+    """The ruling on #164 (TD-slice-4a §2.6): link-local, multicast, IPv4-mapped and the other
+    forms that are neither loopback, a wildcard nor unicast are refused in every mode, keys or
+    not, before the keys rule, naming the variable and why."""
+    with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
+        with pytest.raises(ConfigError) as e:
+            load_settings(every_mode(keys, allow) | env(listen_host=host))
+    assert str(e.value) == (
+        f"SERIATIM_NODE_LISTEN_HOST: {host!r} is {why};"
+        " listen on loopback, a wildcard (0.0.0.0 or ::) or a unicast address"
+    )
+    assert warnings_in(caplog) == []
 
 
 @pytest.mark.td("X7")

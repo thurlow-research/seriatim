@@ -11,6 +11,7 @@ documentation and link-local addresses are built from integers.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import math
@@ -304,6 +305,22 @@ def test_a_listing_that_blocks_is_abandoned_at_the_deadline():
     assert finished.wait(WAIT_S)
 
 
+class Hung:
+    """A listing held until `release` is set, recording each thread it runs in; `started` is
+    set once it runs."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.threads: list[threading.Thread] = []
+
+    def __call__(self) -> list[Address]:
+        self.threads.append(threading.current_thread())
+        self.started.set()
+        self.release.wait(WAIT_S)
+        return [A]
+
+
 @pytest.mark.td("X2")
 def test_a_hung_listing_holds_one_daemon_thread_and_is_never_started_twice(monkeypatch):
     """#159: the listing runs in a daemon thread, so a hung one can't hold up the
@@ -312,34 +329,86 @@ def test_a_hung_listing_holds_one_daemon_thread_and_is_never_started_twice(monke
     without an error; once it has ended, the listing runs again."""
     errors: list[object] = []
     monkeypatch.setattr(threading, "excepthook", errors.append)
-    release = threading.Event()
-    threads: list[threading.Thread] = []
-
-    def hung() -> list[Address]:
-        threads.append(threading.current_thread())
-        release.wait(WAIT_S)
-        return [A]
-
+    hung = Hung()
     probe = table_probe({A: Outcome.REFUSED})
     try:
         first = check(hung, probe, timeout_s=0.2)
+        assert hung.started.wait(WAIT_S)  # its thread may start after the check has ended
         t0 = time.perf_counter()
         second = check(hung, probe, timeout_s=1.0)
         elapsed = time.perf_counter() - t0
-        (thread,) = threads  # the second check started none
+        (thread,) = hung.threads  # the second check started none
         assert thread.daemon and thread.is_alive()
         assert thread.name == "seriatim-exposure-listing"
         with pytest.raises(ListingError, match="^an earlier listing is still running$"):
             anyio.run(exposure._list_in_daemon, hung)
     finally:
-        release.set()
+        hung.release.set()
     assert (first.reason, second.reason) == ("listing_failed", "listing_failed")
     assert elapsed < TIMING_BOUND_S  # refused at once, not at its 1 s deadline
     thread.join(WAIT_S)
     assert not thread.is_alive() and errors == []
     third = check(hung, probe)
-    assert (third.state, len(threads)) == (Exposure.LOCAL_ONLY, 2)
-    assert threads[1].daemon and threads[1] is not thread
+    assert (third.state, len(hung.threads)) == (Exposure.LOCAL_ONLY, 2)
+    assert hung.threads[1].daemon and hung.threads[1] is not thread
+
+
+@pytest.mark.td("X2")
+def test_a_hung_listing_that_ends_while_its_loop_runs_frees_the_next_check(monkeypatch):
+    """#164, the recovery path: a listing abandoned at its deadline ends while the same event
+    loop still runs. Its hand-back sets an event nobody waits for, without an error, and the
+    next check on that loop lists again."""
+    errors: list[object] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    hung = Hung()
+    probe = table_probe({A: Outcome.REFUSED})
+
+    async def main() -> list[CheckResult]:
+        results = [await run_check(hung, probe, port=PORT, timeout_s=0.2, clock=time.monotonic)]
+        assert await anyio.to_thread.run_sync(hung.started.wait, WAIT_S)
+        results.append(await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic))
+        hung.release.set()
+        (thread,) = hung.threads
+        await anyio.to_thread.run_sync(thread.join, WAIT_S)
+        assert not thread.is_alive() and hung not in exposure._LISTING
+        await anyio.sleep(0)  # the loop runs the queued hand-back
+        results.append(await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic))
+        return results
+
+    try:
+        first, second, third = anyio.run(main)
+    finally:
+        hung.release.set()
+    assert (first.reason, second.reason) == ("listing_failed", "listing_failed")
+    assert (third.state, len(hung.threads), errors) == (Exposure.LOCAL_ONLY, 2, [])
+
+
+@pytest.mark.td("X2")
+def test_a_listing_that_ends_after_its_loop_has_stopped_hands_back_without_waiting(
+    monkeypatch,
+):
+    """#164: a listing that ends once its event loop has stopped but before it is closed. A
+    hand-back that waited for the loop to run it would hang the thread for ever; it is queued
+    instead, the thread ends, and closing the loop drops it."""
+    errors: list[object] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    hung = Hung()
+    loop = asyncio.new_event_loop()
+    try:
+        r = loop.run_until_complete(
+            run_check(hung, table_probe({}), port=PORT, timeout_s=0.2, clock=time.monotonic)
+        )
+        assert hung.started.wait(WAIT_S)
+        (thread,) = hung.threads
+        assert not loop.is_running() and not loop.is_closed()  # stopped, not closed
+        hung.release.set()
+        thread.join(WAIT_S)
+        assert not thread.is_alive()  # it handed back without waiting for the loop
+    finally:
+        hung.release.set()
+        loop.close()
+    assert (r.state, r.reason) == (Exposure.UNVERIFIED, "listing_failed")
+    assert hung not in exposure._LISTING and errors == []
 
 
 @pytest.mark.td("X2")
