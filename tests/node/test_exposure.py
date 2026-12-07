@@ -366,17 +366,13 @@ def test_a_hung_listing_that_ends_while_its_loop_runs_frees_the_next_check(monke
     async def main() -> list[CheckResult]:
         results = [await run_check(hung, probe, port=PORT, timeout_s=0.2, clock=time.monotonic)]
         assert await anyio.to_thread.run_sync(hung.started.wait, WAIT_S)
-        results.append(
-            await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic)
-        )
+        results.append(await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic))
         hung.release.set()
         (thread,) = hung.threads
         await anyio.to_thread.run_sync(thread.join, WAIT_S)
         assert not thread.is_alive() and hung not in exposure._LISTING
         await anyio.sleep(0)  # the loop runs the queued hand-back
-        results.append(
-            await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic)
-        )
+        results.append(await run_check(hung, probe, port=PORT, timeout_s=1.0, clock=time.monotonic))
         return results
 
     try:
