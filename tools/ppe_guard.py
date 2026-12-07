@@ -393,12 +393,14 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
     over a directory, so `up` would fail part-way; it refuses before writing anything instead.
     """
     for path in paths:
+        # A file where data/config should be a directory: checked first, because lstat below
+        # it raises NotADirectoryError on POSIX but FileNotFoundError on Windows.
+        if os.path.lexists(path.parent) and not path.parent.is_dir():
+            raise GuardError(f"{path.parent} exists but is not a directory; remove it")
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
             continue
-        except NotADirectoryError:  # a file where data/config should be a directory
-            raise GuardError(f"{path.parent} exists but is not a directory; remove it") from None
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             raise GuardError(
                 f"{path} exists but is neither a regular file nor a symlink; remove it, and "
