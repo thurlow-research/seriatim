@@ -13,7 +13,9 @@ So are the `num_ctx` limits (TD-slice-3 §2.2, §6): `[[num_ctx_limits]]` tables
 TD-slice-4a's S4a-3 adds the exposure check's two settings (§2.6): the probe timeout, and
 the fixture that replaces the check's listing and probes, in test mode only (Q14). Its S4a-4
 lifts REQ-15's loopback-only rule (§2.6, Q15): a non-loopback listen address needs keys and
-no `ALLOW_UNAUTHENTICATED`, now that the exposure check runs in every sidecar.
+no `ALLOW_UNAUTHENTICATED`, now that the exposure check runs in every sidecar. The ruling on
+#164 keeps the listen host to loopback, a wildcard, or a unicast address: link-local,
+multicast and IPv4-mapped addresses, among others, are refused in every mode.
 """
 
 from __future__ import annotations
@@ -264,19 +266,67 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
     return settings
 
 
+# The forms a listen host can't take (#164; TD-slice-4a §2.6). Built from integers, as the
+# repository allows no other address literal (tools/ci/ip_literals.py).
+V4_THIS_NETWORK = ipaddress.IPv4Network((0, 8))
+V4_LINK_LOCAL = ipaddress.IPv4Network(((169 << 24) | (254 << 16), 16))
+V4_MULTICAST = ipaddress.IPv4Network((224 << 24, 4))
+V4_RESERVED = ipaddress.IPv4Network((240 << 24, 4))
+V4_BROADCAST = ipaddress.IPv4Address(2**32 - 1)
+V6_MAPPED = ipaddress.IPv6Network((0xFFFF << 32, 96))
+V6_LINK_LOCAL = ipaddress.IPv6Network((0xFE80 << 112, 10))
+V6_MULTICAST = ipaddress.IPv6Network((0xFF00 << 112, 8))
+V6_GLOBAL = ipaddress.IPv6Network((0x2000 << 112, 3))
+V6_UNIQUE_LOCAL = ipaddress.IPv6Network((0xFC00 << 112, 7))
+LISTEN_FORMS = "listen on loopback, a wildcard (0.0.0.0 or ::) or a unicast address"
+
+
+def _refused_form(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+    """Why a listen host isn't loopback, a wildcard, a unicast IPv4 address or a global or
+    unique-local IPv6 address (the ruling on #164), or None when it is one of them."""
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip == V4_BROADCAST:
+            return "the broadcast address"
+        for net, what in (
+            (V4_THIS_NETWORK, "a 'this network' address"),
+            (V4_LINK_LOCAL, "a link-local address"),
+            (V4_MULTICAST, "a multicast address"),
+            (V4_RESERVED, "a reserved address"),
+        ):
+            if ip in net and ip != ipaddress.IPv4Address(0):  # 0.0.0.0, the wildcard, passes
+                return f"{what} ({net})"
+        return None
+    # By value, not `is_loopback` or `is_unspecified`: newer Pythons answer those for an
+    # IPv4-mapped address from the IPv4 address it maps, so ::ffff:127.0.0.1 would pass.
+    if int(ip) in (0, 1) or ip in V6_GLOBAL or ip in V6_UNIQUE_LOCAL:  # ::, ::1
+        return None
+    for net6, what in (
+        (V6_MAPPED, "an IPv4-mapped address"),
+        (V6_LINK_LOCAL, "a link-local address"),
+        (V6_MULTICAST, "a multicast address"),
+    ):
+        if ip in net6:
+            return f"{what} ({net6})"
+    return f"neither global unicast ({V6_GLOBAL}) nor unique local ({V6_UNIQUE_LOCAL})"
+
+
 def _check_listen(settings: Settings) -> None:
-    """An IP literal without a zone; loopback always, anything else (the wildcards too) only
+    """An IP literal without a zone, in a form the sidecar listens on (#164): loopback, a
+    wildcard, or a unicast address. Loopback always, anything else (the wildcards too) only
     with keys and without `ALLOW_UNAUTHENTICATED` (S2-R2), since the exposure check always
     runs. And never the upstream's port, so the check can't mistake the sidecar for Ollama."""
     host = settings.listen_host
     try:
-        ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(host)
     except ValueError:
         literal = False
     else:
         literal = "%" not in host  # a zone: ip_address takes ::%eth0
     if not literal:
         raise ConfigError(f"{HOST_VAR}: {host!r} is not an IP literal without a zone")
+    why = _refused_form(ip)
+    if why is not None:
+        raise ConfigError(f"{HOST_VAR}: {host!r} is {why}; {LISTEN_FORMS}")
     if not _loopback_literal(host):
         missing = []
         if not settings.keys:
