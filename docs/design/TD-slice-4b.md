@@ -823,6 +823,13 @@ and nothing else.
   committed, the tool is fixed (with a CP5 case for what got through) and the recording is
   asked for again at the fixed commit; since an attachment on #38 is public once posted, the
   dev session also asks him to delete it.
+- **The Ollama service's name.** The tool's `--service` defaults to the platform's default
+  (§2.6), but before S5's installer a node's Ollama may run under another name, or not as a
+  service at all, and the recording would then hold `Ollama service not found` and no
+  attribution. So the dev session's first question also asks each machine's Ollama service
+  name, and the command it sends ends with `--service <name>` when that differs from the
+  default. A node whose Ollama is not a service is still recorded: its cases show the
+  fallback, and the attribution cases are derived (S4b-R13).
 - **Which recordings the dev session makes itself.** The CPU-only one: the dev session's
   own Linux host has no NVIDIA device, so it runs the same command there and records `none`.
   The maintainer is asked only for the GPU node (Windows, NVIDIA) and the Apple Silicon
