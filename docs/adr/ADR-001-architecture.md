@@ -342,8 +342,8 @@ A restarted sidecar starts with **every slot draining**, and answers 503 `NODE_S
 `<lock dir>/upstream-<port>.lock`.
 - **The name.** The upstream is always a loopback address, so its port identifies it on the
   host.
-- **The directory** is fixed and system-wide, not per user. It can be changed only in PPE and
-  test mode (REQ-12b).
+- **The directory** is fixed and system-wide, not per user. It can be changed only in test
+  mode (REQ-12b). From S4a-5 the PPE runs as a node, with the default.
 - **Holding it.** The lock is held by a module-level reference for the life of the process.
   It is never released or deleted explicitly; the OS releases it when the process exits.
 - **Failure.** If the lock is held, or cannot be taken, the sidecar exits with code 3.

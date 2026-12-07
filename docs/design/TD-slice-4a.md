@@ -870,11 +870,13 @@ So the PPE runs a non-loopback listen address with keys and the real exposure ch
 Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
 
 **Fixed by S4a-5** (§1 rows 14, 15 and 17 to 19):
-- **The files `ppe/ppe up` writes,** only once the effective configuration has passed the
-  guard (`tools/ppe_guard.py`'s `write_keys`), so a refused `up` leaves a running PPE's keys
-  and `keys.json` as they were. Until then, if `ppe/data/config/node.toml` is missing or a
-  symlink, a key-less copy of `ppe/node.toml` stands in, so the bind source exists when the
-  guard resolves it:
+- **The files `ppe/ppe up` writes** (`tools/ppe_guard.py`'s `write_keys`), as its last step
+  before `compose up`: after the guard has passed and the checked file's hash has been checked
+  again, so an `up` refused by either leaves a running PPE's keys and `keys.json` as they
+  were. Until then, if `ppe/data/config/node.toml` is missing or a symlink, a key-less copy of
+  `ppe/node.toml` stands in, so the bind source exists when the guard resolves it. If either
+  path exists as anything but a regular file or a symlink (a directory, which Docker makes at
+  a missing bind source), `up` refuses, naming it, before it writes anything:
   - `ppe/data/keys.json`, mode 0600: `{"infer": <key>, "admin": <key>}`. Each key is
     `seriatim_` and 43 base64url characters, `keygen`'s format; the guard is standard library
     only, so it makes them itself rather than running `seriatim-node keygen`;
@@ -884,13 +886,19 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
     as root with every capability dropped, so without `CAP_DAC_OVERRIDE` it can read only
     what any user can, and the file is owned by whoever ran `up`.
   - Each file is written to a new temporary file in its directory and renamed over the old,
-    so a symlink left in its place is replaced, never followed, and a failed write leaves
-    nothing behind. `ppe/data/config` joins the data directories the guard refuses as
-    symlinks (SPEC §8.3).
+    so a symlink left in its place is replaced, never followed, and a failed write removes
+    its temporary file and leaves the file it was to replace as it was. `node.toml` is
+    written before `keys.json`: if `keys.json`'s write then fails, a running `node-a` still
+    has the old keys (it reads them only when it starts) and `keys.json` still holds them, so
+    the tests' keys work until `node-a` next starts. `ppe/data/config` joins the data
+    directories the guard refuses as symlinks (SPEC §8.3).
 - **New keys on every `up`,** and `compose up` gains `--force-recreate`: a running `node-a`
   read its keys when it started, so without the recreate a second `up` would leave it on the
-  old keys while the tests read the new ones. `purge` deletes them with `ppe/data/`; `down`
-  leaves them, unused and gitignored.
+  old keys while the tests read the new ones. What can still happen: a `compose up` that
+  fails part-way can leave the new keys in both files while an old `node-a` runs on the old
+  ones; the next successful `up` repairs it, with new keys and recreated containers. `compose
+  up` also gains `--remove-orphans`, so an older PPE's `fwd-a` is removed. `purge` deletes
+  the keys with `ppe/data/`; `down` leaves them, unused and gitignored.
 - **compose.yaml.** `node-a` sets `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT:
   "11436"`, drops `ALLOW_UNAUTHENTICATED`, and mounts `./data/config/node.toml` read-only
   where it mounted `./node.toml`. `fwd-a` is gone, and its 0.1 CPU and 64 MiB are left free,
@@ -961,6 +969,13 @@ issuecomment-7444376370):
   - **SPEC §9.** The rulings on #37 (issuecomment-7444414522) and Q18's on #156
     (issuecomment-7449179975), as rows S4a-R1 to S4a-R18,
     in S4a's last code PR, as S3's rulings went in with S3's last.
+  - **SPEC §8.3 "Models" and §10.** The PPE's capacity report from S4b becomes open
+    question S4b-Q1: a probe fixture needs test mode, which the PPE no longer runs in.
+  - **ADR-001 D11.** The lock directory can be changed only in test mode (REQ-12b); the PPE
+    runs with the default.
+  - **TD-slice-1 §6, and §8.6's "Ports", "Limits" and P7,** and **TD-slice-2 §6:** the
+    PPE's old layout (`127.0.0.1:11437`, test mode, `fwd-a`, 4.0 CPUs and 5,952 MiB) is
+    marked "until S4a-5", with a pointer to §6.
 
 ## 8. Tests to write (exact)
 
@@ -980,7 +995,7 @@ issuecomment-7444376370):
 | ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
 | ST4 | The staged placeholders: `capacity` is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included | 16, 17, 19a |
 | ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers before `health_probe_timeout_s` plus `TIMING_BOUND_S`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within the same bound, with `reachable: true` and the captured `loaded_models` (it reads through `status_client`). The reverse: with status's `/api/ps` stalled by `fake_ollama`, a health probe started while it is stalled gets 200 within `TIMING_BOUND_S` of starting, **before** status's `/api/ps` deadline (asserted as an ordering, health's answer before status's, as HL8 does); this holds because `health_probe_timeout_s` (2 s) exceeds `TIMING_BOUND_S` (0.5 s on CI), and it fails if status shares health's one connection, where health would wait for status's read to time out. With `/api/version` answered and `/api/ps` stalled, status answers within the same bound with `reachable: true`, `loaded_models: null` and `loaded_models_error` set. Served during the quarantine and while exposed. Its line: `scope: infer`, the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
-| P10 | PPE, status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19 |
+| P10 | PPE, first a gated `POST /api/chat` with no key and one with a key in `keygen`'s format that no table holds: 401 `AUTH_MISSING` and `AUTH_INVALID`, each with `WWW-Authenticate: Bearer`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, the request's `X-Request-Id`, and an `ErrorEnvelope` with A6's fixed `error`, `retryable: false`, `replay_safe: true` and no `hint` (S4a-5's review). Then status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19, 13 |
 | P11 | PPE, exposure: a `socat` listener on the namespace's own address at Ollama's port, forwarding to `127.0.0.1:11435`, started with `docker compose exec -d` in `dbg-a` (Q17); `node-a` restarted → a gated request gets 503 `OLLAMA_EXPOSED` with `X-Seriatim-Gate: refused`, health 503 with `ollama_exposed`, status `exposure: exposed`. The listener stopped and `node-a` restarted → the gate probe is served once the quarantine ends. The listener is stopped whatever happens | 19, 18 |
 
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)

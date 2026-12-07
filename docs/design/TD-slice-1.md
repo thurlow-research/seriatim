@@ -1220,14 +1220,18 @@ can be set in the TOML file named by `SERIATIM_NODE_CONFIG`.
 | `SERIATIM_NODE_LOG_LEVEL` | `INFO` | enum |
 | `SERIATIM_NODE_CONFIG` | unset | path to TOML; must exist if set |
 
-In the PPE, the compose file sets these, inside the container's network namespace:
+In the PPE, the compose file sets these, inside the container's network namespace (until
+S4a-5):
 - `LISTEN_HOST=127.0.0.1` and `ALLOW_UNAUTHENTICATED=true`, with no keys (TD-slice-2 §6);
 - `LOCK_DIR=/run/seriatim`, on a tmpfs;
 - `LISTEN_PORT=11437`, `ID=node-a` and `DRAIN_S=10` (S1-14, §8.6).
 
 A forwarder in the same namespace, `fwd-a`, publishes the sidecar on port 11436, bound to
 `127.0.0.1` on the host (TD-slice-2 §6, S2-R2, S2-R8). S1-14 had the sidecar itself listen on
-`0.0.0.0:11436`, which S2's loopback rule refuses.
+`0.0.0.0:11436`, which S2's loopback rule refuses. **From S4a-5 the PPE runs the sidecar as a
+node** (TD-slice-4a §6, S4a-R16): `LISTEN_HOST=0.0.0.0` and `LISTEN_PORT=11436`, with the
+keys `ppe/ppe up` generates and without `ALLOW_UNAUTHENTICATED`; `LOCK_DIR`, `ID` and
+`DRAIN_S` are unchanged, and `fwd-a` is gone.
 
 ## 7. Test harness (`tests/node/conftest.py`)
 
@@ -1491,16 +1495,19 @@ tests and `Enforced: yes`.
     host runs the same script first. Before writing, it refuses a `ppe/data` or
     `ppe/data/node` that is a symlink or resolves outside ppe/, with the guard's own check.
     `tests/tools/test_ppe_stage_node.py` checks its commands and that refusal.
-  - **Ports.** The sidecar (node-a) listens on `127.0.0.1:11437` in `ollama-a`'s namespace.
+  - **Ports** (until S4a-5; from S4a-5, node-a itself listens on `0.0.0.0:11436` and `fwd-a`
+    is gone, TD-slice-4a §6). The sidecar (node-a) listens on `127.0.0.1:11437` in
+    `ollama-a`'s namespace.
     `fwd-a`, a `socat` forwarder in the same namespace, listens on 11436 and passes each
     connection to it; 11436 is published as `127.0.0.1:11436` on `ollama-a` (TD-slice-2 §6,
     S2-R2). The sidecar can't take 11434, because `dbg-a` already has it in the namespace.
     11434 stays plain Ollama, so S0b's checks and `capture_fixtures.py` are unchanged. The
     tests get `SERIATIM_BASE_URL` (the sidecar, through `fwd-a`) and `SERIATIM_PPE_URL`
     (plain Ollama) from the job.
-  - **Limits.** cap-a drops to 0.25 CPU / 256 MiB, node-a gets 0.5 CPU / 384 MiB, `fwd-a`
-    0.1 CPU / 64 MiB, and dbg-a drops to 0.15 CPU. The sum is 4.0 CPUs and 5,952 MiB,
-    inside the guard's bound.
+  - **Limits** (until S4a-5; from S4a-5 `fwd-a`'s share is left free, 3.9 CPUs and
+    5,888 MiB in all, TD-slice-4a §6). cap-a drops to 0.25 CPU / 256 MiB, node-a gets
+    0.5 CPU / 384 MiB, `fwd-a` 0.1 CPU / 64 MiB, and dbg-a drops to 0.15 CPU. The sum is
+    4.0 CPUs and 5,952 MiB, inside the guard's bound.
   - **`BODY_TIMEOUT_S=300`** for node-a, so that P4's hold (below) covers a slow download.
   - **No `user`, `read_only` or `security_opt`.** None is on the guard's allowlist, and
     `security_opt` is one of the keys SPEC §8.3 refuses, so adding them would widen it.
@@ -1557,8 +1564,10 @@ tests and `Enforced: yes`.
   Ollama doesn't reload between them. The client disconnects after three records. The result
   goes into the job summary (`GITHUB_STEP_SUMMARY`) and the log.
 - **P7.** While node-a is down, `fwd-a` (the `socat` forwarder, which keeps running) still
-  accepts on 11436, and then drops the connection when it can't reach node-a, so "the moment it accepts" means the first gated request that gets
-  an HTTP answer. That answer must be 503 `NODE_STARTING` with `X-Seriatim-Gate: refused`.
+  accepts on 11436, and then drops the connection when it can't reach node-a (until S4a-5;
+  from S4a-5 there is no `fwd-a`, and the host's port forwarder for `127.0.0.1:11436` does
+  the same, TD-slice-4a §6), so "the moment it accepts" means the first gated request that
+  gets an HTTP answer. That answer must be 503 `NODE_STARTING` with `X-Seriatim-Gate: refused`.
   Every answer after it is also `NODE_STARTING`, until a 200 arrives. Before the kill, the
   first record must not be the final one, so the kill lands mid-generation.
   - **The quarantine is timed from `docker compose start`**, not from the server's own

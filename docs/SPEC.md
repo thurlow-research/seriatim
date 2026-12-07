@@ -313,8 +313,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     directories may belong to an unprivileged user, or may not exist (Apple Silicon uses
     `/opt/homebrew`). Every account therefore meets the same lock.
   - **No override in production.** `SERIATIM_NODE_LOCK_DIR` can change it only in test
-    mode (`ALLOW_UNAUTHENTICATED=true`); from S4a-5 the PPE runs as a node and sets the default. That way two production sidecars can never be
-    configured apart.
+    mode (`ALLOW_UNAUTHENTICATED=true`); from S4a-5 the PPE runs as a node and sets the
+    default. That way two production sidecars can never be configured apart.
   - **Second line of defence.** The local-only check (REQ-53) also verifies that exactly one
     sidecar process runs on the host.
   - If the lock is held by another process, or cannot be created, the sidecar MUST exit with
@@ -343,7 +343,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `WWW-Authenticate: Bearer` and `retryable: false`.
   - Credentials MUST NOT be forwarded to Ollama or logged.
 
-  *Tests:* TD-slice-2 §8: A1, A2, A6, A8–A11, A13.
+  *Tests:* TD-slice-2 §8: A1, A2, A6, A8–A11, A13; in the PPE, P10 (from S4a-5).
 - **REQ-14. Scopes (ruling Q5).**
   - A key has the scope `infer` or `admin`. The admin key is a separate key; an `admin` key
     may also use `infer` routes.
@@ -2517,9 +2517,11 @@ command output, and never just says "tests pass".
 
   The PPE nodes have no GPU. Size routing there goes through `max_params_b`, set between
   those sizes and checked against Ollama's real `details.parameter_size`, and through an
-  eligible-nodes list. Each sidecar replays a probe fixture (REQ-16), so `/seriatim/nodes`
-  shows a capacity report next to the rules. The PPE does not use `ollama cp` aliases, which keep
-  the source model's metadata. `size_overrides` is tested separately. The models are cached
+  eligible-nodes list. Until S4b each sidecar reports the staged `capacity` (REQ-16). A probe
+  fixture is accepted only in test mode, which the PPE no longer runs in (S4a-R16), so what
+  the PPE reports from S4b, shown in `/seriatim/nodes` next to the rules, is open question
+  S4b-Q1 (§10). The PPE does not use `ollama cp` aliases, which keep the source model's
+  metadata. `size_overrides` is tested separately. The models are cached
   between CI runs.
 - **Topology.**
   - Each node is an Ollama container with the sidecar in its network namespace. Ollama binds
@@ -2540,10 +2542,12 @@ command output, and never just says "tests pass".
   - `/api/ps` `context_length`, read directly, shows the `num_ctx` that was loaded.
 - **Suites.** P1–P7 cover the sidecar (from S1), P8–P9 its `num_ctx` limits (from S3,
   with `ppe/node.toml`'s limit for `qwen2.5:0.5b`), and P10–P11 its status and exposure
-  check (from S4a): P10 reads status with both keys, while a stream holds the slot and
-  against Ollama's own `/api/version` and `/api/ps`; P11 starts a `socat` listener on the
-  namespace's own address at Ollama's port, with `docker compose exec` in the debug
-  container, restarts the sidecar around it, and always stops it (ruling S4a-R17).
+  check (from S4a): P10 first sends a gated request with no key and one with a wrong key
+  (401 `AUTH_MISSING` and `AUTH_INVALID`, REQ-13), then reads status with both keys, while
+  a stream holds the slot and against Ollama's own `/api/version` and `/api/ps`; P11 starts
+  a `socat` listener on the namespace's own address at Ollama's port, with `docker compose
+  exec` in the debug container, restarts the sidecar around it, and always stops it (ruling
+  S4a-R17).
   P-GW1–P-GW7 cover the gateway (from S10).
 
 ### 8.4 CI checks (rules as checks, not prose)
@@ -2909,3 +2913,21 @@ Qn. They are applied as follows:
 
 None remain from revision 1. New questions found during implementation are raised in that
 slice's TD, with a recommendation, the options and the risks.
+
+**S4b-Q1. What capacity does the PPE report from S4b?** (Found in S4a-5; for
+TD-slice-4b. Named for its slice, so it is not taken for a TD's own Q12.)
+*Recommendation: (a), the real probes.*
+- (a) The real probes. The PPE's nodes have no GPU, so each reports `source: none`.
+  - Pros: no test mode, so the PPE stays a node as S4a-R16 ruled; it runs the probe
+    selection a CPU-only host really runs.
+  - Cons: the PPE never shows a GPU's figures; those stay with the recorded fixtures of the
+    component tests (M1–M16).
+- (b) A probe fixture, which needs test mode.
+  - Pros: a GPU-shaped report end to end.
+  - Cons: undoes S4a-R16: no keys, a loopback listen address, no real exposure check.
+- (c) Accept `SERIATIM_NODE_PROBE_FIXTURE` outside test mode in the PPE only.
+  - Pros: a GPU-shaped report with keys and the real check.
+  - Cons: a production sidecar could then report a capacity it never measured, which
+    REQ-16's "none is ever estimated or invented" forbids.
+- Risk: with (a), a fault that only a GPU-shaped report shows (in the gateway's
+  `/seriatim/nodes`, say) reaches no end-to-end test.
