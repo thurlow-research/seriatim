@@ -745,10 +745,12 @@ timeout and the fixture path as arguments and reads no setting.
   change the answer. Refused:
   - IPv4: multicast (`224/4`), the broadcast address (all ones), the rest of the reserved
     `240/4` block, link-local (`169.254/16`), and "this network" (`0/8`) other than the
-    wildcard `0.0.0.0`. "Unicast" is read as what a host can be assigned: `240/4` and `0/8`
-    can't, and no OS binds them, so they are refused with a clear message rather than left
-    to the bind;
-  - IPv6: IPv4-mapped (`::ffff:0:0`/96), link-local (`fe80`/10), multicast (`ff00`/8), and
+    wildcard `0.0.0.0`. "Unicast" is read as the assignable unicast space: `240/4` is
+    reserved and `0/8` means "this network", so neither is a unicast address a node should
+    be reached at. Linux will still bind an address in either if one is configured, so this
+    refusal is a policy, not a guard against a failing bind;
+  - IPv6: IPv4-mapped (`::ffff:0:0`/96, which the message prints as Python does,
+    `::ffff:0.0.0.0/96`), link-local (`fe80`/10), multicast (`ff00`/8), and
     anything else outside the global-unicast `2000`/3 and unique-local `fc00`/7 prefixes,
     `::` and `::1` apart (the old site-local `fec0`/10 and the discard-only `100`/64
     included). The check compares `::` and `::1` by value: newer Pythons answer
