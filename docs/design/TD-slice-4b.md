@@ -329,12 +329,16 @@ def parse_visible(value: str | None, order: str | None) -> Visible  # raises Val
 #### The commands (Q12)
 
 ```python
-INVENTORY = ("nvidia-smi",
-             "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,pci.bus_id",
-             "--format=csv,noheader,nounits")
-APPS = ("nvidia-smi",
-        "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
-        "--format=csv,noheader,nounits")
+INVENTORY = (
+    "nvidia-smi",
+    "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,pci.bus_id",
+    "--format=csv,noheader,nounits",
+)
+APPS = (
+    "nvidia-smi",
+    "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+    "--format=csv,noheader,nounits",
+)
 ```
 
 REQ-16's inventory query plus `pci.bus_id` (Q12), which the index rule needs. Each output is
