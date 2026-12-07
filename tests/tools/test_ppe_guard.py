@@ -486,7 +486,8 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     assert g.main(["up", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
     up = next(c for c in docker.calls if c[6:7] == ("up",))
-    assert up[7:] == ("-d", "--wait", "--force-recreate")  # node-a reads the new keys
+    # node-a reads the new keys; an older PPE's fwd-a is removed.
+    assert up[7:] == ("-d", "--wait", "--force-recreate", "--remove-orphans")
     started = docker.started
     assert started["config"] == g.resolve_binds(good)
     for c in docker.calls[-len(g.MODELS) :]:
@@ -756,8 +757,33 @@ def test_a_symlink_where_a_key_file_goes_is_replaced_not_followed(isolated, good
     written_keys(data)
 
 
-def test_a_failed_key_write_leaves_no_temporary_file(isolated, monkeypatch):
-    (isolated / "data" / "config").mkdir()
+def test_a_check_unchanged_refusal_leaves_the_running_ppe_s_keys_as_they_were(
+    isolated, good, monkeypatch, capsys
+):
+    """The keys are written after the hash check, so its refusal changes neither file."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    before = [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")]
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    write = g.write_checked
+
+    def tampered(config):
+        path, digest = write(config)
+        path.write_text(json.dumps({**config, "x": 1}))
+        return path, digest
+
+    monkeypatch.setattr(g, "write_checked", tampered)
+    assert g.main(["up", "--ci"]) == 1
+    assert "changed after the guard checked it" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config"]
+    assert [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")] == before
+
+
+def test_a_failed_first_key_write_leaves_no_temporary_file(isolated, monkeypatch):
+    """node.toml is written first; its failure writes nothing and leaves no temporary file."""
+    (isolated / "data" / "config").mkdir(parents=True)
 
     def fail(src, dst):
         raise OSError("disk full")
@@ -765,8 +791,53 @@ def test_a_failed_key_write_leaves_no_temporary_file(isolated, monkeypatch):
     monkeypatch.setattr(g.os, "replace", fail)
     with pytest.raises(OSError, match="disk full"):
         g.write_keys(isolated, isolated / "data")
+    assert list((isolated / "data" / "config").iterdir()) == []
     assert list((isolated / "data").glob(".keys.json.*")) == []
     assert not (isolated / "data" / "keys.json").exists()
+
+
+def test_a_failed_keys_json_write_leaves_the_old_keys_json(isolated, good, monkeypatch):
+    """A failure on the second replace (keys.json) leaves the old keys.json, which the running
+    node-a's keys still match, and no temporary file."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    old_keys = (data / "keys.json").read_bytes()
+    old_toml = (data / "config" / "node.toml").read_bytes()
+    replace = os.replace
+    calls = []
+
+    def fail_second(src, dst):
+        calls.append(Path(dst).name)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        replace(src, dst)
+
+    monkeypatch.setattr(g.os, "replace", fail_second)
+    with pytest.raises(OSError, match="disk full"):
+        g.write_keys(isolated, data)
+    assert calls == ["node.toml", "keys.json"]
+    assert (data / "keys.json").read_bytes() == old_keys
+    assert (data / "config" / "node.toml").read_bytes() != old_toml  # replaced first
+    assert sorted(p.name for p in data.iterdir()) == ["capture", "config", "keys.json", "ollama"]
+    assert sorted(p.name for p in (data / "config").iterdir()) == ["node.toml"]
+
+
+@pytest.mark.parametrize("which", ["data/keys.json", "data/config/node.toml"])
+def test_up_refuses_a_key_file_path_that_is_a_directory(isolated, good, monkeypatch, capsys, which):
+    """Docker makes a directory at a missing bind source; `up` refuses it before writing."""
+    (isolated / which).mkdir(parents=True)
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert f"{isolated / which} exists but is neither a regular file nor a symlink" in (
+        capsys.readouterr().err
+    )
+    assert docker.compose_verbs() == []
+    data = isolated / "data"
+    assert not (data / "ollama").exists() and not (data / "capture").exists()
+    assert not (data / "keys.json").is_file()
+    assert not (data / "config" / "node.toml").is_file()
 
 
 def test_the_committed_compose_file_uses_only_allowed_keys():

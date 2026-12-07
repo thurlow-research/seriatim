@@ -42,17 +42,29 @@ checked, not paths a symlink could redirect after the check.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
-format, once the effective configuration has passed the guard (a refused `up` changes neither
-file; until then a key-less copy of ppe/node.toml stands in, so the bind source exists):
+format:
 - `ppe/data/keys.json` (mode 0600) holds the two keys, for the PPE tests to send;
 - `ppe/data/config/node.toml` is ppe/node.toml with the two `[[keys]]` tables (their SHA-256
   digests, never the keys) appended; compose.yaml binds it read-only into node-a. It is mode
   0644: node-a runs as root with every capability dropped, so without CAP_DAC_OVERRIDE it
   can read only what any user can.
-Both live under the gitignored ppe/data/, so no key is ever committed. Each file is written
-to a new temporary file beside it and renamed over the old one, so a symlink left there is
-replaced, never followed. `up` recreates the containers, since node-a reads its keys only
-when it starts.
+Both live under the gitignored ppe/data/, so no key is ever committed. If either path exists
+as anything but a regular file or a symlink (a directory, which Docker makes at a missing bind
+source), `up` refuses before it writes anything. Until the keys are written, a key-less copy
+of ppe/node.toml stands in when node.toml is missing or a symlink, so the bind source exists
+when the guard resolves it.
+
+The keys are written last, after the guard and the hash check, just before `compose up`: an
+`up` refused by either changes neither file, so a running PPE keeps the keys keys.json holds.
+node.toml is written before keys.json. Each is written to a new temporary file beside it and
+renamed over the old one, so a symlink left there is replaced, never followed, and a failed
+write removes its temporary file and leaves the file it was to replace as it was. If keys.json
+fails after node.toml was replaced, a running node-a still has the old keys (it reads them
+only when it starts) and keys.json still holds them, so the two match until node-a next
+starts. `up` recreates the containers, so node-a reads the new keys. A `compose up` that fails
+part-way can leave the new keys in both files while an old node-a still runs on the old ones;
+the next successful `up` repairs that, with new keys and recreated containers. `--remove-orphans`
+removes containers of this project that the file no longer has (an older PPE's fwd-a).
 """
 
 from __future__ import annotations
@@ -64,6 +76,7 @@ import os
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -364,8 +377,31 @@ def write_keys(ppe_dir: Path, data_dir: Path) -> None:
         for scope, key in keys.items()
     )
     config = (ppe_dir / "node.toml").read_text(encoding="utf-8") + tables
-    _replace(data_dir / "keys.json", json.dumps(keys, indent=1).encode("utf-8"), 0o600)
+    # node.toml first, keys.json second. A running node-a read its keys when it started, and
+    # keys.json holds those keys until it is replaced. So if keys.json's write fails after
+    # node.toml's, the running node-a and keys.json still agree (until node-a next starts),
+    # and the tests' keys still work. In the other order that failure would leave keys.json
+    # holding new keys that the running node-a has never read.
     _replace(data_dir / "config" / "node.toml", config.encode("utf-8"), 0o644)
+    _replace(data_dir / "keys.json", json.dumps(keys, indent=1).encode("utf-8"), 0o600)
+
+
+def check_key_files(paths: tuple[Path, ...]) -> None:
+    """Refuse a key file's path that holds anything but a regular file or a symlink.
+
+    Docker makes a directory at a bind source that is missing, and no file can be renamed
+    over a directory, so `up` would fail part-way; it refuses before writing anything instead.
+    """
+    for path in paths:
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise GuardError(
+                f"{path} exists but is neither a regular file nor a symlink; remove it, and "
+                "`ppe/ppe up` writes it again"
+            )
 
 
 def run(*cmd: str, capture: bool = False) -> str:
@@ -405,29 +441,32 @@ def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
     capture = DATA_DIR / "capture"
+    node_toml = DATA_DIR / "config" / "node.toml"
     check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture, DATA_DIR / "config"))
+    check_key_files((node_toml, DATA_DIR / "keys.json"))
     # Created before rendering, so the bind sources resolve to paths that exist.
     (DATA_DIR / "ollama").mkdir(parents=True, exist_ok=True)
     capture.mkdir(parents=True, exist_ok=True)
     (DATA_DIR / "config").mkdir(parents=True, exist_ok=True)
-    node_toml = DATA_DIR / "config" / "node.toml"
     if node_toml.is_symlink() or not node_toml.is_file():
         # A key-less stand-in, so node-a's bind source exists when it is resolved. The keys
-        # come only once the guard has passed: a refused `up` leaves a running PPE's keys and
-        # keys.json as they were.
+        # come only just before `compose up` (the module's docstring).
         _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
     problems = refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
-    write_keys(PPE_DIR, DATA_DIR)
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
     effective, digest = write_checked(config)
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
         check_unchanged(effective, digest)
-        # Recreated, so node-a reads the keys just written (it reads them only at its start).
-        compose("up", "-d", "--wait", "--force-recreate", file=effective)
+        # Last before `compose up`, so a refusal above leaves a running PPE's keys and
+        # keys.json as they were.
+        write_keys(PPE_DIR, DATA_DIR)
+        # Recreated, so node-a reads the keys just written (it reads them only at its start);
+        # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
+        compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
