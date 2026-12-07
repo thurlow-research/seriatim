@@ -1,6 +1,7 @@
 """TD-slice-1 §8.1: configuration (C1 to C11; C8 is `main([])`, which serves as in S1), and
 TD-slice-4a's two exposure settings (S4a-3): the probe timeout's range, and X9's refusal of
-the exposure fixture outside test mode.
+the exposure fixture outside test mode; and X7, REQ-15 lifted (S4a-4): the listen address
+and port.
 
 From S2 the sidecar refuses to start with no keys unless `ALLOW_UNAUTHENTICATED` is set
 (TD-slice-2 Q13). So wherever these tests load settings with neither, `load` and `refused`
@@ -206,12 +207,14 @@ def warnings_in(caplog) -> list[str]:
 
 
 @pytest.mark.td("C5")
-def test_non_loopback_listen_is_refused_even_with_allow_unauthenticated(caplog):
-    # The flag never relaxes the listen address (TD-slice-2 S2-R2), and settings that a step
-    # refuses log no startup warning.
-    refused(env(listen_host=ALL_INTERFACES), P + "LISTEN_HOST")
+def test_non_loopback_listen_is_refused_with_allow_unauthenticated(caplog):
+    # The flag never relaxes the listen address (TD-slice-2 S2-R2), keys or not, and settings
+    # that a step refuses log no startup warning. From S4a-4, keys without the flag accept it
+    # (X7; TD-slice-4a Appendix B).
     with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
         refused(env(listen_host=ALL_INTERFACES, allow_unauthenticated="true"), P + "LISTEN_HOST")
+        with pytest.raises(ConfigError, match=P + "LISTEN_HOST"):
+            load_settings(env(listen_host=ALL_INTERFACES, allow_unauthenticated="true"))
     assert warnings_in(caplog) == []
 
 
@@ -429,23 +432,97 @@ def test_dotenv_is_ignored(tmp_path, monkeypatch):
     assert load({}).slots == 1
 
 
+NOT_LITERALS = ["example.com", "localhost", "", " 127.0.0.1", "127.1", "::%eth0", "::1%1"]
+NON_LOOPBACK = [ALL_INTERFACES, "::", "192.0.2.10", "::ffff:127.0.0.1", "::ffff:192.0.2.10"]
+NEEDS_KEYS = "keys ([[keys]] in the SERIATIM_NODE_CONFIG file)"
+NEEDS_NO_FLAG = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED unset"
+
+
+def every_mode(keys: bool, allow: bool) -> dict[str, str]:
+    """`load_settings`'s environment for one mode: the baseline key file or none, the flag
+    set or not."""
+    return (BASELINE if keys else {}) | (env(allow_unauthenticated="true") if allow else {})
+
+
 @pytest.mark.td("C11")
-@pytest.mark.parametrize("allow", ["false", "true"])
-@pytest.mark.parametrize(
-    "host", ["192.0.2.10", "::", "example.com", "localhost", ALL_INTERFACES, "::ffff:127.0.0.1", ""]
-)
-def test_listen_host_refused(host, allow):
-    err = refused(env(listen_host=host, allow_unauthenticated=allow), P + "LISTEN_HOST")
-    assert str(err) == (
-        f"SERIATIM_NODE_LISTEN_HOST: {host!r} is not a loopback IP literal;"
-        " a non-loopback address needs keys and the exposure check (S4a)"
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("keys", [False, True])
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("host", NOT_LITERALS)
+def test_listen_host_must_be_an_ip_literal_without_a_zone(host, allow, keys):
+    with pytest.raises(ConfigError) as e:
+        load_settings(every_mode(keys, allow) | env(listen_host=host))
+    assert str(e.value) == (
+        f"SERIATIM_NODE_LISTEN_HOST: {host!r} is not an IP literal without a zone"
     )
 
 
 @pytest.mark.td("C11")
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("keys", [False, True])
+@pytest.mark.parametrize("allow", [False, True])
 @pytest.mark.parametrize("host", ["::1", "127.0.0.2", "127.0.0.1"])
-def test_listen_host_loopback_accepted(host):
-    assert load(env(listen_host=host)).listen_host == host
+def test_listen_host_loopback_accepted_in_every_mode(host, allow, keys):
+    environ = every_mode(keys, allow) | env(listen_host=host)
+    if keys or allow:
+        assert load_settings(environ).listen_host == host
+    else:  # the listen address passes; the keys' own refusal stops it (REQ-15)
+        with pytest.raises(ConfigError) as e:
+            load_settings(environ)
+        assert str(e.value) == config.NO_KEYS
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("host", NON_LOOPBACK)
+def test_a_non_loopback_listen_host_is_accepted_with_keys_and_no_flag(host):
+    """TD-slice-4a §2.6 (REQ-15 lifted; Q15): the wildcards and any other address, with keys
+    and the exposure check, which every sidecar runs."""
+    s = load_settings(every_mode(keys=True, allow=False) | env(listen_host=host))
+    assert s.listen_host == host and len(s.keys) == 1
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize(
+    ("keys", "allow", "missing"),
+    [
+        (False, False, NEEDS_KEYS),
+        (True, True, NEEDS_NO_FLAG),  # S2-R2: whatever the keys
+        (False, True, NEEDS_KEYS + " and " + NEEDS_NO_FLAG),
+    ],
+)
+@pytest.mark.parametrize("host", NON_LOOPBACK)
+def test_a_non_loopback_listen_host_names_what_is_missing(host, keys, allow, missing, caplog):
+    with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
+        with pytest.raises(ConfigError) as e:
+            load_settings(every_mode(keys, allow) | env(listen_host=host))
+    assert str(e.value) == (
+        f"SERIATIM_NODE_LISTEN_HOST: {host!r} is not a loopback address, so it needs {missing}"
+    )
+    assert warnings_in(caplog) == []  # a refused start logs no startup warning
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("keys", [False, True])
+@pytest.mark.parametrize("allow", [False, True])
+def test_the_listen_port_is_never_the_upstreams(keys, allow):
+    """TD-slice-4a §2.6: so the exposure check can never mistake the sidecar for Ollama."""
+    mode = every_mode(keys, allow)
+    for port, url in [
+        ("11435", None),
+        ("12000", "http://127.0.0.1:12000"),
+        ("1", "http://[::1]:1"),
+    ]:
+        environ = mode | env(listen_port=port) | (env(ollama_url=url) if url else {})
+        with pytest.raises(ConfigError) as e:
+            load_settings(environ)
+        assert str(e.value) == (
+            f"SERIATIM_NODE_LISTEN_PORT: {port} is the port of SERIATIM_NODE_OLLAMA_URL;"
+            " listen on another"
+        )
+    started = every_mode(True, allow)  # with keys, so the other ports start in either mode
+    assert load_settings(started | env(listen_port="11436")).listen_port == 11436
+    environ = started | env(listen_port="11435", ollama_url="http://127.0.0.1:11436")
+    assert load_settings(environ).listen_port == 11435
 
 
 def test_settings_reads_no_source_but_its_arguments(monkeypatch):

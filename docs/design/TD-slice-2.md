@@ -28,7 +28,7 @@ T11 and T15.
 - the admin switch routes and their `changed_by` key id (REQ-19a; S4c);
 - a non-loopback listen address with authentication on. REQ-15 also needs the exposure check
   (REQ-19), so that waits for S4a. In S2 the sidecar listens on loopback only, in test mode
-  too (S2-R2);
+  too (S2-R2). S4a-4 lifts it (TD-slice-4a §2.6);
 - reloading keys without a restart. SPEC §6.2 rotates a node's keys by a restart;
 - rate limits, lockouts or quotas on failed keys (SPEC §2 non-goals; T5);
 - TLS (S11) and mTLS (ADR-001 D6, rejected for now);
@@ -36,7 +36,7 @@ T11 and T15.
 
 **Still not deployed.** S1 to S3 are not deployed to GPU nodes (TD-slice-1, "Exposure before
 S4a"). S2 makes the sidecar refuse to start without keys, but the first node deploy still
-needs S4a.
+needs S4a. S4a lifted that barrier (TD-slice-4a, "Deployable after S4a").
 
 ## 1. Files
 
@@ -271,7 +271,8 @@ and the exposure check (S4a) and the flag never relaxes that. The message become
 `SERIATIM_NODE_LISTEN_HOST: '<host>' is not a loopback IP literal; a non-loopback address
 needs keys and the exposure check (S4a)`. Step 5 no longer logs the startup `WARNING`, which
 moves to step 8 (above). The flag's other test-mode relaxations are unchanged (another lock directory, REQ-12b; from S4b the probe fixture, REQ-16). The PPE
-therefore reaches its sidecar through container networking (§6).
+therefore reaches its sidecar through container networking (§6). S4a-4 lifts the rule for
+keys without the flag, and changes the message (TD-slice-4a §2.6).
 
 **Details fixed by the code (S2-2).** S2-2 adds the keys to `config.py`, the startup refusals,
 and the PPE layout of §6. Nothing enforces the keys until S2-3.
@@ -554,7 +555,7 @@ For each request, in this order. The first rule that applies answers it:
 | 6 | **auth** (§2.1 `authorise`): ambiguous, then missing, then invalid, then scope | 400 `AUTH_AMBIGUOUS`, 401 `AUTH_MISSING`, 401 `AUTH_INVALID`, 403 `FORBIDDEN_SCOPE` | **S2** |
 | 7 | `/seriatim/*`: unknown path, wrong method, health | 404, 405, or health | S1 |
 | 8 | `Content-Length` over the limit (buffered routes) | 413 `BODY_TOO_LARGE` | S1 |
-| 9 | gated: `NODE_OFFLINE` (S4c), the exposure codes (S4a), `NODE_STARTING`, busy | 503 or 429 | S1, S4a, S4c |
+| 9 | gated: `NODE_OFFLINE` (S4c), `OLLAMA_EXPOSED` or `EXPOSURE_UNVERIFIED` (S4a, TD-slice-4a §2.4), `NODE_STARTING`, busy | 503 or 429 | S1, S4a, S4c |
 | 10 | the body, the exchange with Ollama | as TD-slice-1 §5 | S1 |
 
 Consequences:
@@ -581,7 +582,7 @@ with the principal in the scope, and is served as S1 serves it.
 | gated, `infer`: `POST /api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | `infer` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | passes | passes |
 | gated, `admin`, known: `POST /api/create` | `admin` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | 403 `FORBIDDEN_SCOPE` | passes |
 | gated, `admin`, unknown: every other method and path, `OPTIONS` included | `admin` | 401 `AUTH_MISSING` | 401 `AUTH_INVALID` | 403 `FORBIDDEN_SCOPE` | passes |
-| *S4a:* `GET /seriatim/status` | `infer` | 401 | 401 | passes (redacted) | passes |
+| `GET /seriatim/status` (S4a, TD-slice-4a §2.5) | `infer` | 401 | 401 | passes (redacted) | passes |
 | *S4c:* `POST /seriatim/admin/offline`, `.../online` | `admin` | 401 | 401 | 403 | passes |
 
 An ambiguous `Authorization` gets 400 `AUTH_AMBIGUOUS` on every row but health. In
@@ -639,7 +640,7 @@ sha256 = "<64 hex digits>"
 |---|---|---|
 | none | `false` | refuses to start, exit 2 (REQ-15) |
 | none | `true` | **unauthenticated test mode**: no request is authenticated; loopback listen only (S2-R2); the startup `WARNING` on stderr, and a `WARNING` line every hour (§2.4) |
-| some | `false` | authenticated; loopback listen only (REQ-15, until S4a) |
+| some | `false` | authenticated; loopback listen only (REQ-15, until S4a); from S4a-4 any IP literal without a zone (TD-slice-4a §2.6) |
 | some | `true` | authenticated (S2-R1); loopback listen only (S2-R2); the other test-mode relaxations still apply (another lock directory, from S4b the probe fixture); the startup `WARNING` and the hourly line too, with the "keys are enforced" message (§2.4, S2-R1) |
 
 The flag's name says "unauthenticated", but it is also S1's test-mode switch (REQ-12b,
@@ -811,7 +812,7 @@ committed. The http tests write their `[[keys]]` file under `tmp_path`.
 | A1 | `read_credentials`, table-driven: no header → `Missing`; `Authorization:` with an empty value → `Missing`; `Bearer` alone → `Missing`; `Bearer <key>` → `Presented` with the exact bytes; `bearer <key>` and `BEARER <key>` → `Presented` (Q8); `Bearer  <key>` (two spaces) → `Presented` (Q9); two `Authorization` headers, equal and different, one of them valid → `Ambiguous("two Authorization headers")`; `Basic <b64>`, `Digest x`, `Token <key>` → `Ambiguous("a scheme other than Bearer")`; `Bearer a b`, `Bearer a\tb`, `Bearer a, Bearer b`, `Bearer\t<key>` and `Bearer \t<key>` (a tab in the separator) → `Ambiguous("whitespace in the key")`. `X-API-Key: <key>` alone, `Cookie: key=<key>`, `Proxy-Authorization: Bearer <key>` alone, and a key only in the query string → `Missing` (S2-R6). Hypothesis: any token of `b64token` characters round-trips to `Presented` with the same bytes, and any token with an embedded space or tab is `Ambiguous` | unit | 13 |
 | A2 | `Keyring.match` and `allows`. With 5 keys, `hmac.compare_digest` (patched in `auth`, counting) is called exactly 5 times when the key matches the first entry, the third, the last, and none; SHA-256 is computed once per call. The matching entry's `Principal` (id and scope) is returned; a key differing in one character, the key's hex hash sent as the key, and an empty token → `None`. `allows` for every (have, need) pair of `INFER`/`ADMIN` × `NONE`/`INFER`/`ADMIN`: only `INFER` needing `ADMIN` is false. `Keyring` refuses 0 entries, 257 entries, a repeated id and a repeated digest (`ValueError`). `new_key()` (S2-1): `seriatim_` followed by 43 base64url characters that decode to 32 bytes, and 100 calls give 100 different keys | unit | 13, 14, §6.2 |
 | A3 | Loading keys. A config file with an `infer` and an `admin` key → `settings.keys` in order, and `keyring(settings)` matches each key with its id and scope; `sha256` in upper case is accepted and equal to the lower-case one. Each of these → `ConfigError` naming `SERIATIM_NODE_KEYS[<i>].<field>` or `SERIATIM_NODE_KEYS`: a table with no `id`, `scope` or `sha256`; an unknown field; `scope = "read"`; an id `Client`, `-a`, 33 characters or empty; a `sha256` of 63 or 65 digits, or with a non-hex digit; `keys = "x"`; 257 tables; two tables with one id (the message names the id); two tables with one hash in different cases (the message names both ids). `SERIATIM_NODE_KEYS` set in the environment → `ConfigError` naming it, even when it is valid JSON (REQ-23; S2-R4). No error message contains a configured `sha256` in either case, including the messages for a malformed `sha256` and a duplicate one | unit | 23, 13 |
-| A4 | Startup refusals (REQ-15). No keys and no `ALLOW_UNAUTHENTICATED` → `ConfigError` naming `SERIATIM_NODE_KEYS`, and `main()` exits 2 with that message on stderr and never calls `uvicorn.run`. No keys with `ALLOW_UNAUTHENTICATED=true` → starts, `keyring` is `None`, the startup `WARNING` is captured. Keys with `ALLOW_UNAUTHENTICATED=true` → starts with a `Keyring`, and the startup `WARNING` is the "keys are enforced" one (S2-R1). `LISTEN_HOST` = `0.0.0.0`, `::` or `192.0.2.10` → `ConfigError` naming `SERIATIM_NODE_LISTEN_HOST` in all four combinations of keys or none, and the flag set or not (S2-R2: the flag never relaxes it); `main()` then exits 2 without calling `uvicorn.run`. `create_app` given `Settings(keys=(), allow_unauthenticated=False)` built directly → `ConfigError` | process | 15, 23 |
+| A4 | Startup refusals (REQ-15). No keys and no `ALLOW_UNAUTHENTICATED` → `ConfigError` naming `SERIATIM_NODE_KEYS`, and `main()` exits 2 with that message on stderr and never calls `uvicorn.run`. No keys with `ALLOW_UNAUTHENTICATED=true` → starts, `keyring` is `None`, the startup `WARNING` is captured. Keys with `ALLOW_UNAUTHENTICATED=true` → starts with a `Keyring`, and the startup `WARNING` is the "keys are enforced" one (S2-R1). `LISTEN_HOST` = `0.0.0.0`, `::` or `192.0.2.10` → `ConfigError` naming `SERIATIM_NODE_LISTEN_HOST` in all four combinations of keys or none, and the flag set or not (S2-R2: the flag never relaxes it); `main()` then exits 2 without calling `uvicorn.run`. From S4a-4 (TD-slice-4a Appendix B) those hosts are refused with no keys, and with the flag whatever the keys, and the message names what is missing; with keys and no flag they are X7's accepted case. `create_app` given `Settings(keys=(), allow_unauthenticated=False)` built directly → `ConfigError` | process | 15, 23 |
 | A5 | `keygen`. `main(["keygen", "--id", "client-a", "--scope", "infer"])` exits 0 and prints the key, a blank line and the table; the key has the Q2 form and decodes to 32 bytes; the table's `sha256` is the SHA-256 of the printed key; written to a config file, the table loads (A3) and the sidecar built from it accepts the printed key with id `client-a` and scope `infer` (one http request). Two runs print different keys. It succeeds with an invalid `SERIATIM_NODE_SLOTS` and an unreadable `SERIATIM_NODE_CONFIG` in the environment (it reads neither), creates no file in the working directory or the lock directory, and calls neither `acquire_singleton` nor `uvicorn.run` (patched). `--scope read`, `--id Bad`, a missing `--id`, a repeated `--id` (`--id a --id b`), a repeated `--scope` (even with the same value), an extra argument, `main(["keygen"])` and `main(["nope"])` each exit 2 with usage on stderr and print no key. `main([])` serves as in S1 (TD-slice-1 C8) | process | §6.2, 23 |
 | A6 | 401 across every route class. With keys configured, for one pair of each class in §4 (every pair of the REQ-5 lists, from `tests/fixtures/route-pairs.json`, plus `POST /api/create`, `OPTIONS /api/tags`, `PUT /api/chat`, `POST /api/new-feature`, `GET /seriatim/nope` and `POST /seriatim/health`): no key → 401 `AUTH_MISSING`; a key that is not configured → 401 `AUTH_INVALID`. Each: `WWW-Authenticate: Bearer` exactly once, `retryable: false`, `replay_safe: true`, `X-Seriatim-Gate: ungated`, the body validates against `ErrorEnvelope` (K-OAS2); `fake_ollama` recorded nothing; every slot is `FREE`. **HEAD requests** (`HEAD /`, `HEAD /api/blobs/sha256:<hex>`, and any other HEAD pair) get no body (RFC 9110 §9.3.2), so for them the test asserts the response status, `WWW-Authenticate` (on a 401) and `X-Seriatim-Gate: ungated`, that the body is empty, and the request log line's `status` and `outcome` (`unauthenticated` for a 401, `forbidden` for a 403). The log line has no `error_code` field, and both 401s log the same status and outcome, so `error_code`, and with it `AUTH_MISSING` against `AUTH_INVALID`, is asserted only on the non-HEAD cases. A7, A8 and A14 treat HEAD the same way | http | 13, 25 |
 | A7 | The scope matrix of §4, for the same pairs as A6: an `infer` key → the `infer` classes pass (the gated ones get Ollama's answer with `X-Seriatim-Gate: acquired`, the ungated ones `ungated`), and every `admin` class gets 403 `FORBIDDEN_SCOPE`, including unknown endpoints, `/seriatim/nope`, `POST /seriatim/health`, `POST /seriatim/admin/offline` and `POST /seriatim/admin/online` (not yet served, so unknown `/seriatim/*` paths, S2-R3), `GET /seriatim/admin/offline` (a wrong method there), and §4's exact-matching cases `GET /seriatim/health/`, `GET /SERIATIM/HEALTH`, `GET /api/tags/` and `POST /API/chat`. Each 403 has no `WWW-Authenticate`, `error_code: FORBIDDEN_SCOPE`, `retryable: false`, `replay_safe: true`, `source: sidecar`, `node` equal to `settings.id`, `X-Seriatim-Gate: ungated`, and the body validates against `ErrorEnvelope` (K-OAS2); nothing recorded upstream and no slot taken. An `admin` key → every class passes; `/seriatim/nope`, `/seriatim/admin/offline` and `GET /seriatim/health/` get 404, `POST /seriatim/health` gets 405, and `GET /SERIATIM/HEALTH` is forwarded to Ollama. A 403's log line has `client` equal to the `infer` key's id. From TD-slice-3's S3-3, the three gated `/v1` pairs are sent `{}` rather than an empty body, which REQ-9's check refuses (TD-slice-3 §3, Appendix B); the scope rules checked are unchanged. (Once S4c serves the admin switch, its own tests show an `infer` key's 403 there; these cases keep passing, because the route's scope stays `admin`.) | http | 14, 5, 25 |
@@ -846,7 +847,7 @@ a case of the ID named here; none is dropped.
 | M1 | A7 | An `infer` key on `POST /seriatim/admin/offline` and `.../online`, and on `GET /seriatim/admin/offline` (a wrong method), → 403 (S2-R3: unknown `/seriatim/*` paths need `admin`). After S4c the same cases still give 403, because those routes are `admin` in the contract; S4c's own tests cover them as served routes |
 | M2 | A7, A9 | The 403 (A7) and the 400 `AUTH_AMBIGUOUS` (A9) each assert `ErrorEnvelope`, `retryable: false`, `replay_safe: true`, `source: sidecar` and `X-Seriatim-Gate: ungated` (REQ-25) |
 | M3 | A12 | Keys with the flag set → the hourly `WARNING` still fires, with the "keys are enforced" message (S2-R1) |
-| M4 | A4 | A non-loopback `LISTEN_HOST` is refused with the flag and no keys, and in every other combination (S2-R2) |
+| M4 | A4 | A non-loopback `LISTEN_HOST` is refused with the flag and no keys, and in every other combination (S2-R2); from S4a-4, in every combination but keys without the flag (TD-slice-4a X7) |
 | M5 | A11 | A wrong key, `Basic <secret>`, `Bearer <secret> x`, and a secret only in `X-API-Key`, `Cookie` or the query string: never in a log line, body or header |
 | M6 | A11 | An authenticated request with `?key=<secret>`: Ollama receives the query string unchanged, because REQ-6 forwards it byte for byte (REQ-13 records the risk); the log never contains it (S2-R6) |
 | M7 | A11 | Each auth refusal's line: `outcome` `unauthenticated`, `forbidden` or `rejected`, at `INFO` |

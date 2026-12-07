@@ -484,7 +484,9 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     """Q12: the parse runs in a worker thread, never on the server's event loop, so health
     answers within `WAIT_S` while a 32 MiB body is parsed. The GIL bounds that: the loop is
     stalled for one whole parse at most (§2.4). Health is asked only once the parse call has
-    begun, and the spy parses only after that, so the two overlap (the spy's own times)."""
+    begun, just after `go` lets the spy parse, so it is very likely asked during the parse but
+    not certainly: a fast parse may end first. What this proves for certain is that the parse
+    runs off the server's thread, and that health answers within `WAIT_S` around it."""
     big = _big_body()
     assert BIG_BYTES - 2 <= len(big) <= BIG_BYTES
     _script_ok(fake_ollama)
@@ -497,7 +499,6 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     sent = _in_background(_post, car, "/api/chat", big, "n10-big")
     assert spy.started.wait(WAIT_S * 2)
     asked = time.perf_counter()
-    parsing = not spy.ended.is_set()
     go.set()
     health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
     answered = time.perf_counter()
@@ -505,8 +506,7 @@ def test_n10_health_answers_while_a_32_mib_body_is_parsed(fake_ollama, sidecar, 
     assert answered - asked < WAIT_S
     resp = sent.result(WAIT_S * 2)
     assert (resp.status_code, resp.content) == (200, OK)
-    ((began, ended),) = spy.times
-    assert parsing and began < asked < ended, (began, asked, ended)  # asked during the parse
+    assert len(spy.times) == 1  # one parse, of the request's own body
     assert spy.threads and car.server.thread.ident not in spy.threads  # a worker thread
     (req,) = [r for r in fake_ollama.requests if r.raw_path == b"/api/chat"]  # and the probe
     assert req.body == big

@@ -676,21 +676,28 @@ def test_no_keys_with_the_flag_starts_in_test_mode(node_env, monkeypatch, tmp_pa
 
 
 @pytest.mark.td("A4")
-@pytest.mark.parametrize("with_keys", [False, True])
-@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.td("X7")
+@pytest.mark.parametrize(
+    ("with_keys", "allow", "missing"),
+    [
+        (False, False, "keys ([[keys]] in the SERIATIM_NODE_CONFIG file)"),
+        (False, True, "keys ([[keys]] in the SERIATIM_NODE_CONFIG file) and {allow} unset"),
+        (True, True, "{allow} unset"),  # S2-R2: the flag never relaxes it, keys or not
+    ],
+)
 @pytest.mark.parametrize("host", NON_LOOPBACK)
-def test_a_non_loopback_listen_host_is_always_refused(
-    node_env, monkeypatch, tmp_path, capsys, caplog, host, allow, with_keys
+def test_a_non_loopback_listen_host_needs_keys_and_no_flag(
+    node_env, monkeypatch, tmp_path, capsys, caplog, host, allow, with_keys, missing
 ) -> None:
-    """S2-R2: the flag never relaxes the listen address, with keys or without."""
+    """TD-slice-4a §2.6 (S4a-4): refused with no keys, and with the flag whatever the keys;
+    the message names what is missing, and `main()` exits 2 without serving."""
     environ = {P + "LISTEN_HOST": host}
     if allow:
         environ[P + "ALLOW_UNAUTHENTICATED"] = "true"
     if with_keys:
         environ |= config_file(tmp_path, key_tables([("client-a", "infer", new_key())]))
-    expected = (
-        f"{P}LISTEN_HOST: {host!r} is not a loopback IP literal;"
-        " a non-loopback address needs keys and the exposure check (S4a)"
+    expected = f"{P}LISTEN_HOST: {host!r} is not a loopback address, so it needs " + missing.format(
+        allow=P + "ALLOW_UNAUTHENTICATED"
     )
     with caplog.at_level(logging.WARNING, logger="seriatim_node.config"):
         assert refused(environ) == expected
@@ -699,6 +706,40 @@ def test_a_non_loopback_listen_host_is_always_refused(
         monkeypatch.setenv(name, value)
     assert app.main([]) == 2
     assert capsys.readouterr().err == f"seriatim-node: {expected}\n"
+    assert node_env == [] and app._SINGLETON_FD is None
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("host", NON_LOOPBACK)
+def test_keys_and_no_flag_serve_a_non_loopback_listen_host(
+    node_env, monkeypatch, tmp_path, host
+) -> None:
+    """TD-slice-4a §2.6 (S4a-4): with keys and without the flag, `main()` hands the address to
+    uvicorn as configured."""
+    environ = config_file(tmp_path, key_tables([("client-a", "infer", new_key())]))
+    environ[P + "LISTEN_HOST"] = host
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    locked: list[object] = []  # without the flag the lock is the system one, so it is faked
+    monkeypatch.setattr(app, "acquire_singleton", locked.append)
+    assert app.main([]) == 0
+    ((_, kwargs),) = node_env
+    assert (kwargs["host"], kwargs["port"], len(locked)) == (host, 11434, 1)
+
+
+@pytest.mark.td("X7")
+@pytest.mark.parametrize("host", ["localhost", "example.com", "::%1"])
+def test_main_exits_2_on_a_listen_host_that_is_not_a_literal(
+    node_env, monkeypatch, tmp_path, capsys, host
+) -> None:
+    environ = config_file(tmp_path, key_tables([("client-a", "infer", new_key())]))
+    environ[P + "LISTEN_HOST"] = host
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    assert app.main([]) == 2
+    assert capsys.readouterr().err == (
+        f"seriatim-node: {P}LISTEN_HOST: {host!r} is not an IP literal without a zone\n"
+    )
     assert node_env == [] and app._SINGLETON_FD is None
 
 
