@@ -26,6 +26,7 @@ import http.client
 import json
 import math
 import os
+import secrets
 import socket
 import statistics
 import struct
@@ -65,7 +66,8 @@ BODY_TIMEOUT_S = float(NODE_ENV["SERIATIM_NODE_BODY_TIMEOUT_S"])  # bounds P4's 
 OLLAMA_PORT = urlsplit(NODE_ENV["SERIATIM_NODE_OLLAMA_URL"]).port
 MODEL = "qwen2.5:0.5b"
 EMBED_MODEL = "all-minilm:22m"
-# node-a's num_ctx limits (TD-slice-3 §6): ppe/node.toml, which compose.yaml mounts for it.
+# node-a's num_ctx limits (TD-slice-3 §6), read from ppe/node.toml. compose.yaml mounts
+# ppe/data/config/node.toml, the copy `ppe/ppe up` writes with the keys' tables appended.
 NODE_TOML = ROOT / "ppe" / "node.toml"
 LIMITS = {
     t["pattern"]: t["max"]
@@ -863,14 +865,19 @@ def test_p9_ollama_reads_a_folded_options_key_and_the_sidecar_checks_it():
 
 
 @cache
-def node_status() -> jsonschema.Draft202012Validator:
-    """The contract's `NodeStatus`, whose local `$ref`s resolve within the contract, with
-    formats checked, as ST4 does."""
+def contract_schema(name: str) -> jsonschema.Draft202012Validator:
+    """A schema of the contract, whose local `$ref`s resolve within the contract, with formats
+    checked, as ST4 does."""
     components = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))["components"]
     return jsonschema.Draft202012Validator(
-        {**components["schemas"]["NodeStatus"], "components": components},
+        {**components["schemas"][name], "components": components},
         format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
     )
+
+
+def node_status() -> jsonschema.Draft202012Validator:
+    """The contract's `NodeStatus`."""
+    return contract_schema("NodeStatus")
 
 
 def status(headers: dict[str, str]) -> dict:
@@ -892,9 +899,38 @@ def by_name(models: list[dict]) -> list[dict]:
 HOLDER = ("path", "model", "request_id")  # the fields an `infer` key sees as null (REQ-5)
 
 
+def assert_unauthorized(headers: dict[str, str], code: str, message: str) -> None:
+    """A gated request without a valid key, in the deployed topology: the contract's
+    `Unauthorized` response (SPEC REQ-13), as A6 asserts it in process."""
+    request_id = rid(f"p10-{code.lower()}")
+    r = httpx.post(
+        f"{BASE_URL}/api/chat",
+        json=chat("Say hi.", 4, stream=False),
+        headers={**headers, "x-request-id": request_id},
+        timeout=30,
+    )
+    assert r.status_code == 401, r.text
+    assert r.headers.get_list("www-authenticate") == ["Bearer"]
+    assert r.headers.get_list("x-seriatim-gate") == ["ungated"]
+    assert r.headers.get_list("x-seriatim-node") == [NODE_ID]
+    assert r.headers.get_list("x-request-id") == [request_id]
+    doc = r.json()
+    contract_schema("ErrorEnvelope").validate(doc)
+    assert doc["error_code"] == code and doc["error"] == message
+    assert (doc["retryable"], doc["replay_safe"]) == (False, True)
+    assert (doc["source"], doc["node"]) == ("sidecar", NODE_ID)
+    assert "hint" not in doc
+
+
 @pytest.mark.td("P10")
 def test_p10_status_through_the_sidecar_for_the_infer_and_the_admin_key():
     wait_free()
+    # With keys configured, a gated request needs one (REQ-13): none, or a key in keygen's
+    # format that no table holds, gets 401 before the gate, through the published port.
+    assert_unauthorized({}, "AUTH_MISSING", "a Bearer key is required")
+    wrong = {"authorization": f"Bearer seriatim_{secrets.token_urlsafe(32)}"}
+    assert wrong != infer() and wrong != admin()
+    assert_unauthorized(wrong, "AUTH_INVALID", "the key is not valid")
     request_id = rid("p10-held")
     with httpx.Client(timeout=GENERATION_TIMEOUT, headers=infer()) as client:
         with client.stream(
