@@ -705,19 +705,37 @@ def test_each_up_makes_new_keys(isolated, good, monkeypatch):
     assert len(config["keys"]) == 2  # replaced, not appended to
 
 
-def test_the_keys_are_written_before_the_configuration_is_rendered(isolated, good, monkeypatch):
-    """So node-a's config file exists, a real file, when its bind source is resolved."""
+def test_node_a_s_config_exists_key_less_when_the_configuration_is_rendered(
+    isolated, good, monkeypatch
+):
+    """So its bind source resolves to a real file; the keys come only after the guard."""
     docker = FakeDocker(good)
     seen = []
 
     def run(*cmd, capture=False):
         if "config" in cmd:
-            seen.append((isolated / "data" / "config" / "node.toml").is_file())
+            path = isolated / "data" / "config" / "node.toml"
+            seen.append((path.is_file(), path.read_text(encoding="utf-8")))
+            assert not (isolated / "data" / "keys.json").exists()
         return docker(*cmd, capture=capture)
 
     monkeypatch.setattr(g, "run", run)
     assert g.main(["up", "--ci"]) == 0
-    assert seen == [True]
+    assert seen == [(True, NODE_TOML)]
+    written_keys(isolated / "data")
+
+
+def test_a_refused_up_leaves_the_running_ppe_s_keys_as_they_were(isolated, good, monkeypatch):
+    """A second `up` that the guard refuses changes neither keys.json nor node-a's config, so
+    a PPE still running keeps answering the keys the tests read."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    assert g.main(["up", "--ci"]) == 0
+    data = isolated / "data"
+    before = [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")]
+    bad = change(good, lambda c: c[S]["dbg-a"].update(privileged=True))
+    monkeypatch.setattr(g, "run", FakeDocker(bad))
+    assert g.main(["up", "--ci"]) == 1
+    assert [(data / f).read_bytes() for f in ("keys.json", "config/node.toml")] == before
 
 
 def test_a_symlink_where_a_key_file_goes_is_replaced_not_followed(isolated, good, monkeypatch):

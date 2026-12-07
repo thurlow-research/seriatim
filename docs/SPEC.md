@@ -312,8 +312,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     on macOS, `/run/seriatim` on Linux. On macOS that is outside Homebrew's tree, whose
     directories may belong to an unprivileged user, or may not exist (Apple Silicon uses
     `/opt/homebrew`). Every account therefore meets the same lock.
-  - **No override in production.** `SERIATIM_NODE_LOCK_DIR` can change it only in PPE and
-    test mode (`ALLOW_UNAUTHENTICATED=true`). That way two production sidecars can never be
+  - **No override in production.** `SERIATIM_NODE_LOCK_DIR` can change it only in test
+    mode (`ALLOW_UNAUTHENTICATED=true`); from S4a-5 the PPE runs as a node and sets the default. That way two production sidecars can never be
     configured apart.
   - **Second line of defence.** The local-only check (REQ-53) also verifies that exactly one
     sidecar process runs on the host.
@@ -353,9 +353,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   *Tests:* TD-slice-2 §8: A2, A7.
 - **REQ-15. Fail closed on missing keys.**
   - With no keys configured, the sidecar MUST refuse to start, unless
-    `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true` is set. That setting exists for tests (and, until
-    S4a, for the PPE, which runs with keys from S4a-5, §8.3); it logs a `WARNING` at startup and, from S2, every hour, whether or not keys are
-    configured (ruling S2-R1). The hourly `WARNING` line is written whatever
+    `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true` is set. That setting exists for tests (and,
+    until S4a-5, for the PPE, which runs with keys from then on, §8.3); it logs a `WARNING` at
+    startup and, from S2, every hour, whether or not keys are configured (ruling S2-R1). The hourly `WARNING` line is written whatever
     `SERIATIM_NODE_LOG_LEVEL` says (TD-slice-2 §2.4).
   - When keys are configured, `ALLOW_UNAUTHENTICATED=true` MUST NOT disable authentication
     (ruling S2-R1).
@@ -769,7 +769,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       administrator (`root:wheel` on macOS, `root` on Linux), so no other account can
       rename or replace it;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
-      change it only in PPE and test mode;
+      change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
+      runs in from S4a-5;
     - on POSIX, mode 0700 for the directory and 0600 for the file. On Windows the
       directory's ACL (REQ-57) protects it, because a file mode means nothing there.
     - **`seriatim-node init-state`** is a first-install step. It creates the directory and an

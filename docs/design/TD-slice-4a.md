@@ -870,8 +870,11 @@ So the PPE runs a non-loopback listen address with keys and the real exposure ch
 Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
 
 **Fixed by S4a-5** (§1 rows 14, 15 and 17 to 19):
-- **The files `ppe/ppe up` writes,** before it renders the configuration, so the bind source
-  exists when the guard resolves it (`tools/ppe_guard.py`'s `write_keys`):
+- **The files `ppe/ppe up` writes,** only once the effective configuration has passed the
+  guard (`tools/ppe_guard.py`'s `write_keys`), so a refused `up` leaves a running PPE's keys
+  and `keys.json` as they were. Until then, if `ppe/data/config/node.toml` is missing or a
+  symlink, a key-less copy of `ppe/node.toml` stands in, so the bind source exists when the
+  guard resolves it:
   - `ppe/data/keys.json`, mode 0600: `{"infer": <key>, "admin": <key>}`. Each key is
     `seriatim_` and 43 base64url characters, `keygen`'s format; the guard is standard library
     only, so it makes them itself rather than running `seriatim-node keygen`;

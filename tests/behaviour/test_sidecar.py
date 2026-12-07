@@ -503,6 +503,7 @@ def test_p1_the_bytes_ollama_receives_are_the_bytes_sent_and_num_ctx_is_loaded()
         assert (wire.method, wire.target) == (b"POST", b"/api/generate")
         assert wire.body == body
         assert wire.headers["content-length"] == [str(len(body)).encode()]
+        assert "authorization" not in wire.headers  # the key never reaches Ollama (ADR §5.3)
         ps = {m["name"]: m for m in httpx.get(f"{DIRECT_URL}/api/ps", timeout=30).json()["models"]}
         assert ps[MODEL]["context_length"] == num_ctx, ps[MODEL]
         print(f"P1 num_ctx {num_ctx}: {len(body)} bytes on the wire, equal; context_length ok")
@@ -999,11 +1000,12 @@ def test_p11_a_listener_on_ollama_s_port_beyond_loopback_makes_node_a_refuse_gat
         assert status(infer())["ollama"]["exposure"] == "exposed"
         print(f"P11 exposed: OLLAMA_EXPOSED, health {health.json()['reasons']}")
     finally:
-        stop_exposure(listen)  # whatever happened above
-    wait_for(f"the listener on {where} to stop", lambda: not listening(where), timeout=10)
-
-    t_start = restart_node()
-    wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
+        # Whatever happened above: the listener stopped and node-a restarted without it, so
+        # a failure here never leaves an exposed node for P7.
+        stop_exposure(listen)
+        wait_for(f"the listener on {where} to stop", lambda: not listening(where), timeout=10)
+        t_start = restart_node()
+        wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
     wait_free()  # the gate probe is admitted: 404 from Ollama, `acquired`
     assert status(infer())["ollama"]["exposure"] == "local_only"
     summary(

@@ -42,7 +42,8 @@ checked, not paths a symlink could redirect after the check.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
-format, before it renders the configuration:
+format, once the effective configuration has passed the guard (a refused `up` changes neither
+file; until then a key-less copy of ppe/node.toml stands in, so the bind source exists):
 - `ppe/data/keys.json` (mode 0600) holds the two keys, for the PPE tests to send;
 - `ppe/data/config/node.toml` is ppe/node.toml with the two `[[keys]]` tables (their SHA-256
   digests, never the keys) appended; compose.yaml binds it read-only into node-a. It is mode
@@ -409,11 +410,17 @@ def up(ci: bool) -> None:
     (DATA_DIR / "ollama").mkdir(parents=True, exist_ok=True)
     capture.mkdir(parents=True, exist_ok=True)
     (DATA_DIR / "config").mkdir(parents=True, exist_ok=True)
-    write_keys(PPE_DIR, DATA_DIR)
+    node_toml = DATA_DIR / "config" / "node.toml"
+    if node_toml.is_symlink() or not node_toml.is_file():
+        # A key-less stand-in, so node-a's bind source exists when it is resolved. The keys
+        # come only once the guard has passed: a refused `up` leaves a running PPE's keys and
+        # keys.json as they were.
+        _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
     problems = refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
+    write_keys(PPE_DIR, DATA_DIR)
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
     effective, digest = write_checked(config)
     try:
