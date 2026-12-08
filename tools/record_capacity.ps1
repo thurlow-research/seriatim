@@ -82,8 +82,15 @@ try {
     if ($UvArchive) { $expected = $UvSha256 }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('record-capacity.' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tmp | Out-Null
+    # New-Item would make a missing TEMP too, so that is refused first.
+    $base = [System.IO.Path]::GetTempPath()
+    if (-not (Test-Path -LiteralPath $base -PathType Container)) {
+        Stop-Recording 'no temporary directory could be made; nothing was run.'
+    }
+    $dir = Join-Path $base ('record-capacity.' + [guid]::NewGuid().ToString('N'))
+    try { New-Item -ItemType Directory -Path $dir | Out-Null }
+    catch { Stop-Recording 'no temporary directory could be made; nothing was run.' }
+    $tmp = $dir
     # The machine's uv settings don't apply: no configuration file (--no-config below), and no
     # UV_ variable but these four, so the environment is the source tree's own .venv.
     $honoured = 'UV_CACHE_DIR', 'UV_PYTHON_INSTALL_DIR', 'UV_PYTHON', 'UV_OFFLINE'
@@ -157,10 +164,6 @@ try {
     if (-not (Test-Path -LiteralPath $out -PathType Leaf)) {
         Stop-Recording 'the capture tool wrote no file; nothing was recorded.'
     }
-
-    Write-Output ''
-    Write-Output "Recorded: $out"
-    Write-Output 'Give this file to the dev session.'
 } catch [System.OperationCanceledException] {
     [Console]::Error.WriteLine($_.Exception.Message)
     $code = 1
@@ -178,5 +181,11 @@ try {
             $code = 1
         }
     }
+}
+# The success lines come last, once the temporary directory is gone.
+if ($code -eq 0) {
+    Write-Output ''
+    Write-Output "Recorded: $out"
+    Write-Output 'Give this file to the dev session.'
 }
 exit $code

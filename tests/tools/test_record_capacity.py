@@ -153,29 +153,10 @@ class Rig:
         uv_sha256: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """The platform's script in the pasted line's form, without the fetch."""
-        options = [
-            (flag, str(value))
-            for flag, value in (
-                ("source", source),
-                ("uv-archive", uv_archive),
-                ("uv-sha256", uv_sha256),
-            )
-            if value is not None
-        ]
+        argv = _argv(args, source=source, uv_archive=uv_archive, uv_sha256=uv_sha256)
         if WINDOWS:
-            shell = shutil.which("powershell") or shutil.which("pwsh")
-            assert shell is not None
-            names = {"source": "-Source", "uv-archive": "-UvArchive", "uv-sha256": "-UvSha256"}
-            words = [_ps_quote(a) for a in args]
-            for flag, value in options:
-                words += [names[flag], _ps_quote(value)]
-            command = (
-                f"& ([scriptblock]::Create((Get-Content -Raw {_ps_quote(str(PS1))}))) "
-                + " ".join(words)
-            )
-            argv = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "ByPass"]
             return subprocess.run(
-                [*argv, "-Command", command],
+                argv,
                 cwd=self.work,
                 env=self.env,
                 stdin=subprocess.DEVNULL,
@@ -183,12 +164,9 @@ class Rig:
                 text=True,
                 timeout=TIMEOUT_S,
             )
-        posix_args = list(args)
-        for flag, value in options:
-            posix_args += [f"--{flag}", value]
         with SH.open("rb") as script:
             done = subprocess.run(
-                ["sh", "-s", "--", *posix_args],
+                argv,
                 cwd=self.work,
                 env=self.env,
                 stdin=script,
@@ -212,6 +190,49 @@ class Rig:
         return {
             p: (self.home / p).read_bytes() if (self.home / p).exists() else None for p in PROFILES
         }
+
+
+def _argv(
+    args: Sequence[str],
+    *,
+    source: Path | str | None,
+    uv_archive: Path | str | None,
+    uv_sha256: str | None,
+) -> list[str]:
+    """The command that runs the platform's script; on POSIX, its standard input is SH."""
+    options = [
+        (flag, str(value))
+        for flag, value in (
+            ("source", source),
+            ("uv-archive", uv_archive),
+            ("uv-sha256", uv_sha256),
+        )
+        if value is not None
+    ]
+    if WINDOWS:
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        assert shell is not None
+        names = {"source": "-Source", "uv-archive": "-UvArchive", "uv-sha256": "-UvSha256"}
+        words = [_ps_quote(a) for a in args]
+        for flag, value in options:
+            words += [names[flag], _ps_quote(value)]
+        command = (
+            f"& ([scriptblock]::Create((Get-Content -Raw {_ps_quote(str(PS1))}))) "
+            + " ".join(words)
+        )
+        return [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "ByPass",
+            "-Command",
+            command,
+        ]
+    posix_args = list(args)
+    for flag, value in options:
+        posix_args += [f"--{flag}", value]
+    return ["sh", "-s", "--", *posix_args]
 
 
 def _ps_quote(value: str) -> str:
@@ -512,6 +533,87 @@ def test_a_tool_that_fails_after_writing_leaves_no_file(rig: Rig, checkout: Chec
     )
     assert rig.recordings() == []
     assert rig.script_temp_left() == []
+
+
+@pytest.mark.td("CP9")
+def test_a_missing_temporary_directory_is_refused(rig: Rig, checkout: Checkout) -> None:
+    missing = str(rig.root / "missing")
+    rig.env.update({"TEMP": missing, "TMP": missing} if WINDOWS else {"TMPDIR": missing})
+    done = _record(rig, checkout)
+    _assert_refused(
+        rig, done, "record_capacity: no temporary directory could be made; nothing was run."
+    )
+    assert not Path(missing).exists()
+
+
+@pytest.mark.td("CP9")
+@pytest.mark.skipif(
+    not WINDOWS and os.geteuid() == 0, reason="root removes a file whatever its directory's mode"
+)
+def test_a_temporary_directory_that_cannot_be_removed_is_named_and_fails(
+    rig: Rig, checkout: Checkout
+) -> None:
+    # The tool waits, before it writes its file, until the test has put a file the script
+    # can't remove in its directory: in a directory without write permission, or on Windows
+    # held open by this process.
+    ready = rig.root / "ready"
+    source = checkout.source(rig.root / "source")
+    capture = source / "node" / "seriatim_node" / "capture.py"
+    text = capture.read_text(encoding="utf-8")
+    written = '    out.write(f"written: {args.out.resolve()}\\n")\n'
+    assert written in text
+    wait = (
+        "    for _ in range(6000):\n"
+        f"        if os.path.exists({str(ready)!r}):\n"
+        "            break\n"
+        '        __import__("time").sleep(0.01)\n'
+    )
+    capture.write_text(text.replace(written, wait + written), "utf-8")
+    argv = _argv(
+        [checkout.head], source=source, uv_archive=checkout.uv_archive, uv_sha256=checkout.uv_sha256
+    )
+    held = None
+    try:
+        with (
+            SH.open("rb") as script,
+            subprocess.Popen(
+                argv,
+                cwd=rig.work,
+                env=rig.env,
+                stdin=subprocess.DEVNULL if WINDOWS else script,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as proc,
+        ):
+            deadline = time.monotonic() + TIMEOUT_S
+            while not rig.script_temp_left() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            (tmp,) = rig.script_temp_left()
+            locked = tmp / "locked"
+            locked.mkdir()
+            held = (locked / "held").open("w", encoding="utf-8")
+            if not WINDOWS:
+                held.close()
+                locked.chmod(0o555)
+            ready.touch()
+            stdout_b, stderr_b = proc.communicate(timeout=TIMEOUT_S)
+        stdout = stdout_b.decode("utf-8", "replace")
+        stderr = stderr_b.decode("utf-8", "replace")
+        assert proc.returncode != 0, stdout + stderr
+        assert rig.script_temp_left() == [tmp]
+        last = stderr.strip().splitlines()[-1]
+        assert last.startswith("record_capacity: the temporary directory "), stderr
+        assert f"{tmp.name} could not be removed" in last
+        assert last.endswith("remove it by hand.")
+        assert "Recorded:" not in stdout
+        assert NEXT_STEP not in stdout
+    finally:
+        if held is not None:
+            held.close()
+        for d in rig.script_temp_left():
+            if (d / "locked").exists():
+                (d / "locked").chmod(0o755)
+            shutil.rmtree(d)
 
 
 @pytest.mark.td("CP9")

@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/$SHA/tools/record_capacity.sh | sh -s -- $SHA
+          curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/$SHA/tools/record_capacity.sh | sh -s -- $SHA
       - name: The pasted line (Windows)
         if: runner.os == 'Windows'
         shell: cmd

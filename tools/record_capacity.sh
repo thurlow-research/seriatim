@@ -3,7 +3,7 @@
 # the nodes"; S4b-1r). macOS and Linux; tools/record_capacity.ps1 is the Windows script. Pasted
 # as one line, with <sha> a commit pushed to main:
 #
-#   curl -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.sh | sh -s -- <sha>
+#   curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/<sha>/tools/record_capacity.sh | sh -s -- <sha>
 #
 # It fetches a pinned uv release, checked against the SHA-256 below for this platform, and
 # the repository's archive at <sha>; installs seriatim-node's dependencies from uv.lock with
@@ -85,8 +85,10 @@ main() {
         curl --proto '=https' --tlsv1.2 -fsSL -o "$2" "$1"
     }
 
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/record-capacity.XXXXXXXX")
-    trap 'rm -rf "$tmp"' EXIT
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/record-capacity.XXXXXXXX" 2>/dev/null) ||
+        refuse "no temporary directory could be made; nothing was run."
+    # Removed on every exit; a directory that can't be removed is one sentence and exit 1.
+    trap 'status=$?; remove_tmp || status=1; exit "$status"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -150,7 +152,21 @@ main() {
     fi
     [ -f "$out" ] || refuse "the capture tool wrote no file; nothing was recorded."
 
+    # The success lines come last, once the temporary directory is gone.
+    remove_tmp || exit 1
     printf '\nRecorded: %s\nGive this file to the dev session.\n' "$out"
+}
+
+# Removes the temporary directory, once; if it can't, says so in one sentence and fails.
+remove_tmp() {
+    [ -n "${tmp-}" ] || return 0
+    dir=$tmp
+    tmp=
+    if rm -rf "$dir" 2>/dev/null && [ ! -e "$dir" ]; then
+        return 0
+    fi
+    printf 'record_capacity: the temporary directory %s could not be removed; remove it by hand.\n' "$dir" >&2
+    return 1
 }
 
 # The whole script is read before it runs, and nothing it runs reads the pipe it came from.
