@@ -1013,7 +1013,7 @@ def test_linux_only_the_unified_line_names_the_unit_and_its_path_may_hold_a_colo
 @pytest.mark.td("CP7")
 def test_a_cgroup_file_not_utf8_is_an_oserror_naming_it(tmp_path: Path):
     path = tmp_path / "cgroup"
-    path.write_bytes(b"0::/\xff.service\n")
+    path.write_bytes(b"0:" + b":/\xff.service\n")  # split, or ip-literals reads it as IPv6
     with pytest.raises(OSError) as raised:
         host_module._text(path)
     e = raised.value
