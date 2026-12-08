@@ -244,7 +244,7 @@ def test_a_measurement_held_past_the_bound_times_out_and_starts_no_other(quick):
     gate = threading.Event()
     measure = Counting(gate=gate)
     log = Log()
-    s = sampler(measure, clock=time.monotonic, timeout_s=quick, max_age_s=0.0, log=log)
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick, max_age_s=0.0, log=log)
     try:
         t0 = time.perf_counter()
         doc = get(s)
@@ -266,7 +266,7 @@ def test_a_measurement_held_past_the_bound_times_out_and_starts_no_other(quick):
 @pytest.mark.td("M14")
 def test_a_late_waiter_waits_only_until_the_give_up_instant(quick):
     gate = threading.Event()
-    s = sampler(Counting(gate=gate), clock=time.monotonic, timeout_s=quick)
+    s = sampler(Counting(gate=gate), clock=time.perf_counter, timeout_s=quick)
     late: list[float] = []
 
     async def main() -> None:
@@ -294,7 +294,7 @@ def test_a_late_waiter_waits_only_until_the_give_up_instant(quick):
 def test_with_its_only_waiter_gone_the_first_get_after_the_bound_times_out_at_once(quick):
     gate = threading.Event()
     measure = Counting(gate=gate)
-    s = sampler(measure, clock=time.monotonic, timeout_s=quick)
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
 
     async def main() -> dict[str, object]:
         async with anyio.create_task_group() as tg:
@@ -322,7 +322,7 @@ def test_a_late_result_is_dropped_and_the_next_get_measures_afresh(quick):
 
     async def main() -> None:
         s = CapacitySampler(
-            measure, Context(), Log(), timeout_s=quick, clock=time.monotonic, wall=lambda: WALL
+            measure, Context(), Log(), timeout_s=quick, clock=time.perf_counter, wall=lambda: WALL
         )  # type: ignore[arg-type]
         timed_out = await s.get()
         assert timed_out["error"] == TIMED_OUT
@@ -343,7 +343,7 @@ def test_a_late_result_is_dropped_and_the_next_get_measures_afresh(quick):
 def test_a_result_handed_back_after_the_loop_closed_is_dropped_without_blocking(quick):
     gate = threading.Event()
     measure = Counting(gate=gate)
-    s = sampler(measure, clock=time.monotonic, timeout_s=quick)
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
     assert get(s)["error"] == TIMED_OUT  # the loop closes when anyio.run returns
     gate.set()
     (thread,) = measure.threads
@@ -380,15 +380,14 @@ def test_a_result_after_the_give_up_instant_is_dropped_though_no_get_came_since(
 
 
 @pytest.mark.td("M14")
-def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick, monkeypatch):
+def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick):
     gate = threading.Event()
     measure = Counting(gate=gate)
-    s = sampler(measure, clock=time.monotonic, timeout_s=quick, max_age_s=0.0)
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick, max_age_s=0.0)
     assert get(s)["error"] == TIMED_OUT  # one loop, closed when anyio.run returns
     gate.set()
     (thread,) = measure.threads
     thread.join(WAIT_S)
-    monkeypatch.setattr(capacity, "GRACE_S", WAIT_S)  # a slow runner can't time this run out
     assert get(s)["source"] == "none"  # another loop: the held mark has cleared
     assert measure.calls == 2
 
