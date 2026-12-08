@@ -1,0 +1,98 @@
+# The recording scripts' real-network check (TD-slice-4b §8 CP9, §1 row 9b; S4b-1r). CP9, in
+# ci.yml's test job, runs the scripts offline from the checkout; this runs the two pasted
+# lines as written, at the pull request's head commit (a pushed commit, unlike its merge
+# commit), with the real uv download and the scripts' real checksums, on the three operating
+# systems, and checks the scripts' four checksums against uv's published .sha256 files.
+# Not a required check, and it has no TD test ID. Only on a pull request that changes the
+# scripts, the capture tool, the lock or this file, and on manual dispatch.
+# Event values reach steps only through env:, never inside run:.
+name: record-capacity
+
+on:
+  pull_request:
+    paths:
+      - tools/record_capacity.sh
+      - tools/record_capacity.ps1
+      - node/seriatim_node/capture.py
+      - uv.lock
+      - .github/workflows/record-capacity.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checksums:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: The scripts' uv version and checksums are uv's published ones
+        run: |
+          python3 -I - <<'PY'
+          import re, sys, urllib.request
+          sh = open("tools/record_capacity.sh", encoding="utf-8").read()
+          ps1 = open("tools/record_capacity.ps1", encoding="utf-8").read()
+          versions = {
+              re.search(r"^uv_version=(\S+)", sh, re.M).group(1),
+              re.search(r"^\$uvVersion = '([^']+)'", ps1, re.M).group(1),
+          }
+          if len(versions) != 1:
+              sys.exit(f"::error::the scripts pin different uv versions: {sorted(versions)}")
+          (version,) = versions
+          pinned = dict(re.findall(r"target=(\S+) uv_sha256=([0-9a-f]{64})", sh))
+          pinned.update(re.findall(r"\$target = '([^']+)'; \$uvSha256Pinned = '([0-9a-f]{64})'", ps1))
+          expected = {
+              "x86_64-unknown-linux-gnu": ".tar.gz",
+              "aarch64-unknown-linux-gnu": ".tar.gz",
+              "aarch64-apple-darwin": ".tar.gz",
+              "x86_64-pc-windows-msvc": ".zip",
+          }
+          if set(pinned) != set(expected):
+              sys.exit(f"::error::the scripts pin {sorted(pinned)}, not {sorted(expected)}")
+          ok = True
+          for target, ext in expected.items():
+              url = (f"https://github.com/astral-sh/uv/releases/download/{version}/"
+                     f"uv-{target}{ext}.sha256")
+              with urllib.request.urlopen(url, timeout=30) as r:
+                  published = r.read().decode().split()[0]
+              match = published == pinned[target]
+              ok = ok and match
+              print(f"uv {version} {target}: {'matches' if match else 'DIFFERS'}")
+          if not ok:
+              sys.exit("::error::a pinned checksum differs from uv's published one")
+          PY
+
+  record:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      # No checkout: the line fetches everything, as on a node.
+      - name: The pasted line (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -LsSf https://raw.githubusercontent.com/thurlow-research/seriatim/$SHA/tools/record_capacity.sh | sh -s -- $SHA
+      - name: The pasted line (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: >-
+          powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/thurlow-research/seriatim/%SHA%/tools/record_capacity.ps1))) %SHA%"
+      - name: One recording, in the current directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(capacity-*.json)
+          ls -l "${files[@]}"
+          [ "${#files[@]}" -eq 1 ]

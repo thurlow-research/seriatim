@@ -41,6 +41,14 @@ every check misses is still a residual risk once committed (§2.7).
   imported by name, with no `type: ignore` (§8.1); CP5's file is
   `tests/node/test_seriatim_capture.py`, since `tests/tools/test_capture.py` already holds
   that basename and pytest's default import mode refuses two test modules of one name.
+- **S4b-1r's details:** the scripts pin uv 0.11.19 with the four SHA-256s of §2.7's table,
+  and their small rules (§2.7, the paragraph after the script's step 5). CP9's lock refusal drops a dependency from the
+  copy's `node/pyproject.toml`, which uv tells from its cache under `UV_OFFLINE=1` (a changed
+  pin would need the index instead); a `curl` that leaves a marker is first on the `.sh` runs'
+  `PATH`, so a fetch would show; on `windows` the fake uv can't leave a marker (it is no
+  executable), so there the script's sentence being its only output is the check; "its
+  temporary directory is gone" is checked as no `record-capacity.*` left in the run's
+  `TMPDIR` (`TEMP`); `shellcheck` is required on Linux and skipped elsewhere when missing.
 
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
@@ -1024,14 +1032,24 @@ and nothing else.
      them), so nothing is left behind but the recording;
   2. **fetches a pinned uv**, never uv's installer script, and never a `uv` already on PATH:
      the release archive `https://github.com/astral-sh/uv/releases/download/<V>/uv-<target>`
-     of version `<V>`, written in the script (`ci.yml`'s `UV_VERSION` when S4b-1r is
-     written, 0.11.19 today), for one of four
+     of version `<V>`, written in the script (`ci.yml`'s `UV_VERSION` when S4b-1r was
+     written: 0.11.19), for one of four
      targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
-     `aarch64-apple-darwin` (`.tar.gz`), and `x86_64-pc-windows-msvc` (`.zip`). It checks
+     `aarch64-apple-darwin` (`.tar.gz`, the binary at `uv-<target>/uv`), and
+     `x86_64-pc-windows-msvc` (`.zip`, `uv.exe` at its root). It checks
      the archive's SHA-256 (`sha256sum`, `shasum -a 256` or `Get-FileHash`) against the
      value written in the script for that target, and unpacks it into the temporary
      directory. Another platform, or a checksum that differs, is one sentence, and nothing
-     is run;
+     is run. The values written in S4b-1r, from uv's published `.sha256` files for 0.11.19
+     (`record-capacity.yml` checks them against those files):
+
+     | target | SHA-256 |
+     |---|---|
+     | `x86_64-unknown-linux-gnu` | `7035608168e106375b36d0c818d537a889c51a8625fe7f8f7cad5e62b947c368` |
+     | `aarch64-unknown-linux-gnu` | `83b13ab184a45b7d9a3b0e4b10eaebd50ad41e66cb16dcce8e60aa7be13ae399` |
+     | `aarch64-apple-darwin` | `d8f59c38e8c4168ee468d423cd63184be12fa6995a4283d41ee1a14d003c9453` |
+     | `x86_64-pc-windows-msvc` | `1665fc8e37b5d70a134820d6d7891747471a2ac8bc940ee7af0b69fd03b28d61` |
+
   3. **fetches the source**, `https://github.com/thurlow-research/seriatim/archive/<sha>.tar.gz`
      (`.zip` on Windows), and unpacks it into the temporary directory, so `git` is not
      needed;
@@ -1049,7 +1067,17 @@ and nothing else.
      records, sanitises, runs `check_sanitised` and writes `<file>`,
      `capacity-<platform>-<UTC time>.json` in the current directory, only if it passes;
      the script prints its full path, the tool's summary, and the one next step: give this
-     file to the dev session (below).
+     file to the dev session (below). The tool's own output (the sanitised file, the
+     summary, its `written:` line) passes through, and the script ends with `Recorded:
+     <path>` and `Give this file to the dev session.`
+
+  S4b-1r's details: the `.sh` runs as one function with standard input from `/dev/null`, so
+  it is read whole before it runs and nothing it starts reads the rest of the pipe it came
+  from; both scripts unset `UV_PROJECT_ENVIRONMENT` for their own run, so the environment is
+  always the source tree's `.venv`; an unknown argument, an override without its value,
+  `--uv-archive` without `--uv-sha256` (or the reverse) and a `--source` that is not a
+  directory are each one sentence before anything runs; the PowerShell script restores the
+  environment variables it set and exits with its code after removing its directory.
 
   The script does nothing else: no service is touched, no setting changed, no shell profile
   or PATH changed, nothing run as administrator. It stops with one plain sentence on any
