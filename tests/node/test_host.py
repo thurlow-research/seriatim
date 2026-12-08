@@ -5,6 +5,8 @@ service lookups over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots an
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import signal
 import socket
@@ -15,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import psutil
@@ -115,6 +117,24 @@ def test_which_tries_each_pathext_extension_lower_cased(tmp_path: Path):
     assert host.which("tool") == os.path.join(str(tmp_path), "tool.cmd")
 
 
+@pytest.mark.td("CP4")
+def test_which_reads_pathext_and_searches_past_a_relative_entry(tmp_path: Path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (second / "tool.bat").write_bytes(b"")
+    path = f"relative;{first};{second}"
+    found = real(environ={"PATH": path, "PATHEXT": ".BAT"}, platform="win32").which("tool")
+    assert found == os.path.join(str(second), "tool.bat")
+    # PATHEXT set without .BAT: its default, which has it, is not used.
+    assert real(environ={"PATH": path, "PATHEXT": ".EXE"}, platform="win32").which("tool") is None
+    if sys.platform != "win32":  # a POSIX PATH splits on ':', which a Windows drive holds
+        (second / "posix-tool").write_bytes(b"")
+        (second / "posix-tool").chmod(0o755)
+        host = real(environ={"PATH": f"relative:{first}:{second}"}, platform="linux")
+        assert host.which("posix-tool") == os.path.join(str(second), "posix-tool")
+
+
 # --- CP4: run -------------------------------------------------------------------------------------
 
 
@@ -177,6 +197,7 @@ def test_output_past_the_cap_is_an_overflow_and_never_held_whole(monkeypatch):
     t0 = time.perf_counter()
     r = real().run([PY, "-c", script], 10)
     assert r.overflow and r.stdout == "" and not r.refused
+    assert r.exit_code is not None  # killed and reaped: its code, unlike a timeout's None
     assert time.perf_counter() - t0 < 10
     assert OUTPUT_CAP < len(held[0].buf) <= OUTPUT_CAP + CHUNK
 
@@ -252,6 +273,198 @@ def test_a_command_that_cant_be_started_is_a_failed_run_not_a_raise(tmp_path: Pa
     assert NOT_STARTED == 127
 
 
+class Waits(subprocess.Popen[bytes]):
+    """`subprocess.Popen`, recording each `wait`'s timeout."""
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        self.waits: list[float | None] = []
+        super().__init__(*args, **kw)
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        return super().wait(timeout)
+
+
+@pytest.mark.td("CP4")
+def test_a_child_that_closes_its_output_and_lives_on_is_waited_for_the_time_left_only():
+    started: list[Waits] = []
+
+    def popen(argv: list[str], **kw: Any) -> Waits:
+        started.append(Waits(argv, **kw))
+        return started[-1]
+
+    host = real(popen=popen)
+    script = "import os, time; os.close(1); time.sleep(30)"
+    assert host.run([PY, "-c", script], 0.8) == Ran(None, "")
+    (proc,) = started
+    assert gone(proc.pid)
+    waits = proc.waits
+    assert all(w is not None for w in waits)
+    if len(waits) == 2:  # its output closed inside the timeout: waited for the time left
+        assert 0 <= waits[0] <= 0.8  # type: ignore[operator]
+    assert 0 < waits[-1] <= KILL_WAIT_S  # type: ignore[operator]  # the kill's one wait
+    assert host._abandoned is None and proc.stdout is not None and proc.stdout.closed
+
+
+@pytest.mark.td("CP4")
+def test_the_reader_is_a_named_daemon_thread():
+    proc = subprocess.Popen(SLEEP, stdout=subprocess.PIPE)  # noqa: S603 - the test's own command
+    try:
+        out = host_module._Output(proc)
+        readers = [t for t in threading.enumerate() if t.name == "seriatim-capacity-run"]
+        assert readers and all(t.daemon for t in readers)
+        assert out.overflow is False and not out.done.is_set()
+    finally:
+        proc.kill()
+        proc.wait(WAIT_S)
+    assert out.done.wait(WAIT_S) and out.buf == b"" and out.overflow is False
+    assert proc.stdout is not None
+    proc.stdout.close()
+
+
+# --- CP4: run on Windows, through fakes -----------------------------------------------------------
+
+# subprocess's CREATE_NEW_PROCESS_GROUP and CREATE_NO_WINDOW, which exist on Windows only.
+NEW_PROCESS_GROUP, NO_WINDOW = 0x00000200, 0x08000000
+JOB = 77
+
+
+class Kernel32:
+    """`_kernel32()`'s job-object calls, recorded. `TerminateJobObject` kills the processes
+    `_windows_job` put in the job when `terminates`, and answers whether it did."""
+
+    def __init__(self, *, job: int = JOB, assigns: bool = True, terminates: bool = True) -> None:
+        self.job, self.assigns, self.terminates = job, assigns, terminates
+        self.calls: list[tuple[Any, ...]] = []
+        self.procs: list[Any] = []
+
+    def CreateJobObjectW(self, attributes: Any, name: Any) -> int:  # noqa: N802 - kernel32's names
+        self.calls.append(("create", attributes, name))
+        return self.job
+
+    def AssignProcessToJobObject(self, job: int, handle: int) -> bool:  # noqa: N802
+        self.calls.append(("assign", job, handle))
+        return self.assigns
+
+    def TerminateJobObject(self, job: int, code: int) -> bool:  # noqa: N802
+        self.calls.append(("terminate", job, code))
+        if self.terminates:
+            for p in self.procs:
+                p.kill()
+        return self.terminates
+
+    def CloseHandle(self, handle: int) -> bool:  # noqa: N802
+        self.calls.append(("close", handle))
+        return True
+
+
+class WindowsPopen:
+    """`Popen` as `_start` calls it on Windows: records its arguments and starts the child
+    with the standard streams only (`creationflags` exists on Windows alone)."""
+
+    def __init__(self) -> None:
+        self.kw: list[dict[str, Any]] = []
+        self.started: list[subprocess.Popen[bytes]] = []
+
+    def __call__(self, argv: list[str], **kw: Any) -> subprocess.Popen[bytes]:
+        self.kw.append(kw)
+        streams = {k: kw[k] for k in ("stdin", "stdout", "stderr")}
+        self.started.append(subprocess.Popen(argv, **streams))  # noqa: S603 - the test's own
+        return self.started[-1]
+
+
+def on_windows(
+    monkeypatch: pytest.MonkeyPatch, kernel32: Kernel32, *, job: int | None = JOB
+) -> WindowsPopen:
+    """`run`'s Windows branch on any OS: `sys.platform` is `win32` for `host.py`, and the job
+    object is the fake's."""
+    monkeypatch.setattr(host_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", NEW_PROCESS_GROUP, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", NO_WINDOW, raising=False)
+    monkeypatch.setattr(host_module, "_kernel32", lambda: kernel32)
+
+    def windows_job(proc: subprocess.Popen[bytes]) -> int | None:
+        kernel32.procs.append(proc)
+        return job
+
+    monkeypatch.setattr(host_module, "_windows_job", windows_job)
+    return WindowsPopen()
+
+
+@pytest.mark.td("CP4")
+def test_on_windows_the_child_starts_in_a_job_whose_handle_is_closed(monkeypatch):
+    k = Kernel32()
+    popen = on_windows(monkeypatch, k)
+    assert real(popen=popen).run([PY, "-c", "print('ok', end='')"], 10) == Ran(0, "ok")
+    assert popen.kw == [
+        {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "creationflags": NEW_PROCESS_GROUP | NO_WINDOW,
+        }
+    ]
+    assert k.procs == popen.started  # the job holds the child started
+    assert k.calls == [("close", JOB)]
+
+
+@pytest.mark.td("CP4")
+def test_on_windows_a_timeout_terminates_the_job(monkeypatch):
+    k = Kernel32()
+    popen = on_windows(monkeypatch, k)
+    assert real(popen=popen).run(SLEEP, 0.3) == Ran(None, "")
+    assert gone(popen.started[0].pid)
+    assert k.calls == [("terminate", JOB, 1), ("close", JOB)]
+
+
+@pytest.mark.td("CP4")
+def test_on_windows_a_job_that_cant_be_terminated_or_made_kills_the_child(monkeypatch):
+    k = Kernel32(terminates=False)
+    popen = on_windows(monkeypatch, k)
+    assert real(popen=popen).run(SLEEP, 0.3) == Ran(None, "")
+    assert gone(popen.started[0].pid)  # killed by `proc.kill()`
+    assert k.calls == [("terminate", JOB, 1), ("close", JOB)]
+    k = Kernel32()
+    popen = on_windows(monkeypatch, k, job=None)
+    assert real(popen=popen).run(SLEEP, 0.3) == Ran(None, "")
+    assert gone(popen.started[0].pid)
+    assert k.calls == []  # no job: nothing terminated, no handle to close
+
+
+@pytest.mark.td("CP4")
+def test_on_windows_an_abandoned_childs_job_handle_is_closed_once_it_ends(monkeypatch):
+    k = Kernel32()
+    popen = on_windows(monkeypatch, k)
+    host = real(popen=popen)
+    monkeypatch.setattr(host, "_kill", lambda proc, job: None)  # the kill reaches nothing
+    try:
+        assert host.run(SLEEP, 0.2) == Ran(None, "")
+        assert host._abandoned is not None and k.calls == []  # held, its handle open
+    finally:
+        popen.started[0].kill()
+        popen.started[0].wait(WAIT_S)
+    assert host._abandoned[2].done.wait(WAIT_S)
+    assert host.run([PY, "-c", "pass"], 10) == Ran(0, "")
+    assert k.calls == [("close", JOB), ("close", JOB)]  # the abandoned one's, then the new one's
+
+
+@pytest.mark.td("CP4")
+def test_windows_job_holds_the_child_or_is_none(monkeypatch):
+    child: Any = SimpleNamespace(_handle=4242)
+    k = Kernel32()
+    monkeypatch.setattr(host_module, "_kernel32", lambda: k)
+    assert host_module._windows_job(child) == JOB
+    assert k.calls == [("create", None, None), ("assign", JOB, 4242)]
+    k = Kernel32(job=0)  # CreateJobObjectW failed
+    monkeypatch.setattr(host_module, "_kernel32", lambda: k)
+    assert host_module._windows_job(child) is None
+    assert k.calls == [("create", None, None)]
+    k = Kernel32(assigns=False)
+    monkeypatch.setattr(host_module, "_kernel32", lambda: k)
+    assert host_module._windows_job(child) is None
+    assert k.calls == [("create", None, None), ("assign", JOB, 4242), ("close", JOB)]
+
+
 @pytest.mark.td("CP4")
 def test_metal_and_sysctl_on_this_runner():
     host = real()
@@ -288,6 +501,85 @@ def test_metal_reads_the_default_device(monkeypatch):
     monkeypatch.setattr(host_module.importlib, "import_module", lambda name: binding)
     assert real().metal() == host_module.Metal(True, 7)
     assert real().metal() is None
+
+
+@pytest.mark.td("CP4")
+def test_metal_imports_pyobjcs_module_by_its_name(monkeypatch):
+    imported: list[str] = []
+
+    def import_module(name: str) -> Any:
+        imported.append(name)
+        raise ImportError(name)
+
+    monkeypatch.setattr(host_module.importlib, "import_module", import_module)
+    assert real().metal() is None
+    assert imported == ["Metal"]
+
+
+class Libc:
+    """`sysctlbyname` as macOS answers it: the first call gives the size, the second the value.
+    `errnos` makes either call fail with that errno."""
+
+    def __init__(self, size: int, value: int = 0, errnos: tuple[int, int] = (0, 0)) -> None:
+        self.size, self.value, self.errnos = size, value, errnos
+        self.oids: list[bytes] = []
+
+    def sysctlbyname(self, oid: bytes, old: Any, oldlen: Any, new: Any, newlen: Any) -> int:
+        assert new is None and newlen.value == 0  # a read, never a write
+        self.oids.append(oid)
+        if err := self.errnos[len(self.oids) - 1]:
+            ctypes.set_errno(err)
+            return -1
+        if old is None:
+            assert oldlen._obj.value == 0
+            oldlen._obj.value = self.size
+        else:
+            assert ctypes.sizeof(old._obj) == oldlen._obj.value == self.size
+            old._obj.value = self.value
+        return 0
+
+
+def on_darwin(monkeypatch: pytest.MonkeyPatch, libc: Libc) -> list[tuple[Any, bool]]:
+    """`sysctl`'s macOS branch on any OS, over a fake libc; returns how it was opened."""
+    opened: list[tuple[Any, bool]] = []
+
+    def cdll(name: Any, use_errno: bool = False) -> Libc:
+        opened.append((name, use_errno))
+        return libc
+
+    monkeypatch.setattr(host_module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_module.ctypes, "CDLL", cdll)
+    return opened
+
+
+@pytest.mark.td("CP4")
+@pytest.mark.parametrize(("size", "value"), [(8, 96 * 2**30), (4, 3), (4, -1)])
+def test_sysctl_reads_an_integer_of_the_size_the_oid_gives(monkeypatch, size, value):
+    libc = Libc(size, value)
+    opened = on_darwin(monkeypatch, libc)
+    assert real().sysctl("hw.memsize") == value
+    assert opened == [(None, True)]  # libc itself, its errno kept
+    assert libc.oids == [b"hw.memsize", b"hw.memsize"]
+
+
+@pytest.mark.td("CP4")
+@pytest.mark.parametrize(
+    ("size", "errnos", "result", "calls"),
+    [
+        (8, (errno.ENOENT, 0), SysctlMissing(), 1),
+        (8, (errno.EPERM, 0), SysctlFailed(), 1),
+        (8, (0, errno.ENOENT), SysctlFailed(), 2),
+        (2, (0, 0), SysctlFailed(), 1),
+        (16, (0, 0), SysctlFailed(), 1),
+    ],
+)
+def test_sysctl_a_missing_oid_a_failed_read_and_another_size(
+    monkeypatch, size, errnos, result, calls
+):
+    libc = Libc(size, errnos=errnos)
+    on_darwin(monkeypatch, libc)
+    assert real().sysctl("vm.memory_pressure") == result
+    assert len(libc.oids) == calls
 
 
 # --- CP7: fakes -----------------------------------------------------------------------------------
@@ -686,6 +978,49 @@ def test_linux_a_cgroup_entry_that_is_not_a_pid_is_skipped(tmp_path: Path):
 
 
 @pytest.mark.td("CP7")
+def test_linux_systemctl_is_looked_up_on_path_by_name(tmp_path: Path):
+    host = linux_host(tmp_path, Untouchable("psutil"), Runs(Ran(0, "0\n")))
+    looked: list[str] = []
+
+    def which(name: str) -> str:
+        looked.append(name)
+        return "/placeholder/systemctl"
+
+    host.which = which  # type: ignore[method-assign]
+    assert host.service_tree("ollama.service", 5) == Tree(frozenset(), NOT_FOUND)
+    assert looked == ["systemctl"]
+
+
+@pytest.mark.td("CP7")
+def test_linux_the_main_pid_stays_in_the_tree_when_its_cgroup_no_longer_lists_it(tmp_path: Path):
+    cgroup_line(tmp_path, 100, unified(UNIT))
+    cgroup_procs(tmp_path, UNIT, [555])  # 100 left its cgroup after systemctl answered
+    ps = fake_psutil([Proc(100, children=[101])])
+    tree = linux_host(tmp_path, ps, Runs(Ran(0, "100"))).service_tree("ollama.service", 5)
+    assert tree == Tree(frozenset({100, 101, 555}), None)
+
+
+@pytest.mark.td("CP7")
+def test_linux_only_the_unified_line_names_the_unit_and_its_path_may_hold_a_colon(tmp_path: Path):
+    # A hierarchy other than 0 with no controllers is not the unified line, and a unit's name
+    # may hold a colon (systemd's `systemd-backlight@backlight:acpi_video0.service`).
+    unit = "ollama@gpu:0.service"
+    cgroup_line(tmp_path, 60, entry(5, "", "/other.service") + unified(f"/system.slice/{unit}"))
+    host = linux_host(tmp_path, fake_psutil([Proc(60, "ollama")]), Runs(Ran(0, "0\n")))
+    assert host.find_ollama_service("ollama.service") == Found(unit, "only match")
+
+
+@pytest.mark.td("CP7")
+def test_a_cgroup_file_not_utf8_is_an_oserror_naming_it(tmp_path: Path):
+    path = tmp_path / "cgroup"
+    path.write_bytes(b"0::/\xff.service\n")
+    with pytest.raises(OSError) as raised:
+        host_module._text(path)
+    e = raised.value
+    assert (e.errno, e.strerror, e.filename) == (errno.EILSEQ, "not UTF-8", str(path))
+
+
+@pytest.mark.td("CP7")
 def test_darwin_has_no_lookup():
     host = RealHost(f"http://{LOOPBACK}:9", psutil_module=Untouchable("psutil"), platform="darwin")
     host.run = Runs()  # type: ignore[method-assign]
@@ -857,6 +1192,46 @@ def test_another_content_encoding_is_unreadable_and_its_body_unread(upstream):
     t0 = time.perf_counter()
     assert RealHost(up.url).api_ps(2) == (None, PS_UNREADABLE)
     assert time.perf_counter() - t0 < 1
+
+
+@pytest.mark.td("CP8")
+def test_the_ps_helper_is_a_named_daemon_thread(upstream):
+    up = upstream(respond("200 OK", MODELS))
+    host = RealHost(up.url)
+    assert host.api_ps(2)[1] is None
+    assert host._ps_helper is not None
+    assert (host._ps_helper.name, host._ps_helper.daemon) == ("seriatim-capacity-ps", True)
+
+
+@pytest.mark.td("CP8")
+def test_a_body_of_exactly_the_cap_is_read(upstream):
+    body = MODELS + b" " * (PS_BODY_CAP - len(MODELS))
+    up = upstream(respond("200 OK", body))
+    assert RealHost(up.url).api_ps(5) == ([{"name": "m", "size": 1, "size_vram": 1}], None)
+
+
+@pytest.mark.td("CP8")
+def test_a_server_that_never_answers_times_out_at_the_time_left(upstream):
+    stop = threading.Event()
+
+    def silent(up: RawUpstream, conn: socket.socket) -> None:
+        up.read(conn)
+        stop.wait(WAIT_S)
+
+    up = upstream(silent)
+    host = RealHost(up.url)
+    box: list[Any] = []
+    left = 0.3
+    reader = threading.Thread(
+        target=lambda: box.append(host._read_ps(time.monotonic() + left)), daemon=True
+    )
+    try:
+        reader.start()
+        reader.join(2 * left + TIMING_BOUND_S)  # connect and write, then one read timeout
+        assert not reader.is_alive()
+    finally:
+        stop.set()
+    assert box == [(None, OLLAMA_UNREACHABLE)]
 
 
 def test_no_time_left_is_unreachable_at_once(upstream):
