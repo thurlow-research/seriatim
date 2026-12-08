@@ -11,8 +11,9 @@
 - `CapacitySampler`: the measurement on demand, one at a time, in a daemon thread of its
   own, cached for 5 s, bounded by `timeout_s + GRACE_S`, and its log lines (Q5, Q6, Q17).
 
-Standard library and `probe_raw` only: `app.RequestLog` is named in annotations, so this
-module never imports `app`, and `psutil` is imported by `host` alone.
+It imports the standard library, `anyio` (the sampler's event) and, of the package,
+`probe_raw` alone: `app.RequestLog` is named in annotations, so this module never imports
+`app`, and `psutil` is imported by `host` alone.
 """
 
 from __future__ import annotations
@@ -511,10 +512,13 @@ def _parse_ps(doc: object, where: str) -> PsRead:
 
 
 def _parse_sysctl(value: object, where: str) -> Sysctl:
-    if value == {"missing": True}:
-        return SysctlMissing()
-    if value == {"failed": True}:
-        return SysctlFailed()
+    """An integer, `{"missing": true}` or `{"failed": true}`: `true` itself, not 1 or 1.0,
+    which compare equal to it."""
+    if isinstance(value, dict) and len(value) == 1:
+        if value.get("missing") is True:
+            return SysctlMissing()
+        if value.get("failed") is True:
+            return SysctlFailed()
     return _int(value, where)
 
 
@@ -600,7 +604,7 @@ def load_recording(path: Path) -> Recording:
     `ReplayError`."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:  # RecursionError: nested too deep
         raise ReplayError(f"the recording can't be read ({type(e).__name__})") from None
     return parse_recording(doc)
 
@@ -699,10 +703,12 @@ def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
 
 @dataclass
 class _Run:
-    """One measurement: its waiters' event, and the instant they give up."""
+    """One measurement: its waiters' event, the instant they give up, and a flag its thread
+    sets when it ends, which holds even if the loop has closed and the hand-back never runs."""
 
     give_up: float
     done: anyio.Event = field(default_factory=anyio.Event)
+    finished: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass(frozen=True)
@@ -762,9 +768,14 @@ class CapacitySampler:
         if run is not None and now >= run.give_up:
             return self._give_up(run)  # its only waiter went: nothing recorded the timeout
         if run is None:
+            if self._held is not None and self._held.finished.is_set():
+                self._held = None  # it ended, though its hand-back never ran (a closed loop)
             if self._held is not None:  # no second thread while one is held
                 return self._store(unavailable(TIMED_OUT), None)
-            run = self._start(now)
+            started = self._start(now)
+            if isinstance(started, Exception):  # no thread: a failed measurement
+                return self._store(unavailable(probe_failed(started)), type(started).__name__)
+            run = started
         with anyio.move_on_after(max(0.0, run.give_up - self._clock())):
             await run.done.wait()
         if self._running is run:
@@ -772,7 +783,8 @@ class CapacitySampler:
         assert self._cached is not None  # set by `_finish` or `_give_up` before `done`
         return self._cached
 
-    def _start(self, now: float) -> _Run:
+    def _start(self, now: float) -> _Run | Exception:
+        """A measurement in a thread of its own; the exception if no thread could start."""
         run = _Run(give_up=now + self._timeout_s + GRACE_S)
         loop = asyncio.get_running_loop()
         deadline = now + self._timeout_s
@@ -782,31 +794,38 @@ class CapacitySampler:
             raised: str | None = None
             try:
                 m = measure(deadline)
-            except Exception as e:
+            except BaseException as e:  # whatever ends the measurement, the run is finished
                 m = unavailable(probe_failed(e))
                 raised = type(e).__name__
+            run.finished.set()
             try:  # queued, never awaited: a stopped loop would never run it (#164)
                 loop.call_soon_threadsafe(self._finish, run, m, raised)
-            except RuntimeError:  # the loop has closed: nobody waits for this result
+            except RuntimeError:  # the loop has closed: `finished` clears the held mark
                 pass
 
         self._running = run
         try:
             threading.Thread(target=work, name="seriatim-capacity", daemon=True).start()
-        except BaseException:  # no thread, so nothing would ever finish the run
+        except Exception as e:  # no thread, so nothing would ever finish the run
             self._running = None
-            raise
+            return e
         return run
 
     def _finish(self, run: _Run, m: Measured, raised: str | None) -> None:
-        """On the loop: a measurement's result. Cached if its waiters still wait; dropped if
-        they gave up, which only clears the held mark (M14)."""
-        if self._running is run:
-            self._running = None
-            self._store(m, raised)
-        elif self._held is run:
-            self._held = None
-        run.done.set()
+        """On the loop: a measurement's result. Cached if its waiters still wait and their
+        give-up instant hasn't passed; otherwise dropped, recording the timeout if no waiter
+        did, and clearing the held mark (M14)."""
+        try:
+            if self._running is run and self._clock() < run.give_up:
+                self._running = None
+                self._store(m, raised)
+            elif self._running is run:  # late, with no `get` since: given up on, then ended
+                self._give_up(run)
+                self._held = None
+            elif self._held is run:
+                self._held = None
+        finally:
+            run.done.set()
 
     def _give_up(self, run: _Run) -> dict[str, object]:
         self._running = None

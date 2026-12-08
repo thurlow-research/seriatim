@@ -352,6 +352,93 @@ def test_a_result_handed_back_after_the_loop_closed_is_dropped_without_blocking(
 
 
 @pytest.mark.td("M14")
+def test_a_result_after_the_give_up_instant_is_dropped_though_no_get_came_since():
+    gate = threading.Event()
+    clock, log = Clock(), Log()
+    measure = Counting(Measured("none", warnings=("late",)), gate=gate)
+    s = sampler(measure, clock=clock, log=log)
+
+    async def main() -> None:
+        async with anyio.create_task_group() as tg:  # the only waiter, cancelled
+            tg.start_soon(s.get)
+            await anyio.sleep(0.05)
+            tg.cancel_scope.cancel()
+        clock.t += 10.0 + GRACE_S  # the give-up instant, with no get since
+        gate.set()
+        with anyio.fail_after(WAIT_S):
+            while s.last() is None:
+                await anyio.sleep(0.01)
+
+    anyio.run(main)
+    doc = s.last()
+    assert doc is not None and doc["error"] == TIMED_OUT  # not the late result
+    assert log.lines[-1]["error"] == TIMED_OUT and log.lines[-1]["level"] == "WARNING"
+    assert s._running is None and s._held is None  # its thread has ended
+    clock.t += 5.001
+    assert get(s)["warnings"] == ["late"]  # the cache aged out: measured afresh
+    assert measure.calls == 2
+
+
+@pytest.mark.td("M14")
+def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick):
+    gate = threading.Event()
+    measure = Counting(gate=gate)
+    s = sampler(measure, clock=time.monotonic, timeout_s=quick, max_age_s=0.0)
+    assert get(s)["error"] == TIMED_OUT  # one loop, closed when anyio.run returns
+    gate.set()
+    (thread,) = measure.threads
+    thread.join(WAIT_S)
+    assert get(s)["source"] == "none"  # another loop: the held mark has cleared
+    assert measure.calls == 2
+
+
+@pytest.mark.td("M14")
+def test_a_probe_raising_a_base_exception_still_finishes_its_run():
+    class Stop(BaseException):
+        pass
+
+    def stopped(deadline: float) -> Measured:
+        raise Stop
+
+    s = sampler(stopped, timeout_s=WAIT_S)
+    t0 = time.perf_counter()
+    doc = get(s)
+    assert time.perf_counter() - t0 < TIMING_BOUND_S  # not held to the give-up instant
+    assert doc["error"] == "capacity probe failed: Stop"
+    assert s._running is None and s._held is None
+
+
+@pytest.mark.td("M14")
+def test_a_thread_that_cannot_start_is_a_failed_probe_and_cached(monkeypatch):
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    log, measure = Log(), Counting()
+    s = sampler(measure, log=log)
+    doc = get(s)
+    assert doc["error"] == "capacity probe failed: RuntimeError"
+    assert log.lines[-1]["exception"] == "RuntimeError"
+    assert get(s) is doc  # cached like any other
+    assert s._running is None and measure.calls == 0
+
+
+@pytest.mark.td("M14")
+def test_the_waiters_are_released_even_if_storing_the_result_raises():
+    class Failing(Log):
+        def event(self, name: str, *, level: str, **fields: object) -> None:
+            raise OSError("the log is gone")
+
+    s = sampler(Counting(), log=Failing(), timeout_s=WAIT_S)
+
+    async def main() -> dict[str, object]:
+        with anyio.fail_after(WAIT_S):  # well before the give-up instant, WAIT_S + GRACE_S
+            return await s.get()
+
+    assert anyio.run(main)["source"] == "none"
+
+
+@pytest.mark.td("M14")
 def test_a_probe_that_raises_is_unavailable_with_its_type_only():
     log = Log()
 
@@ -800,6 +887,9 @@ def broken(edit: Callable[[dict], object]) -> dict:
         broken(lambda d: d["once"].update(sysctl=[])),
         broken(lambda d: d["once"].update(sysctl={"a": "1"})),
         broken(lambda d: d["once"].update(sysctl={"a": {"missing": False}})),
+        broken(lambda d: d["once"].update(sysctl={"a": {"missing": 1}})),  # == True, not True
+        broken(lambda d: d["once"].update(sysctl={"a": {"failed": 1.0}})),
+        broken(lambda d: d["once"].update(sysctl={"a": {"missing": True, "failed": True}})),
         broken(
             lambda d: d["once"].update(
                 metal={"has_unified_memory": 1, "recommended_max_working_set": 1}
@@ -830,6 +920,9 @@ def test_an_unreadable_recording_file_is_a_replay_error(tmp_path: Path):
     (tmp_path / "bin.json").write_bytes(b"\xff")
     with pytest.raises(ReplayError, match="UnicodeDecodeError"):
         load_recording(tmp_path / "bin.json")
+    (tmp_path / "deep.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    with pytest.raises(ReplayError, match="RecursionError"):
+        load_recording(tmp_path / "deep.json")
 
 
 def test_replay_answers_in_order_and_counts_the_attempts_used():
