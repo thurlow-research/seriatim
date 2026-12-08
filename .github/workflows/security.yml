@@ -55,9 +55,19 @@ jobs:
           if [ "$rc" -gt 1 ]; then echo "::error::bandit exited $rc"; exit 1; fi
           python3 -I tools/ci/security_ignore.py bandit-report "$RUNNER_TEMP/bandit.json"
 
+  # On each OS (TD-slice-4b Q21): pip-audit skips a requirement whose marker is false on its
+  # runner, so each leg audits what that platform installs (PyObjC on macos, colorama on
+  # windows). The roll-up waits for all three.
   pip-audit:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -72,7 +82,8 @@ jobs:
           set -euo pipefail
           uv export --frozen --no-emit-workspace --format requirements-txt \
             -o "$RUNNER_TEMP/requirements.txt"
-          python3 -I tools/ci/security_ignore.py exec pip-audit -- \
+          # The synced environment's Python, since windows has no `python3`.
+          uv run --frozen python -I tools/ci/security_ignore.py exec pip-audit -- \
             uv run --frozen pip-audit --strict --no-deps --disable-pip --progress-spinner off \
             -r "$RUNNER_TEMP/requirements.txt"
 
