@@ -242,6 +242,11 @@ def rig(tmp_path: Path, checkout: Checkout) -> Rig:
     )
     if WINDOWS:
         env.update(USERPROFILE=str(home), TEMP=str(tmp), TMP=str(tmp))
+        # No module path: a command from a module that loads on first use (Get-FileHash,
+        # Expand-Archive) is missing, as when pwsh starts powershell.exe, so the script uses none.
+        modules = tmp_path / "no-modules"
+        modules.mkdir()
+        env["PSModulePath"] = str(modules)
     else:
         env["TMPDIR"] = str(tmp)
         # Nothing is fetched: a curl that runs leaves the marker and fails.

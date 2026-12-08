@@ -34,8 +34,24 @@ function Stop-Recording([string]$Sentence) {
     throw [System.OperationCanceledException]::new("record_capacity: $Sentence")
 }
 
+# .NET, not Invoke-WebRequest, Get-FileHash or Expand-Archive: a cmdlet from a module that
+# loads on first use is missing when PSModulePath doesn't lead to Windows PowerShell's own
+# modules (as when pwsh starts powershell.exe), so none is used.
 function Get-File([string]$Url, [string]$Path) {
-    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Path
+    $client = [System.Net.WebClient]::new()
+    try { $client.DownloadFile($Url, $Path) } finally { $client.Dispose() }
+}
+
+function Get-Sha256([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try { $hash = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+    -join ($hash | ForEach-Object { $_.ToString('x2', [Globalization.CultureInfo]::InvariantCulture) })
+}
+
+function Expand-Zip([string]$Path, [string]$Destination) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($Path, $Destination)
 }
 
 $code = 0
@@ -88,11 +104,11 @@ try {
         try { Get-File "https://github.com/astral-sh/uv/releases/download/$uvVersion/uv-$target.zip" $archive }
         catch { Stop-Recording "uv $uvVersion could not be downloaded; nothing was recorded." }
     }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $expected) {
+    if ((Get-Sha256 $archive) -cne $expected) {
         Stop-Recording "the uv archive's SHA-256 is not the one expected for $target; nothing was run."
     }
     $uvDir = Join-Path $tmp 'uv'
-    try { Expand-Archive -LiteralPath $archive -DestinationPath $uvDir }
+    try { Expand-Zip $archive $uvDir }
     catch { Stop-Recording 'the uv archive could not be unpacked; nothing was run.' }
     $uv = Join-Path $uvDir 'uv.exe'
     if (-not (Test-Path -LiteralPath $uv -PathType Leaf)) {
@@ -106,7 +122,7 @@ try {
         $zip = Join-Path $tmp 'source.zip'
         try { Get-File "https://github.com/thurlow-research/seriatim/archive/$Sha.zip" $zip }
         catch { Stop-Recording "the repository's archive at $Sha could not be downloaded; nothing was recorded." }
-        try { Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'source') }
+        try { Expand-Zip $zip (Join-Path $tmp 'source') }
         catch { Stop-Recording "the repository's archive could not be unpacked; nothing was recorded." }
         $src = Join-Path $tmp "source\seriatim-$Sha"
     }

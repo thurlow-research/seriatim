@@ -1043,9 +1043,12 @@ and nothing else.
      targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
      `aarch64-apple-darwin` (`.tar.gz`, the binary at `uv-<target>/uv`), and
      `x86_64-pc-windows-msvc` (`.zip`, `uv.exe` at its root). It checks
-     the archive's SHA-256 (`sha256sum`, `shasum -a 256` or `Get-FileHash`) against the
-     value written in the script for that target, and unpacks it into the temporary
-     directory. Another platform, or a checksum that differs, is one sentence, and nothing
+     the archive's SHA-256 (`sha256sum`, `shasum -a 256`, or .NET's `SHA256` on Windows)
+     against the value written in the script for that target, and unpacks it into the
+     temporary directory. The `.ps1` uses .NET for the download, checksum and unzip, never
+     a cmdlet from a module that loads on first use (`Get-FileHash`, `Expand-Archive`): one is
+     missing when `PSModulePath` doesn't lead to Windows PowerShell's own modules, as when
+     `pwsh` starts `powershell.exe`, and CP9 runs it with an empty `PSModulePath`. Another platform, or a checksum that differs, is one sentence, and nothing
      is run. The values written in S4b-1r, from uv's published `.sha256` files for 0.11.19
      (`record-capacity.yml` checks them against those files):
 
