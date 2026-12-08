@@ -266,7 +266,7 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
   per-interface address API on any of the three OSes: `socket.if_nameindex()` gives names and
   indices only, and `getaddrinfo(gethostname())` gives what the host name resolves to, not the
   interfaces.
-- **For the process reads** (TD-slice-4b Q8): **the standard library and our own ctypes**
+- **For the process reads** (TD-slice-4b Q15): **the standard library and our own ctypes**
   would mean `/proc` parsing on Linux and the Toolhelp and Service Control Manager APIs on
   Windows, ours to maintain, with Windows branches the ubuntu mutation run can't kill.
   **pywin32** covers Windows only.

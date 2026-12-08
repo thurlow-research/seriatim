@@ -46,7 +46,7 @@ _BRACKETED = re.compile(r"\[.*\]")  # `[N/A]`, `[Insufficient Permissions]`, ...
 _HEX_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_ENTRY = re.compile("GPU-" + _HEX_UUID)  # used with fullmatch; the prefix case-sensitive
 MIG_ENTRY = re.compile("MIG-" + _HEX_UUID)
-INDEX_ENTRY = re.compile(r"0|[1-9][0-9]*")  # no sign, no leading zero
+INDEX_ENTRY = re.compile(r"0|[1-9][0-9]{0,29}")  # no sign, no leading zero, as _DECIMAL's bound
 
 
 class Malformed(ValueError):

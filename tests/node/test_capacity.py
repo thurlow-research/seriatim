@@ -117,9 +117,17 @@ def get(s: CapacitySampler) -> dict[str, object]:
 
 @pytest.fixture
 def quick(monkeypatch: pytest.MonkeyPatch) -> float:
-    """A give-up instant 0.3 s after a measurement starts: timeout 0.1 s, grace 0.2 s."""
+    """A give-up instant 0.3 s after a measurement starts: timeout 0.1 s, grace 0.2 s. Only
+    for tests that wait for the instant, never for those that measure it (below)."""
     monkeypatch.setattr(capacity, "GRACE_S", 0.2)
     return 0.1
+
+
+# The tests that measure the give-up instant use the real GRACE_S and a give-up instant of
+# 2 s, well past TIMING_BOUND_S (0.5 s on CI), so an answer at once, or a whole bound waited
+# from a late join, falls outside the tolerance.
+LONG_S = 0.5
+GIVE_UP_S = LONG_S + GRACE_S
 
 
 # --- M14: the cache -------------------------------------------------------------------------------
@@ -127,17 +135,19 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> float:
 
 @pytest.mark.td("M14")
 def test_the_cache_holds_for_five_seconds_on_the_monotonic_clock():
-    clock, measure = Clock(), Counting()
-    walls = iter([WALL, WALL - 3600, WALL + 3600])
-    s = sampler(measure, clock=clock, wall=lambda: next(walls))
+    clock, wall, measure = Clock(), Clock(WALL), Counting()
+    s = sampler(measure, clock=clock, wall=wall)
     first = get(s)
-    clock.t += 5.0  # exactly 5 s: still cached, whatever the wall clock does
+    assert first["measured_at"] == "2026-12-07T10:00:00.123Z"
+    clock.t += 5.0  # exactly 5 s: still cached
+    wall.t += 3600  # the wall clock steps forward an hour: still cached
     assert get(s) is first
     assert measure.calls == 1
-    clock.t += 0.001
+    clock.t += 0.001  # past 5 s
+    wall.t = WALL - 3600  # the wall clock steps back an hour: measured all the same
     second = get(s)
     assert measure.calls == 2
-    assert second["measured_at"] == "2026-12-07T09:00:00.123Z"  # the wall stepped back
+    assert second["measured_at"] == "2026-12-07T09:00:00.123Z"
 
 
 @pytest.mark.td("M14")
@@ -240,17 +250,17 @@ def test_grace_is_the_kill_wait_and_half_a_second():
 
 
 @pytest.mark.td("M14")
-def test_a_measurement_held_past_the_bound_times_out_and_starts_no_other(quick):
+def test_a_measurement_held_past_the_bound_times_out_and_starts_no_other():
     gate = threading.Event()
     measure = Counting(gate=gate)
     log = Log()
-    s = sampler(measure, clock=time.perf_counter, timeout_s=quick, max_age_s=0.0, log=log)
+    s = sampler(measure, clock=time.perf_counter, timeout_s=LONG_S, max_age_s=0.0, log=log)
     try:
         t0 = time.perf_counter()
         doc = get(s)
         elapsed = time.perf_counter() - t0
         assert doc["source"] == "unavailable" and doc["error"] == TIMED_OUT
-        assert 0.3 - TIMING_BOUND_S < elapsed < 0.3 + TIMING_BOUND_S
+        assert GIVE_UP_S - TIMING_BOUND_S < elapsed < GIVE_UP_S + TIMING_BOUND_S
         assert s.last() is doc
         assert log.lines[-1]["level"] == "WARNING"
         # Past the cache, the held thread answers at once, and no second thread starts.
@@ -264,30 +274,36 @@ def test_a_measurement_held_past_the_bound_times_out_and_starts_no_other(quick):
 
 
 @pytest.mark.td("M14")
-def test_a_late_waiter_waits_only_until_the_give_up_instant(quick):
+def test_a_late_waiter_waits_only_until_the_give_up_instant():
     gate = threading.Event()
-    s = sampler(Counting(gate=gate), clock=time.perf_counter, timeout_s=quick)
-    late: list[float] = []
+    s = sampler(Counting(gate=gate), clock=time.perf_counter, timeout_s=LONG_S)
+    first_ends: list[float] = []
+    late_ends: list[float] = []
+    joined = GIVE_UP_S - 0.5  # 1.5 s: the late waiter has 0.5 s left
 
     async def main() -> None:
         async def first() -> None:
             await s.get()
+            first_ends.append(time.perf_counter())
 
         async def second() -> None:
-            await anyio.sleep(0.2)
-            t0 = time.perf_counter()
+            await anyio.sleep(joined)
             await s.get()
-            late.append(time.perf_counter() - t0)
+            late_ends.append(time.perf_counter())
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(first)
             tg.start_soon(second)
 
+    t0 = time.perf_counter()
     try:
         anyio.run(main)
     finally:
         gate.set()
-    assert late[0] < 0.1 + TIMING_BOUND_S  # the 0.3 s bound less the 0.2 s it joined late
+    # The late waiter ends with the first, at the give-up instant: had it waited a whole
+    # bound from when it joined, it would end 1.5 s after the first.
+    assert abs(late_ends[0] - first_ends[0]) < TIMING_BOUND_S
+    assert GIVE_UP_S - TIMING_BOUND_S < late_ends[0] - t0 < GIVE_UP_S + TIMING_BOUND_S
 
 
 @pytest.mark.td("M14")
@@ -445,13 +461,21 @@ def test_a_probe_that_raises_is_unavailable_with_its_type_only():
     def broken(deadline: float) -> Measured:
         raise ReplayError("/a/path GPU-0a1b2c3d")
 
-    doc = get(sampler(broken, log=log))
+    clock = Clock()
+    s = sampler(broken, clock=clock, log=log)
+    doc = get(s)
     assert doc["source"] == "unavailable"
     assert doc["error"] == "capacity probe failed: ReplayError"
     (line,) = log.lines
     assert line["level"] == "ERROR"
     assert line["exception"] == "ReplayError"
     assert "/a/path" not in json.dumps(line)
+    clock.t += 5.0
+    assert get(s) is doc  # cached: no measurement, no line
+    assert len(log.lines) == 1
+    clock.t += 0.001
+    get(s)  # the same report again, and the line again: each raise is a fault (§2.8)
+    assert [(x["level"], x["exception"]) for x in log.lines] == [("ERROR", "ReplayError")] * 2
 
 
 # --- M14: last(), the context, measured_at --------------------------------------------------------
@@ -565,20 +589,25 @@ def test_an_unexpected_name_is_logged_once_per_pid_with_the_basename_only():
 
 @pytest.mark.td("M14")
 def test_no_pid_path_name_or_uuid_reaches_a_line():
-    secrets = ["4242", "/home/someone/bin/render", "Secret GPU", "GPU-0a1b2c3d", "stderr text"]
+    """Every field a `Measured` can carry them in. A command's `stderr` and the `/api/ps` body
+    have no field here (`Ran` keeps no `stderr`, the probe keeps only `Σ size_vram`): M14's
+    row sends those clauses to CP4 and CP8."""
+    secrets = ["4242", "4243", "/home/someone/bin", "someone", "Secret GPU", "GPU-0a1b2c3d"]
     device = Device(0, "GPU-0a1b2c3d-x", "Secret GPU", 10, 5, 5, 0, 5, "free_plus_ollama")
     m = Measured(
         "nvidia-smi",
         5,
         "free_plus_ollama",
         devices=(device,),
-        unexpected_names=((4242, "render"),),
+        unexpected_names=((4242, "/home/someone/bin/render"), (4243, "C:\\Users\\someone\\g.exe")),
     )
     log = Log()
     get(sampler(Counting(m), log=log))
     text = json.dumps(log.lines)
     for secret in secrets:
         assert secret not in text
+    named = [line["basename"] for line in log.lines if line["event"] == "capacity_tree_name"]
+    assert named == ["render", "g.exe"]  # the sampler takes the basename itself
 
 
 # --- The report (unmarked: K-CAP1 checks every M report from S4b-3) -------------------------------
@@ -791,7 +820,8 @@ def test_a_recording_host_with_no_once_calls_records_none():
 
 
 def test_a_recording_host_refuses_calls_out_of_order_and_an_incomplete_attempt():
-    rec = RecordingHost(Answers())
+    inner = Answers()
+    rec = RecordingHost(inner)
     with pytest.raises(ReplayError):
         rec.run(APPS, 2)  # apps before inventory_a
     with pytest.raises(ReplayError):
@@ -799,6 +829,23 @@ def test_a_recording_host_refuses_calls_out_of_order_and_an_incomplete_attempt()
     rec.run(INVENTORY, 2)
     with pytest.raises(ReplayError, match="incomplete"):
         rec.recording(None, None, "s")
+
+
+def test_a_recording_host_checks_the_order_before_the_real_call():
+    inner = Answers()
+    rec = RecordingHost(inner)
+    for call in (
+        lambda: rec.run(APPS, 2),
+        lambda: rec.service_tree("s", 2),
+        lambda: rec.api_ps(2),
+    ):
+        with pytest.raises(ReplayError, match="where inventory_a was due"):
+            call()
+    assert inner.asked == []  # nothing was run or read
+    rec.run(INVENTORY, 2)  # and nothing moved: inventory_a is still the call due
+    with pytest.raises(ReplayError, match="api_ps called where apps was due"):
+        rec.api_ps(2)
+    assert inner.asked == [f"{INVENTORY[1]} 2"]
 
 
 def test_a_recording_survives_its_json_and_a_file(tmp_path: Path):
@@ -989,10 +1036,17 @@ def test_replay_refuses_a_call_out_of_order_or_past_the_last_attempt():
     host.run(INVENTORY, 2)
     with pytest.raises(ReplayError, match="service_tree called where apps was due"):
         host.service_tree("s", 2)
+    assert host.run(APPS, 2) is APP  # the refused call moved nothing
     host = ReplayHost(Recording("linux", None, None, "s", attempts=(ATTEMPT,)))
     attempt(host)
     with pytest.raises(ReplayError, match="past the last recorded attempt"):
         host.run(INVENTORY, 2)
+    # A refused call moves nothing: the count stays, and the next call is refused the same way.
+    assert host.attempts_used == 1
+    with pytest.raises(ReplayError, match="past the last recorded attempt"):
+        host.run(INVENTORY, 2)
+    assert host.attempts_used == 1
+    assert host.calls.count("inventory_a") == 1
 
 
 def test_replay_serves_the_once_answers():

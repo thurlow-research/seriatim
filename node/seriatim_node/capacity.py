@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import anyio
 
-from seriatim_node.probe_raw import APPS, INVENTORY
+from seriatim_node.probe_raw import APPS, INVENTORY, basename
 
 if TYPE_CHECKING:  # app.py imports this module
     from seriatim_node.app import RequestLog
@@ -85,7 +85,8 @@ class Measured:
     memory_pressure: str | None = None  # apple-metal only
     pressure_error: str | None = None
     at: float | None = None  # wall time of the reported figures (NVIDIA: inventory B's)
-    unexpected_names: tuple[tuple[int, str], ...] = ()  # (PID, basename) for the log, Q20
+    unexpected_names: tuple[tuple[int, str], ...] = ()  # (PID, name) for the log, Q20; the
+    # sampler logs the name's basename only, whatever the probe passes
 
 
 def unavailable(error: str) -> Measured:
@@ -291,18 +292,20 @@ class _Attempts:
         self.index = 0
         self.made = 0
 
-    def next(self, kind: str) -> tuple[int, str]:
-        """`kind` is `inventory`, or a call's name; returns the attempt and the call's name.
-        Raises `ReplayError` for a call out of §2.2's order."""
+    def due(self, kind: str) -> str:
+        """`kind` is `inventory`, or a call's name; returns the name of the call due, moving
+        nothing. Raises `ReplayError` for a call out of §2.2's order."""
         name = ATTEMPT_CALLS[self.made]
         if kind != name and not (kind == "inventory" and name.startswith("inventory")):
             raise ReplayError(f"{kind} called where {name} was due")
-        index = self.index
+        return name
+
+    def advance(self) -> None:
+        """Past the call due: only a call that is answered moves the position."""
         self.made += 1
         if self.made == len(ATTEMPT_CALLS):
             self.index += 1
             self.made = 0
-        return index, name
 
 
 class RecordingHost:
@@ -338,27 +341,32 @@ class RecordingHost:
         self._found = self._host.find_ollama_service(default)
         return self._found
 
-    def _record(self, kind: str, answer: Any) -> None:
-        _, name = self._position.next(kind)
+    def _record(self, name: str, answer: Any) -> None:
+        self._position.advance()
         self._current[name] = answer
         if name == ATTEMPT_CALLS[-1]:
             self._attempts.append(Attempt(**self._current))
             self._current = {}
 
+    # Each checks the query and the order before the call: a command no recording holds, or
+    # a call out of §2.2's order, is refused without running or reading anything.
+
     def run(self, argv: Sequence[str], timeout_s: float) -> Ran:
-        kind = _query(argv)  # before the call: a command no recording holds isn't run
+        name = self._position.due(_query(argv))
         ran = self._host.run(argv, timeout_s)
-        self._record(kind, ran)
+        self._record(name, ran)
         return ran
 
     def service_tree(self, service: str, timeout_s: float) -> Tree:
+        name = self._position.due("service_tree")
         tree = self._host.service_tree(service, timeout_s)
-        self._record("service_tree", tree)
+        self._record(name, tree)
         return tree
 
     def api_ps(self, timeout_s: float) -> PsRead:
+        name = self._position.due("api_ps")
         read = self._host.api_ps(timeout_s)
-        self._record("api_ps", read)
+        self._record(name, read)
         return read
 
     def recording(
@@ -425,9 +433,12 @@ class ReplayHost:
         return self._recording.found
 
     def _answer(self, kind: str) -> Any:
-        index, name = self._position.next(kind)
+        """The recorded answer; the position moves only for a call that is answered."""
+        name = self._position.due(kind)
+        index = self._position.index
         if index >= len(self._recording.attempts):
             raise ReplayError("a call past the last recorded attempt")
+        self._position.advance()
         self.calls.append(name)
         return getattr(self._recording.attempts[index], name)
 
@@ -861,5 +872,5 @@ class CapacitySampler:
         self._previous = key
         for pid, name in m.unexpected_names:
             if pid not in self._named:
-                self._named.add(pid)
-                self._log.event("capacity_tree_name", level="INFO", basename=name)
+                self._named.add(pid)  # the basename taken here too: a path is never logged
+                self._log.event("capacity_tree_name", level="INFO", basename=basename(name))

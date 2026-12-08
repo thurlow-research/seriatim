@@ -241,6 +241,15 @@ def test_each_refusal_says_why_without_the_setting():
 
 
 @pytest.mark.td("M17")
+def test_an_index_is_at_most_thirty_digits():
+    big = "9" * 30
+    assert parse_visible(big, "PCI_BUS_ID") == Visible("indices", indices=(int(big),))
+    for digits in (31, 5000):  # past 4300, int() would raise a ValueError of its own
+        with pytest.raises(ValueError, match="^each entry must be a full GPU- or MIG- UUID"):
+            parse_visible("9" * digits, "PCI_BUS_ID")
+
+
+@pytest.mark.td("M17")
 def test_the_device_orders_are_cudas_two():
     assert DEVICE_ORDERS == {"PCI_BUS_ID", "FASTEST_FIRST"}
 
