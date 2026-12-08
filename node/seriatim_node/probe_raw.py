@@ -39,7 +39,9 @@ OLLAMA_EXECUTABLES = frozenset(
 DEVICE_ORDERS = frozenset({"PCI_BUS_ID", "FASTEST_FIRST"})  # CUDA_DEVICE_ORDER's values
 SERVICE_MAX = 256  # the longest service name `check_service` accepts (§2.6)
 
-_DECIMAL = re.compile(r"[0-9]+")  # ASCII digits only: str.isdigit takes other scripts' too
+# ASCII digits only (str.isdigit takes other scripts' too), and at most 30 of them: no MiB
+# figure is longer, and int() refuses more than 4300 digits with a ValueError of its own.
+_DECIMAL = re.compile(r"[0-9]{1,30}")
 _BRACKETED = re.compile(r"\[.*\]")  # `[N/A]`, `[Insufficient Permissions]`, ...: unknown
 _HEX_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 UUID_ENTRY = re.compile("GPU-" + _HEX_UUID)  # used with fullmatch; the prefix case-sensitive
@@ -75,14 +77,28 @@ class AppRow:
     used_mib: int | None
 
 
+BLANKS = " \t"  # what a field is stripped of: nvidia-smi's padding, nothing else
+
+
+def lines(stdout: str) -> list[str]:
+    """The output's non-blank lines, split on `\\n` alone, each less one trailing `\\r`.
+    Not `str.splitlines`, which also splits on `\\x0b`, `\\x0c`, `\\x1c`-`\\x1e`, `\\x85`,
+    U+2028 and U+2029: one of those in a process's path would split its row in two, making
+    the query malformed or forging a row. Here any such character stays in its field."""
+    out = []
+    for line in stdout.split("\n"):
+        line = line.removesuffix("\r")
+        if line.strip(BLANKS):
+            out.append(line)
+    return out
+
+
 def _rows(stdout: str, least: int) -> list[list[str]]:
-    """One row per non-empty line, its fields split on `,` and stripped; a row with fewer
-    than `least` fields is malformed."""
+    """One row per non-blank line (`lines`), its fields split on `,` and stripped of
+    `BLANKS`; a row with fewer than `least` fields is malformed."""
     rows = []
-    for line in stdout.splitlines():
-        if not line.strip():
-            continue
-        fields = [f.strip() for f in line.split(",")]
+    for line in lines(stdout):
+        fields = [f.strip(BLANKS) for f in line.split(",")]
         if len(fields) < least:
             raise Malformed(f"a row has {len(fields)} fields, not at least {least}")
         rows.append(fields)

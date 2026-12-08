@@ -148,6 +148,29 @@ def test_parse_apps_refuses_a_malformed_row(line):
         parse_apps(line)
 
 
+@pytest.mark.td("M17")
+@pytest.mark.parametrize("sep", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "])
+def test_rows_split_on_newline_alone_so_no_other_separator_forges_a_row(sep):
+    (row,) = parse_inventory(f"0, {U0}, Some{sep}GPU, 24576, 9000, 15576, 00000000:01:00.0\r\n")
+    assert row.name == f"Some{sep}GPU"
+    assert row.bus_id == "00000000:01:00.0"  # one trailing \r gone
+    forged = f"/home/x/a{sep}{U1}, 7, ollama"  # a path that would end in a row of its own
+    (app,) = parse_apps(f"{U0}, 1, {forged}, 5\n")
+    assert app.process_name == forged.replace(", ", ",")
+    assert (app.gpu_uuid, app.pid, app.used_mib) == (U0, 1, 5)
+
+
+@pytest.mark.td("M17")
+def test_a_decimal_field_past_thirty_digits_is_malformed():
+    (row,) = parse_inventory(f"0, {U0}, g, {'9' * 30}, 0, 0, b")
+    assert row.total_mib == int("9" * 30)
+    for digits in (31, 5000):  # past 4300, int() would raise a ValueError of its own
+        with pytest.raises(Malformed):
+            parse_inventory(f"0, {U0}, g, {'9' * digits}, 0, 0, b")
+        with pytest.raises(Malformed):
+            parse_apps(f"{U0}, {'1' * digits}, ollama, 5")
+
+
 # --- parse_visible: §2.6's grammar, each form CP1 lists -------------------------------------------
 
 
