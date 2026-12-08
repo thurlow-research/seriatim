@@ -22,9 +22,10 @@ what shape the node now has (§2.7, "When hardware changes"; §9, Q13).
 **Hand-over:** the recordings go to the dev session privately, never attached to a public
 thread, so nothing is published before the dev session has checked and read it; a form
 every check misses is still a residual risk once committed (§2.7).
-- **S4b-1 in two** (§9): its measured diff was about 270 KB, so S4b-1a carries the
-  dependencies, `probe_raw.py` and `capacity.py` (M14, M17), and S4b-1b `host.py` and the
-  capture tool (CP4, CP5, CP7, CP8).
+- **S4b-1 in three** (§9): its measured diff was about 270 KB, so S4b-1a carries the
+  dependencies, `probe_raw.py` and `capacity.py` (M14, M17), S4b-1b `host.py` (CP4, CP7,
+  CP8), and S4b-1c the capture tool (CP5). S4b-1b first held both; its review's fixes took
+  it to 159 KB.
 - **S4b-1a's details** (what the code fixed): `COMMAND_TIMEOUT_S`, `KILL_WAIT_S` and
   `GRACE_S` live in `capacity.py`; the selection's skeleton takes the two probes as
   arguments, and the replay API is spelled out (§2.1); the report's key order, the `ERROR`
@@ -32,6 +33,14 @@ every check misses is still a residual risk once committed (§2.7).
   give-up instant is dropped even when no waiter recorded the timeout, and a thread that
   ends after its loop closed still clears its held mark (§2.1); rows split on `\n` alone
   and decimal fields are bounded (§2.2).
+- **S4b-1b's and S4b-1c's details:** `find_ollama_service` on Windows matches a service whose own PID is
+  an Ollama process as well as one whose PID is an ancestor of one, and skips a service
+  whose PID can't be read (§2.4, CP7), as the review of revision 4 asked; a host without
+  `systemctl`, and a cgroup that can't be read (§2.4); the check's rule for PIDs and bus
+  ids, bracketed `used_memory`, the tool's exits and the summary's wording (§2.7); Metal
+  imported by name, with no `type: ignore` (§8.1); CP5's file is
+  `tests/node/test_seriatim_capture.py`, since `tests/tools/test_capture.py` already holds
+  that basename and pytest's default import mode refuses two test modules of one name.
 
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
@@ -110,7 +119,7 @@ of S5 (Windows) or S6 (macOS). S4b changes no admission rule, so it adds no barr
 | 6 | `node/seriatim_node/app.py` | the sampler in the lifespan; status reads it beside Ollama (§2.5) |
 | 7 | `node/seriatim_node/config.py` | the S4b settings and their load step (§2.6) |
 | 8 | `node/pyproject.toml`, `pyproject.toml` and `uv.lock` | `psutil`, and `pyobjc-framework-Metal` on macOS, which brings `pyobjc-core` and `pyobjc-framework-Cocoa` into the lock (Q15); `types-psutil` in the root's `dev` group, for `mypy --strict` |
-| 9 | `node/seriatim_node/capture.py` (new), its console script `seriatim-capture` in `node/pyproject.toml`'s `[project.scripts]`, `tests/node/test_capture.py` (new); `tools/record_capacity.sh` and `tools/record_capacity.ps1` (new), `tests/tools/test_record_capacity.py` (new) | records a node's raw calls by a fixed script, sanitises them and checks the result (`check_sanitised`) before writing; the two scripts fetch a pinned uv and run the tool from the commit's archive with `uv.lock`'s hashes, one pasted line per machine (§2.7, S4b-1r) |
+| 9 | `node/seriatim_node/capture.py` (new), its console script `seriatim-capture` in `node/pyproject.toml`'s `[project.scripts]`, `tests/node/test_seriatim_capture.py` (new); `tools/record_capacity.sh` and `tools/record_capacity.ps1` (new), `tests/tools/test_record_capacity.py` (new) | records a node's raw calls by a fixed script, sanitises them and checks the result (`check_sanitised`) before writing; the two scripts fetch a pinned uv and run the tool from the commit's archive with `uv.lock`'s hashes, one pasted line per machine (§2.7, S4b-1r) |
 | 9a | `.github/workflows/security.yml` | `pip-audit` also on `macos` and `windows`, so the platform-marked wheels are audited (Q21) |
 | 9b | `.github/workflows/record-capacity.yml` (new) | the scripts' real-network check: the pasted lines at the pull request's head commit and the real uv download, only when the scripts change, and on manual dispatch (CP9, S4b-1r) |
 | 10 | `tests/fixtures/probes/nvidia.json`, `apple.json`, `none.json`, `failure.json` (new) | the recorded fixtures, one file per group (Q14) |
@@ -655,16 +664,21 @@ is listed in §8.1's survivors.
 
 - **`which`:** the absolute path of the first match, or None, resolved once per measurement.
   It searches the entries of `PATH` only, skipping empty and relative entries, and on Windows
-  tries each `PATHEXT` extension; it never searches the current directory (Windows'
+  tries each `PATHEXT` extension, lower-cased (so the path ends `nvidia-smi.exe`); it never searches the current directory (Windows'
   `shutil.which` can, unless `NoDefaultCurrentDirectoryInExePath` is set, so it isn't used).
   `run` executes that path as `argv[0]`, never a bare name, and never through a shell.
 - **`run`:** `subprocess.Popen(argv, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL)`, no shell,
-  in a process group of its own: `start_new_session=True` on POSIX; on Windows
+  decoded as UTF-8 with undecodable bytes replaced, in a process group of its own: `start_new_session=True` on POSIX; on Windows
   `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`, with the child assigned at once to a job
-  object of its own (`CreateJobObjectW`, `AssignProcessToJobObject` through `ctypes`).
+  object of its own (`CreateJobObjectW`, `AssignProcessToJobObject` through `ctypes`, with
+  the handles typed so 64-bit handles pass whole). `run`, `sysctl` and `metal` use the real
+  OS whatever platform `RealHost` is given; `which` and the service lookups follow the given
+  one. A `timeout_s` of 0 or less is `Ran(None, "")` at once, with nothing started.
   - **Bounded reads.** A reader thread reads `stdout` in chunks of 64 KiB into a buffer until
     end of file or until the buffer passes `OUTPUT_CAP`; the caller waits for it at most
-    `timeout_s`. The output is never held whole beyond the cap.
+    what is left of `timeout_s`, counted from before the `Popen`. The output is never held
+    whole beyond the cap. If the reader thread can't start, the child is killed and its
+    pipe and job closed, and `run` raises (the sampler's `capacity probe failed`).
   - **Kill the tree.** On a timeout, or once the cap is passed, the whole group is killed
     (`os.killpg(pgid, SIGKILL)`; `TerminateJobObject`), so a grandchild that holds the pipe
     dies with the child. Then the reader and `wait()` share one wait of at most
@@ -674,11 +688,18 @@ is listed in §8.1's survivors.
   - **Bounded waits.** If, after the kill, the pipe still hasn't closed or the child hasn't
     been reaped within `KILL_WAIT_S` (a process in uninterruptible sleep in a hung driver
     holds both until it wakes), `run` returns as above and **abandons** the child and its
-    reader, a daemon thread. While an abandoned child is still alive, `run` starts nothing and
-    returns `Ran(None, "", refused=True)` at once, so a driver that hangs every `nvidia-smi`
-    leaves one stuck process, not one per measurement. A refused inventory is reported as
+    reader, a daemon thread. While the abandoned child **or its reader** is still alive (a
+    grandchild that left the group, by `setsid`, can hold the pipe after the child is
+    reaped), and while another `run` is in flight, `run` starts nothing and returns
+    `Ran(None, "", refused=True)` at once, so a driver that hangs every `nvidia-smi`
+    leaves one stuck process and reader, not one per measurement. Once both have ended the
+    child is dropped, and its job handle and pipe closed. A refused inventory is reported as
     `an abandoned probe command is still running`, not as `nvidia-smi timed out`, since the
     child left behind may be `systemctl` (below); a refused process query is a failed one.
+  - **Not started.** A `Popen` that raises `OSError` (the command removed since `which`, or
+    not executable) starts nothing and returns `Ran(127, "")`, a non-zero exit as a shell
+    reports it, so it is a failed run (§2.2) and `systemctl`'s is `Ollama service not found`,
+    as with no `systemctl` on `PATH`; `run` raises for none of these.
   - **Limits.** On Windows, a grandchild started in the instant between `Popen` and the job
     assignment escapes the job; `nvidia-smi` starts none. `stderr` goes to `DEVNULL`: it never
     reaches a log or the report.
@@ -696,7 +717,11 @@ made **per call** and closed when the read ends, so no connection outlives a rea
   timeout, still ends at the deadline, as `ollama unreachable`. The helper checks the
   deadline between chunks and, once it has passed, closes the response and the client
   itself, so it ends within one read timeout of the deadline and its socket is closed, as
-  S4a's `status.read` closes its socket at its total bound. Its result goes through `status.loaded_models`, with S4a's
+  S4a's `status.read` closes its socket at its total bound. Response headers that drip keep
+  each read inside its timeout and the helper in `stream()`, so while an earlier call's
+  helper still lives a call is `ollama unreachable` at once and starts none: at most one
+  helper is stuck, since the helper is started under the same lock that checks it. A
+  `timeout_s` of 0 or less is `ollama unreachable` at once, with no helper. Its result goes through `status.loaded_models`, with S4a's
   fixed errors (CP8).
 - **`service_tree(service, timeout_s)`** (Q8). `timeout_s` is the time left, as for a
   command:
@@ -705,12 +730,20 @@ made **per call** and closed when the read ends, so no connection outlives a rea
     found`;
   - **Linux** (systemd): `systemctl show --property=MainPID --value -- <unit>` through `run`,
     with `--` so the unit can never be read as an option (load also refuses a leading `-`,
-    §2.6), and with `run`'s timeout `min(2, timeout_s)`; 0 or a non-zero exit is `Ollama
-    service not found`; a timeout or a refusal is `service manager did not answer`. Either
+    §2.6), and with `run`'s timeout `min(2, timeout_s)`; 0, anything but 1 to 30 ASCII
+    digits (`probe_raw`'s decimal bound, which `cgroup.procs`' entries share), or a
+    non-zero exit is `Ollama service not found`, and so is a host with no `systemctl` on
+    `PATH` (no systemd, so no service); a timeout or a refusal is `service manager did not answer`. Either
     makes attribution unavailable (the fallback), never an `nvidia-smi` error; a timeout
     whose limit was the time left is a cut (§2.1). The unit's cgroup comes from
     `/proc/<pid>/cgroup`'s unified-hierarchy line (hierarchy ID 0, no controllers), and its
-    `cgroup.procs` under `/sys/fs/cgroup` adds every PID in it. A host without the unified
+    `cgroup.procs` under `/sys/fs/cgroup` adds every PID in it; either file unreadable
+    (`OSError`, or not UTF-8) makes the tree's error `Ollama's process tree is not
+    readable`, the main process gone before its cgroup file is read included: a missing
+    file can't be told from one `hidepid` hides. On a **hybrid** host (systemd's v1 layout
+    with the unified hierarchy beside it, the default on older distributions), the root
+    has no `cgroup.controllers` and the unified hierarchy is mounted at
+    `/sys/fs/cgroup/unified`: there `cgroup.procs` is read under `unified/`. A host without the unified
     hierarchy (cgroup v1) gets the tree without the cgroup's PIDs and, in `Tree.warnings`,
     `cgroup v1: re-parented runners are not found`, which the probe copies into the
     report's warnings;
@@ -718,8 +751,11 @@ made **per call** and closed when the read ends, so no connection outlives a rea
     probe is never selected on macOS by `auto`. A pinned `nvidia-smi` on macOS gets the error
     `service lookup is not supported on this platform`, so attribution is unavailable;
   - **the tree:** that PID, plus `psutil.Process(pid).children(recursive=True)`, plus the
-    cgroup's PIDs. `NoSuchProcess` for one process skips it; `AccessDenied` anywhere makes
-    the tree's error `Ollama's process tree is not readable`. The tree holds PIDs only: the
+    cgroup's PIDs. `NoSuchProcess` for one process skips it (the main process gone after
+    its cgroup was read: the tree keeps its PID and the cgroup's, with no descendants; on
+    Windows, its PID); `AccessDenied` anywhere, the
+    service's PID on Windows included, makes the tree's error `Ollama's process tree is not
+    readable`. The tree holds PIDs only: the
     names the cross-check compares are the process rows' (§2.2, Q20).
   - **For tests,** `RealHost` takes the `psutil` module, the `/proc` and `/sys/fs/cgroup`
     roots and the platform as constructor arguments, defaulting to the real ones, so CP7
@@ -733,9 +769,16 @@ made **per call** and closed when the read ends, so no connection outlives a rea
     basename `probe_raw.is_ollama` accepts, not only when its own executable is one of
     `OLLAMA_EXECUTABLES`, so a WinSW wrapper (Q20) whose child is `ollama.exe` matches. On
     Windows, each running service's PID from `psutil.win_service_iter()`, and each Ollama
-    process's ancestors through `parents()`: a service whose PID is an ancestor of one
-    matches. On Linux, each Ollama process's `/proc/<pid>/cgroup` unified line: a path ending
-    in `<unit>.service` names the unit, which holds its whole tree. Exactly one service
+    process's own PID and its ancestors' through `parents()`: a service whose PID is an
+    Ollama process, or an ancestor of one, matches. A PID that hosts more than one service
+    (a shared `svchost.exe`, such as Task Scheduler's, under which an Ollama started at logon
+    runs) matches none of them. A service whose PID can't be read
+    (`AccessDenied` on a restricted service, or `NoSuchProcess`) is skipped, as an
+    unreadable process is; an enumeration that fails itself is no match. On Linux, each
+    Ollama process's `/proc/<pid>/cgroup` unified line: a path under `/system.slice/` ending
+    in `<unit>.service` names the unit, which holds its whole tree. A path under
+    `/user.slice/` (a `systemctl --user` unit) names none, since `service_tree` asks the
+    system manager, which doesn't know it. Exactly one service
     matched → `Found(<it>, "only match")`; none → `Found(None, "no match")`; more than one →
     `Found(None, "several match")`. `NoSuchProcess` skips a process; `AccessDenied` skips
     it too, so an unreadable process can only lose a match, never invent one;
@@ -747,7 +790,8 @@ made **per call** and closed when the read ends, so no connection outlives a rea
 - **`sysctl`** (Q17): `sysctlbyname` through `ctypes` on macOS, reading an integer of the
   size the OID gives (4 or 8 bytes). `ENOENT` is `SysctlMissing`; any other errno or size
   is `SysctlFailed`. On other platforms every call is `SysctlFailed`.
-- **`metal`:** inside a `try`, `import Metal`; `Metal.MTLCreateSystemDefaultDevice()`; None,
+- **`metal`:** inside a `try`, `importlib.import_module("Metal")` (by name, so the untyped
+  PyObjC module is a `ModuleType` and needs no `type: ignore`); `MTLCreateSystemDefaultDevice()`; None,
   an `ImportError` or any exception gives None; otherwise its `hasUnifiedMemory()` and
   `recommendedMaxWorkingSetSize()`. The import happens in the measurement's thread, on first
   use.
@@ -820,7 +864,7 @@ console script `seriatim-capture = "seriatim_node.capture:main"` in `node/pyproj
 `[project.scripts]`, so a node can run it from the repository with one command, and as
 `python -m seriatim_node.capture`, which is how the recording script runs it (below,
 S4b-R13's condition). It is a module beside Q9's five, the tool and not a probe. Being under
-`node/`, it is mutation-tested with the package (§8.1), and CP5, in `tests/node/test_capture.py`,
+`node/`, it is mutation-tested with the package (§8.1), and CP5, in `tests/node/test_seriatim_capture.py`,
 is its test. It runs on a node, never by CI against hardware:
 
 ```
@@ -848,15 +892,21 @@ is given (no lookup is made); otherwise the lookup's service, or, when it found 
 platform's default (`probe_raw.default_service`, §2.6), which then answers `Ollama service
 not found`. The other settings are the `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` and `SERIATIM_NODE_CUDA_DEVICE_ORDER` of the tool's
 environment; all are checked by `probe_raw`'s `check_service`, `parse_visible` and `DEVICE_ORDERS`
-(§2.6's rules). The script records every device unfiltered; the probe
-applies the filter on replay.
+(§2.6's rules); a value they refuse, a bad `--service`, or `--attempts` outside 1 to 32
+stops the tool with exit 2 before any call. Ollama's URL is resolved as the sidecar
+resolves it: `SERIATIM_NODE_OLLAMA_URL` of the tool's environment, else the
+`SERIATIM_NODE_CONFIG` file's `ollama_url`, else `config.DEFAULT_OLLAMA_URL`; it is checked
+by the sidecar's rules (an http URL, then `config`'s loopback-literal check), and a bad one,
+or a config file that can't be read, is exit 2 naming the setting, never its value. The
+script records every device unfiltered; the probe applies the filter on replay.
 
 Replay serves the recorded attempts in order (§2.1), so a case replays exactly what the node
 answered; the probe uses as many attempts as it needs. The tool then **sanitises** the
 recording before writing it. It parses the two queries' output with `probe_raw`'s parsers,
 so it rewrites fields, never free text; a successful run's output they refuse stops the
 tool with an error naming the call, and nothing is written:
-- device names become `gpu-0`, `gpu-1`, … in `index` order;
+- device names become `gpu-<n>`, `<n>` the device's position in the UUID map below, which
+  numbers the inventories' devices in `index` order first;
 - UUIDs become fixed-width placeholders, `GPU-00000000-0000-0000-0000-` and the device's
   position as 12 hex digits (`…-00000000000a` for the eleventh), so every placeholder is a
   valid 8-4-4-4-12 UUID at any device count; `MIG-` UUIDs the same way under `MIG-`. One map
@@ -865,19 +915,24 @@ tool with an error naming the call, and nothing is written:
   `ollama-service`;
 - bus ids become `00000000:<nn>:00.0`, `<nn>` two hex digits in the original bus-id order, so
   the placeholders sort as the originals did up to 256 devices, as text and as numbers;
-- PIDs become small integers, consistently, so tree membership survives;
+- PIDs become 101, 102, … in order of first appearance (each attempt's process rows, then its
+  tree), consistently, so tree membership survives;
 - a process row's basename is kept, with its case, only when `probe_raw.is_ollama` accepts
   it (one of `OLLAMA_EXECUTABLES`, compared as the probe compares it). Every other basename
   becomes `proc-0`, `proc-1`, … in order of first appearance, one map across every attempt,
   so the same program keeps one placeholder; the process query lists every compute process
-  on the GPU, and another program's name must not reach a public repository;
+  on the GPU, and another program's name must not reach a public repository; a bracketed
+  `used_memory` is kept when it is plain words (`[Insufficient Permissions]`) and becomes
+  `[N/A]` otherwise;
 - the directories of a path become a fixed placeholder, `C:\placeholder\` for a drive path
   and `/placeholder/` otherwise, always lower-case whatever the original's case, so no user
   name's spelling or case pattern survives; `which`'s path the same way (its basename,
   `nvidia-smi` or `nvidia-smi.exe`, is the tool's own);
 - `/api/ps` keeps only `name`, `size` and `size_vram` of each model, and each name becomes
-  `model-0`, `model-1`, … in order of first appearance, consistently across attempts;
-- the output of a failed run (a non-zero exit, a timeout or an overflow) is **dropped**:
+  `model-0`, `model-1`, … in order of first appearance, consistently across attempts; a
+  `size` or `size_vram` that is not a number becomes null, which the probe reads as it
+  reads any non-integer (§2.2);
+- the output of a failed run (a non-zero exit, a timeout, an overflow or a refusal) is **dropped**:
   its `stdout` is recorded as `""`. No probe reads a failed run's output (§2.2), and its text
   is free-form, so it can't be sanitised by rule;
 - memory figures are kept: they are the data.
@@ -893,7 +948,15 @@ UUID, bus id, device name, model name, PID and path directory, including the set
 `cuda_visible_devices` and `ollama_service` and `find_ollama_service`'s `service`; every
 process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`; every failed run's `stdout` is
 empty; and no key outside Appendix A's shape is present, so a field the sanitiser never
-learned of is a problem, not a pass. **The tool runs it on its own output** before writing:
+learned of is a problem, not a pass. So is a field of another type (a `models` that is not
+a list or null, a `which` or `sysctl` that is not an object, an `exit_code` that is not an
+integer or null: `false` is not 0); `platform` is one of `linux`, `win32` and `darwin`,
+and `which`'s and `sysctl`'s keys are the script's own names. A real PID or bus id can look like a placeholder, so
+the check also requires the placeholders to be numbered without a gap: the recording's PIDs
+are exactly 101 to 100 + their count, and its bus ids' `<nn>` exactly 0 to their count less
+one; a value put back falls outside that range, and the field it was first seen in is named.
+The tree's errors and warnings and `/api/ps`'s errors must be the fixed strings of §4.
+**The tool runs it on its own output** before writing:
 any problem → nothing is written, each problem is printed, and the tool exits non-zero. So a
 file that exists has passed the check on the machine it came from, before anyone is told to
 hand it over. The same function is M15's check of the committed fixtures, CP9's of the scripts'
@@ -906,13 +969,21 @@ with its sanitiser made to miss one form, writes nothing and prints the problem.
 It prints the sanitised file and a summary, so whoever runs it can look before handing it
 over. The summary says what the tool found, from the raw calls alone, with no probe logic:
 the platform; off `darwin`, either the number of devices the first `inventory_a` listed,
-or that `nvidia-smi` was found but its inventory failed (with the exit, timeout or refusal),
+or that `nvidia-smi` was found but its inventory failed (with the refusal, an overflow as
+`its output passed the cap`, the timeout or the exit, in that order of precedence),
 or that no supported GPU tool was found; on `darwin`, whether Metal was readable, its
 unified-memory answer or `hw.optional.arm64`'s, and the wired limit as read; and, when a
 lookup was made, its result. The summary is for whoever runs the tool to look at, on the
 node: it may name the service the lookup found, which the file never does, and it never
 leaves the node. Nothing in it is needed elsewhere: the file holds the same facts in
-sanitised form. The recording goes into a fixture file as one case, with an `expected` report the PR's
+sanitised form. The lookup line gives the lookup's reason and, for the default or the only
+match, the real service's name; for no match or several, that the default's tree was read
+and that `--service` names a service, with no service named; with `--service`, or with no
+`nvidia-smi`, no lookup is made and there is no lookup line. The tool exits 0 once the
+file is written, 1 when the recording can't be sanitised, the check finds a problem or the
+file can't be written (it is written to a temporary file created exclusively in the
+output's directory, so a planted name is never followed, and renamed; any failure removes
+it, so no partial file is left), and 2 for a bad argument or setting. The recording goes into a fixture file as one case, with an `expected` report the PR's
 author writes by hand from the raw figures (SPEC §8.1, "Independent expectations"), never
 from the probe under test.
 
@@ -1040,7 +1111,9 @@ and nothing else.
   After a change the maintainer runs the same line on that node and hands the file over.
   From the file alone, the dev session (1) states the shape the node now has (platform,
   device count, whether a service runs Ollama) and whether the fixtures lack it, and (2)
-  adds a fixture case if they do. The file shows the hardware, not the sidecar's settings:
+  adds a fixture case if they do. Whether a service runs Ollama shows only in a recording
+  with a lookup: a `none` recording (no `nvidia-smi`) and an Apple one make no lookup, nor
+  does one made with `--service`, so for those the dev session asks the maintainer. The file shows the hardware, not the sidecar's settings:
   the tool reads its own shell's environment, and the sanitiser replaces UUIDs. A hardware
   setting is in the sidecar's configuration on the node, and whoever set it checks it
   against the new hardware, as the cases above say. No installer sets these settings
@@ -1184,7 +1257,7 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
   - **SPEC §7.9, pip-audit** (Q21): the job runs on `ubuntu`, `macos` and
     `windows`, because `pip-audit` skips a requirement whose marker doesn't match its
     runner, and S4b-1a's lock adds three `sys_platform == 'darwin'` packages.
-- **S4b-1b:**
+- **S4b-1c:**
   - **SPEC §8.1, "Probe fixtures".** The capture tool and its fixed raw-call script (§2.7),
     its service lookup, `check_sanitised` run by the tool before it writes and again on
     every file handed over, the tree read in each sample, the sanitiser keeping only Ollama's executable names, the
@@ -1282,11 +1355,11 @@ the context settings and `measured_at` aside.
 | CP1 | Config: each S4b setting's default (C1's dict gains them), `ollama_service`'s on each platform; `CUDA_VISIBLE_DEVICES` forms accepted (unset, empty, `-1`, UUIDs in either case, `MIG-` with a full UUID, indices with `PCI_BUS_ID`) and refused with exit 2 naming the variable (a UUID prefix, `MIG-GPU-…/0/0`, a negative or `+1` entry in a list, `00` and `01`, text, mixed indices and UUIDs, a repeat including `0,00` and one UUID in two cases, indices without `PCI_BUS_ID` or with `FASTEST_FIRST`); the other settings' bounds, `capacity_probe_timeout_s` among the float fields C9 checks; `ollama_service` beginning with `-` → exit 2 naming it; `SERIATIM_NODE_PROBE_FIXTURE` without `ALLOW_UNAUTHENTICATED` → exit 2 naming it, and `create_app` refuses it too | 16, 23 |
 | CP2 | HTTP, `GET /seriatim/status` with a replayed sampler: `capacity` is the fixture's report, the same for an `infer` and an `admin` key (Q16), validated against `NodeStatus`; two requests within 5 s show the same `measured_at`; with the sampler held, status answers within `capacity_probe_timeout_s + GRACE_S` plus `TIMING_BOUND_S` with `capacity probe timed out`, and with Ollama stalled as well, within the larger bound, not the sum; health answers at once throughout and its reasons never change with capacity; a gated request is admitted while a measurement runs | 16, 17, 5 |
 | CP3 | Process: a sidecar started with `SERIATIM_NODE_PROBE_FIXTURE` (test mode) reports the fixture's capacity in status; the harness's default fixture (`none.json`'s case) gives every process test a known report, so a development host with a GPU doesn't change R1 to R9; a fixture path that doesn't exist, and a file that isn't a valid recording → the sidecar starts and is healthy, and status reports `unavailable`, `capacity probe failed: ReplayError` | 16, 23 |
-| CP4 | The real host on each OS of the test matrix, no probe involved: `which` of the test's Python returns an absolute path, `which` of a name found only in the current directory returns None; `run` of a command that sleeps past its timeout returns `Ran(None, "")` within the timeout plus `KILL_WAIT_S` plus `TIMING_BOUND_S`, and the child is gone; `run` of a child that starts a grandchild holding the pipe and sleeping, then exits, returns within the same bound with both gone; `run` of a child writing 2 × `OUTPUT_CAP` returns `overflow=True` without holding more than the cap plus a chunk; `run` while an abandoned child lives (the test makes the kill a no-op, so a sleeping child outlives `KILL_WAIT_S` and is abandoned) → `Ran(None, "", refused=True)` at once and no process started (a `Popen` spy), and once that child exits `run` starts commands again; Metal is read and printed (`macos`), so its behaviour on the runner is on record; on `macos`, `sysctl("hw.memsize")` is a positive integer and an unknown OID is `SysctlMissing` | 16, 46 |
-| CP5 | The capture tool (`seriatim_node.capture`, in `tests/node/test_capture.py`, so the mutation gate runs it), no probe involved: `node/pyproject.toml`'s `seriatim-capture` names `seriatim_node.capture:main`; driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing. **The check:** `check_sanitised` finds no problem in the tool's output, and one problem naming its field for each unsanitised form put back one at a time (a real UUID, in a row and in `cuda_visible_devices`; a bus id, a device name, a model name, a PID, a path directory, a basename that is neither Ollama's nor `proc-<n>`, a failed run's `stdout`, an `ollama_service` or a lookup's `service` that is not `ollama-service`, a key outside Appendix A's shape); the tool with its sanitiser made to miss one form writes nothing, prints the problem and exits non-zero. **The lookup's use** (a fake `find_ollama_service`): with `--service`, no lookup and that service's tree; without, on `win32` and `linux`, one lookup before the first attempt, its service's tree read, and the summary naming it (default, or the only match); not found (no match; several) → each tree read is the default's, recorded as `Ollama service not found`, and the summary says which; on `darwin`, no lookup. **The summary**, on each platform's script: NVIDIA with two devices → the count, 2; `nvidia-smi` found and its inventory exiting non-zero, timing out, or refused → that failure, never a count; no `nvidia-smi` off `darwin` → no supported GPU tool found; `darwin` → Metal's answer, the arm64 and wired-limit reads, and no lookup line; with `--service`, no lookup line; the lookup's real service name appears in the summary and nowhere in the file | 16 |
+| CP4 | The real host on each OS of the test matrix, no probe involved: `which` of the test's Python returns an absolute path, `which` of a name found only in the current directory returns None; `run` drops the child's `stderr` (none of it in the `Ran`, M14's clause) and, with no time left, starts nothing; a child that closes its output and lives on is waited for the time left only, and after the kill for what is left of `KILL_WAIT_S`; a reader that can't start → the child killed and its pipe closed; `run` of a command that sleeps past its timeout returns `Ran(None, "")` within the timeout plus `KILL_WAIT_S` plus `TIMING_BOUND_S`, and the child is gone; `run` of a child that starts a grandchild holding the pipe and sleeping, then exits, returns within the same bound with both gone; `run` of a child writing 2 × `OUTPUT_CAP` returns `overflow=True` without holding more than the cap plus a chunk; `run` while an abandoned child lives (the test makes the kill a no-op, so a sleeping child outlives `KILL_WAIT_S` and is abandoned) → `Ran(None, "", refused=True)` at once and no process started (a `Popen` spy), and once that child exits `run` starts commands again; Metal is read and printed (`macos`), so its behaviour on the runner is on record; on `macos`, `sysctl("hw.memsize")` is a positive integer and an unknown OID is `SysctlMissing` | 16, 46 |
+| CP5 | The capture tool (`seriatim_node.capture`, in `tests/node/test_seriatim_capture.py`, so the mutation gate runs it), no probe involved: `node/pyproject.toml`'s `seriatim-capture` names `seriatim_node.capture:main`; driven over a fake host, on each platform's script, it records the script's calls in order, `--attempts N` whole samples, each with its `service_tree`; `ReplayHost` serves the written recording's answers back, call for call, equal to the sanitised answers; names, UUIDs (fixed-width, valid past 10 devices), PIDs, bus ids (ordered past 10 devices), model names, paths and the settings are replaced consistently (tree membership and bus-id order survive); a GPU process that is not Ollama (`C:\Users\<name>\game.exe`, `/home/<name>/bin/render`) becomes `proc-<n>`, the same in every attempt, while `ollama.exe` and `ollama_llama_server` keep their names and case; a failed run's output is dropped; no original name other than Ollama's executables, and no UUID, user name or path, in any case, is left in the output; an unparseable successful output writes nothing. **The check:** `check_sanitised` finds no problem in the tool's output, and one problem naming its field for each unsanitised form put back one at a time (a real UUID, in a row and in `cuda_visible_devices`; a bus id, a device name, a model name, a PID, a path directory, a basename that is neither Ollama's nor `proc-<n>`, a failed run's `stdout`, an `ollama_service` or a lookup's `service` that is not `ollama-service`, a key outside Appendix A's shape); the tool with its sanitiser made to miss one form writes nothing, prints the problem and exits non-zero. **The lookup's use** (a fake `find_ollama_service`): with `--service`, no lookup and that service's tree; without, on `win32` and `linux`, one lookup before the first attempt, its service's tree read, and the summary naming it (default, or the only match); not found (no match; several) → each tree read is the default's, recorded as `Ollama service not found`, and the summary says which; on `darwin`, no lookup. **The summary**, on each platform's script: NVIDIA with two devices → the count, 2; `nvidia-smi` found and its inventory exiting non-zero, timing out, or refused → that failure, never a count; no `nvidia-smi` off `darwin` → no supported GPU tool found; `darwin` → Metal's answer, the arm64 and wired-limit reads, and no lookup line; with `--service`, no lookup line; the lookup's real service name appears in the summary and nowhere in the file | 16 |
 | CP6 | The real probes on each OS of the test matrix: `auto` measures through `RealHost` and the report validates against `Capacity` (on a runner with no GPU: `none` on `ubuntu` and `windows`; `apple-metal` or `unavailable` on `macos`, printed with its error, so Metal's behaviour under the runner is on record) | 16, 46 |
-| CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform`. **`RealHost.find_ollama_service`**, over the same fakes: `win32` — the default running → `default`; the default missing, or stopped, and one service whose tree holds `ollama.exe` under a wrapper of another name (WinSW, Q20) → `only match`; none → `no match`; two → `several match`; a process raising `NoSuchProcess` or `AccessDenied` while its parents are read is skipped; `linux` — the default's `MainPID` not 0 → `default`; else one Ollama process whose unified cgroup line ends in `<unit>.service` → that unit; none, or two units → `no match`, `several match`; `darwin` → `not supported`, with no call to the fakes | 16 |
-| CP8 | `RealHost.api_ps`, no probe involved, against a local server on loopback: a 200 → its models; nothing listening → `ollama unreachable`; a 500 → S4a's fixed error for it; a body past `PS_BODY_CAP` → `/api/ps response too large`, read no further than the cap plus a chunk; a body dripped a few bytes at a time, each inside the read timeout → `ollama unreachable` within the time left plus `TIMING_BOUND_S`, and within one read timeout after that the helper thread has ended and the server has seen the connection close; a second `api_ps` right after it gets its models; `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to an address where nothing listens → the read still reaches the server; a redirect → not followed; a `Content-Encoding` other than `identity` → unreadable, its body unread | 16 |
+| CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find, read under `unified/` on a hybrid host (no `cgroup.controllers` at the root); a `MainPID` or `cgroup.procs` entry past 30 digits is not a PID; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform`. **`RealHost.find_ollama_service`**, over the same fakes: `win32` — the default running → `default`; the default missing, or stopped, and one service whose tree holds `ollama.exe` under a wrapper of another name (WinSW, Q20) → `only match`; a service whose own PID is the Ollama process → `only match`; a service whose PID can't be read (`AccessDenied` on a restricted service) is skipped, and the others still match; none → `no match`; two → `several match`; a process raising `NoSuchProcess` or `AccessDenied` while its parents are read is skipped; the enumeration itself failing → `no match`; `linux` — the default's `MainPID` not 0 → `default`; else one Ollama process whose unified cgroup line, under `/system.slice/`, ends in `<unit>.service` → that unit (a `/user.slice/` unit → `no match`); none, or two units → `no match`, `several match`; `darwin` → `not supported`, with no call to the fakes | 16 |
+| CP8 | `RealHost.api_ps`, no probe involved, against a local server on loopback: a 200 → its models; nothing listening → `ollama unreachable`; a 500 → S4a's fixed error for it, its body nowhere in the answer (M14's clause); a body past `PS_BODY_CAP`, endless or one byte past it → `/api/ps response too large`, the endless one read no further than the cap plus a chunk (counted at `iter_raw`); no time left → `ollama unreachable` with no helper; the helper started before the lock is released; a body dripped a few bytes at a time, each inside the read timeout → `ollama unreachable` within the time left plus `TIMING_BOUND_S`, and within one read timeout after that the helper thread has ended and the server has seen the connection close; a second `api_ps` right after it gets its models; `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to an address where nothing listens → the read still reaches the server; a redirect → not followed; a `Content-Encoding` other than `identity` → unreadable, its body unread | 16 |
 | CP9 | The recording scripts (`tests/tools/test_record_capacity.py`, in the `test` job on all three operating systems, **with no network**): the platform's script (`.sh` on `ubuntu` and `macos`, run as `sh -s -- <args> < record_capacity.sh`; `.ps1` on `windows`, run as `& ([scriptblock]::Create((Get-Content -Raw record_capacity.ps1))) <args>`, the pasted lines' forms without the fetch) is run with the checkout's `HEAD` hash, `--source` a copy of the checkout's tracked files (`git archive HEAD`), and `--uv-archive` an archive the test builds in the release's layout from the job's own `uv`, with its `--uv-sha256`; under `UV_OFFLINE=1`, `UV_CACHE_DIR` the job's cache (filled by its `uv sync --frozen`), `UV_PYTHON` the test's interpreter and `HOME` (`USERPROFILE`) a temporary directory, so neither GitHub's archive nor a merge commit is needed, and no outside outage can fail it. It writes one `capacity-<platform>-*.json` in the current directory, which loads as a recording, in which `capture.check_sanitised` finds no problem, and which is what the platform's script records: on `ubuntu` and `windows` (no NVIDIA device), `once` holding only `which` with `nvidia-smi` not found and no attempts, the recording the probes read as `none`; on `macos`, `once` holding `metal` and the four `sysctl`s and no attempts, the recording the Apple probe reads as `apple-metal` or `unavailable` (CP6). It prints that file's path and the tool's summary, the next step, `Give this file to the dev session.`, and no `#38`; afterwards its temporary directory is gone and the home directory's profile files are unchanged. **Refusals,** each one sentence, a non-zero exit and no file: no hash, a hash of 39 digits, an upper-case hash (nothing fetched); a `--uv-sha256` that differs from the archive's (the archive's `uv`, here a fake that leaves a marker, never runs); a `--source` whose `uv.lock` doesn't match its `pyproject.toml` (`--locked` refuses). `shellcheck` passes on the `.sh`, run on `ubuntu`, where it is preinstalled (the test fails there, never skips, if it is missing). **Not CP9's:** the archive URL and the real uv download. `.github/workflows/record-capacity.yml` runs the two pasted lines as written at the pull request's head commit (a pushed commit, unlike its merge commit), on the three operating systems, with the real download and the scripts' real checksums, and checks the scripts' four checksums against uv's published `.sha256` files. It runs only on a pull request that changes the scripts, `capture.py`, `uv.lock` or itself (a path filter), and on manual dispatch; it is not a required check and has no ID, since `td-test-ids` reads only the ubuntu `test` leg's and the `ppe` job's JUnit | 16 |
 | P12 | PPE: status through the sidecar with the `infer` key → `capacity` is `source: none`, `usable_bytes` and `basis` null, no devices, `default_num_ctx` 2048 (compose's value), `kv_cache_type` and `flash_attention` null; it validates against `NodeStatus`. **The cache:** P10 and P11 call status on the same node, so P12's first request may get their cached report: its `measured_at` is no earlier than 5 s (`max_age_s`) before the request was sent and no later than its response, each rounded outward to the millisecond. A second status is sent at once; its `measured_at` is the first's, or, if the cache aged out in between, later than the first's and inside the second request's own window | 16, 17 |
 
@@ -1301,12 +1374,14 @@ the context settings and `measured_at` aside.
   `node/`, so the gate covers it too, and CP5, which drives it over a fake host, is the test
   that kills its mutants. `service_tree`'s
   branches for every platform run on ubuntu through CP7's injected `psutil` and roots;
-  `run`'s, `sysctl`'s and `metal`'s Windows and macOS branches can't be reached there, and
-  each survivor is listed by line in S4b-1's PR.
+  `run`'s, `sysctl`'s and `metal`'s Windows and macOS branches run there through fakes (a
+  fake `kernel32`, `libc` and `Metal`); only `_kernel32()` itself is Windows-only, and each
+  survivor is listed by line in S4b-1b's PR.
 - `mypy --strict` passes on `node/seriatim_node`. `psutil` ships no types: `types-psutil`, a
   dev dependency pinned in the root `pyproject.toml` (S4b-1), gives them. PyObjC has no type
-  stubs: `host.py` imports `Metal` under a typed wrapper with one `type: ignore` naming the
-  reason.
+  stubs: `host.py` imports `Metal` by name (`importlib.import_module`), so the module is a
+  `ModuleType` and needs no `type: ignore`. The Windows-only `ctypes.WinDLL` and
+  `Popen._handle` each carry one `type: ignore` naming the reason.
 - CP4, CP6, CP7 and CP9 pass on all three operating systems; `td-test-ids` reads the
   `ubuntu` leg's JUnit, and the `macos` and `windows` legs fail the `test` job on their own. If the `macos` runner's report is
   neither `apple-metal` nor `unavailable`, that is a finding recorded here before the assertion
@@ -1317,8 +1392,9 @@ the context settings and `measured_at` aside.
 | PR | Scope | IDs | Needs |
 |---|---|---|---|
 | S4b-1a | `capacity.py` (types, `Host`, recording and replay, the sampler; the selection's skeleton), `probe_raw.py` and `test_probe_raw.py` (M17), `test_capacity.py` (M14), `psutil` and `pyobjc-framework-Metal` in `node/pyproject.toml`, `types-psutil` in the root `pyproject.toml`, `uv.lock`, `security.yml` (Q21); ADR D7 and T14, SPEC §7.9 (Q21), and REQ-16's and §7.4's Metal text (Q15) (§7) | M14, M17 | this TD merged |
-| S4b-1b | `host.py` (with `find_ollama_service`) and `test_host.py` (CP4, CP7, CP8), `capture.py` with `check_sanitised` and its console script `seriatim-capture` in `node/pyproject.toml`, and its test `test_seriatim_capture.py` (CP5); SPEC §8.1 (§7); this TD (the details the code fixed) | CP4, CP5, CP7, CP8 | S4b-1a |
-| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, `.github/workflows/record-capacity.yml`; ADR T14 (§7); this TD (the scripts' pinned uv version and checksums) | CP9 | S4b-1b |
+| S4b-1b | `host.py` (with `find_ollama_service`) and `test_host.py` (CP4, CP7, CP8); this TD (the details S4b-1b's and S4b-1c's code fixed, and this split) | CP4, CP7, CP8 | S4b-1a |
+| S4b-1c | `capture.py` with `check_sanitised` and its console script `seriatim-capture` in `node/pyproject.toml`, and its test `test_seriatim_capture.py` (CP5); SPEC §8.1 (§7) | CP5 | S4b-1b |
+| S4b-1r | `tools/record_capacity.sh`, `tools/record_capacity.ps1`, `tests/tools/test_record_capacity.py`, `.github/workflows/record-capacity.yml`; ADR T14 (§7); this TD (the scripts' pinned uv version and checksums) | CP9 | S4b-1c |
 | — | **The recordings** (§2.7, "Recording on the nodes"; S4b-R13): the recording script at S4b-1r's merge commit is run on each node there is, by the dev session where it can reach the node and by the maintainer (one pasted line) where it can't; he hands each file, which passed `check_sanitised` on its machine, to the dev session privately; it runs `check_sanitised` again on every file, and commits them with S4b-2 and S4b-3. The same step repeats whenever a node's hardware changes (§2.7). No probe is needed to record: the tool parses and sanitises with `probe_raw`, which S4b-1 delivers | — | S4b-1r |
 | S4b-2 | `nvidia.py`, `tests/fixtures/probes/nvidia.json`, `test_nvidia.py`; SPEC REQ-16's NVIDIA text (§7) | M1–M8 | S4b-1b, an NVIDIA recording |
 | S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1b, S4b-2, an Apple recording and a `none` one |
@@ -1346,20 +1422,22 @@ makes 14: `status.py`, `app.py`, `config.py`, `.env.example`, the harness, five 
 (`test_status.py`, `test_http_status.py`, `test_config.py` and `test_process.py`, which also
 carry Appendix B's changed S4a tests, and `test_capacity.py` for M16's `config.py` part),
 `SPEC.md`, the ADR (T12), `TD-slice-4a.md` and this TD. S4b-1 was one PR of 14 files, but
-its measured diff was about 270 KB, so it is two, split by module (`uv.lock` is excluded
-from every count); elsewhere in this TD, S4b-1 names the two together. **S4b-1a** makes 10: `capacity.py`, `probe_raw.py`, `test_capacity.py`,
+its measured diff was about 270 KB, so it is three, split by module (`uv.lock` is excluded
+from every count); elsewhere in this TD, S4b-1 names the three together. **S4b-1a** makes 10: `capacity.py`, `probe_raw.py`, `test_capacity.py`,
 `test_probe_raw.py`, the two `pyproject.toml` files, `security.yml`, `SPEC.md`, the ADR and
 this TD (§9's split and its details). This TD's revision 5 is a docs PR of its own, #174,
-which merges first and is S4b-1a's base, since with it S4b-1a measured 151.6 KB. **S4b-1b** makes 7: `host.py`, `capture.py`,
-`test_host.py`, `test_seriatim_capture.py`, the node's `pyproject.toml` (`seriatim-capture`),
-`SPEC.md` and this TD. The split needs no new mechanism, unlike S4b-2's (below): no code is
+which merges first and is S4b-1a's base, since with it S4b-1a measured 151.6 KB. **S4b-1b** makes 3: `host.py`, `test_host.py`
+and this TD. **S4b-1c** makes 4: `capture.py`, `test_seriatim_capture.py`, the node's
+`pyproject.toml` (`seriatim-capture`) and `SPEC.md`. They were one PR of 7 files until its
+review's fixes took it to 159 KB; `host.py` imports nothing of `capture.py`'s, so the
+split is by module. The split needs no new mechanism, unlike S4b-2's (below): no code is
 half-written across it. S4b-1a's modules are whole and import nothing of S4b-1b's
 (`capacity.py` imports `probe_raw` alone of the package, §2.1), so `tools/ci/mutation.py`
 mutates each module in the PR that tests it; `host.py` and `capture.py` arrive whole with
-all their tests in S4b-1b, which only adds to S4b-1a. No setting, route or report reads
+all their tests, in S4b-1b and S4b-1c, each only adding to the PR before it. No setting, route or report reads
 either before S4b-4, so neither PR changes what the sidecar does. S4b-1r makes 6: the two
 scripts, `test_record_capacity.py`, `record-capacity.yml`, the ADR and this TD. The series
-is seven PRs (S4b-1a, S4b-1b, S4b-1r and S4b-2 to S4b-5), or eight if S4b-2 splits (below),
+is eight PRs (S4b-1a, S4b-1b, S4b-1c, S4b-1r and S4b-2 to S4b-5), or nine if S4b-2 splits (below),
 and one more for each further split. On bytes, the fixtures are the risk: S4b-2's `nvidia.json`
 and S4b-3's three files, with two memory sizes per shape that has a figure. Each committed
 case drops the recorded attempts its replay never reaches (`trimmed`, §2.1), which keeps a
