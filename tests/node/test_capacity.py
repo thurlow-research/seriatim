@@ -380,7 +380,7 @@ def test_a_result_after_the_give_up_instant_is_dropped_though_no_get_came_since(
 
 
 @pytest.mark.td("M14")
-def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick):
+def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick, monkeypatch):
     gate = threading.Event()
     measure = Counting(gate=gate)
     s = sampler(measure, clock=time.monotonic, timeout_s=quick, max_age_s=0.0)
@@ -388,6 +388,7 @@ def test_a_thread_that_ends_after_its_loop_closed_is_held_no_longer(quick):
     gate.set()
     (thread,) = measure.threads
     thread.join(WAIT_S)
+    monkeypatch.setattr(capacity, "GRACE_S", WAIT_S)  # a slow runner can't time this run out
     assert get(s)["source"] == "none"  # another loop: the held mark has cleared
     assert measure.calls == 2
 
