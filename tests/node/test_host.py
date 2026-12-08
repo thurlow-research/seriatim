@@ -287,6 +287,10 @@ class Waits(subprocess.Popen[bytes]):
 
 
 @pytest.mark.td("CP4")
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="a Windows child's os.close(1) doesn't end the pipe; the arithmetic is shared code",
+)
 def test_a_child_that_closes_its_output_and_lives_on_is_waited_for_the_time_left_only(monkeypatch):
     started: list[Waits] = []
 
