@@ -6,8 +6,8 @@ license = "MIT"
 requires-python = ">=3.12"
 # Pinned runtime dependencies (TD-slice-1 §1). uvicorn without [standard], so only h11 is used.
 # ifaddr lists the interface addresses for the exposure check (TD-slice-4a Q1; ADR-001 D7).
-# psutil reads the Ollama service's process tree, and pyobjc-framework-Metal Apple Silicon's
-# GPU budget, on macOS only (TD-slice-4b Q15; ADR-001 D7).
+# psutil (every platform) reads the Ollama service's process tree; pyobjc-framework-Metal,
+# the macOS-only one, reads Apple Silicon's GPU budget (TD-slice-4b Q15; ADR-001 D7).
 dependencies = [
     "starlette==1.10.0",
     "uvicorn==0.55.0",

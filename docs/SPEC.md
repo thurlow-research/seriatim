@@ -2649,9 +2649,9 @@ command output, and never just says "tests pass".
         --no-emit-workspace --format requirements-txt`, then `pip-audit --strict --no-deps
         --disable-pip -r` on that file): `--strict`, so a
         package that cannot be audited fails too. Fails on any known vulnerability. It runs
-        on Ubuntu, macOS and Windows, since `uv export` writes only the packages whose
-        platform markers match the runner (`pyobjc-framework-Metal` on macOS alone), so each
-        OS's install is audited.
+        on Ubuntu, macOS and Windows, since pip-audit skips a requirement whose platform
+        marker doesn't match its runner (`pyobjc-framework-Metal` and the PyObjC packages it
+        brings are `darwin`-only), so each OS's install is audited on that OS.
       - **Trivy**: `trivy fs --scanners vuln,misconfig,secret` on the repository and, from
         S10, `trivy image` on the gateway image. Each runs twice on the same cached
         database:
