@@ -88,7 +88,7 @@ main() {
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/record-capacity.XXXXXXXX" 2>/dev/null) ||
         refuse "no temporary directory could be made; nothing was run."
     # Removed on every exit; a directory that can't be removed is one sentence and exit 1.
-    trap 'status=$?; remove_tmp || status=1; exit "$status"' EXIT
+    trap on_exit EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -155,6 +155,13 @@ main() {
     # The success lines come last, once the temporary directory is gone.
     remove_tmp || exit 1
     printf '\nRecorded: %s\nGive this file to the dev session.\n' "$out"
+}
+
+# The EXIT trap: keeps the run's exit status, or fails it when the directory can't be removed.
+on_exit() {
+    status=$?
+    remove_tmp || status=1
+    exit "$status"
 }
 
 # Removes the temporary directory, once; if it can't, says so in one sentence and fails.
