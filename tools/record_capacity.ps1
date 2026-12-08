@@ -82,7 +82,8 @@ try {
     if ($UvArchive) { $expected = $UvSha256 }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    # New-Item would make a missing TEMP too, so that is refused first.
+    # New-Item would make a missing TEMP too, so that is refused first. (powershell.exe itself
+    # makes a missing TEMP as it starts, so what reaches here is one that can't be made.)
     $base = [System.IO.Path]::GetTempPath()
     if (-not (Test-Path -LiteralPath $base -PathType Container)) {
         Stop-Recording 'no temporary directory could be made; nothing was run.'

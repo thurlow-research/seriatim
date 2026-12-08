@@ -536,8 +536,29 @@ def test_a_tool_that_fails_after_writing_leaves_no_file(rig: Rig, checkout: Chec
 
 
 @pytest.mark.td("CP9")
-def test_a_missing_temporary_directory_is_refused(rig: Rig, checkout: Checkout) -> None:
-    missing = str(rig.root / "missing")
+@pytest.mark.parametrize(
+    "where",
+    [
+        pytest.param(
+            "missing",
+            marks=pytest.mark.skipif(
+                WINDOWS,
+                reason="powershell.exe makes a missing TEMP as it starts (its AppLocker policy "
+                "test), before the script runs",
+            ),
+        ),
+        "under-a-file",
+    ],
+)
+def test_a_missing_temporary_directory_is_refused(rig: Rig, checkout: Checkout, where: str) -> None:
+    # Under a file, the directory can't be made by anyone: not by the script, nor by
+    # powershell.exe, which then tests its policy in its LocalLow Temp and starts as usual.
+    if where == "missing":
+        missing = str(rig.root / "missing")
+    else:
+        blocker = rig.root / "blocker"
+        blocker.write_text("a file, not a directory\n", encoding="utf-8")
+        missing = str(blocker / "missing")
     rig.env.update({"TEMP": missing, "TMP": missing} if WINDOWS else {"TMPDIR": missing})
     done = _record(rig, checkout)
     _assert_refused(
