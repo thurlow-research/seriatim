@@ -279,9 +279,11 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
     # 16 requests are written from this thread on sockets that wait as long: a request whose
     # client gave up first (an httpx client's WAIT_S read timeout, #181) frees its upstream
     # connection, and the pool could then never be full. Only status's answer is timed.
-    tags = [raw_connect(car.port, PROCESS_S) for _ in range(16)]
+    tags: list[socket.socket] = []
     client = httpx.Client(timeout=WAIT_S)  # made, with its TLS context, before the clock
     try:
+        for _ in range(16):
+            tags.append(raw_connect(car.port, PROCESS_S))
         for sock in tags:
             sock.sendall(b"GET /api/tags HTTP/1.1\r\nhost: sidecar\r\n\r\n")
         wait_for(lambda: hold.entered >= 16, PROCESS_S)  # the pool's 16 (new_ungated_client)
@@ -295,6 +297,7 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
             assert doc["ollama"]["reachable"] is True
             assert doc["loaded_models"] == CAPTURED
             assert hold.entered == 16 and unanswered(tags)
+            assert not hold.disconnected_at and not hold.finished  # all 16 still held
         finally:
             hold.release_all()
         assert [read_response(sock).status for sock in tags] == [200] * 16
@@ -315,24 +318,22 @@ def test_health_answers_while_statuss_api_ps_is_stalled(fake_ollama, sidecar):
     probe_s = car.settings.health_probe_timeout_s
     assert probe_s > TIMING_BOUND_S  # 2 s, so the ordering below can't be a timer's slip
     # Both clients made, with their TLS contexts, before the clock.
-    reader, health = httpx.Client(timeout=WAIT_S), httpx.Client(timeout=WAIT_S)
-    started = time.perf_counter()
-    pending = in_background(get_status, car, client=reader)
-    try:
-        hold.wait_entered()
-        asked = time.perf_counter()
-        resp = health.get(car.url + "/seriatim/health")
-        answered = time.perf_counter()
-        status_done = pending.done()
-        assert resp.status_code == 200 and resp.json() == {"status": "ok"}
-        assert answered - asked < TIMING_BOUND_S
-        assert not status_done  # health answered first
-        doc = pending.result(WAIT_S).json()
-    finally:
-        hold.release_all()
-    ended = time.perf_counter()
-    reader.close()
-    health.close()
+    with httpx.Client(timeout=WAIT_S) as reader, httpx.Client(timeout=WAIT_S) as health:
+        started = time.perf_counter()
+        pending = in_background(get_status, car, client=reader)
+        try:
+            hold.wait_entered()
+            asked = time.perf_counter()
+            resp = health.get(car.url + "/seriatim/health")
+            answered = time.perf_counter()
+            status_done = pending.done()
+            assert resp.status_code == 200 and resp.json() == {"status": "ok"}
+            assert answered - asked < TIMING_BOUND_S
+            assert not status_done  # health answered first
+            doc = pending.result(WAIT_S).json()
+        finally:
+            hold.release_all()
+        ended = time.perf_counter()
     assert ended - started < probe_s + TIMING_BOUND_S
     assert doc["loaded_models"] is None
     assert doc["loaded_models_error"] == "ollama unreachable"
