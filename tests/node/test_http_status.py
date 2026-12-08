@@ -9,7 +9,6 @@ test here makes is validated against the contract's `NodeStatus` at teardown
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
 import json
 import socket
@@ -19,7 +18,6 @@ from typing import Any
 import httpx
 import pytest
 from harness import (
-    LOOPBACK,
     PASSING_ADDRESSES,
     PROCESS_S,
     TIMING_BOUND_S,
@@ -263,55 +261,6 @@ def test_a_stalled_ollama_is_in_the_document(behaviour, fake_ollama, sidecar):
     fake_ollama.release.set()
 
 
-def _timings(fake_ollama, car, client: httpx.Client) -> dict[str, float | str]:
-    """#181 diagnosis, in seconds: how long each server thread's event loop takes to run a
-    no-op, and a direct `/api/version` from this thread to the fake, past the sidecar."""
-
-    def loop_lag(server) -> float | str:
-        if server.loop is None:
-            return "no loop"
-        started = time.perf_counter()
-        try:
-            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), server.loop).result(WAIT_S)
-        except Exception as exc:  # noqa: BLE001 - a diagnosis, not an assertion
-            return type(exc).__name__
-        return round(time.perf_counter() - started, 4)
-
-    async def connect() -> float:
-        began = time.perf_counter()
-        _, writer = await asyncio.open_connection(LOOPBACK, fake_ollama.server.port)
-        writer.close()
-        return round(time.perf_counter() - began, 4)
-
-    async def get() -> str:
-        began = time.perf_counter()
-        async with httpx.AsyncClient(timeout=WAIT_S) as fresh:
-            code = (await fresh.get(fake_ollama.url + "/api/version")).status_code
-        return f"{code} in {round(time.perf_counter() - began, 4)}"
-
-    def in_sidecar(coro_fn) -> object:
-        """The same call, made on the sidecar's own event loop, as status's reads are."""
-        try:
-            return asyncio.run_coroutine_threadsafe(coro_fn(), car.server.loop).result(WAIT_S)
-        except Exception as exc:  # noqa: BLE001 - a diagnosis, not an assertion
-            return type(exc).__name__
-
-    started = time.perf_counter()
-    try:
-        code: int | str = client.get(fake_ollama.url + "/api/version").status_code
-    except httpx.HTTPError as exc:
-        code = type(exc).__name__
-    direct = round(time.perf_counter() - started, 4)
-    return {
-        "fake_loop": loop_lag(fake_ollama.server),
-        "sidecar_loop": loop_lag(car.server),
-        "fake_version": direct,
-        "fake_version_result": code,
-        "sidecar_loop_connect": in_sidecar(connect),
-        "sidecar_loop_get": in_sidecar(get),
-    }
-
-
 @pytest.mark.td("ST5")
 def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
     """Every connection of the shared ungated client is held by an `/api/tags` the fake keeps
@@ -320,20 +269,19 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
     fake_ollama.script("GET", "/api/tags", hold)
     ollama_ok(fake_ollama)
     car = sidecar(fake_ollama.url, gate=ready_gate()[0])
-    # Filling the pool is setup, not the measurement, so it gets the process wait, and its
-    # 16 requests are written from this thread on sockets that wait as long: a request whose
-    # client gave up first (an httpx client's WAIT_S read timeout, #181) frees its upstream
-    # connection, and the pool could then never be full. Only status's answer is timed.
+    # Filling the pool is setup, not the measurement, so it gets the process wait. Its 16
+    # requests are written from this thread on raw sockets, which have no read deadline while
+    # nobody reads them: a request whose client gave up first (an httpx client's WAIT_S read
+    # timeout, #181) frees its upstream connection, and the pool could then never be full.
+    # Only status's answer is timed.
     tags: list[socket.socket] = []
     client = httpx.Client(timeout=WAIT_S)  # made, with its TLS context, before the clock
     try:
-        before = _timings(fake_ollama, car, client)  # #181: the same, with nothing held
         for _ in range(16):
-            tags.append(raw_connect(car.port, PROCESS_S))
+            tags.append(raw_connect(car.port))
         for sock in tags:
             sock.sendall(b"GET /api/tags HTTP/1.1\r\nhost: sidecar\r\n\r\n")
         wait_for(lambda: hold.entered >= 16, PROCESS_S)  # the pool's 16 (new_ungated_client)
-        held = _timings(fake_ollama, car, client)  # #181: which thread is slow with 16 held
         try:
             started = time.perf_counter()
             resp = get_status(car, client=client)
@@ -342,7 +290,7 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
             doc = resp.json()
             # The document says which read was slow if the time is over (#181).
             upstream = {k: doc.get(k) for k in ("ollama", "loaded_models", "loaded_models_error")}
-            seen = {"elapsed": elapsed, "before": before, "held": held, **upstream}
+            seen = {"elapsed": elapsed, **upstream}
             assert elapsed < car.settings.health_probe_timeout_s + TIMING_BOUND_S, json.dumps(seen)
             assert doc["ollama"]["reachable"] is True
             assert doc["loaded_models"] == CAPTURED

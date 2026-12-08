@@ -39,7 +39,6 @@ import jsonschema
 import pytest
 import yaml
 from harness import (
-    PROCESS_S,
     TIMING_BOUND_S,
     WAIT_S,
     ContractBodies,
@@ -3090,9 +3089,9 @@ POOL_WAIT_S = 1.0
 
 
 class _Parked:
-    """Holds each request before its headers until `release_all()`. Unlike `Hold`, it polls
-    every 50 ms, not every 2 ms, so 16 parked requests put little load on the fake's loop
-    (and, through the GIL, on the sidecar's) on a slow runner. Like `Hold`, it records a held
+    """Holds each request before its headers until `release_all()`. It checks every 50 ms,
+    above Windows' 15.6 ms clock tick, so 16 parked requests never spin the fake's loop (see
+    `Hold`, #181). Like `Hold`, it records a held
     request the sidecar dropped (`disconnected_at`) and each request it answered (`finished`),
     by number in arrival order."""
 
@@ -3146,9 +3145,10 @@ def _saturated(
     hold and the 16 held requests' sockets, each with one response to read after
     `hold.release_all()`. Leaving releases the hold and closes the sockets.
 
-    Filling the pool is setup, so its 16 requests are written from this thread on sockets
-    that wait PROCESS_S: a request whose client gave up first (an httpx client's WAIT_S read
-    timeout, #181) frees its upstream connection, and the pool is then no longer full."""
+    Filling the pool is setup, so its 16 requests are written from this thread on raw sockets,
+    which have no read deadline while nobody reads them: a request whose client gave up first
+    (an httpx client's WAIT_S read timeout, #181) frees its upstream connection, and the pool
+    is then no longer full."""
     hold = _Parked()
     fake_ollama.script("POST", "/api/show", hold)
     fake_ollama.script("POST", "/api/chat", status(200, b"{}"))
@@ -3159,7 +3159,7 @@ def _saturated(
     client = httpx.Client(timeout=WAIT_S)  # made, with its TLS context, before the clock
     try:
         for i in range(UNGATED_SLOTS):  # one at a time, so no burst of connects is ever needed
-            sock = raw_connect(car.port, PROCESS_S)
+            sock = raw_connect(car.port)
             held.append(sock)
             sock.sendall(SHOW)
             try:

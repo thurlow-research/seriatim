@@ -535,8 +535,10 @@ cases of §3.3 and §5 and tests the ungated pool and its timeouts over the wire
   turning `STUCK` (at `close_timeout_s`, or at once when the close raises) and checks the
   client's whole exchange against `2 × close_timeout_s`.
 - **H14 and H27** fill the shared pool with 16 `/api/show` requests held before the headers,
-  started one at a time, each once the previous one has reached the fake. The fake parks
-  them with a 50 ms poll rather than `Hold`'s 2 ms, so 16 of them add little load.
+  started one at a time, each once the previous one has reached the fake, from raw sockets
+  that have no read deadline while idle (an httpx client's read timeout would give up first
+  and free its connection, #181). The fake parks them with a 50 ms check, above Windows'
+  15.6 ms clock tick, so 16 of them never spin its loop; `Hold` waits on an event.
   `connect_timeout_s=1` is also the pool timeout, so the 17th gets its 503 after 1 s. **H26** injects the blocking `aclose()` into the shared client's transport
   (each response's stream closes the real one, then sleeps for ever), for a clean chunked
   end (answered) and a read timeout mid-stream (aborted). Its disconnect case uses a read

@@ -278,7 +278,8 @@ class Recorded:
 async def _stall(fake: FakeOllama) -> None:
     deadline = time.monotonic() + STALL_LIMIT_S
     while not fake.release.is_set() and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)  # only teardown ends a stall; see Hold on polling (#181)
+        # Teardown or the stall limit ends it. 50 ms is above Windows' tick (see Hold, #181).
+        await asyncio.sleep(0.05)
 
 
 def status(code: int, body: bytes = b"", headers: list[tuple[bytes, bytes]] = ()) -> Behaviour:
@@ -434,8 +435,10 @@ class Hold:
         self.status_code = status_code
         self._go: list[threading.Event] = []
         # Each held request's wake-up, on the fake's loop: a release wakes it at once, so a
-        # held request never polls (#181: on Windows, 16 requests polling every 2 ms kept the
-        # GIL busy enough to slow every other thread in the test process by seconds).
+        # held request needn't poll. #181: asyncio treats a timer due within the clock's
+        # resolution as ready, and Windows' monotonic clock ticks every 15.6 ms, so the old
+        # 2 ms poll never blocked there: 16 held requests spun the fake's loop, holding the
+        # GIL, and the likely cause of the sidecar's loop slowing by seconds in CI.
         self._wake: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self.disconnected_at: dict[int, float] = {}
         self.finished: set[int] = set()
@@ -886,6 +889,8 @@ def raw_connect(port: int, timeout: float = WAIT_S) -> socket.socket:
 
 def unanswered(socks: list[socket.socket]) -> bool:
     """No response, or close, has reached any of these sockets yet."""
+    if not socks:  # Winsock's select refuses three empty lists
+        return True
     readable, _, _ = select.select(socks, [], [], 0)
     return readable == []
 
