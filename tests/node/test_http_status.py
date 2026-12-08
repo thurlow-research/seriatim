@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 import pytest
 from harness import (
+    LOOPBACK,
     PASSING_ADDRESSES,
     PROCESS_S,
     TIMING_BOUND_S,
@@ -276,6 +277,25 @@ def _timings(fake_ollama, car, client: httpx.Client) -> dict[str, float | str]:
             return type(exc).__name__
         return round(time.perf_counter() - started, 4)
 
+    async def connect() -> float:
+        began = time.perf_counter()
+        _, writer = await asyncio.open_connection(LOOPBACK, fake_ollama.server.port)
+        writer.close()
+        return round(time.perf_counter() - began, 4)
+
+    async def get() -> str:
+        began = time.perf_counter()
+        async with httpx.AsyncClient(timeout=WAIT_S) as fresh:
+            code = (await fresh.get(fake_ollama.url + "/api/version")).status_code
+        return f"{code} in {round(time.perf_counter() - began, 4)}"
+
+    def in_sidecar(coro_fn) -> object:
+        """The same call, made on the sidecar's own event loop, as status's reads are."""
+        try:
+            return asyncio.run_coroutine_threadsafe(coro_fn(), car.server.loop).result(WAIT_S)
+        except Exception as exc:  # noqa: BLE001 - a diagnosis, not an assertion
+            return type(exc).__name__
+
     started = time.perf_counter()
     try:
         code: int | str = client.get(fake_ollama.url + "/api/version").status_code
@@ -287,6 +307,8 @@ def _timings(fake_ollama, car, client: httpx.Client) -> dict[str, float | str]:
         "sidecar_loop": loop_lag(car.server),
         "fake_version": direct,
         "fake_version_result": code,
+        "sidecar_loop_connect": in_sidecar(connect),
+        "sidecar_loop_get": in_sidecar(get),
     }
 
 
