@@ -26,6 +26,7 @@ import base64
 import hashlib
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -862,6 +863,12 @@ def read_response(sock: socket.socket) -> RawResponse:
 
 def raw_connect(port: int, timeout: float = WAIT_S) -> socket.socket:
     return socket.create_connection((LOOPBACK, port), timeout=timeout)
+
+
+def unanswered(socks: list[socket.socket]) -> bool:
+    """No response, or close, has reached any of these sockets yet."""
+    readable, _, _ = select.select(socks, [], [], 0)
+    return readable == []
 
 
 def raw_exchange(port: int, data: bytes, timeout: float = 10) -> RawResponse:

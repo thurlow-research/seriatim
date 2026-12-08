@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import select
 import socket
 import time
 from typing import Any
@@ -37,6 +36,7 @@ from harness import (
     stall_headers,
     status,
     timer_slack,
+    unanswered,
     wait_for,
 )
 
@@ -78,12 +78,6 @@ def get_status(
     if client is None:
         return httpx.request(method, car.url + path, headers=list(headers), timeout=WAIT_S)
     return client.request(method, car.url + path, headers=list(headers))
-
-
-def unanswered(socks: list[socket.socket]) -> bool:
-    """No response, or close, has reached any of these sockets yet."""
-    readable, _, _ = select.select(socks, [], [], 0)
-    return readable == []
 
 
 def ollama_ok(fake) -> None:
