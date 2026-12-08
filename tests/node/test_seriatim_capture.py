@@ -846,7 +846,9 @@ def test_a_failed_rename_leaves_no_file_and_a_planted_name_is_not_followed(
 
 
 @pytest.mark.td("CP5")
-@pytest.mark.parametrize("url", ["http://[::1", "http://192.0.2.1:1", "http://127.0.0.1", "ftp://x"])
+@pytest.mark.parametrize(
+    "url", ["http://[::1", "http://192.0.2.1:1", "http://127.0.0.1", "ftp://x"]
+)
 def test_a_bad_ollama_url_stops_the_tool_without_echoing_it(tmp_path, capsys, url):
     host = Fake("linux")
     code, _, doc = run_tool(tmp_path, host, environ={"SERIATIM_NODE_OLLAMA_URL": url})
