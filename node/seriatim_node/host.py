@@ -15,8 +15,8 @@
 - `sysctl` and `metal`: macOS's figures, through `ctypes` and PyObjC.
 
 The `psutil` module, the `/proc` and `/sys/fs/cgroup` roots and the platform are constructor
-arguments, so CP7 runs every platform's lookup on any OS. `run`, `sysctl` and `metal` are the
-real OS's, whatever platform is given.
+arguments, so CP7 runs every platform's lookup on any OS. `which` and the lookups follow the
+given platform; `run`, `sysctl` and `metal` are the real OS's, whatever platform is given.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ from seriatim_node.capacity import (
     SysctlMissing,
     Tree,
 )
-from seriatim_node.probe_raw import is_ollama
+from seriatim_node.probe_raw import _DECIMAL, is_ollama  # _DECIMAL: at most 30 ASCII digits
 
 OUTPUT_CAP = 1 * MIB  # a command's output past this is malformed, and is never held whole
 PS_BODY_CAP = 1 * MIB  # `/api/ps`'s body, as S4a's `status.BODY_LIMIT`
@@ -97,8 +97,8 @@ class _Output:
 
 
 class RealHost:
-    """The machine (§2.4). `platform` decides the service lookups; the tests inject it with
-    a fake `psutil` and roots."""
+    """The machine (§2.4). `platform` decides `which` and the service lookups; the tests
+    inject it with a fake `psutil` and roots."""
 
     def __init__(
         self,
@@ -148,7 +148,10 @@ class RealHost:
         """`argv`, no shell, stdin and stderr closed, its output bounded (§2.4). Returns within
         `timeout_s + KILL_WAIT_S`: `Ran(None, "")` on a timeout, `overflow=True` past the cap,
         `Ran(NOT_STARTED, "")` when it can't be started, and `refused=True` at once while
-        another run is in flight or an abandoned child or its reader still lives."""
+        another run is in flight or an abandoned child or its reader still lives. No time left
+        is a timeout at once, with nothing started."""
+        if timeout_s <= 0:
+            return Ran(None, "")
         with self._lock:
             if self._busy or self._stuck():
                 return Ran(None, "", refused=True)
@@ -177,8 +180,17 @@ class RealHost:
             proc, job = self._start(argv)
         except OSError:  # gone since `which`, or not executable: nothing was started
             return Ran(NOT_STARTED, "")
-        out = _Output(proc)
-        if out.done.wait(timeout_s) and not out.overflow:
+        try:
+            out = _Output(proc)
+        except BaseException:  # no reader thread: kill the child and close what it holds
+            self._kill(proc, job)
+            try:
+                proc.wait(KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
+            _close(job, proc)
+            raise
+        if out.done.wait(max(0.0, timeout_s - (time.monotonic() - start))) and not out.overflow:
             try:
                 code = proc.wait(max(0.0, timeout_s - (time.monotonic() - start)))
             except subprocess.TimeoutExpired:
@@ -235,7 +247,11 @@ class RealHost:
         still ends at the deadline, as `ollama unreachable`. Its result goes through
         `status.loaded_models`, with S4a's fixed errors (CP8). While an earlier call's helper
         still lives (headers that drip keep each read inside its timeout), it is
-        `ollama unreachable` at once, with no helper started, so at most one is stuck."""
+        `ollama unreachable` at once, with no helper started, so at most one is stuck. The
+        helper is started under the lock, so a second caller always sees it alive. No time
+        left is `ollama unreachable` at once, with no helper."""
+        if timeout_s <= 0:
+            return None, status.OLLAMA_UNREACHABLE
         deadline = time.monotonic() + timeout_s
         box: list[status.Read] = []
 
@@ -246,8 +262,8 @@ class RealHost:
             if self._ps_helper is not None and self._ps_helper.is_alive():
                 return None, status.OLLAMA_UNREACHABLE
             helper = threading.Thread(target=work, name="seriatim-capacity-ps", daemon=True)
+            helper.start()  # under the lock: a helper stored but not started isn't alive
             self._ps_helper = helper
-        helper.start()
         helper.join(timeout_s)
         if not box:
             return None, status.OLLAMA_UNREACHABLE
@@ -342,7 +358,7 @@ class RealHost:
         if r.exit_code is None:  # a timeout, or refused
             return None, NO_ANSWER
         value = r.stdout.strip()
-        if r.exit_code != 0 or not value.isascii() or not value.isdigit() or int(value) == 0:
+        if r.exit_code != 0 or not _DECIMAL.fullmatch(value) or int(value) == 0:
             return None, NOT_FOUND
         return int(value), None
 
@@ -359,12 +375,17 @@ class RealHost:
 
     def _cgroup_pids(self, pid: int) -> set[int] | None:
         """Every PID in the process's unified cgroup, or None on cgroup v1. Raises `OSError`
-        for a cgroup that can't be read, which the caller makes the tree's error."""
+        for a cgroup that can't be read, which the caller makes the tree's error. On a
+        hybrid host (systemd's v1 layout with the unified hierarchy beside it) the root has
+        no `cgroup.controllers` and the unified hierarchy is mounted at `unified/`."""
         path = self._unified(pid)
         if path is None:
             return None
-        procs = _text(self._cgroup / path.lstrip("/") / "cgroup.procs")
-        return {int(p) for p in procs.split() if p.isascii() and p.isdigit()}
+        root = self._cgroup
+        if not (root / "cgroup.controllers").exists() and (root / "unified").is_dir():
+            root = root / "unified"
+        procs = _text(root / path.lstrip("/") / "cgroup.procs")
+        return {int(p) for p in procs.split() if _DECIMAL.fullmatch(p)}
 
     # --- The capture tool's lookup ----------------------------------------------------------------
 
@@ -401,15 +422,18 @@ class RealHost:
         evidence of an Ollama service (Task Scheduler's starts an Ollama under one)."""
         services: dict[int, str] = {}
         shared: set[int] = set()
-        for svc in self._ps.win_service_iter():
-            try:
-                pid = svc.pid()
-                if pid:
-                    if int(pid) in services:
-                        shared.add(int(pid))
-                    services[int(pid)] = svc.name()
-            except (self._ps.NoSuchProcess, self._ps.AccessDenied, OSError):
-                pass  # a restricted service: skipped, as an unreadable process is
+        try:  # the iterator enumerates as it advances, so the loop itself can fail
+            for svc in self._ps.win_service_iter():
+                try:
+                    pid = svc.pid()
+                    if pid:
+                        if int(pid) in services:
+                            shared.add(int(pid))
+                        services[int(pid)] = svc.name()
+                except (self._ps.NoSuchProcess, self._ps.AccessDenied, OSError):
+                    pass  # a restricted service: skipped, as an unreadable process is
+        except (self._ps.NoSuchProcess, self._ps.AccessDenied, OSError):
+            return set()  # the services can't be enumerated: no service is known to match
         for pid in shared:
             del services[pid]
         matches = set()
@@ -422,14 +446,18 @@ class RealHost:
         return matches
 
     def _systemd_matches(self) -> set[str]:
-        """Each unit whose unified cgroup holds an Ollama process."""
+        """Each system unit whose unified cgroup holds an Ollama process. Only a path under
+        `/system.slice/` names one: a `systemctl --user` unit (under `/user.slice/`) is not
+        the system manager's, which `service_tree` asks."""
         matches = set()
         for p in self._ollama_processes():
             try:
                 path = self._unified(p.pid)
             except OSError:
                 continue
-            unit = (path or "").rsplit("/", 1)[-1]
+            if path is None or not path.startswith("/system.slice/"):
+                continue
+            unit = path.rsplit("/", 1)[-1]
             if unit.endswith(".service"):
                 matches.add(unit)
         return matches

@@ -15,11 +15,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import httpx
 import psutil
 import pytest
 from harness import LOOPBACK, TIMING_BOUND_S, WAIT_S, RawUpstream
@@ -286,23 +287,51 @@ class Waits(subprocess.Popen[bytes]):
 
 
 @pytest.mark.td("CP4")
-def test_a_child_that_closes_its_output_and_lives_on_is_waited_for_the_time_left_only():
+def test_a_child_that_closes_its_output_and_lives_on_is_waited_for_the_time_left_only(monkeypatch):
     started: list[Waits] = []
 
     def popen(argv: list[str], **kw: Any) -> Waits:
         started.append(Waits(argv, **kw))
         return started[-1]
 
+    class SlowDone:
+        """The reader's event, delegated; its second wait (the kill's) takes 0.3 s more, so
+        the time left of `KILL_WAIT_S` for the child's `wait` is visibly less than all of it."""
+
+        def __init__(self, event: threading.Event) -> None:
+            self.event, self.calls = event, 0
+
+        def wait(self, timeout: float | None = None) -> bool:
+            self.calls += 1
+            if self.calls == 2:
+                time.sleep(0.3)
+            return self.event.wait(timeout)
+
+        def set(self) -> None:
+            self.event.set()
+
+        def is_set(self) -> bool:
+            return self.event.is_set()
+
+    original = host_module._Output
+
+    class Slow(original):  # type: ignore[misc, valid-type]
+        def __init__(self, proc: Any) -> None:
+            super().__init__(proc)
+            self.done = SlowDone(self.done)
+
+    monkeypatch.setattr(host_module, "_Output", Slow)
     host = real(popen=popen)
-    script = "import os, time; os.close(1); time.sleep(30)"
-    assert host.run([PY, "-c", script], 0.8) == Ran(None, "")
+    script = "import os, time; time.sleep(0.6); os.close(1); time.sleep(30)"
+    assert host.run([PY, "-c", script], 1.5) == Ran(None, "")
     (proc,) = started
     assert gone(proc.pid)
     waits = proc.waits
-    assert all(w is not None for w in waits)
-    if len(waits) == 2:  # its output closed inside the timeout: waited for the time left
-        assert 0 <= waits[0] <= 0.8  # type: ignore[operator]
-    assert 0 < waits[-1] <= KILL_WAIT_S  # type: ignore[operator]  # the kill's one wait
+    assert len(waits) == 2  # its output closed inside the timeout, so it was waited for
+    # The time left: 1.5 s less the 0.6 s (and more) the output stayed open, never all 1.5 s.
+    assert 0 < waits[0] <= 0.9  # type: ignore[operator]
+    # The kill's wait: KILL_WAIT_S from the kill, less the 0.3 s the reader's wait took.
+    assert 0 < waits[1] <= KILL_WAIT_S - 0.25  # type: ignore[operator]
     assert host._abandoned is None and proc.stdout is not None and proc.stdout.closed
 
 
@@ -698,8 +727,12 @@ def cgroup_line(tmp_path: Path, pid: int, text: str) -> None:
     (d / "cgroup").write_text(text, encoding="utf-8")
 
 
-def cgroup_procs(tmp_path: Path, path: str, pids: Sequence[int | str]) -> None:
-    d = tmp_path / "cgroup" / path.lstrip("/")
+def cgroup_procs(
+    tmp_path: Path, path: str, pids: Sequence[int | str], *, hybrid: bool = False
+) -> None:
+    """A cgroup's `cgroup.procs`: under the root, or on a hybrid host (systemd's v1 layout,
+    no `cgroup.controllers` at the root) under `unified/`, where the unified hierarchy is."""
+    d = tmp_path / "cgroup" / ("unified" if hybrid else "") / path.lstrip("/")
     d.mkdir(parents=True, exist_ok=True)
     (d / "cgroup.procs").write_text("".join(f"{p}\n" for p in pids), encoding="utf-8")
 
@@ -748,7 +781,7 @@ def test_windows_a_service_whose_pid_is_refused_is_unreadable():
 @pytest.mark.td("CP7")
 def test_linux_systemctl_gets_the_unit_after_dashes_and_the_smaller_timeout(tmp_path: Path):
     cgroup_line(tmp_path, 100, entry(1, "name=systemd", UNIT) + unified(UNIT))
-    cgroup_procs(tmp_path, UNIT, [100, 101, 300])
+    cgroup_procs(tmp_path, UNIT, [100, 101, 300], hybrid=True)  # a hybrid host's file
     ps = fake_psutil([Proc(100, children=[101])])
     runs = Runs(Ran(0, "100\n"), Ran(0, "100\n"))
     host = linux_host(tmp_path, ps, runs)
@@ -767,6 +800,8 @@ def test_linux_systemctl_gets_the_unit_after_dashes_and_the_smaller_timeout(tmp_
         (Ran(0, "\n"), NOT_FOUND),
         (Ran(0, "x\n"), NOT_FOUND),
         (Ran(0, "１\n"), NOT_FOUND),  # a full-width digit
+        (Ran(0, "1" * 31 + "\n"), NOT_FOUND),  # past probe_raw's 30-digit bound
+        (Ran(0, "1" * 5000 + "\n"), NOT_FOUND),  # past 4300, int() would raise
         (Ran(None, ""), NO_ANSWER),
         (Ran(None, "", refused=True), NO_ANSWER),
     ],
@@ -788,6 +823,33 @@ def test_linux_the_cgroup_adds_a_re_parented_runner(tmp_path: Path):
     ps = fake_psutil([Proc(100, children=[101])])
     tree = linux_host(tmp_path, ps, Runs(Ran(0, "100"))).service_tree("ollama.service", 5)
     assert tree == Tree(frozenset({100, 101, 555}), None)
+
+
+@pytest.mark.td("CP7")
+def test_linux_a_hybrid_host_reads_the_cgroup_under_unified(tmp_path: Path):
+    # systemd's hybrid layout: v1 controllers at the root, which has no cgroup.controllers,
+    # and the unified hierarchy at /sys/fs/cgroup/unified.
+    cgroup_line(
+        tmp_path, 100, entry(4, "pids", UNIT) + entry(1, "name=systemd", UNIT) + unified(UNIT)
+    )
+    (tmp_path / "cgroup" / "pids" / UNIT.lstrip("/")).mkdir(parents=True)
+    cgroup_procs(tmp_path, UNIT, [100, 555], hybrid=True)
+    ps = fake_psutil([Proc(100, children=[101])])
+    tree = linux_host(tmp_path, ps, Runs(Ran(0, "100"))).service_tree("ollama.service", 5)
+    assert tree == Tree(frozenset({100, 101, 555}), None)
+
+
+@pytest.mark.td("CP7")
+def test_linux_a_unified_root_is_read_even_with_a_cgroup_named_unified(tmp_path: Path):
+    # A pure unified host has cgroup.controllers at its root; a cgroup someone named
+    # `unified` there is just a cgroup, not the hybrid layout's mount.
+    cgroup_line(tmp_path, 100, unified(UNIT))
+    cgroup_procs(tmp_path, UNIT, [100, 555])
+    (tmp_path / "cgroup" / "cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
+    (tmp_path / "cgroup" / "unified").mkdir()
+    ps = fake_psutil([Proc(100, children=[])])
+    tree = linux_host(tmp_path, ps, Runs(Ran(0, "100"))).service_tree("ollama.service", 5)
+    assert tree == Tree(frozenset({100, 555}), None)
 
 
 @pytest.mark.td("CP7")
@@ -898,6 +960,21 @@ def test_windows_a_process_unreadable_while_its_parents_are_read_is_skipped():
 
 
 @pytest.mark.td("CP7")
+@pytest.mark.parametrize("error", [OSError, AccessDenied, NoSuchProcess])
+def test_windows_a_failed_enumeration_is_no_match_not_a_raise(error):
+    procs = [Proc(60, "ollama.exe", parents=[50])]
+
+    def services() -> Iterator[Service]:
+        yield Service("wrapped", 50)
+        raise error()  # the native enumeration fails as the loop advances
+
+    ps = fake_psutil(procs)
+    ps.win_service_iter = services  # type: ignore[attr-defined]
+    host = windows_host(ps)
+    assert host.find_ollama_service("seriatim-ollama") == Found(None, "no match")
+
+
+@pytest.mark.td("CP7")
 def test_windows_a_pid_hosting_several_services_matches_none_of_them():
     # Task Scheduler's: ollama.exe under taskhostw (70) under a svchost (80) hosting several.
     procs = [Proc(60, "ollama.exe", parents=[70, 80, 4])]
@@ -961,6 +1038,19 @@ def test_linux_no_match_and_several_match(tmp_path: Path):
 
 
 @pytest.mark.td("CP7")
+def test_linux_a_user_unit_is_no_match(tmp_path: Path):
+    # A `systemctl --user` unit: service_tree asks the system manager, which doesn't know it.
+    user = "/user.slice/user-1000.slice/user@1000.service/app.slice/my-ollama.service"
+    cgroup_line(tmp_path, 60, unified(user))
+    host = linux_host(tmp_path, fake_psutil([Proc(60, "ollama")]), Runs(Ran(0, "0\n")))
+    assert host.find_ollama_service("ollama.service") == Found(None, "no match")
+    cgroup_line(tmp_path, 61, unified("/system.slice/ollama-gpu.slice/ollama@0.service"))
+    procs = fake_psutil([Proc(60, "ollama"), Proc(61, "ollama")])
+    host = linux_host(tmp_path, procs, Runs(Ran(0, "0\n")))
+    assert host.find_ollama_service("ollama.service") == Found("ollama@0.service", "only match")
+
+
+@pytest.mark.td("CP7")
 def test_linux_an_unreadable_process_first_does_not_end_the_search(tmp_path: Path):
     cgroup_line(tmp_path, 61, unified("/system.slice/a.service"))
     procs = [Proc(60, "ollama"), Proc(61, "ollama")]  # 60 has no cgroup file
@@ -971,7 +1061,7 @@ def test_linux_an_unreadable_process_first_does_not_end_the_search(tmp_path: Pat
 @pytest.mark.td("CP7")
 def test_linux_a_cgroup_entry_that_is_not_a_pid_is_skipped(tmp_path: Path):
     cgroup_line(tmp_path, 100, unified(UNIT))
-    cgroup_procs(tmp_path, UNIT, [100, "x", 555])
+    cgroup_procs(tmp_path, UNIT, [100, "x", "9" * 31, "9" * 5000, 555])
     ps = fake_psutil([Proc(100, children=[])])
     tree = linux_host(tmp_path, ps, Runs(Ran(0, "100"))).service_tree("ollama.service", 5)
     assert tree == Tree(frozenset({100, 555}), None)
@@ -1082,7 +1172,17 @@ def test_a_500_is_s4as_fixed_error(upstream):
 
 
 @pytest.mark.td("CP8")
-def test_a_body_past_the_cap_is_too_large_and_read_no_further(upstream):
+def test_a_body_past_the_cap_is_too_large_and_read_no_further(upstream, monkeypatch):
+    read: list[int] = []
+    iter_raw = httpx.Response.iter_raw
+
+    def counted(self: httpx.Response, chunk_size: int | None = None) -> Iterator[bytes]:
+        for chunk in iter_raw(self, chunk_size):
+            read.append(len(chunk))
+            yield chunk
+
+    monkeypatch.setattr(httpx.Response, "iter_raw", counted)
+
     def endless(up: RawUpstream, conn: socket.socket) -> None:
         up.read(conn)
         conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -1094,7 +1194,16 @@ def test_a_body_past_the_cap_is_too_large_and_read_no_further(upstream):
     t0 = time.perf_counter()
     assert RealHost(up.url).api_ps(10) == (None, PS_TOO_LARGE)
     assert time.perf_counter() - t0 < 10  # an endless body: it stopped reading at the cap
+    # Read no further than the cap plus one network read (httpcore reads 64 KiB at most).
+    assert PS_BODY_CAP < sum(read) <= PS_BODY_CAP + CHUNK
     assert PS_BODY_CAP == OUTPUT_CAP == 1_048_576
+
+
+@pytest.mark.td("CP8")
+def test_a_body_one_byte_past_the_cap_is_too_large(upstream):
+    body = MODELS + b" " * (PS_BODY_CAP + 1 - len(MODELS))
+    up = upstream(respond("200 OK", body))
+    assert RealHost(up.url).api_ps(5) == (None, PS_TOO_LARGE)
 
 
 @pytest.mark.td("CP8")
@@ -1195,6 +1304,32 @@ def test_another_content_encoding_is_unreadable_and_its_body_unread(upstream):
 
 
 @pytest.mark.td("CP8")
+def test_the_ps_helper_is_started_before_the_lock_is_released(upstream):
+    # A helper stored but not yet started isn't alive: a second caller taking the lock in
+    # between would start another. So whenever the lock is released, it has started.
+    up = upstream(respond("200 OK", MODELS))
+    host = RealHost(up.url)
+    seen: list[bool] = []
+
+    class Checked:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            helper = host._ps_helper
+            seen.append(helper is None or helper.ident is not None)
+            self._lock.release()
+
+    host._lock = Checked()  # type: ignore[assignment]
+    assert host.api_ps(2)[1] is None
+    assert host.api_ps(2)[1] is None
+    assert seen == [True, True]
+
+
+@pytest.mark.td("CP8")
 def test_the_ps_helper_is_a_named_daemon_thread(upstream):
     up = upstream(respond("200 OK", MODELS))
     host = RealHost(up.url)
@@ -1221,20 +1356,61 @@ def test_a_server_that_never_answers_times_out_at_the_time_left(upstream):
     up = upstream(silent)
     host = RealHost(up.url)
     box: list[Any] = []
-    left = 0.3
-    reader = threading.Thread(
-        target=lambda: box.append(host._read_ps(time.monotonic() + left)), daemon=True
-    )
+    took: list[float] = []
+    left = 1.0  # well above TIMING_BOUND_S (0.5 s on CI)
+
+    def read() -> None:
+        t0 = time.perf_counter()
+        box.append(host._read_ps(time.monotonic() + left))
+        took.append(time.perf_counter() - t0)
+
+    reader = threading.Thread(target=read, daemon=True)
     try:
         reader.start()
-        reader.join(2 * left + TIMING_BOUND_S)  # connect and write, then one read timeout
+        reader.join(left + TIMING_BOUND_S + WAIT_S)
         assert not reader.is_alive()
     finally:
         stop.set()
     assert box == [(None, OLLAMA_UNREACHABLE)]
+    # On loopback the connect and the write take no time: one read timeout, the time left.
+    assert left - 0.05 <= took[0] < left + TIMING_BOUND_S  # 0.05 s: the clocks' resolution
 
 
+@pytest.mark.td("CP8")
 def test_no_time_left_is_unreachable_at_once(upstream):
     up = upstream(respond("200 OK", MODELS))
-    assert RealHost(up.url).api_ps(0) == (None, OLLAMA_UNREACHABLE)
+    for left in (0, -1):
+        host = RealHost(up.url)
+        assert host.api_ps(left) == (None, OLLAMA_UNREACHABLE)
+        assert host._ps_helper is None  # no helper started
+    assert up.accepted == 0
     assert RealHost(up.url)._read_ps(time.monotonic() - 1) == (None, OLLAMA_UNREACHABLE)
+
+
+@pytest.mark.td("CP4")
+def test_run_with_no_time_left_is_a_timeout_and_starts_nothing():
+    spy = Spy()
+    host = real(popen=spy)
+    for left in (0, -1):
+        assert host.run([PY, "-c", "pass"], left) == Ran(None, "")
+    assert spy.started == []
+
+
+@pytest.mark.td("CP4")
+def test_a_reader_that_cannot_start_kills_and_closes_the_child(monkeypatch):
+    spy = Spy()
+    start = threading.Thread.start
+
+    def refuse(self: threading.Thread) -> None:
+        if self.name == "seriatim-capacity-run":
+            raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    host = real(popen=spy)
+    with pytest.raises(RuntimeError):
+        host.run(SLEEP, 10)
+    (proc,) = spy.started
+    assert gone(proc.pid)
+    assert proc.stdout is not None and proc.stdout.closed
+    assert not host._busy and host._abandoned is None
