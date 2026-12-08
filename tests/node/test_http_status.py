@@ -292,8 +292,9 @@ def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
             resp = get_status(car, client=client)
             elapsed = time.perf_counter() - started
             assert resp.status_code == 200
-            assert elapsed < car.settings.health_probe_timeout_s + TIMING_BOUND_S
             doc = resp.json()
+            # The document says which read was slow if the time is over (#181).
+            assert elapsed < car.settings.health_probe_timeout_s + TIMING_BOUND_S, doc
             assert doc["ollama"]["reachable"] is True
             assert doc["loaded_models"] == CAPTURED
             assert hold.entered == 16 and unanswered(tags)
