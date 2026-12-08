@@ -897,7 +897,8 @@ stops the tool with exit 2 before any call. Ollama's URL is resolved as the side
 resolves it: `SERIATIM_NODE_OLLAMA_URL` of the tool's environment, else the
 `SERIATIM_NODE_CONFIG` file's `ollama_url`, else `config.DEFAULT_OLLAMA_URL`; it is checked
 by the sidecar's rules (an http URL, then `config`'s loopback-literal check), and a bad one,
-or a config file that can't be read, is exit 2 naming the setting, never its value. The
+or a config file that can't be read, is exit 2 naming the setting, never its value (the
+file's path is `SERIATIM_NODE_CONFIG`'s value, so its errors are one fixed message). The
 script records every device unfiltered; the probe applies the filter on replay.
 
 Replay serves the recorded attempts in order (§2.1), so a case replays exactly what the node
@@ -927,10 +928,12 @@ tool with an error naming the call, and nothing is written:
 - the directories of a path become a fixed placeholder, `C:\placeholder\` for a drive path
   and `/placeholder/` otherwise, always lower-case whatever the original's case, so no user
   name's spelling or case pattern survives; `which`'s path the same way (its basename,
-  `nvidia-smi` or `nvidia-smi.exe`, is the tool's own);
+  `nvidia-smi` or `nvidia-smi.exe`, is the tool's own; another, such as a `nvidia-smi.cmd`
+  that `PATHEXT` found, stops the tool with exit 1, saying so, and nothing is written);
 - `/api/ps` keeps only `name`, `size` and `size_vram` of each model, and each name becomes
   `model-0`, `model-1`, … in order of first appearance, consistently across attempts; a
-  `size` or `size_vram` that is not a number becomes null, which the probe reads as it
+  `size` or `size_vram` that is not a number (a boolean, NaN or an infinity is not) becomes
+  null, which the probe reads as it
   reads any non-integer (§2.2);
 - the output of a failed run (a non-zero exit, a timeout, an overflow or a refusal) is **dropped**:
   its `stdout` is recorded as `""`. No probe reads a failed run's output (§2.2), and its text
@@ -948,9 +951,11 @@ UUID, bus id, device name, model name, PID and path directory, including the set
 `cuda_visible_devices` and `ollama_service` and `find_ollama_service`'s `service`; every
 process basename is one of `OLLAMA_EXECUTABLES` or `proc-<n>`; every failed run's `stdout` is
 empty; and no key outside Appendix A's shape is present, so a field the sanitiser never
-learned of is a problem, not a pass. So is a field of another type (a `models` that is not
-a list or null, a `which` or `sysctl` that is not an object, an `exit_code` that is not an
-integer or null: `false` is not 0); `platform` is one of `linux`, `win32` and `darwin`,
+learned of is a problem, not a pass. So is a field of any type `parse_recording` refuses (a
+`models` that is not a list or null, a `which` or `sysctl` that is not an object, an
+`exit_code` that is not an integer or null: `false` is not 0; an `overflow` or `refused`
+that is not a boolean; `pids` that are not a list) and a `size` or `size_vram` that is not
+a number or null; `platform` is one of `linux`, `win32` and `darwin`,
 and `which`'s and `sysctl`'s keys are the script's own names. A real PID or bus id can look like a placeholder, so
 the check also requires the placeholders to be numbered without a gap: the recording's PIDs
 are exactly 101 to 100 + their count, and its bus ids' `<nn>` exactly 0 to their count less

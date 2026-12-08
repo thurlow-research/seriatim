@@ -4,6 +4,7 @@ names and GPU processes that are not Ollama, so the tests can show none of them 
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import tomllib
@@ -20,12 +21,14 @@ from seriatim_node.capacity import (
     PsRead,
     Ran,
     RecordingHost,
+    ReplayError,
     ReplayHost,
     Sysctl,
     SysctlFailed,
     SysctlMissing,
     Tree,
     load_recording,
+    parse_recording,
 )
 from seriatim_node.capture import (
     FIRST_PID,
@@ -605,6 +608,117 @@ def test_a_field_of_another_type_or_name_is_a_problem(clean, edit, field):
     assert problems and problems[0].startswith(field), problems
 
 
+@pytest.mark.td("CP5")
+@pytest.mark.parametrize("flag", ["overflow", "refused"])
+@pytest.mark.parametrize("value", [f"C:\\Users\\{USER}\\secret", {"x": USER}])
+@pytest.mark.parametrize("run", [(0, "apps"), (1, "inventory_a")])  # exit 0; exit 9
+def test_a_flag_that_is_not_a_boolean_is_one_problem(clean, flag, value, run):
+    i, call = run
+    ran = clean["attempts"][i][call]
+    ran.update({"stdout": "", flag: value})  # every idle GPU's apps run has no output
+    assert check_sanitised(clean) == [f"attempts[{i}].{call}.{flag}: not a boolean"]
+
+
+@pytest.mark.td("CP5")
+@pytest.mark.parametrize("pids", [101, "101"], ids=["an integer", "a string"])
+def test_pids_that_are_not_a_list_are_one_problem(clean, pids):
+    clean["attempts"][0]["service_tree"]["pids"] = pids
+    assert check_sanitised(clean) == ["attempts[0].service_tree.pids: not a list of integers"]
+
+
+@pytest.mark.td("CP5")
+@pytest.mark.parametrize("visible", [0, 1, False, []])
+def test_visible_devices_that_are_not_a_string_or_null_are_one_problem(clean, visible):
+    clean["settings"]["cuda_visible_devices"] = visible
+    assert check_sanitised(clean) == ["settings.cuda_visible_devices: not a string or null"]
+
+
+def at(path: tuple[str | int, ...]) -> str:
+    """`path` as the check names it: `attempts[0].apps.stdout`."""
+    return "".join(f"[{k}]" if isinstance(k, int) else f".{k}" for k in path).lstrip(".")
+
+
+# Every field `parse_recording` reads a type of, and the field the check names; an element of
+# a list is named by its list, as both functions name it.
+TYPED = [
+    (("platform",), "platform"),
+    (("settings",), "settings"),
+    (("settings", "cuda_visible_devices"), "settings.cuda_visible_devices"),
+    (("settings", "cuda_device_order"), "settings.cuda_device_order"),
+    (("settings", "ollama_service"), "settings.ollama_service"),
+    (("once",), "once"),
+    (("once", "which"), "once.which"),
+    (("once", "which", "nvidia-smi"), "once.which.nvidia-smi"),
+    (("once", "sysctl"), "once.sysctl"),
+    (("once", "sysctl", "hw.memsize"), "once.sysctl.hw.memsize"),
+    (("once", "metal"), "once.metal"),
+    (("once", "metal", "has_unified_memory"), "once.metal.has_unified_memory"),
+    (
+        ("once", "metal", "recommended_max_working_set"),
+        "once.metal.recommended_max_working_set",
+    ),
+    (("once", "find_ollama_service"), "once.find_ollama_service"),
+    (("once", "find_ollama_service", "service"), "once.find_ollama_service.service"),
+    (("once", "find_ollama_service", "reason"), "once.find_ollama_service.reason"),
+    (("attempts",), "attempts"),
+    (("attempts", 0), "attempts[0]"),
+    (("attempts", 0, "service_tree"), "attempts[0].service_tree"),
+    (("attempts", 0, "service_tree", "pids"), "attempts[0].service_tree.pids"),
+    (("attempts", 0, "service_tree", "pids", 0), "attempts[0].service_tree.pids"),
+    (("attempts", 0, "service_tree", "error"), "attempts[0].service_tree.error"),
+    (("attempts", 0, "service_tree", "warnings"), "attempts[0].service_tree.warnings"),
+    (("attempts", 0, "service_tree", "warnings", 0), "attempts[0].service_tree.warnings"),
+    (("attempts", 0, "api_ps"), "attempts[0].api_ps"),
+    (("attempts", 0, "api_ps", "models"), "attempts[0].api_ps.models"),
+    (("attempts", 0, "api_ps", "models", 0), "attempts[0].api_ps.models[0]"),
+    (("attempts", 0, "api_ps", "error"), "attempts[0].api_ps.error"),
+] + [
+    ((*run, *key), at((*run, *key)))
+    for run in (("attempts", 0, "apps"), ("attempts", 1, "inventory_a"))  # exit 0; exit 9
+    for key in ((), ("exit_code",), ("stdout",), ("overflow",), ("refused",))
+]
+VALUES = ["x", 0, 1, -1, 1.5, True, False, None, [], [1], ["x"], {}, {"x": 1}]
+
+
+@pytest.mark.td("CP5")
+@pytest.mark.parametrize(("path", "field"), TYPED, ids=[f for _, f in TYPED])
+def test_the_check_refuses_every_type_the_loader_refuses(clean, path, field):
+    clean["once"]["sysctl"] = {"hw.memsize": 1}
+    clean["once"]["metal"] = {"has_unified_memory": True, "recommended_max_working_set": 1}
+    clean["attempts"][0]["service_tree"]["warnings"] = [CGROUP_V1]
+    assert check_sanitised(clean) == [] and parse_recording(clean)
+    *parent, last = path
+    for value in VALUES:
+        doc = copy.deepcopy(clean)
+        holder = doc
+        for k in parent:
+            holder = holder[k]
+        holder[last] = value
+        try:
+            parse_recording(doc)
+        except ReplayError:
+            problems = check_sanitised(doc)
+            assert any(p.startswith(field) for p in problems), (field, value, problems)
+
+
+@pytest.mark.td("CP5")
+def test_a_size_that_is_a_boolean_or_not_finite_is_null_and_refused(tmp_path, clean):
+    host = Fake("linux")
+    sizes = [True, False, float("nan"), float("inf"), float("-inf"), 1.5, 7]
+    models = [{"name": f"m{n}", "size": v, "size_vram": v} for n, v in enumerate(sizes)]
+    host.api_ps = lambda timeout_s: ([dict(m) for m in models], None)  # type: ignore[method-assign]
+    code, _, doc = run_tool(tmp_path, host, "--attempts", "1")
+    assert code == 0 and doc is not None
+    kept = [(m["size"], m["size_vram"]) for m in doc["attempts"][0]["api_ps"]["models"]]
+    assert kept == [(None, None)] * 5 + [(1.5, 1.5), (7, 7)]
+    for v in sizes[:5]:
+        doc = copy.deepcopy(clean)
+        doc["attempts"][0]["api_ps"]["models"][0]["size_vram"] = v
+        assert check_sanitised(doc) == [
+            "attempts[0].api_ps.models[0].size_vram: not a number or null"
+        ], v
+
+
 def test_the_checks_accepted_forms(clean):
     clean["attempts"][0]["api_ps"] = {"models": None, "error": "ollama answered 503"}
     clean["attempts"][1]["service_tree"] = {
@@ -877,6 +991,37 @@ def test_the_url_is_resolved_as_the_sidecar_resolves_it(tmp_path, monkeypatch):
     assert made == ["http://[::1]:2", "http://127.0.0.1:3"]
     unreadable = {"SERIATIM_NODE_CONFIG": str(tmp_path / "missing.toml")}
     assert main(["--out", str(tmp_path / "c.json")], environ=unreadable, out=io.StringIO()) == 2
+
+
+@pytest.mark.td("CP5")
+@pytest.mark.parametrize("text", [None, "ollama_url = \n", 'hostname = "x"\n'])
+def test_a_config_file_that_cant_be_read_is_named_without_its_path(tmp_path, capsys, text):
+    config = tmp_path / f"{USER}-node.toml"  # missing, not valid TOML, an unknown key
+    if text is not None:
+        config.write_text(text, encoding="utf-8")
+    host = Fake("linux")
+    code, _, doc = run_tool(tmp_path, host, environ={"SERIATIM_NODE_CONFIG": str(config)})
+    assert code == 2 and doc is None and host.calls == []
+    err = capsys.readouterr().err
+    assert err == (
+        "seriatim-capture: SERIATIM_NODE_CONFIG: the file can't be read, is not valid TOML"
+        " or has an unknown key\n"
+    )
+    assert USER not in err and str(tmp_path) not in err
+
+
+@pytest.mark.td("CP5")
+def test_a_which_basename_the_recording_cant_hold_says_why(tmp_path, capsys):
+    host = Fake("win32")
+    host.which = lambda name: f"C:\\Users\\{USER}\\Tools\\{name}.cmd"  # type: ignore[method-assign]
+    code, out, doc = run_tool(tmp_path, host, "--attempts", "1")
+    assert code == 1 and doc is None and out == ""
+    assert list(tmp_path.iterdir()) == []
+    err = capsys.readouterr().err
+    assert err == (
+        "seriatim-capture: nvidia-smi was found as nvidia-smi.cmd, which the recording can't"
+        " hold (nvidia-smi or nvidia-smi.exe); nothing was written\n"
+    )
 
 
 def test_without_a_host_the_real_one_is_used(tmp_path, monkeypatch):

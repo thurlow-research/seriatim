@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import sys
@@ -200,6 +201,12 @@ def _apps(r: Ran, maps: _Maps) -> Ran:
     return replace(r, stdout="".join(out))
 
 
+def number(v: object) -> bool:
+    """An integer or a finite float: `true` and `false` are not numbers, nor are NaN and the
+    infinities, which Python's JSON reader accepts."""
+    return type(v) is int or (type(v) is float and math.isfinite(v))
+
+
 def _models(models: list[Any] | None, maps: _Maps) -> list[Any] | None:
     """Only `name`, `size` and `size_vram`; the name a placeholder, a figure kept only as a
     number (anything else becomes null, which the probe reads as it reads a non-number)."""
@@ -213,7 +220,7 @@ def _models(models: list[Any] | None, maps: _Maps) -> list[Any] | None:
         for k in ("size", "size_vram"):
             if k in m:
                 v = m[k]
-                kept[k] = v if isinstance(v, int | float) else None
+                kept[k] = v if number(v) else None
         out.append(kept)
     return out
 
@@ -345,6 +352,9 @@ def _check_ran(c: _Check, doc: object, where: str, call: str) -> None:
     code = d.get("exit_code")
     if code is not None and type(code) is not int:  # `false` is no exit code
         c.problem(f"{where}.exit_code", "not an integer or null")
+    for flag in ("overflow", "refused"):
+        if flag in d and type(d[flag]) is not bool:  # any value but `false` is a failed run
+            c.problem(f"{where}.{flag}", "not a boolean")
     if (
         type(code) is not int
         or code != 0
@@ -403,11 +413,11 @@ def _check_attempt(c: _Check, doc: object, where: str) -> None:
             d["service_tree"], f"{where}.service_tree", frozenset({"pids", "error", "warnings"})
         )
         listed = t.get("pids", [])
-        for p in listed if isinstance(listed, list) else [listed]:
+        if not isinstance(listed, list) or not all(type(p) is int for p in listed):
+            c.problem(f"{where}.service_tree.pids", "not a list of integers")
+        for p in listed if isinstance(listed, list) else []:
             if type(p) is int:
                 c.pids.setdefault(p, f"{where}.service_tree.pids")
-            else:
-                c.problem(f"{where}.service_tree.pids", "not a list of integers")
         error = t.get("error")
         if error is not None and (not isinstance(error, str) or error not in TREE_ERRORS):
             c.problem(f"{where}.service_tree.error", "not a fixed error")
@@ -431,7 +441,7 @@ def _check_attempt(c: _Check, doc: object, where: str) -> None:
                 c.problem(f"{at}.name", "a model name that is not a placeholder")
             for k in ("size", "size_vram"):
                 v = fields.get(k)
-                if k in fields and v is not None and not isinstance(v, int | float):
+                if k in fields and v is not None and not number(v):
                     c.problem(f"{at}.{k}", "not a number or null")
 
 
@@ -456,11 +466,10 @@ def _check_once(c: _Check, doc: object) -> None:
         m = c.keys(
             metal, "once.metal", frozenset({"has_unified_memory", "recommended_max_working_set"})
         )
-        if (
-            not isinstance(m.get("has_unified_memory"), bool)
-            or type(m.get("recommended_max_working_set")) is not int
-        ):
-            c.problem("once.metal", "not a boolean and an integer")
+        if "has_unified_memory" in m and type(m["has_unified_memory"]) is not bool:
+            c.problem("once.metal.has_unified_memory", "not a boolean")
+        if "recommended_max_working_set" in m and type(m["recommended_max_working_set"]) is not int:
+            c.problem("once.metal.recommended_max_working_set", "not an integer")
     if "find_ollama_service" in once:
         f = c.keys(
             once["find_ollama_service"],
@@ -490,8 +499,10 @@ def check_sanitised(recording: Mapping[str, object]) -> list[str]:
         frozenset({"cuda_visible_devices", "cuda_device_order", "ollama_service"}),
     )
     visible = s.get("cuda_visible_devices")
-    if visible:
-        for e in str(visible).split(","):
+    if visible is not None and not isinstance(visible, str):
+        c.problem("settings.cuda_visible_devices", "not a string or null")
+    elif visible:
+        for e in visible.split(","):
             if not (_PLACEHOLDER_UUID.fullmatch(e) or INDEX_ENTRY.fullmatch(e) or e == "-1"):
                 c.problem("settings.cuda_visible_devices", "an entry that is not a placeholder")
     if s.get("cuda_device_order") not in (None, *sorted(DEVICE_ORDERS)):
@@ -604,8 +615,16 @@ def _parser() -> argparse.ArgumentParser:
 def ollama_url(environ: Mapping[str, str]) -> str:
     """Ollama's URL as the sidecar resolves it: `SERIATIM_NODE_OLLAMA_URL`, else the
     `SERIATIM_NODE_CONFIG` file's `ollama_url`, else the default; checked by the sidecar's
-    rules. Raises `ConfigError` naming the setting, never echoing the value."""
-    values = _read_file(environ[CONFIG_VAR]) if CONFIG_VAR in environ else {}
+    rules. Raises `ConfigError` naming the setting, never echoing the value: the config
+    file's path is `SERIATIM_NODE_CONFIG`'s value, so its errors are one fixed message."""
+    values: dict[str, Any] = {}
+    if CONFIG_VAR in environ:
+        try:
+            values = _read_file(environ[CONFIG_VAR])
+        except ConfigError:
+            raise ConfigError(
+                f"{CONFIG_VAR}: the file can't be read, is not valid TOML or has an unknown key"
+            ) from None
     url = environ.get(URL_VAR, values.get("ollama_url", DEFAULT_OLLAMA_URL))
     try:
         TypeAdapter(AnyHttpUrl).validate_python(url)
@@ -637,9 +656,9 @@ def main(
     environ: Mapping[str, str] = os.environ,
     out: TextIO = sys.stdout,
 ) -> int:
-    """The tool. Returns 0 once the file is written; 1 when the recording can't be sanitised,
-    the check finds a problem or the file can't be written, and nothing is written; 2 for a
-    bad argument or setting."""
+    """The tool. Returns 0 once the file is written; 1 when `which` found a basename the
+    recording can't hold, the recording can't be sanitised, the check finds a problem or the
+    file can't be written, and nothing is written; 2 for a bad argument or setting."""
     parser = _parser()
     args = parser.parse_args(argv)
     if not 1 <= args.attempts <= ATTEMPTS_MAX:
@@ -668,6 +687,15 @@ def main(
         host = RealHost(url, environ=environ)
     rec_host, read = record(host, args.attempts, args.service)
     raw = rec_host.recording(visible, order, read)
+    for name, found in raw.which.items():  # e.g. an `nvidia-smi.cmd` that PATHEXT found
+        base = basename(found or name)
+        if base.lower() not in (name, name + ".exe"):
+            print(
+                f"seriatim-capture: {name} was found as {base}, which the recording can't hold"
+                f" ({name} or {name}.exe); nothing was written",
+                file=sys.stderr,
+            )
+            return 1
     try:
         clean = sanitise(raw)
     except CaptureError as e:
