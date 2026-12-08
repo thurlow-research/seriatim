@@ -21,6 +21,8 @@ dependencies = [
 
 [project.scripts]
 seriatim-node = "seriatim_node.app:main"
+# The capture tool that records a node's raw probe calls (TD-slice-4b §2.7).
+seriatim-capture = "seriatim_node.capture:main"
 
 [build-system]
 requires = ["hatchling==1.33.0"]

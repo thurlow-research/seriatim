@@ -2344,8 +2344,8 @@ command output, and never just says "tests pass".
     the replay follows them. The committed file is a reviewed
     copy of a CI capture, never edited by hand.
 - **Probe fixtures, not hardware (REQ-16).** Capacity tests replay recorded probe output
-  under `tests/fixtures/probes/`, one directory per shape:
-  - `nvidia/`:
+  under `tests/fixtures/probes/`, one JSON file per group, each holding its cases:
+  - `nvidia.json`:
     - inventories for one and for two devices;
     - an idle GPU (no process rows);
     - Ollama's service tree using memory, and another process using memory;
@@ -2354,18 +2354,32 @@ command output, and never just says "tests pass".
     - a transition between the inventories, with and without recovery;
     - Windows full-path process names in mixed case;
     - `CUDA_VISIBLE_DEVICES` given as indices, as UUIDs, as an unmatched entry and as MIG;
-  - `apple/`:
+  - `apple.json`:
     - Metal readable, with the wired limit unset and raised;
     - Metal unreadable, with the wired limit raised and unset;
     - each pressure level, and an unmapped value;
     - a Mac without unified memory;
-  - `none/`: no probe applies;
-  - `failure/`: a non-zero exit, a timeout and malformed output.
+  - `none.json`: no probe applies;
+  - `failure.json`: a non-zero exit, a timeout and malformed output.
 
-  **What the fixtures contain.** They are recorded from real tools, then sanitised:
-  - device names become placeholders (`gpu-0`);
-  - serials, UUIDs and PIDs are replaced;
+  **What the fixtures contain.** They are recorded from real tools by the capture tool,
+  `seriatim-capture` (`seriatim_node.capture`, TD-slice-4b §2.7). It runs a fixed script of
+  raw calls on the node, each NVIDIA sample with the Ollama service's process tree (the
+  service named with `--service`, or found by its lookup), and sanitises the result before
+  writing it:
+  - device names become placeholders (`gpu-0`), UUIDs fixed-width placeholder UUIDs, bus ids
+    ordered placeholders, PIDs small numbers, consistently, so tree membership survives;
+  - only Ollama's executable names are kept: another program's name becomes `proc-<n>`, a
+    model's `model-<n>`, and a path's directories one fixed placeholder; a failed command's
+    output is dropped;
   - each shape is recorded at more than one memory size, so no size is special.
+
+  The tool checks its own output (`check_sanitised`) and writes nothing if any field is not
+  of a sanitised form; the same check runs again on every file handed over, and on the
+  committed fixtures. A recording is handed to the dev session privately and read before it
+  is committed. A case derived from a recording by an edit names the
+  recording and the edit, and a case that drops the recorded attempts its replay never
+  reaches is marked `trimmed`.
 
   **Independent expectations.** The expected reports are written by hand from each
   fixture's raw figures, not computed by the probe under test. Every test runs in CI on all
