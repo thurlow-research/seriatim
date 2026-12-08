@@ -1329,7 +1329,7 @@ makes 14: `status.py`, `app.py`, `config.py`, `.env.example`, the harness, five 
 carry Appendix B's changed S4a tests, and `test_capacity.py` for M16's `config.py` part),
 `SPEC.md`, the ADR (T12), `TD-slice-4a.md` and this TD. S4b-1 was one PR of 14 files, but
 its measured diff was about 270 KB, so it is two, split by module (`uv.lock` is excluded
-from every count); elsewhere in this TD, S4b-1 names the two together. **S4b-1a** makes 11: `capacity.py`, `probe_raw.py`, `test_capacity.py`,
+from every count); elsewhere in this TD, S4b-1 names the two together. **S4b-1a** makes 10: `capacity.py`, `probe_raw.py`, `test_capacity.py`,
 `test_probe_raw.py`, the two `pyproject.toml` files, `security.yml`, `SPEC.md`, the ADR and
 this TD (§9's split and its details). This TD's revision 5 merges first, as a docs PR of its
 own, since with it S4b-1a measured 151.6 KB. **S4b-1b** makes 7: `host.py`, `capture.py`,
