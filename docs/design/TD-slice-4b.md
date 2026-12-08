@@ -48,7 +48,8 @@ every check misses is still a residual risk once committed (§2.7).
   `PATH`, so a fetch would show; on `windows` the fake uv can't leave a marker (it is no
   executable), so there the script's sentence being its only output is the check; "its
   temporary directory is gone" is checked as no `record-capacity.*` left in the run's
-  `TMPDIR` (`TEMP`); `shellcheck` is required on Linux and skipped elsewhere when missing.
+  `TMPDIR` (`TEMP`); `shellcheck` is required on Linux in CI (the `CI` variable set) and
+  skipped elsewhere when missing.
 
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
@@ -1028,8 +1029,13 @@ and nothing else.
   checksum in place of the download); `-Source`, `-UvArchive` and `-UvSha256` in PowerShell.
   The script:
   1. makes a temporary directory, which it removes when it ends, whatever the outcome.
-     `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` point into it unless already set (CP9 sets
-     them), so nothing is left behind but the recording;
+     `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` point into it unless already set, so on a
+     machine that sets neither nothing is left behind but the recording; one that sets
+     either keeps its own cache or managed Pythons there, and what uv adds to them stays (CP9
+     sets both, to the job's cache). The machine's other uv settings don't apply: no
+     configuration file is read (`--no-config`), and every `UV_` variable but those two,
+     `UV_PYTHON` (the interpreter, like the machine's own) and `UV_OFFLINE` (which only
+     stops downloads) is unset for the run;
   2. **fetches a pinned uv**, never uv's installer script, and never a `uv` already on PATH:
      the release archive `https://github.com/astral-sh/uv/releases/download/<V>/uv-<target>`
      of version `<V>`, written in the script (`ci.yml`'s `UV_VERSION` when S4b-1r was
@@ -1053,19 +1059,25 @@ and nothing else.
   3. **fetches the source**, `https://github.com/thurlow-research/seriatim/archive/<sha>.tar.gz`
      (`.zip` on Windows), and unpacks it into the temporary directory, so `git` is not
      needed;
-  4. **installs from the lock:** `uv sync --locked --no-dev --package seriatim-node
-     --no-install-workspace --project <src>`. uv installs `seriatim-node`'s dependencies, and
-     no others, from `uv.lock` with its hashes (`psutil` everywhere, the Metal binding on
-     macOS by its marker), and `--locked` refuses a lock that doesn't match the
-     `pyproject.toml` files. `--no-install-workspace` leaves `seriatim-node` itself unbuilt,
-     so no build backend runs: checked with uv 0.11.19, a `uv run` that installs the package
+  4. **installs from the lock:** `uv sync --no-config --locked --no-build --no-dev --package
+     seriatim-node --no-install-workspace --project <src>`. uv installs `seriatim-node`'s
+     dependencies, and no others, from `uv.lock` with its hashes (`psutil` everywhere, the
+     Metal binding on macOS by its marker), and `--locked` refuses a lock that doesn't match
+     the `pyproject.toml` files. `--no-install-workspace` leaves `seriatim-node` itself
+     unbuilt, and `--no-build` refuses any dependency that has no wheel for the machine, so
+     no build backend runs: checked with uv 0.11.19, a `uv run` that installs the package
      fetches `hatchling` and its unpinned dependencies from PyPI with no hashes, and this
-     command fetches neither. Python is the machine's own 3.12 or later, or a CPython uv
-     downloads and checks against the checksum built into the pinned uv;
-  5. **runs the tool** from the archive's source, `uv run --no-sync --project <src> python
-     -m seriatim_node.capture --out <file>`, with `PYTHONPATH` set to `<src>/node`. The tool
-     records, sanitises, runs `check_sanitised` and writes `<file>`,
-     `capacity-<platform>-<UTC time>.json` in the current directory, only if it passes;
+     command fetches neither. A `node/pyproject.toml` the lock no longer matches is refused
+     by `--no-build` before `--locked` compares them (CP9), since `seriatim-node`'s version
+     is dynamic and reading its metadata again would take a build. Python is the machine's own 3.12 or later, or a
+     CPython uv downloads and checks against the checksum built into the pinned uv;
+  5. **runs the tool** from the archive's source, `uv run --no-config --no-sync --project
+     <src> python -P -m seriatim_node.capture --out <file>`, with `PYTHONPATH` set to
+     `<src>/node`; `-P` keeps the current directory off `sys.path`, so a `seriatim_node` (or
+     any module) where the line is pasted is never run in place of the source tree's. The
+     tool records, sanitises, runs `check_sanitised` and writes `<file>`,
+     `capacity-<platform>-<UTC time>-<process id>.json` in the current directory, only if it
+     passes;
      the script prints its full path, the tool's summary, and the one next step: give this
      file to the dev session (below). The tool's own output (the sanitised file, the
      summary, its `written:` line) passes through, and the script ends with `Recorded:
@@ -1073,11 +1085,18 @@ and nothing else.
 
   S4b-1r's details: the `.sh` runs as one function with standard input from `/dev/null`, so
   it is read whole before it runs and nothing it starts reads the rest of the pipe it came
-  from; both scripts unset `UV_PROJECT_ENVIRONMENT` for their own run, so the environment is
-  always the source tree's `.venv`; an unknown argument, an override without its value,
-  `--uv-archive` without `--uv-sha256` (or the reverse) and a `--source` that is not a
-  directory are each one sentence before anything runs; the PowerShell script restores the
-  environment variables it set and exits with its code after removing its directory.
+  from; it also traps `HUP`, so a closed terminal still removes its directory. Both scripts
+  unset `UV_PROJECT_ENVIRONMENT` (with the other `UV_` variables, step 1) for their own
+  run, so the environment is always the source tree's `.venv`; an unknown or extra
+  argument, an override without its value or with an empty one, `--uv-archive` without
+  `--uv-sha256` (or the reverse) and a `--source` that is not a directory are each one
+  sentence before anything runs. PowerShell itself refuses an override given last with no
+  value, in its own words, before the script runs, so nothing runs then either. The
+  process id in the file's name keeps two runs in one second apart, and a name that already
+  exists is refused rather than replaced; if the tool fails after writing the file, the
+  script removes it and says so. The PowerShell script restores the environment variables
+  it set and exits with its code after removing its directory; a directory it can't remove
+  is named in one sentence, and the exit code is then 1.
 
   The script does nothing else: no service is touched, no setting changed, no shell profile
   or PATH changed, nothing run as administrator. It stops with one plain sentence on any
@@ -1393,7 +1412,7 @@ the context settings and `measured_at` aside.
 | CP6 | The real probes on each OS of the test matrix: `auto` measures through `RealHost` and the report validates against `Capacity` (on a runner with no GPU: `none` on `ubuntu` and `windows`; `apple-metal` or `unavailable` on `macos`, printed with its error, so Metal's behaviour under the runner is on record) | 16, 46 |
 | CP7 | `RealHost.service_tree`, no probe involved, over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording `run`, with each platform value on any OS: `win32` — the service found, missing, stopped (PID 0, and None); `linux` — `systemctl`'s argv puts `--` before the unit, its timeout is `min(2, timeout_s)`; `MainPID` 0 and a non-zero exit → `Ollama service not found`; `systemctl` timing out or refused → `service manager did not answer`; the unit's `cgroup.procs` adds a re-parented PID the children walk doesn't find, read under `unified/` on a hybrid host (no `cgroup.controllers` at the root); a `MainPID` or `cgroup.procs` entry past 30 digits is not a PID; no unified-hierarchy line (cgroup v1) → the tree without the cgroup's PIDs and `Tree.warnings` holding `cgroup v1: re-parented runners are not found`; a child raising `NoSuchProcess` during the walk is skipped; `AccessDenied` on a descendant → `Ollama's process tree is not readable`; `darwin` → `service lookup is not supported on this platform`. **`RealHost.find_ollama_service`**, over the same fakes: `win32` — the default running → `default`; the default missing, or stopped, and one service whose tree holds `ollama.exe` under a wrapper of another name (WinSW, Q20) → `only match`; a service whose own PID is the Ollama process → `only match`; a service whose PID can't be read (`AccessDenied` on a restricted service) is skipped, and the others still match; none → `no match`; two → `several match`; a process raising `NoSuchProcess` or `AccessDenied` while its parents are read is skipped; the enumeration itself failing → `no match`; `linux` — the default's `MainPID` not 0 → `default`; else one Ollama process whose unified cgroup line, under `/system.slice/`, ends in `<unit>.service` → that unit (a `/user.slice/` unit → `no match`); none, or two units → `no match`, `several match`; `darwin` → `not supported`, with no call to the fakes | 16 |
 | CP8 | `RealHost.api_ps`, no probe involved, against a local server on loopback: a 200 → its models; nothing listening → `ollama unreachable`; a 500 → S4a's fixed error for it, its body nowhere in the answer (M14's clause); a body past `PS_BODY_CAP`, endless or one byte past it → `/api/ps response too large`, the endless one read no further than the cap plus a chunk (counted at `iter_raw`); no time left → `ollama unreachable` with no helper; the helper started before the lock is released; a body dripped a few bytes at a time, each inside the read timeout → `ollama unreachable` within the time left plus `TIMING_BOUND_S`, and within one read timeout after that the helper thread has ended and the server has seen the connection close; a second `api_ps` right after it gets its models; `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to an address where nothing listens → the read still reaches the server; a redirect → not followed; a `Content-Encoding` other than `identity` → unreadable, its body unread | 16 |
-| CP9 | The recording scripts (`tests/tools/test_record_capacity.py`, in the `test` job on all three operating systems, **with no network**): the platform's script (`.sh` on `ubuntu` and `macos`, run as `sh -s -- <args> < record_capacity.sh`; `.ps1` on `windows`, run as `& ([scriptblock]::Create((Get-Content -Raw record_capacity.ps1))) <args>`, the pasted lines' forms without the fetch) is run with the checkout's `HEAD` hash, `--source` a copy of the checkout's tracked files (`git archive HEAD`), and `--uv-archive` an archive the test builds in the release's layout from the job's own `uv`, with its `--uv-sha256`; under `UV_OFFLINE=1`, `UV_CACHE_DIR` the job's cache (filled by its `uv sync --frozen`), `UV_PYTHON` the test's interpreter and `HOME` (`USERPROFILE`) a temporary directory, so neither GitHub's archive nor a merge commit is needed, and no outside outage can fail it. It writes one `capacity-<platform>-*.json` in the current directory, which loads as a recording, in which `capture.check_sanitised` finds no problem, and which is what the platform's script records: on `ubuntu` and `windows` (no NVIDIA device), `once` holding only `which` with `nvidia-smi` not found and no attempts, the recording the probes read as `none`; on `macos`, `once` holding `metal` and the four `sysctl`s and no attempts, the recording the Apple probe reads as `apple-metal` or `unavailable` (CP6). It prints that file's path and the tool's summary, the next step, `Give this file to the dev session.`, and no `#38`; afterwards its temporary directory is gone and the home directory's profile files are unchanged. **Refusals,** each one sentence, a non-zero exit and no file: no hash, a hash of 39 digits, an upper-case hash (nothing fetched); a `--uv-sha256` that differs from the archive's (the archive's `uv`, here a fake that leaves a marker, never runs); a `--source` whose `uv.lock` doesn't match its `pyproject.toml` (`--locked` refuses). `shellcheck` passes on the `.sh`, run on `ubuntu`, where it is preinstalled (the test fails there, never skips, if it is missing). **Not CP9's:** the archive URL and the real uv download. `.github/workflows/record-capacity.yml` runs the two pasted lines as written at the pull request's head commit (a pushed commit, unlike its merge commit), on the three operating systems, with the real download and the scripts' real checksums, and checks the scripts' four checksums against uv's published `.sha256` files. It runs only on a pull request that changes the scripts, `capture.py`, `uv.lock` or itself (a path filter), and on manual dispatch; it is not a required check and has no ID, since `td-test-ids` reads only the ubuntu `test` leg's and the `ppe` job's JUnit | 16 |
+| CP9 | The recording scripts (`tests/tools/test_record_capacity.py`, in the `test` job on all three operating systems, **with no network**): the platform's script (`.sh` on `ubuntu` and `macos`, run as `sh -s -- <args> < record_capacity.sh`; `.ps1` on `windows`, run as `& ([scriptblock]::Create((Get-Content -Raw record_capacity.ps1))) <args>`, the pasted lines' forms without the fetch) is run with the checkout's `HEAD` hash, `--source` a copy of the checkout's tracked files (`git archive HEAD`), and `--uv-archive` an archive the test builds in the release's layout from the job's own `uv`, with its `--uv-sha256`; under `UV_OFFLINE=1`, `UV_CACHE_DIR` the job's cache (filled by its `uv sync --frozen`), `UV_PYTHON` the test's interpreter and `HOME` (`USERPROFILE`) a temporary directory, so neither GitHub's archive nor a merge commit is needed, and no outside outage can fail it. It writes one `capacity-<platform>-*.json` in the current directory, which loads as a recording, in which `capture.check_sanitised` finds no problem, and which is what the platform's script records: on `ubuntu` and `windows` (no NVIDIA device), `once` holding only `which` with `nvidia-smi` not found and no attempts, the recording the probes read as `none`; on `macos`, `once` holding `metal` and the four `sysctl`s and no attempts, the recording the Apple probe reads as `apple-metal` or `unavailable` (CP6). It prints that file's path and the tool's summary, the next step, `Give this file to the dev session.`, and no `#38`; afterwards its temporary directory is gone and the home directory's profile files are unchanged. **Refusals,** each one sentence, a non-zero exit and no file: no hash, a hash of 39 digits, an upper-case hash, a hash with a trailing newline, an extra argument, an empty `--source` or `--uv-archive` (nothing fetched); a `--uv-sha256` that differs from the archive's (the archive's `uv`, here a fake that leaves a marker, never runs); a `--source` whose `uv.lock` doesn't match its `node/pyproject.toml` (uv refuses, by `--no-build` or `--locked`); a `--source` whose `uv.lock` gives a dependency no wheel (`--no-build` refuses, so nothing is built); a tool that exits non-zero after writing its file (the script removes the file and says so). **Hostile surroundings,** each still one recording: a `seriatim_node` package in the current directory, which leaves a marker if it runs, never runs; `UV_FROZEN=1`, `UV_PROJECT_ENVIRONMENT` and a user `uv.toml` with `no-binary = true` don't apply; earlier recordings named for every second the run could take are left as they were. On `ubuntu` and `macos`, a `SIGHUP` to the script mid-run still removes its temporary directory. `shellcheck` passes on the `.sh`, run on `ubuntu`, where it is preinstalled (the test fails there in CI, never skips, if it is missing; on a developer's machine without it, it skips). **Not CP9's:** the archive URL and the real uv download. `.github/workflows/record-capacity.yml` runs the two pasted lines as written at the pull request's head commit (a pushed commit, unlike its merge commit), on the three operating systems, with the real download and the scripts' real checksums, and checks the scripts' four checksums against uv's published `.sha256` files. It runs only on a pull request that changes the scripts, `node/seriatim_node/` (`capture.py` and the modules it imports), either `pyproject.toml`, `uv.lock` or itself (a path filter), and on manual dispatch; it is not a required check and has no ID, since `td-test-ids` reads only the ubuntu `test` leg's and the `ppe` job's JUnit | 16 |
 | P12 | PPE: status through the sidecar with the `infer` key → `capacity` is `source: none`, `usable_bytes` and `basis` null, no devices, `default_num_ctx` 2048 (compose's value), `kv_cache_type` and `flash_attention` null; it validates against `NodeStatus`. **The cache:** P10 and P11 call status on the same node, so P12's first request may get their cached report: its `measured_at` is no earlier than 5 s (`max_age_s`) before the request was sent and no later than its response, each rounded outward to the millisecond. A second status is sent at once; its `measured_at` is the first's, or, if the cache aged out in between, later than the first's and inside the second request's own window | 16, 17 |
 
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)

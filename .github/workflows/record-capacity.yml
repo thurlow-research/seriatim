@@ -4,7 +4,8 @@
 # commit), with the real uv download and the scripts' real checksums, on the three operating
 # systems, and checks the scripts' four checksums against uv's published .sha256 files.
 # Not a required check, and it has no TD test ID. Only on a pull request that changes the
-# scripts, the capture tool, the lock or this file, and on manual dispatch.
+# scripts, the node package (the capture tool and what it imports), either pyproject.toml,
+# the lock or this file, and on manual dispatch.
 # Event values reach steps only through env:, never inside run:.
 name: record-capacity
 
@@ -13,7 +14,9 @@ on:
     paths:
       - tools/record_capacity.sh
       - tools/record_capacity.ps1
-      - node/seriatim_node/capture.py
+      - node/seriatim_node/**  # the capture tool and the modules it imports
+      - node/pyproject.toml
+      - pyproject.toml
       - uv.lock
       - .github/workflows/record-capacity.yml
   workflow_dispatch:

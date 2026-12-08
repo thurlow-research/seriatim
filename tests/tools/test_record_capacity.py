@@ -19,9 +19,11 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -146,8 +148,8 @@ class Rig:
         self,
         args: Sequence[str] = (),
         *,
-        source: Path | None = None,
-        uv_archive: Path | None = None,
+        source: Path | str | None = None,
+        uv_archive: Path | str | None = None,
         uv_sha256: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """The platform's script in the pasted line's form, without the fetch."""
@@ -309,8 +311,13 @@ def test_the_script_records_this_platform_and_leaves_only_the_recording(
 @pytest.mark.td("CP9")
 @pytest.mark.parametrize(
     "args",
-    [[], ["0123456789abcdef0123456789abcdef0123456"], ["0123456789ABCDEF0123456789ABCDEF01234567"]],
-    ids=["no-hash", "39-digits", "upper-case"],
+    [
+        [],
+        ["0123456789abcdef0123456789abcdef0123456"],
+        ["0123456789ABCDEF0123456789ABCDEF01234567"],
+        ["0123456789abcdef0123456789abcdef01234567\n"],
+    ],
+    ids=["no-hash", "39-digits", "upper-case", "trailing-newline"],
 )
 def test_a_missing_or_malformed_hash_is_refused_before_anything_runs(
     rig: Rig, checkout: Checkout, args: list[str]
@@ -356,7 +363,111 @@ def test_a_lock_that_does_not_match_the_project_is_refused(rig: Rig, checkout: C
         uv_sha256=checkout.uv_sha256,
     )
     assert done.returncode != 0
-    assert "--locked" in done.stderr  # uv's own refusal
+    # uv's own refusal: the changed member's metadata (its version is dynamic) can't be read
+    # without a build, which `--no-build` refuses, before `--locked` would compare the lock.
+    assert "--no-build" in done.stderr or "--locked" in done.stderr
+    assert done.stderr.strip().splitlines()[-1] == (
+        "record_capacity: uv could not install the dependencies from uv.lock; nothing was recorded."
+    )
+    assert rig.recordings() == []
+    assert rig.script_temp_left() == []
+
+
+def _record(
+    rig: Rig, checkout: Checkout, source: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """A full run at `HEAD`, from `source` or a fresh copy of the checkout."""
+    return rig.run(
+        [checkout.head],
+        source=source or checkout.source(rig.root / "source"),
+        uv_archive=checkout.uv_archive,
+        uv_sha256=checkout.uv_sha256,
+    )
+
+
+def _flag(name: str) -> str:
+    """An override's name as the platform's script spells it."""
+    if WINDOWS:
+        return "-" + "".join(part.capitalize() for part in name.split("-"))
+    return f"--{name}"
+
+
+@pytest.mark.td("CP9")
+def test_an_extra_argument_is_refused(rig: Rig, checkout: Checkout) -> None:
+    done = rig.run(
+        [checkout.head, "extra"], uv_archive=checkout.uv_archive, uv_sha256=checkout.uv_sha256
+    )
+    _assert_refused(rig, done, "record_capacity: unknown argument extra; nothing was run.")
+
+
+@pytest.mark.td("CP9")
+@pytest.mark.parametrize("empty", ["source", "uv-archive"])
+def test_an_override_with_an_empty_value_is_refused(
+    rig: Rig, checkout: Checkout, empty: str
+) -> None:
+    # An empty value is not taken as absent, which would fetch.
+    values: dict[str, Path | str] = {
+        "source": checkout.source(rig.root / "source"),
+        "uv-archive": checkout.uv_archive,
+    }
+    values[empty] = ""
+    done = rig.run(
+        [checkout.head],
+        source=values["source"],
+        uv_archive=values["uv-archive"],
+        uv_sha256=checkout.uv_sha256,
+    )
+    _assert_refused(rig, done, f"record_capacity: {_flag(empty)} needs a value; nothing was run.")
+
+
+@pytest.mark.td("CP9")
+def test_code_in_the_current_directory_is_never_run(rig: Rig, checkout: Checkout) -> None:
+    # A `seriatim_node` package where the line is pasted, which would leave the marker and
+    # exit 0 if it ran in place of the source tree's.
+    decoy = rig.work / "seriatim_node"
+    decoy.mkdir()
+    (decoy / "__init__.py").write_text("", encoding="utf-8")
+    (decoy / "capture.py").write_text(f"open({str(rig.marker)!r}, 'w').close()\n", encoding="utf-8")
+    done = _record(rig, checkout)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not rig.marker.exists()
+    assert len(rig.recordings()) == 1
+    assert done.stdout.splitlines()[-1] == NEXT_STEP
+
+
+@pytest.mark.td("CP9")
+def test_the_machines_uv_settings_do_not_apply(rig: Rig, checkout: Checkout) -> None:
+    # Each of these, if it applied, would stop the run: `UV_FROZEN` refuses `--locked`, no
+    # binary leaves only sdists, which can't be fetched offline (or built: `--no-build`), and
+    # the other environment is not the source tree's.
+    config = rig.home / "uv-config"
+    (config / "uv").mkdir(parents=True)
+    (config / "uv" / "uv.toml").write_text("no-binary = true\n", encoding="utf-8")
+    rig.env.update(
+        UV_FROZEN="1",
+        UV_PROJECT_ENVIRONMENT=str(rig.root / "elsewhere"),
+        XDG_CONFIG_HOME=str(config),
+        APPDATA=str(config),
+    )
+    done = _record(rig, checkout)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(rig.recordings()) == 1
+    assert not (rig.root / "elsewhere").exists()
+
+
+@pytest.mark.td("CP9")
+def test_a_dependency_with_no_wheel_is_refused_not_built(rig: Rig, checkout: Checkout) -> None:
+    source = checkout.source(rig.root / "source")
+    lock = source / "uv.lock"
+    text = lock.read_text(encoding="utf-8")
+    # ifaddr's one wheel dropped from the lock, leaving its sdist.
+    start = text.index('name = "ifaddr"\n')
+    wheels = text.index("wheels = [\n", start)
+    end = text.index("]\n", wheels) + 2
+    lock.write_text(text[:wheels] + text[end:], encoding="utf-8")
+    done = _record(rig, checkout, source)
+    assert done.returncode != 0
+    assert "--no-build" in done.stderr  # uv's own refusal, not a failed build or fetch
     assert done.stderr.strip().splitlines()[-1] == (
         "record_capacity: uv could not install the dependencies from uv.lock; nothing was recorded."
     )
@@ -365,11 +476,78 @@ def test_a_lock_that_does_not_match_the_project_is_refused(rig: Rig, checkout: C
 
 
 @pytest.mark.td("CP9")
+def test_an_earlier_recording_is_never_overwritten(rig: Rig, checkout: Checkout) -> None:
+    # Earlier recordings named for every second the run could take, in the name's old form.
+    now = int(time.time())
+    earlier = [
+        rig.work / f"capacity-{sys.platform}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(t))}.json"
+        for t in range(now - 1, now + 120)
+    ]
+    for f in earlier:
+        f.write_text("earlier\n", encoding="utf-8")
+    done = _record(rig, checkout)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert all(f.read_text(encoding="utf-8") == "earlier\n" for f in earlier)
+    assert len(set(rig.recordings()) - set(earlier)) == 1
+
+
+@pytest.mark.td("CP9")
+def test_a_tool_that_fails_after_writing_leaves_no_file(rig: Rig, checkout: Checkout) -> None:
+    source = checkout.source(rig.root / "source")
+    capture = source / "node" / "seriatim_node" / "capture.py"
+    text = capture.read_text(encoding="utf-8")
+    written = '    out.write(f"written: {args.out.resolve()}\\n")\n    return 0\n'
+    assert written in text
+    capture.write_text(text.replace(written, written.replace("return 0", "return 1")), "utf-8")
+    done = _record(rig, checkout, source)
+    assert done.returncode != 0
+    assert done.stderr.strip().splitlines()[-1] == (
+        "record_capacity: the capture tool stopped (its message is above); the file it wrote "
+        "was removed, so nothing was recorded."
+    )
+    assert rig.recordings() == []
+    assert rig.script_temp_left() == []
+
+
+@pytest.mark.td("CP9")
+@pytest.mark.skipif(WINDOWS, reason="SIGHUP is POSIX's")
+def test_a_closed_terminal_still_removes_the_temporary_directory(
+    rig: Rig, checkout: Checkout
+) -> None:
+    args = [
+        checkout.head,
+        "--source",
+        str(checkout.source(rig.root / "source")),
+        "--uv-archive",
+        str(checkout.uv_archive),
+        "--uv-sha256",
+        checkout.uv_sha256,
+    ]
+    with SH.open("rb") as script:
+        proc = subprocess.Popen(
+            ["sh", "-s", "--", *args],
+            cwd=rig.work,
+            env=rig.env,
+            stdin=script,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Once uv is unpacked, so the traps are set and the run is under way.
+        deadline = time.monotonic() + 60
+        while not list(rig.tmp.glob("record-capacity.*/uv")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert rig.script_temp_left() != []
+        proc.send_signal(signal.SIGHUP)
+        assert proc.wait(timeout=TIMEOUT_S) != 0
+    assert rig.script_temp_left() == []
+
+
+@pytest.mark.td("CP9")
 def test_shellcheck_passes_on_the_sh_script() -> None:
     shellcheck = shutil.which("shellcheck")
     if shellcheck is None:
-        # Preinstalled on the ubuntu runner, so there a missing shellcheck is a failure.
-        assert sys.platform != "linux", "shellcheck is not installed"
-        pytest.skip("shellcheck runs on ubuntu, where it is preinstalled")
+        # Preinstalled on CI's ubuntu runner, so there a missing shellcheck is a failure.
+        assert not (sys.platform == "linux" and os.environ.get("CI")), "shellcheck is missing"
+        pytest.skip("shellcheck is not installed; CI's ubuntu runner has it")
     done = subprocess.run([shellcheck, str(SH)], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr

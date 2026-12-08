@@ -7,9 +7,11 @@
 #
 # It fetches a pinned uv release, checked against the SHA-256 below for this platform, and
 # the repository's archive at <sha>; installs seriatim-node's dependencies from uv.lock with
-# their hashes and no build backend; runs the capture tool, which writes
-# capacity-<platform>-<UTC time>.json in the current directory only if its sanitising check
-# passes; and removes everything else it made. It changes no service, setting, shell profile
+# their hashes and no build backend (--no-build); runs the capture tool, which writes
+# capacity-<platform>-<UTC time>-<process id>.json in the current directory only if its
+# sanitising check passes; and removes everything else it made. uv's cache and managed
+# Pythons go into its temporary directory, unless UV_CACHE_DIR or UV_PYTHON_INSTALL_DIR is
+# already set: then uv uses, and leaves, those. It changes no service, setting, shell profile
 # or PATH, and needs no administrator.
 #
 # For CP9 only (tests/tools/test_record_capacity.py), never in a pasted line:
@@ -40,6 +42,7 @@ main() {
         case $1 in
             --source | --uv-archive | --uv-sha256)
                 [ "$#" -ge 2 ] || refuse "$1 needs a value; nothing was run."
+                [ -n "$2" ] || refuse "$1 needs a value; nothing was run."
                 case $1 in
                     --source) source_dir=$2 ;;
                     --uv-archive) uv_archive=$2 ;;
@@ -84,12 +87,20 @@ main() {
 
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/record-capacity.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     : "${UV_CACHE_DIR:=$tmp/uv-cache}"
     : "${UV_PYTHON_INSTALL_DIR:=$tmp/uv-python}"
     export UV_CACHE_DIR UV_PYTHON_INSTALL_DIR
-    unset UV_PROJECT_ENVIRONMENT # the environment is the source tree's own .venv
+    # The machine's uv settings don't apply: no configuration file (--no-config below), and no
+    # UV_ variable but these four, so the environment is the source tree's own .venv.
+    for name in $(env | sed -n 's/^\(UV_[A-Za-z0-9_]*\)=.*/\1/p'); do
+        case $name in
+            UV_CACHE_DIR | UV_PYTHON_INSTALL_DIR | UV_PYTHON | UV_OFFLINE) ;;
+            *) unset "$name" ;;
+        esac
+    done
 
     # 1. uv, pinned and checked; never an installer script, never a uv already on PATH.
     archive=$tmp/uv-$target.tar.gz
@@ -119,14 +130,24 @@ main() {
     fi
 
     # 3. seriatim-node's dependencies from uv.lock, with their hashes; the package itself is not
-    # built, so no build backend runs.
-    "$uv" sync --locked --no-dev --package seriatim-node --no-install-workspace --project "$src" ||
+    # built, and a dependency with no wheel is refused, so no build backend runs.
+    "$uv" sync --no-config --locked --no-build --no-dev --package seriatim-node \
+        --no-install-workspace --project "$src" ||
         refuse "uv could not install the dependencies from uv.lock; nothing was recorded."
 
-    # 4. The capture tool, from the source tree; it writes the file only if its check passes.
-    out=$(pwd -P)/capacity-$platform-$(date -u +%Y%m%dT%H%M%SZ).json
-    PYTHONPATH=$src/node "$uv" run --no-sync --project "$src" python -m seriatim_node.capture --out "$out" ||
-        refuse "the capture tool stopped (its message is above); no file was written."
+    # 4. The capture tool, from the source tree, never from the current directory (-P); it
+    # writes the file only if its check passes.
+    out=$(pwd -P)/capacity-$platform-$(date -u +%Y%m%dT%H%M%SZ)-$$.json
+    if [ -e "$out" ] || [ -L "$out" ]; then
+        refuse "$out already exists; nothing was recorded."
+    fi
+    if ! PYTHONPATH=$src/node "$uv" run --no-config --no-sync --project "$src" \
+        python -P -m seriatim_node.capture --out "$out"; then
+        [ -e "$out" ] || refuse "the capture tool stopped (its message is above); no file was written."
+        rm -f "$out" ||
+            refuse "the capture tool stopped (its message is above) after writing $out, which could not be removed; don't use it."
+        refuse "the capture tool stopped (its message is above); the file it wrote was removed, so nothing was recorded."
+    fi
     [ -f "$out" ] || refuse "the capture tool wrote no file; nothing was recorded."
 
     printf '\nRecorded: %s\nGive this file to the dev session.\n' "$out"
