@@ -1,6 +1,7 @@
 # CI (SPEC REQ-60, REQ-61, REQ-63, §8.3; ADR-001 §10 S0a, S0b). Runs on every pull request and on every
 # push to main. The job `ci` rolls up every other job, so the main ruleset needs only `ci`.
-# Event values reach steps only through if: and env:, never inside run:.
+# Event values reach steps only through if: and env:, never inside run:. The one context value
+# a run: line uses is runner.temp, the runner's own path, never event or user data.
 name: ci
 
 on:
@@ -75,7 +76,8 @@ jobs:
           enable-cache: false
       - run: uv sync --frozen
       # runner.temp, not $RUNNER_TEMP: Windows runs this step in PowerShell, where
-      # $RUNNER_TEMP is an unset PowerShell variable. --durations prints the slowest tests (#181).
+      # $RUNNER_TEMP is an unset PowerShell variable. --durations prints each leg's slowest
+      # tests (#181).
       - run: uv run --frozen pytest -m "not behaviour" --junitxml="${{ runner.temp }}/junit.xml" --durations=25
       # td-test-ids reads this leg's results (SPEC REQ-63): an ID counts only if its test ran
       # and passed here.

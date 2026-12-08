@@ -2592,12 +2592,12 @@ command output, and never just says "tests pass".
       (artifact `junit-test-ubuntu`) and the `ppe` job (artifact `junit-ppe`, the PPE
       behaviour tests, so P1–P7 can be discharged from S1). The windows and macos `test`
       legs upload theirs too (`junit-test-windows-latest`, `junit-test-macos-latest`, even
-      when the leg fails), for per-test timings only; `td-test-ids` never reads them. `td-test-ids` has
-      `needs: [test, ppe]` and downloads exactly those two artifacts from the same run, never
-      another workflow's results. An ID counts only through a test case with no failure,
-      error or skip; skipped, xfailed (`xfail_strict` is on) and uncollected tests leave it
-      unresolved. A missing, empty or malformed JUnit file fails, each one on its own; it
-      never means "nothing to check".
+      when the leg fails), for per-test timings only; `td-test-ids` never reads them.
+      `td-test-ids` has `needs: [test, ppe]` and downloads exactly those two artifacts from
+      the same run, never another workflow's results. An ID counts only through a test case
+      with no failure, error or skip; skipped, xfailed (`xfail_strict` is on) and
+      uncollected tests leave it unresolved. A missing, empty or malformed JUnit file
+      fails, each one on its own; it never means "nothing to check".
       **It fails closed:** if `test` or `ppe` failed, was cancelled or was skipped, or either
       report is missing, empty or malformed, `td-test-ids` fails, even while every TD says
       `Enforced: no`. It never counts fewer IDs instead. A test that names an ID absent from
