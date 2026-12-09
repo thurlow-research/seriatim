@@ -436,9 +436,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         is read (`NoSuchProcess`) is skipped, and `AccessDenied` makes attribution
         unavailable.
       - **The rule.** A process row counts as Ollama's only if its PID is in that tree.
-      - **The cross-check.** On a node with one visible device, if `/api/ps` reports
-        `size_vram > 0` but no row in the tree has memory, attribution is treated as
-        unavailable (below), and the sample counts as a transition (retried). Matching on executable names is
+      - **The cross-check.** On a node with one visible device whose attribution is
+        otherwise available (the tree read, the process query succeeded, the tree's rows
+        numeric), if `/api/ps` reports `size_vram > 0` but no row in the tree has memory,
+        attribution is treated as unavailable (below), and the sample counts as a failed
+        check (retried; if the last complete sample's check fails, see below). Matching on executable names is
       not enough, because another Ollama could run on the same machine.
       - **Names are compared by basename, case-insensitively.** Windows reports
         `process_name` as a full path in varying case. Names are only a cross-check, on the
