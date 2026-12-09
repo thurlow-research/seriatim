@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import logging
@@ -27,7 +28,7 @@ import threading
 import time
 import tracemalloc
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,7 @@ from harness import (
     stall_headers,
     status,
     timer_slack,
+    unanswered,
     wait_for,
 )
 from openapi_spec_validator import OpenAPIV31SpecValidator, validate
@@ -3087,12 +3089,16 @@ POOL_WAIT_S = 1.0
 
 
 class _Parked:
-    """Holds each request before its headers until `release_all()`. Unlike `Hold`, it polls
-    every 50 ms, not every 2 ms, so 16 parked requests put little load on the fake's loop
-    (and, through the GIL, on the sidecar's) on a slow runner."""
+    """Holds each request before its headers until `release_all()`. It checks every 50 ms,
+    above Windows' 15.6 ms clock tick, so 16 parked requests never spin the fake's loop (see
+    `Hold`, #181). Like `Hold`, it records a held
+    request the sidecar dropped (`disconnected_at`) and each request it answered (`finished`),
+    by number in arrival order."""
 
     def __init__(self) -> None:
         self.entered = 0
+        self.disconnected_at: dict[int, float] = {}
+        self.finished: set[int] = set()
         self._go = threading.Event()
 
     def wait_entered(self, n: int) -> None:
@@ -3102,64 +3108,105 @@ class _Parked:
         self._go.set()
 
     async def __call__(self, send, fake, receive=None) -> None:
+        i = self.entered
         self.entered += 1
-        while not self._go.is_set() and not fake.release.is_set():
-            await anyio.sleep(0.05)
+        assert receive is not None
+        gone = asyncio.ensure_future(receive())  # resolves when the sidecar disconnects
+        try:
+            while not self._go.is_set() and not fake.release.is_set():
+                if gone.done():
+                    self.disconnected_at[i] = time.monotonic()
+                    return
+                await anyio.sleep(0.05)
+        finally:
+            if not gone.done():
+                gone.cancel()
         start = {"type": "http.response.start", "status": 200}
         await send({**start, "headers": [(b"content-length", b"2")]})
         await send({"type": "http.response.body", "body": b"{}"})
+        self.finished.add(i)
 
 
-def _saturated(fake_ollama, sidecar, rid: str | None = None):
+SHOW = b"POST /api/show HTTP/1.1\r\nhost: sidecar\r\ncontent-length: 2\r\n\r\n{}"
+
+
+def _assert_still_held(hold: _Parked, held: list[socket.socket]) -> None:
+    """All 16 are still in the pool: none dropped, answered or closed."""
+    assert not hold.disconnected_at and not hold.finished, (hold.disconnected_at, hold.finished)
+    assert unanswered(held)
+
+
+@contextlib.contextmanager
+def _saturated(
+    fake_ollama, sidecar, rid: str | None = None
+) -> Iterator[tuple[Any, httpx.Response, float, _Parked, list[socket.socket]]]:
     """Fill the shared pool with 16 parked `/api/show` requests and send a 17th, with `rid` as
-    its `X-Request-Id` if given. Returns the sidecar, the 17th response, the time it took,
-    the hold and the held requests."""
+    its `X-Request-Id` if given. Yields the sidecar, the 17th response, the time it took, the
+    hold and the 16 held requests' sockets, each with one response to read after
+    `hold.release_all()`. Leaving releases the hold and closes the sockets.
+
+    Filling the pool is setup, so its 16 requests are written from this thread on raw sockets,
+    which have no read deadline while nobody reads them: a request whose client gave up first
+    (an httpx client's WAIT_S read timeout, #181) frees its upstream connection, and the pool
+    is then no longer full."""
     hold = _Parked()
     fake_ollama.script("POST", "/api/show", hold)
     fake_ollama.script("POST", "/api/chat", status(200, b"{}"))
     fake_ollama.script("GET", "/api/version", VERSION_OK)
     gate, _ = ready_gate()
     car = sidecar(fake_ollama.url, gate=gate, connect_timeout_s=POOL_WAIT_S)
-    show = lambda: httpx.post(car.url + "/api/show", content=b"{}", timeout=WAIT_S)  # noqa: E731
-    held: list[concurrent.futures.Future] = []
-    for i in range(UNGATED_SLOTS):  # one at a time, so no burst of connects is ever needed
-        held.append(_in_background(show))
-        try:
-            hold.wait_entered(i + 1)
-        except AssertionError as exc:  # say what the requests that already ended got
-            early = [f.exception() or f.result().status_code for f in held if f.done()]
-            raise AssertionError(f"request {i + 1} never reached the fake; ended: {early}") from exc
-    started = time.perf_counter()
+    held: list[socket.socket] = []
+    client = httpx.Client(timeout=WAIT_S)  # made, with its TLS context, before the clock
     try:
-        resp = httpx.post(
-            car.url + "/api/show",
-            content=b"{}",
-            headers={"x-request-id": rid} if rid else None,
-            timeout=WAIT_S,
-        )
-    except httpx.TimeoutException as exc:  # say where the 17th went
-        pool = _pool(car.app.client)
-        raise AssertionError(
-            f"the 17th got no answer in {WAIT_S} s: {hold.entered} reached the fake; the pool "
-            f"has {len(pool.connections)} connections and {len(pool._requests)} requests"
-        ) from exc
-    return car, resp, time.perf_counter() - started, hold, held
+        for i in range(UNGATED_SLOTS):  # one at a time, so no burst of connects is ever needed
+            sock = raw_connect(car.port)
+            held.append(sock)
+            sock.sendall(SHOW)
+            try:
+                hold.wait_entered(i + 1)
+            except AssertionError as exc:  # say which requests were already answered or closed
+                ended = [n + 1 for n, s in enumerate(held) if not unanswered([s])]
+                raise AssertionError(
+                    f"request {i + 1} never reached the fake; ended: {ended}"
+                ) from exc
+        started = time.perf_counter()
+        try:
+            resp = client.post(
+                car.url + "/api/show",
+                content=b"{}",
+                headers={"x-request-id": rid} if rid else None,
+            )
+        except httpx.TimeoutException as exc:  # say where the 17th went
+            pool = _pool(car.app.client)
+            raise AssertionError(
+                f"the 17th got no answer in {WAIT_S} s: {hold.entered} reached the fake; the "
+                f"pool has {len(pool.connections)} connections and {len(pool._requests)} requests"
+            ) from exc
+        elapsed = time.perf_counter() - started
+        _assert_still_held(hold, held)  # the pool was full while the 17th waited
+        yield car, resp, elapsed, hold, held
+    finally:
+        hold.release_all()
+        client.close()
+        for sock in held:
+            sock.close()
 
 
 @pytest.mark.td("H14")
 def test_h14_a_full_ungated_pool_saturates_only_ungated_traffic(
     fake_ollama, sidecar, health_validator, capsys
 ):
-    car, resp, elapsed, hold, held = _saturated(fake_ollama, sidecar)
-    assert resp.status_code == 503
-    assert resp.json()["error_code"] == "NODE_SATURATED"
-    assert POOL_WAIT_S - timer_slack() <= elapsed < POOL_WAIT_S + TIMING_BOUND_S  # pool timeout
-    assert hold.entered == UNGATED_SLOTS  # the 17th never reached Ollama
-    chat = _chat(car)  # gated: its own client, never the shared pool
-    assert (chat.status_code, chat.headers["x-seriatim-gate"]) == (200, "acquired")
-    assert _health(car, health_validator).status_code == 200  # the health client is its own
-    hold.release_all()
-    assert [f.result(WAIT_S).status_code for f in held] == [200] * UNGATED_SLOTS
+    with _saturated(fake_ollama, sidecar) as (car, resp, elapsed, hold, held):
+        assert resp.status_code == 503
+        assert resp.json()["error_code"] == "NODE_SATURATED"
+        assert POOL_WAIT_S - timer_slack() <= elapsed < POOL_WAIT_S + TIMING_BOUND_S  # pool timeout
+        assert hold.entered == UNGATED_SLOTS  # the 17th never reached Ollama
+        chat = _chat(car)  # gated: its own client, never the shared pool
+        assert (chat.status_code, chat.headers["x-seriatim-gate"]) == (200, "acquired")
+        assert _health(car, health_validator).status_code == 200  # the health client is its own
+        _assert_still_held(hold, held)  # chat and health were answered beside a full pool
+        hold.release_all()
+        assert [read_response(sock).status for sock in held] == [200] * UNGATED_SLOTS
     lines = [line for line in _wait_log_lines(capsys, 18) if line.get("path") == "/api/show"]
     assert sorted(line["outcome"] for line in lines) == ["ok"] * UNGATED_SLOTS + ["saturated"]
     (saturated,) = [line for line in lines if line["outcome"] == "saturated"]
@@ -3172,20 +3219,20 @@ def test_h14_a_full_ungated_pool_saturates_only_ungated_traffic(
 
 @pytest.mark.td("H27")
 def test_h27_the_node_saturated_response_in_full(fake_ollama, sidecar, envelope_validator):
-    car, resp, _, hold, held = _saturated(fake_ollama, sidecar)
-    spec = ERROR_TABLE[ErrorCode.NODE_SATURATED]
-    assert resp.status_code == spec.status == 503
-    doc = _error_doc(resp.content, ErrorCode.NODE_SATURATED, envelope_validator)
-    assert (doc["retryable"], doc["replay_safe"]) == (spec.retryable, spec.replay_safe)
-    assert doc["replay_safe"] is True
-    assert doc["error"] == "the node has no free upstream connection"
-    assert resp.headers.get_list("retry-after") == [str(doc["retry_after"])]
-    assert doc["retry_after"] == car.settings.retry_after_s
-    assert resp.headers.get_list("x-seriatim-gate") == ["ungated"]
-    assert resp.headers.get_list("x-seriatim-node") == ["node-a"]
-    assert resp.headers["content-type"] == "application/json"
-    hold.release_all()
-    assert all(f.result(WAIT_S).status_code == 200 for f in held)
+    with _saturated(fake_ollama, sidecar) as (car, resp, _, hold, held):
+        spec = ERROR_TABLE[ErrorCode.NODE_SATURATED]
+        assert resp.status_code == spec.status == 503
+        doc = _error_doc(resp.content, ErrorCode.NODE_SATURATED, envelope_validator)
+        assert (doc["retryable"], doc["replay_safe"]) == (spec.retryable, spec.replay_safe)
+        assert doc["replay_safe"] is True
+        assert doc["error"] == "the node has no free upstream connection"
+        assert resp.headers.get_list("retry-after") == [str(doc["retry_after"])]
+        assert doc["retry_after"] == car.settings.retry_after_s
+        assert resp.headers.get_list("x-seriatim-gate") == ["ungated"]
+        assert resp.headers.get_list("x-seriatim-node") == ["node-a"]
+        assert resp.headers["content-type"] == "application/json"
+        hold.release_all()
+        assert all(read_response(sock).status == 200 for sock in held)
 
 
 UNGATED_READ_S = 0.5  # H26's ungated_read_timeout_s
@@ -4035,10 +4082,10 @@ def _path_internal_ungated(env):
 
 
 def _path_saturated(env):
-    car, resp, _, hold, held = _saturated(env.fake, env.sidecar, rid=RID)
-    hold.release_all()
-    for f in held:
-        assert f.result(WAIT_S).status_code == 200
+    with _saturated(env.fake, env.sidecar, rid=RID) as (car, resp, _, hold, held):
+        hold.release_all()
+        for sock in held:
+            assert read_response(sock).status == 200
     assert resp.status_code == 503
     line = _expect(503, "saturated", "none", 2, len(resp.content))
     return _Path(car, resp, "ungated", line, False, False, "errors")

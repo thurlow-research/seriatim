@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -276,7 +278,8 @@ class Recorded:
 async def _stall(fake: FakeOllama) -> None:
     deadline = time.monotonic() + STALL_LIMIT_S
     while not fake.release.is_set() and time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
+        # Teardown or the stall limit ends it. 50 ms is above Windows' tick (see Hold, #181).
+        await asyncio.sleep(0.05)
 
 
 def status(code: int, body: bytes = b"", headers: list[tuple[bytes, bytes]] = ()) -> Behaviour:
@@ -431,6 +434,12 @@ class Hold:
         self.rest = rest
         self.status_code = status_code
         self._go: list[threading.Event] = []
+        # Each held request's wake-up, on the fake's loop: a release wakes it at once, so a
+        # held request needn't poll. #181: asyncio treats a timer due within the clock's
+        # resolution as ready, and Windows' monotonic clock ticks every 15.6 ms, so the old
+        # 2 ms poll never blocked there: 16 held requests spun the fake's loop, holding the
+        # GIL, and the likely cause of the sidecar's loop slowing by seconds in CI.
+        self._wake: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self.disconnected_at: dict[int, float] = {}
         self.finished: set[int] = set()
 
@@ -438,12 +447,20 @@ class Hold:
     def entered(self) -> int:
         return len(self._go)
 
+    def _wake_up(self, i: int) -> None:
+        if i < len(self._wake):
+            loop, event = self._wake[i]
+            with contextlib.suppress(RuntimeError):  # the fake's loop has already closed
+                loop.call_soon_threadsafe(event.set)
+
     def release(self, i: int = 0) -> None:
         self._go[i].set()
+        self._wake_up(i)
 
     def release_all(self) -> None:
-        for go in self._go:
+        for i, go in enumerate(self._go):
             go.set()
+            self._wake_up(i)
 
     def wait_entered(self, n: int = 1) -> None:
         wait_for(lambda: self.entered >= n)
@@ -455,6 +472,8 @@ class Hold:
     async def __call__(self, send, fake, receive=None) -> None:
         i = len(self._go)
         go = threading.Event()
+        woken = asyncio.Event()
+        self._wake.append((asyncio.get_running_loop(), woken))
         self._go.append(go)
         started = self.headers is not None
         if started:
@@ -464,6 +483,7 @@ class Hold:
                 await send({"type": "http.response.body", "body": self.first, "more_body": True})
         assert receive is not None
         gone = asyncio.ensure_future(receive())  # resolves when the sidecar disconnects
+        released = asyncio.ensure_future(woken.wait())
         deadline = time.monotonic() + STALL_LIMIT_S
         try:
             while not go.is_set() and not fake.release.is_set():
@@ -472,10 +492,13 @@ class Hold:
                     return
                 if time.monotonic() > deadline:
                     return
-                await asyncio.sleep(0.002)
+                # Wakes at once on a disconnect or a release; `fake.release` (teardown) and
+                # the stall limit are seen within 50 ms.
+                await asyncio.wait({gone, released}, timeout=0.05, return_when="FIRST_COMPLETED")
         finally:
-            if not gone.done():
-                gone.cancel()
+            for pending in (gone, released):
+                if not pending.done():
+                    pending.cancel()
         if not started:
             await send(
                 {
@@ -862,6 +885,14 @@ def read_response(sock: socket.socket) -> RawResponse:
 
 def raw_connect(port: int, timeout: float = WAIT_S) -> socket.socket:
     return socket.create_connection((LOOPBACK, port), timeout=timeout)
+
+
+def unanswered(socks: list[socket.socket]) -> bool:
+    """No response, or close, has reached any of these sockets yet."""
+    if not socks:  # Winsock's select refuses three empty lists
+        return True
+    readable, _, _ = select.select(socks, [], [], 0)
+    return readable == []
 
 
 def raw_exchange(port: int, data: bytes, timeout: float = 10) -> RawResponse:
