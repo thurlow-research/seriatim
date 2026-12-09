@@ -1,6 +1,7 @@
 # CI (SPEC REQ-60, REQ-61, REQ-63, §8.3; ADR-001 §10 S0a, S0b). Runs on every pull request and on every
 # push to main. The job `ci` rolls up every other job, so the main ruleset needs only `ci`.
-# Event values reach steps only through if: and env:, never inside run:.
+# Event values reach steps only through if: and env:, never inside run:. The one context value
+# a run: line uses is runner.temp, the runner's own path, never event or user data.
 name: ci
 
 on:
@@ -74,7 +75,10 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       - run: uv sync --frozen
-      - run: uv run --frozen pytest -m "not behaviour" --junitxml="$RUNNER_TEMP/junit.xml"
+      # runner.temp, not $RUNNER_TEMP: Windows runs this step in PowerShell, where
+      # $RUNNER_TEMP is an unset PowerShell variable. --durations prints each leg's slowest
+      # tests (#181).
+      - run: uv run --frozen pytest -m "not behaviour" --junitxml="${{ runner.temp }}/junit.xml" --durations=25
       # td-test-ids reads this leg's results (SPEC REQ-63): an ID counts only if its test ran
       # and passed here.
       - name: Upload the JUnit report for td-test-ids
@@ -84,6 +88,18 @@ jobs:
           name: junit-test-ubuntu
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: error
+          retention-days: 7
+      # The windows and macos reports, for per-test timings (#181), also when the tests fail
+      # (not on a cancelled run). Diagnostic only: td-test-ids never reads them, and an upload
+      # error never fails the leg.
+      - name: Upload the JUnit report for timing diagnosis
+        if: ${{ !cancelled() && matrix.os != 'ubuntu-latest' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-test-${{ matrix.os }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: warn
           retention-days: 7
 
   # The PPE (SPEC §8.3; #9): CPU-only micro-models in Docker Compose, started through the guard.
