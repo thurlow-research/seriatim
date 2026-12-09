@@ -1,11 +1,12 @@
-"""`nvidia.py` (TD-slice-4b §2.2), S4b-2a-1's part: M1, M2 (but its two-attempt case), M3
-and M4.
+"""`nvidia.py` (TD-slice-4b §2.2), S4b-2a's parts: M1 to M4 (S4b-2a-1) and M7 with M2's
+two-attempt case (S4b-2a-2).
 
 Each case of the fixture files is replayed through `ReplayHost` and its whole report
 compared with the case's `expected`, written from the raw figures by REQ-16's rules (SPEC
 §8.1), the context settings and `measured_at` aside. Every case is derived from the one
 NVIDIA recording by the edit it states (Q13). Cases a sanitised fixture can't hold (a
-`size_vram` that is a string or a bool) are edits of a fixture case made here. Unmarked:
+`size_vram` that is a string or a bool) and the deadline's cases, which need a clock, are
+edits of a fixture case made here. Unmarked:
 the inventory failures M13 tests with `failure.json` (S4b-3), the process-query outcomes M5
 tests (S4b-2b), and the interim `NotImplementedError` of a failed process query or a tree
 error, which S4b-2b replaces.
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 
 from seriatim_node.capacity import (
+    TIMED_OUT,
     Context,
     Measured,
     PsRead,
@@ -34,11 +36,11 @@ from seriatim_node.capacity import (
     report,
 )
 from seriatim_node.capture import check_sanitised
-from seriatim_node.nvidia import Clock, NvidiaSettings, probe, ps_vram
+from seriatim_node.nvidia import Clock, NvidiaSettings, _differ, probe, ps_vram
 from seriatim_node.probe_raw import APPS, INVENTORY
 
 PROBES = Path(__file__).parents[1] / "fixtures" / "probes"
-FILES = ("nvidia_a1.json",)
+FILES = ("nvidia_a1.json", "nvidia_a2.json")
 CASES: dict[str, Any] = {}
 for _file in FILES:
     CASES.update(json.loads((PROBES / _file).read_text(encoding="utf-8"))["cases"])
@@ -55,7 +57,7 @@ IDS = {
         "another-process-using-memory",
         "free-plus-ollama-above-total",
     ),
-    "M2": ("whose-memory-by-tree", "reparented-runner"),
+    "M2": ("whose-memory-by-tree", "reparented-runner", "model-loads-mid-measurement"),
     "M3": (
         "tree-rows-unknown",
         "size-vram-above-total-minus-free",
@@ -69,6 +71,24 @@ IDS = {
         "two-devices-tie",
         "two-devices-unknown",
         "two-devices-ps-without-tree-memory",
+    ),
+    "M7": (
+        "figures-within-1-percent",
+        "used-past-1-percent",
+        "free-past-1-percent",
+        "figures-differ-every-attempt",
+        "two-devices-one-differs-every-attempt",
+        "device-lists-differ-then-agree",
+        "totals-differ-then-agree",
+        "device-lists-differ-every-attempt",
+        "check-fails-then-agrees",
+        "figures-differ-then-check-fails-last",
+        "check-fails-then-figures-differ-last",
+        "two-devices-check-fails-every-attempt",
+        "figures-differ-then-device-lists-differ-last",
+        "device-lists-differ-then-figures-differ-last",
+        "inventory-exits-after-figures-differ",
+        "inventory-times-out",
     ),
 }
 # A tree PID whose process row has another basename is credited, and named once (Q20).
@@ -196,7 +216,7 @@ def test_every_case_is_derived_sanitised_trimmed_and_at_two_sizes():
         else:  # only a report with no memory figure is at one size (Q13)
             assert case["expected"]["source"] == "unavailable", name
     assert all(sizes == {"24", "48"} for sizes in shapes.values()), shapes
-    assert {s for group in IDS.values() for s in group} <= set(shapes)
+    assert {s for group in IDS.values() for s in group} == {shape(n) for n in CASES}
 
 
 # --- M3: `/api/ps`'s figures ----------------------------------------------------------------------
@@ -254,6 +274,139 @@ def test_each_call_runs_the_given_path_with_its_query_and_the_time_left():
             ((smi, *INVENTORY[1:]), 0.5),
         ]
     )
+
+
+# --- M7: the deadline -----------------------------------------------------------------------------
+
+EVERY = "figures-differ-every-attempt-24g"
+U0, F24, T24 = 18629, 5694, 24576
+
+
+def transition(k: int) -> dict[str, object]:
+    """`figures-differ-every-attempt-24g`'s report had attempt k been the last complete one."""
+    free, used = (F24 - 1000 - k) * MIB, (U0 + 1000 + k) * MIB
+    device = {
+        "index": 0,
+        "uuid": "GPU-00000000-0000-0000-0000-000000000000",
+        "name": "gpu-0",
+        "total_bytes": T24 * MIB,
+        "used_bytes": used,
+        "free_bytes": free,
+        "ollama_used_bytes": None,
+        "usable_bytes": free,
+        "basis": "free_only",
+    }
+    return {
+        "source": "nvidia-smi",
+        "usable_bytes": free,
+        "basis": "free_only",
+        "transition": True,
+        "devices": [device],
+    }
+
+
+@pytest.mark.td("M7")
+def test_a_deadline_after_two_attempts_lets_the_second_decide():
+    m, replay, _ = measure(recording(EVERY), deadline=10.0, step=1.0)  # 5 s per attempt
+    assert doc(m) == transition(2)
+    assert replay.attempts_used == 2
+    assert len(replay.calls) == 10  # the third attempt never started
+
+
+@pytest.mark.td("M7")
+def test_a_deadline_inside_the_first_attempt_is_a_timeout_and_no_further_call():
+    m, replay, _ = measure(recording(EVERY), deadline=2.5, step=1.0)
+    assert m == Measured("unavailable", error=TIMED_OUT)
+    assert replay.calls == ["inventory_a", "apps", "service_tree"]  # /api/ps had nothing left
+
+
+@pytest.mark.td("M7")
+def test_an_inventory_cut_by_the_deadline_is_a_timeout_not_the_tools():
+    rec = recording("inventory-times-out")
+    m, _, _ = measure(rec, deadline=1.5, step=2.0)  # its timeout was the 1.5 s left
+    assert m.error == TIMED_OUT
+    m, _, _ = measure(rec, deadline=2.0, step=2.0)  # its own 2 s, though the deadline passed
+    assert m.error == "nvidia-smi timed out"
+    m, _, _ = measure(rec, deadline=1.5, step=1.5)  # returned at the deadline itself
+    assert m.error == TIMED_OUT
+    # A run's timeout below 2 s makes its timeout a cut whatever the clock then reads: a
+    # host can't time a command out early, and a coarse clock may read short (§2.1).
+    m, _, _ = measure(rec, deadline=1.5, step=1.0)
+    assert m.error == TIMED_OUT
+
+
+@pytest.mark.td("M7")
+def test_one_percent_is_inside_and_a_mib_more_is_outside():
+    # No integer difference sits exactly on 1 % of the fixtures' totals, so the boundary
+    # itself is checked at a total of 10000 MiB.
+    assert not _differ(100, 0, 10_000) and not _differ(0, 100, 10_000)
+    assert _differ(101, 0, 10_000) and _differ(0, 101, 10_000)
+
+
+CUT = {
+    "apps": Ran(None, ""),
+    "service_tree": Tree(frozenset(), "service manager did not answer"),
+    "api_ps": (None, "ollama unreachable"),
+    "inventory_b": Ran(None, ""),
+}
+AT = {"apps": 6.0, "service_tree": 7.0, "api_ps": 8.0, "inventory_b": 9.0}  # in attempt 2
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", list(CUT))
+def test_a_step_cut_in_a_later_attempt_leaves_the_last_complete_one_to_decide(call):
+    rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
+    m, replay, _ = measure(rec, deadline=AT[call] + 1.0, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == call  # no call after the cut
+
+
+TICK = 0.016  # Python's `time.monotonic` on Windows ticks every ~15.6 ms
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", list(CUT))
+def test_a_cut_step_whose_clock_reads_one_tick_short_is_still_cut(call):
+    # The step returns at AT + 1 s, one tick before the deadline; its timeout was 1.016 s.
+    rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
+    m, replay, _ = measure(rec, deadline=AT[call] + 1.0 + TICK, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == call  # no call after the cut
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", ["apps", "inventory_b"])
+def test_an_overflow_that_runs_out_at_the_deadline_is_malformed_not_a_cut(call):
+    # As a cut step would: its timeout was what was left, and it returns at the deadline.
+    rec = with_attempt(recording(EVERY), 1, **{call: Ran(None, "", overflow=True)})
+    m, _, _ = measure(rec, deadline=AT[call] + 1.0, step=1.0)
+    assert m == Measured("unavailable", error="malformed nvidia-smi output")
+
+
+@pytest.mark.td("M7")
+def test_a_transition_keeps_the_trees_warning():
+    warning = "cgroup v1: re-parented runners are not found"
+    rec = recording(EVERY)
+    for i in range(len(rec.attempts)):
+        tree = replace(rec.attempts[i].service_tree, warnings=(warning,))
+        rec = with_attempt(rec, i, service_tree=tree)
+    m, _, _ = measure(rec)
+    assert doc(m) == {**transition(4), "warnings": [warning]}
+
+
+def test_a_failure_that_is_no_cut_is_the_steps_own():
+    rec = recording(EVERY)
+    with pytest.raises(NotImplementedError):  # S4b-2b: the fallback; its own 2 s ran out
+        measure(with_attempt(rec, 1, apps=CUT["apps"]), step=1.0)
+    with pytest.raises(NotImplementedError):  # an error 0.5 s before the deadline: no cut
+        tree = with_attempt(rec, 1, service_tree=CUT["service_tree"])
+        measure(tree, deadline=AT["service_tree"] + 1.5, step=1.0)
+    with pytest.raises(NotImplementedError):  # a refusal is no timeout, whatever the clock
+        measure(with_attempt(rec, 1, apps=Ran(None, "", refused=True)), deadline=7.0, step=1.0)
+    m, _, _ = measure(with_attempt(rec, 1, inventory_b=CUT["inventory_b"]), step=1.0)
+    assert m.error == "nvidia-smi timed out"
+    m, _, _ = measure(with_attempt(rec, 1, api_ps=CUT["api_ps"]), step=1.0)  # a failed read
+    assert doc(m) == transition(4)
 
 
 # --- Inventory and process-query failures (M13's and M5's, S4b-3 and S4b-2b) ---------------------
