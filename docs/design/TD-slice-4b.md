@@ -1721,10 +1721,11 @@ mutates each part of `nvidia.py` in the PR that tests it:
   (`nvidia_b.json` 47,881 bytes: 29 cases, 34 recorded attempts), within the gate, so S4b-2b
   is one PR.
 
-**S4b-3, measured:** about 88.5 KB in 10 files (`apple.json` 28,204 bytes, 34 cases;
-`none.json` 1,611, 3 cases; `failure.json` 7,829, 7 cases, no recorded attempt past the
-first), within the gate; its fixtures, 37,644 bytes, are under the 100 KB at which
-`failure.json` would move, so S4b-3 is one PR and `failure.json` stays in it.
+**S4b-3, measured:** about 114 KB in 10 files, its review's fixes included (`apple.json`
+30,491 bytes, 37 cases; `none.json` 1,854, 3 cases; `failure.json` 7,829, 7 cases, no
+recorded attempt past the first), within the gate; its fixtures, 40,174 bytes, are under the
+100 KB at which `failure.json` would move, so S4b-3 is one PR and `failure.json` stays in
+it.
 
 Every NVIDIA file is loaded by M15. **If a half still passes the gate,** it splits again by test
 group, each group's code with its tests and cases (M6 alone is the likeliest), decided from
