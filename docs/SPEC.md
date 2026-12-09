@@ -478,14 +478,29 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **What must agree.** A and B must list the same UUIDs with the same totals.
         `memory.used` and `memory.free` on every device must each differ by at most 1 % of
         that device's total.
-      - **If the device lists or totals differ** on every attempt, there is no pair to
-        compare. The report is `source: unavailable`, with the error `inventory changed`.
-      - **If only the figures differ,** the probe retries, up to 3 times. If none agree,
-        every device reports, from the last attempt, `free_bytes = min(free_A, free_B)`,
-        `used_bytes = max(used_A, used_B)`, `usable = free_bytes` and `basis: free_only`,
-        and the report has `transition: true`.
-      - **Also checked:** `ollama_used ≤ min(used_A, used_B)` on every device. A sample that
-        breaks it counts as a transition.
+      - **Also checked:** `ollama_used ≤ min(used_A, used_B)` on every device whose
+        attribution is available (the tree read, the process query succeeded, the tree's
+        rows numeric). A sample that breaks it is retried.
+      - **Retries.** A sample whose device lists or totals differ, whose figures differ, or
+        whose check fails is retried: up to 3 retries, so at most 4 samples, within the
+        measurement's time bound (TD-slice-4b Q4). The first sample that agrees and passes
+        is reported.
+      - **If none agrees, the last complete sample decides** (TD-slice-4b Q19), whatever
+        the earlier ones gave:
+        - **its device lists or totals differ:** there is no pair to compare. The report
+          is `source: unavailable`, with the error `inventory changed`;
+        - **its figures differ:** every device reports, from that sample,
+          `free_bytes = min(free_A, free_B)`, `used_bytes = max(used_A, used_B)`,
+          `usable = free_bytes` and `basis: free_only`, and the report has
+          `transition: true`;
+        - **its check failed:** that sample is reported with attribution unavailable on
+          every device (the fallback above), with the warning `attribution cross-check
+          failed`, and without `transition`: the inventories agree, so only the
+          attribution is in doubt (TD-slice-4b Q18).
+      - **The time bound.** A sample the measurement's time bound cuts short is
+        incomplete and ignored, and the probe makes no further call; a command cut by it
+        is not a tool failure. If no sample completed, the report is `unavailable` with
+        the error `capacity probe timed out`.
       - **What the check can't catch.** A model that loads and unloads between A and B, or
         memory that moves between Ollama and another process at a constant total. The
         report is therefore a measurement with an uncertainty of up to that 1 % plus one
