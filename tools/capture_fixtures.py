@@ -20,7 +20,9 @@ in `tests/fixtures/route-pairs.json`: each pair is sent a valid request and reco
 body `404 page not found`). A JSON 404 such as "model not found" comes from a handler, so it
 proves the route exists. A HEAD answer has no body, so for HEAD any 404 means absent (the
 blob is POSTed first). The probe's side effects are undone: the copy and the created
-model are deleted.
+model are deleted. The blob can't be (Ollama has no call that deletes one), so its content
+is new on every run: a blob an earlier run left behind, in a restored models cache say,
+would make the POST answer 200 rather than 201 (#198).
 
 **Cleaning.** Anything machine-specific (this host's name, IPv4 literals) is masked with
 characters of the same length, in the joined body, so a name split across two chunks is
@@ -42,6 +44,7 @@ import hashlib
 import http.client
 import json
 import re
+import secrets
 import socket
 import sys
 import urllib.parse
@@ -279,7 +282,7 @@ def capture(url: str, hostname: str | None = None, pairs_file: Path = ROUTE_PAIR
                 "response": response,
             }
         )
-    blob = b"seriatim route probe\n"
+    blob = b"seriatim route probe %s\n" % secrets.token_hex(16).encode()  # new each run
     digest = hashlib.sha256(blob).hexdigest()
     probe = []
     try:

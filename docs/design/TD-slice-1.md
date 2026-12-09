@@ -1792,7 +1792,9 @@ A log line, one per request:
     It also writes a **route probe**, for every pair in `tests/fixtures/route-pairs.json`.
     S0b commits that file, copied from SPEC REQ-5, and S1's K3 checks `gate.py` against it.
     - **Valid requests.** Each pair is sent a valid request: an installed model for
-      inference and `show`, and a blob created first for the blob routes.
+      inference and `show`, and a blob created first for the blob routes. The blob's
+      content is new on every run, because a blob can't be deleted and one left by an
+      earlier run (in a restored models cache) would turn `POST`'s 201 into 200 (#198).
     - **What "exists" means.** The pair is recorded as `exists: true` unless the response
       is the router's own not-found answer: HTTP 404 with the plain-text body
       `404 page not found`. A JSON 404 such as "model not found" comes from a handler, so it
