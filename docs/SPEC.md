@@ -550,16 +550,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       with unified memory: Metal's `hasUnifiedMemory` is true or, when Metal can't be read,
       `sysctl hw.optional.arm64` is 1. Any other Mac is `source: none`.
       - **A missing OID** (`unknown oid`) for `hw.optional.arm64` means "not Apple
-        Silicon", so `source: none`, not a probe failure.
+        Silicon", so `source: none`, not a probe failure. Any other failed read of it, with
+        Metal unreadable, is `unavailable` with the error `hw.optional.arm64 unreadable`:
+        the probe can't tell whether the machine has unified memory.
       - **"Metal can't be read"** covers: the binding is not installed, the import fails,
         or `MTLCreateSystemDefaultDevice()` returns `None`, as it can in a daemon or
-        headless context. PyObjC exposes `hasUnifiedMemory()` and
+        headless context; and, so no budget is ever negative, a negative
+        `recommendedMaxWorkingSetSize()`. PyObjC exposes `hasUnifiedMemory()` and
         `recommendedMaxWorkingSetSize()` as methods.
       - **A failed read of `iogpu.wired_limit_mb`**, including an unknown OID, gives
         `wired_limit_mb: null`, and the next budget source is used. It is not a probe
-        failure.
+        failure. A negative value is read as a failed one.
     - **The total** unified memory comes from `sysctl hw.memsize`, as `total_bytes`. If it
-      can't be read, the probe reports `unavailable`.
+      can't be read, or is not above 0, the probe reports `unavailable` with the error
+      `hw.memsize unreadable`.
     - **The GPU budget** (`usable_bytes`), the first that applies:
       1. **A raised wired limit.** `sysctl iogpu.wired_limit_mb` above 0 means the operator
          raised the GPU limit on purpose. Then `usable_bytes = min(wired_limit_mb × 1 048 576,
@@ -584,6 +588,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **No GPU found** (`source: none`): no probe applies, for example a CPU-only machine,
     AMD or Intel graphics, or a Mac without unified memory. `usable_bytes: null`, and no
     devices.
+  - **Which probe runs** (TD-slice-4b Q2) is decided at each measurement, by
+    `SERIATIM_NODE_CAPACITY_PROBE` (read from slice S4b-4; until then status keeps the
+    staged report below):
+    - **`auto`** (the default): on macOS the Apple probe, which itself reports
+      `apple-metal` or `none` (above). Anywhere else the NVIDIA probe when `nvidia-smi` is
+      on the sidecar's `PATH`, and otherwise `source: none`: a Linux or Windows host without
+      `nvidia-smi` is a host with no supported GPU.
+    - **`nvidia-smi` or `apple-metal`** pins that probe, which always runs. A pinned NVIDIA
+      probe with no `nvidia-smi` on `PATH` is `unavailable` with the error `nvidia-smi not
+      found`, never `none`, so a GPU node that lost its tool is not reported as having no
+      GPU. A pinned Apple probe off macOS reads nothing it can use, and is `unavailable`.
+    - **`none`** reports `source: none` without running anything.
   - **A probe that fails, times out (2 s) or returns malformed output** gives
     `source: unavailable`, `usable_bytes: null`, no devices and an `error`. The contract
     has one shape for every failure, whatever the platform.
@@ -2425,7 +2441,9 @@ command output, and never just says "tests pass".
   - only Ollama's executable names are kept: another program's name becomes `proc-<n>`, a
     model's `model-<n>`, and a path's directories one fixed placeholder; a failed command's
     output is dropped;
-  - each shape is recorded at more than one memory size, so no size is special.
+  - each shape whose expected report carries a memory figure (an NVIDIA or an Apple report,
+    not `none` or `unavailable`) is at two memory sizes, so no size is special
+    (TD-slice-4b Q13).
 
   The tool checks its own output (`check_sanitised`) and writes nothing if any field is not
   of a sanitised form; the same check runs again on every file handed over, and on the

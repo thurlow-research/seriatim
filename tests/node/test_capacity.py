@@ -1,5 +1,7 @@
 """`capacity.py` (TD-slice-4b §2.1): the sampler (M14), and, unmarked, the report's shape,
-recording and replay, and the selection's skeleton.
+recording and replay, and the selection's skeleton; from S4b-3, the selection with the real
+probes (M12), `failure.json` (M13), every committed fixture (M15), the size scan (M16) and
+the arithmetic of every fixture's report (K-CAP1).
 
 The sampler's measurements are fakes: synchronous functions that may block on an event the
 test releases. The cache's age runs on an injected clock; the give-up instant needs real
@@ -8,11 +10,17 @@ time, so those tests shrink `GRACE_S` (whose value M14 checks on its own) and th
 
 from __future__ import annotations
 
+import ast
+import functools
 import json
+import operator
+import re
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import anyio
 import jsonschema
@@ -20,7 +28,8 @@ import pytest
 import yaml
 from harness import CONTRACT_PATH, TIMING_BOUND_S, WAIT_S
 
-from seriatim_node import capacity
+import seriatim_node
+from seriatim_node import apple, capacity, nvidia
 from seriatim_node.capacity import (
     GRACE_S,
     KILL_WAIT_S,
@@ -42,13 +51,15 @@ from seriatim_node.capacity import (
     SysctlMissing,
     Tree,
     load_recording,
+    measurement,
     parse_recording,
     recording_json,
     report,
     select,
     unavailable,
 )
-from seriatim_node.probe_raw import APPS, INVENTORY
+from seriatim_node.capture import check_sanitised
+from seriatim_node.probe_raw import APPS, INVENTORY, parse_visible
 
 WALL = 1_796_637_600.123  # 2026-12-07T10:00:00.123Z
 
@@ -1103,3 +1114,424 @@ def test_a_pinned_probe_always_runs():
     assert m.source == "apple-metal" and calls == []
     m, calls = selected("linux", {}, "none")
     assert m == Measured("none") and calls == []
+
+
+def test_a_measurement_takes_a_new_host_each_time():
+    made: list[ReplayHost] = []
+
+    def new_host() -> ReplayHost:
+        made.append(ReplayHost(Recording("linux", None, None, "s", which={"nvidia-smi": "/p"})))
+        return made[-1]
+
+    measure = measurement(new_host, "auto", nvidia=nvidia_probe, apple=apple_probe)
+    assert measure(7.0) == Measured("nvidia-smi", warnings=("/p", "7.0"))
+    assert measure(8.0) == Measured("nvidia-smi", warnings=("/p", "8.0"))
+    assert [h.calls for h in made] == [["which"], ["which"]]
+
+
+# --- The committed fixtures (S4b-3): M12, M13, M15, K-CAP1 ---------------------------------------
+
+PROBES = Path(__file__).parents[1] / "fixtures" / "probes"
+FIXTURE_FILES = (
+    "nvidia_a1.json",
+    "nvidia_a2.json",
+    "nvidia_b.json",
+    "apple.json",
+    "none.json",
+    "failure.json",
+)
+FIXTURES: dict[str, dict[str, Any]] = {
+    f: json.loads((PROBES / f).read_text(encoding="utf-8"))["cases"] for f in FIXTURE_FILES
+}
+EVERY_CASE = [(f, name) for f in FIXTURE_FILES for name in FIXTURES[f]]
+CASE_KEYS = {"derived", "attempts_used", "trimmed", "recorded", "expected"}
+# A handed-over recording's name (§2.7): it names a platform, a time and a process, no machine.
+RECORDING_NAME = re.compile(r"capacity-(linux|win32|darwin)-\d{8}T\d{6}Z-\d+\.json")
+SIZED = re.compile(r"^(?P<shape>.+)-(?P<gb>\d+)g$")
+CONTEXT_KEYS = ("default_num_ctx", "kv_cache_type", "flash_attention", "measured_at")
+FIGURES = ("nvidia-smi", "apple-metal")  # the sources whose report carries a memory figure
+GIB = 1024 * MIB
+
+
+def case(file: str, name: str) -> dict[str, Any]:
+    return FIXTURES[file][name]
+
+
+def pinned(rec: Recording) -> capacity.ProbeChoice:
+    """The choice a case is replayed with: `auto`, but for a `darwin` recording with
+    `nvidia-smi` found, which is an NVIDIA probe pinned on macOS, since `auto` never runs
+    it there (§2.1)."""
+    return "nvidia-smi" if rec.platform == "darwin" and rec.which.get("nvidia-smi") else "auto"
+
+
+def replay(
+    recorded: dict[str, Any] | Recording, choice: capacity.ProbeChoice | None = None
+) -> tuple[Measured, ReplayHost]:
+    """One measurement of a recording through the selection and the real probes, with the
+    recording's own settings, a fixed clock and a deadline far off; by default with the
+    choice `pinned` gives."""
+    rec = recorded if isinstance(recorded, Recording) else parse_recording(recorded)
+    choice = choice or pinned(rec)
+    host = ReplayHost(rec)
+    settings = nvidia.NvidiaSettings(
+        rec.ollama_service, parse_visible(rec.cuda_visible_devices, rec.cuda_device_order)
+    )
+    clock = nvidia.Clock(lambda: 0.0, lambda: WALL)
+    nvidia_probe = functools.partial(nvidia.probe, settings=settings, clock=clock)
+    measure = measurement(lambda: host, choice, nvidia=nvidia_probe, apple=apple.probe)
+    return measure(1e9), host
+
+
+def bare(m: Measured) -> dict[str, object]:
+    """The report, the context settings and `measured_at` aside, as `expected` holds it."""
+    return {k: v for k, v in report(m, Context(), AT).items() if k not in CONTEXT_KEYS}
+
+
+@pytest.mark.td("M15")
+def test_every_fixture_file_is_one_m15_reads():
+    assert sorted(p.name for p in PROBES.iterdir()) == sorted(FIXTURE_FILES)
+    for f in FIXTURE_FILES:
+        assert set(json.loads((PROBES / f).read_text(encoding="utf-8"))) == {"schema", "cases"}
+
+
+@pytest.mark.td("M15")
+@pytest.mark.parametrize(("file", "name"), EVERY_CASE, ids=[f"{f}:{n}" for f, n in EVERY_CASE])
+def test_every_case_replays_strictly_and_is_sanitised(file, name):
+    c = case(file, name)
+    assert set(c) == CASE_KEYS
+    recorded = c["recorded"]
+    assert check_sanitised(recorded) == []
+    m, host = replay(recorded)  # no ReplayError: no call without a recorded answer
+    assert bare(m) == c["expected"]
+    used, attempts = c["attempts_used"], len(recorded["attempts"])
+    assert host.attempts_used == used
+    assert attempts == used if c["trimmed"] else attempts >= used
+    # Every call of an attempt in §2.2's order, the tree included, attempt after attempt.
+    made = [k for k in host.calls if k in capacity.ATTEMPT_CALLS]
+    assert made == list(capacity.ATTEMPT_CALLS * used)[: len(made)]
+    assert len(made) > 5 * (used - 1)
+    derived = c["derived"]
+    if derived is not None:  # the recording it came from, and its edit (Q13)
+        assert set(derived) == {"from", "edit"}
+        assert RECORDING_NAME.fullmatch(derived["from"])
+        assert isinstance(derived["edit"], str) and derived["edit"].strip()
+
+
+@pytest.mark.td("M15")
+def test_each_shape_with_a_memory_figure_is_at_two_sizes():
+    sizes: dict[tuple[str, str], set[int]] = {}
+    for f, name in EVERY_CASE:
+        expected = case(f, name)["expected"]
+        sized = SIZED.match(name)
+        if expected["source"] not in FIGURES:  # no figure, so one size (Q13, second part)
+            assert sized is None, name
+            continue
+        assert sized, name
+        gb = int(sized["gb"])
+        first = expected["devices"][0]["total_bytes"] if expected["devices"] else None
+        assert (first or expected["total_bytes"]) == gb * GIB, name  # the first device's size
+        sizes.setdefault((f, sized["shape"]), set()).add(gb)
+    assert sizes and all(len(gbs) == 2 for gbs in sizes.values()), sizes
+
+
+@pytest.mark.td("M15")
+def test_a_case_as_recorded_and_a_trimmed_case_are_told_apart():
+    # Each recording committed as it is: the darwin and the linux one, neither trimmed.
+    as_recorded = [(f, n) for f, n in EVERY_CASE if case(f, n)["derived"] is None]
+    assert as_recorded == [
+        ("apple.json", "metal-wired-unset-128g"),
+        ("none.json", "no-nvidia-smi-linux"),
+    ]
+    assert all(case(f, n)["trimmed"] is False for f, n in as_recorded)
+
+
+# --- M12: the selection, with the real probes -------------------------------------------------
+
+
+@pytest.mark.td("M12")
+def test_auto_on_a_darwin_recording_runs_the_apple_probe():
+    m, host = replay(case("apple.json", "metal-wired-unset-128g")["recorded"])
+    assert m.source == "apple-metal"
+    assert host.calls[0] == "metal" and "which" not in host.calls
+
+
+@pytest.mark.td("M12")
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_auto_with_nvidia_smi_runs_the_nvidia_probe(platform):
+    idle = case("nvidia_a1.json", "idle-24g")
+    rec = parse_recording(idle["recorded"])
+    smi = "C:\\placeholder\\nvidia-smi.exe" if platform == "win32" else "/placeholder/nvidia-smi"
+    m, host = replay(replace(rec, platform=platform, which={"nvidia-smi": smi}))
+    assert bare(m) == idle["expected"]
+    assert host.calls == ["which", *capacity.ATTEMPT_CALLS]
+
+
+@pytest.mark.td("M12")
+@pytest.mark.parametrize("name", ["no-nvidia-smi-linux", "no-nvidia-smi-win32"])
+def test_auto_without_nvidia_smi_is_none_and_runs_nothing(name):
+    m, host = replay(case("none.json", name)["recorded"])
+    assert m == Measured("none")
+    assert host.calls == ["which"]
+
+
+@pytest.mark.td("M12")
+@pytest.mark.parametrize(
+    ("file", "name"),
+    [("none.json", "no-nvidia-smi-linux"), ("apple.json", "metal-wired-unset-128g")],
+)
+def test_a_pinned_nvidia_probe_without_the_tool_is_unavailable(file, name):
+    m, host = replay(case(file, name)["recorded"], "nvidia-smi")
+    assert m == unavailable("nvidia-smi not found")
+    assert host.calls == ["which"]
+
+
+@pytest.mark.td("M12")
+@pytest.mark.parametrize(
+    ("file", "name"),
+    [("nvidia_a1.json", "idle-24g"), ("apple.json", "metal-wired-unset-128g")],
+)
+def test_a_pinned_none_is_none_with_no_call(file, name):
+    m, host = replay(case(file, name)["recorded"], "none")
+    assert m == Measured("none")
+    assert host.calls == []
+
+
+@pytest.mark.td("M12")
+def test_the_apple_probe_pinned_on_linux_reads_and_fails():
+    m, host = replay(case("none.json", "apple-reads-failing-linux")["recorded"], "apple-metal")
+    assert m == unavailable("hw.optional.arm64 unreadable")
+    assert host.calls == ["metal", "sysctl"]
+
+
+@pytest.mark.td("M12")
+def test_the_nvidia_probe_pinned_where_auto_would_choose_it_is_the_same():
+    idle = case("nvidia_a1.json", "idle-24g")
+    assert bare(replay(idle["recorded"], "nvidia-smi")[0]) == idle["expected"]
+
+
+# --- M13: failures -------------------------------------------------------------------------------
+
+FAILURES = list(FIXTURES["failure.json"])
+U0 = "GPU-00000000-0000-0000-0000-000000000000"
+
+
+@pytest.mark.td("M13")
+@pytest.mark.parametrize("name", FAILURES)
+def test_each_failure_is_unavailable_with_its_fixed_error(name):
+    c = case("failure.json", name)
+    m, _ = replay(c["recorded"])
+    assert bare(m) == c["expected"]
+    assert m == unavailable(c["expected"]["error"])  # no figure, no device, no warning
+
+
+@pytest.mark.td("M13")
+def test_failure_json_holds_every_inventory_failure():
+    errors = {case("failure.json", n)["expected"]["error"] for n in FAILURES}
+    assert errors == {
+        "nvidia-smi exited 9",
+        "nvidia-smi exited 127",
+        "nvidia-smi timed out",
+        "malformed nvidia-smi output",
+        "nvidia-smi listed no devices",
+        "an abandoned probe command is still running",
+    }
+
+
+@pytest.mark.td("M13")
+@pytest.mark.parametrize(
+    "row",
+    [
+        f"0, {U0}, gpu-0, [N/A], 18629, 5694, 00000000:00:00.0\n",
+        f"0, {U0}, gpu-0, 24576\n",
+    ],
+    ids=["a bracketed total", "too few fields"],
+)
+def test_an_inventory_parse_inventory_refuses_is_malformed(row):
+    # A row no sanitised fixture can hold: written here, in place of a recorded inventory A.
+    rec = parse_recording(case("failure.json", "inventory-no-rows")["recorded"])
+    edited = replace(rec, attempts=(replace(rec.attempts[0], inventory_a=Ran(0, row)),))
+    m, _ = replay(edited)
+    assert m == unavailable("malformed nvidia-smi output")
+
+
+@pytest.mark.td("M13")
+def test_a_probe_that_raises_is_unavailable_with_an_error_line():
+    # The Apple probe pinned on a recording with no Metal answer: replay raises inside it.
+    rec = parse_recording(case("none.json", "no-nvidia-smi-linux")["recorded"])
+    measure = measurement(
+        lambda: ReplayHost(rec), "apple-metal", nvidia=nvidia_probe, apple=apple.probe
+    )
+    log = Log()
+    doc = get(sampler(measure, log=log))
+    assert doc["source"] == "unavailable" and doc["error"] == "capacity probe failed: ReplayError"
+    assert (doc["usable_bytes"], doc["basis"], doc["devices"]) == (None, None, [])
+    (line,) = log.lines
+    assert (line["level"], line["exception"]) == ("ERROR", "ReplayError")
+
+
+# --- K-CAP1: the arithmetic of every M report ---------------------------------------------------
+
+
+def kcap1(doc: dict[str, Any], schema: jsonschema.Draft202012Validator) -> None:
+    """The contract's arithmetic (K-CAP): each device's free and usable at most its total; on
+    NVIDIA the node's figure and basis the largest device's, the lowest index on a tie. And
+    the document valid against `Capacity`, its `allOf` branches included."""
+    schema.validate(doc)
+    for d in doc["devices"]:
+        assert d["free_bytes"] <= d["total_bytes"] and d["usable_bytes"] <= d["total_bytes"]
+    if doc["source"] == "nvidia-smi":
+        best = max(doc["devices"], key=lambda d: (d["usable_bytes"], -d["index"]))
+        assert (doc["usable_bytes"], doc["basis"]) == (best["usable_bytes"], best["basis"])
+        assert [d["index"] for d in doc["devices"]] == sorted(d["index"] for d in doc["devices"])
+
+
+@pytest.mark.td("K-CAP1")
+@pytest.mark.parametrize(("file", "name"), EVERY_CASE, ids=[f"{f}:{n}" for f, n in EVERY_CASE])
+def test_every_fixture_report_keeps_the_contracts_arithmetic(file, name, capacity_schema):
+    m, _ = replay(case(file, name)["recorded"])
+    kcap1(report(m, Context(8192, "q8_0", True), AT), capacity_schema)
+
+
+@pytest.mark.td("K-CAP1")
+def test_the_arithmetic_check_refuses_a_report_that_breaks_it(capacity_schema):
+    m, _ = replay(case("nvidia_a1.json", "two-devices-largest-24g")["recorded"])
+    doc = report(m, Context(), AT)
+    kcap1(doc, capacity_schema)
+    for edit in (
+        lambda d: d["devices"][0].update(free_bytes=d["devices"][0]["total_bytes"] + 1),
+        lambda d: d["devices"][1].update(usable_bytes=d["devices"][1]["total_bytes"] + 1),
+        lambda d: d.update(usable_bytes=d["usable_bytes"] - 1),
+        lambda d: d.update(basis="free_plus_ps"),
+        lambda d: d.update(devices=d["devices"][::-1]),
+    ):
+        broken = json.loads(json.dumps(doc))
+        edit(broken)
+        with pytest.raises((AssertionError, jsonschema.ValidationError)):
+            kcap1(broken, capacity_schema)
+
+
+# --- M16: no memory size in the probes ------------------------------------------------------------
+
+PROBE_MODULES = ("capacity.py", "probe_raw.py", "nvidia.py", "apple.py", "host.py")
+_NOT = object()  # not a constant folded from literals alone
+_BINARY: dict[type, Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_,
+    ast.BitAnd: operator.and_,
+    ast.BitXor: operator.xor,
+}
+_UNARY: dict[type, Callable[[Any], Any]] = {
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+    ast.Invert: operator.invert,
+}
+
+
+def folded(node: ast.AST) -> Any:
+    """The value of a number, or of an expression of numbers and operators alone; `_NOT` for
+    anything that names something (`1 * MIB`) or isn't a number."""
+    if isinstance(node, ast.Constant):
+        v = node.value
+        return v if isinstance(v, int | float) and not isinstance(v, bool) else _NOT
+    if isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
+        left, right = folded(node.left), folded(node.right)
+        if left is _NOT or right is _NOT:
+            return _NOT
+        try:
+            return _BINARY[type(node.op)](left, right)
+        except (ArithmeticError, ValueError):
+            return _NOT
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+        v = folded(node.operand)
+        return _NOT if v is _NOT else _UNARY[type(node.op)](v)
+    return _NOT
+
+
+def sizes(source: str, *, mib_defined_here: bool = False) -> list[tuple[int, Any]]:
+    """Each line holding a number of 1 MiB or more, as a literal or folded from literals,
+    other than `MIB`'s own definition where `mib_defined_here`."""
+    tree = ast.parse(source)
+    skip: set[int] = set()
+    if mib_defined_here:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and [getattr(t, "id", None) for t in node.targets] == ["MIB"]
+                and isinstance(node.value, ast.Constant)
+            ):
+                skip.add(id(node.value))
+    found: list[tuple[int, Any]] = []
+    for node in ast.walk(tree):
+        if id(node) in skip or not isinstance(node, ast.expr):
+            continue
+        v = folded(node)
+        if v is not _NOT and abs(v) >= MIB:
+            found.append((node.lineno, v))
+    return found
+
+
+@pytest.mark.td("M16")
+@pytest.mark.parametrize("module", PROBE_MODULES)
+def test_no_memory_size_in_the_probe_modules(module):
+    path = Path(seriatim_node.__file__).parent / module
+    source = path.read_text(encoding="utf-8")
+    assert sizes(source, mib_defined_here=module == "capacity.py") == []
+
+
+@pytest.mark.td("M16")
+def test_mib_is_defined_once_as_a_mebibyte():
+    source = (Path(seriatim_node.__file__).parent / "capacity.py").read_text(encoding="utf-8")
+    assert [v for _, v in sizes(source)] == [1_048_576]  # its own, found when not skipped
+    assert MIB == 1_048_576
+
+
+@pytest.mark.td("M16")
+@pytest.mark.parametrize(
+    "line",
+    [
+        "x = 1048576",
+        "x = 1_048_576",
+        "x = 0x100000",
+        "x = 1024 * 1024",
+        "x = 1 << 20",
+        "x = 2 ** 20",
+        "x = 64 * 1024 * 16 * 2",
+        "x = -(2 ** 30)",
+        "x = 1.5e6",
+        "def f(cap=2048 * 1024): ...",
+        "MIB = 1_048_576",  # not where MIB is defined
+        "y = [8 << 20]",
+    ],
+)
+def test_the_scan_finds_a_size_however_it_is_written(line):
+    assert sizes(line) != []
+
+
+@pytest.mark.td("M16")
+@pytest.mark.parametrize(
+    "line",
+    [
+        "x = 1 * MIB",
+        "x = 24 * 1024 * MIB",
+        "x = 64 * 1024",
+        "x = 1048575",
+        "x = True",
+        "x = '1048576'",
+        "x = n * 1024 * 1024",  # its limit: a non-constant name hides the size (review's)
+    ],
+)
+def test_the_scan_passes_what_is_no_size_of_its_own(line):
+    assert sizes(line) == []
+
+
+def test_the_scan_leaves_out_mibs_definition_only_where_asked():
+    assert sizes("MIB = 1_048_576", mib_defined_here=True) == []
+    assert sizes("MIB = 1_048_576\nX = 1 << 20", mib_defined_here=True) == [(2, 1_048_576)]

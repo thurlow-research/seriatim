@@ -6,8 +6,9 @@
   `Tree`, `Metal`, `Found`, `SysctlMissing` and `SysctlFailed`. `host.RealHost` is the
   machine; `RecordingHost` records what a host answers, and `ReplayHost` answers from a
   recording (`load_recording`, Appendix A), so a fixture can stand in for the machine;
-- `select`: which probe runs (Q2). S4b-1 has its skeleton: the probes are passed in, and
-  S4b-2 and S4b-3 bring them;
+- `select`: which probe runs (Q2), with the probes passed in (`nvidia.probe` and
+  `apple.probe`, which import this module), and `measurement`, the sampler's `measure`: a
+  host for each measurement, the probe `select` reads from it, run to the deadline;
 - `CapacitySampler`: the measurement on demand, one at a time, in a daemon thread of its
   own, cached for 5 s, bounded by `timeout_s + GRACE_S`, and its log lines (Q5, Q6, Q17).
 
@@ -696,7 +697,7 @@ def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
     """The probe for this measurement (Q2), read from `host` at each measurement. `auto`: on
     `darwin` the Apple probe, elsewhere the NVIDIA probe when `nvidia-smi` is on PATH, else
     `none`. A pinned probe always runs, and a pinned NVIDIA probe without `nvidia-smi` is
-    `unavailable`, never `none`. The skeleton of S4b-1: the probes are passed in."""
+    `unavailable`, never `none`. The probes are passed in: each imports this module."""
     if choice == "none":
         return no_gpu
     if choice == "apple-metal" or (choice == "auto" and host.platform == "darwin"):
@@ -707,6 +708,21 @@ def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
             return lambda h, d: unavailable(NVIDIA_NOT_FOUND)
         return no_gpu
     return lambda h, d: nvidia(h, path, d)
+
+
+def measurement(
+    new_host: Callable[[], Host], choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
+) -> Callable[[float], Measured]:
+    """The sampler's `measure` (§2.1, §2.5): at each measurement, `new_host()` (the one
+    `RealHost`, whose abandoned child outlives a measurement, or a new `ReplayHost`, which
+    serves one measurement from the start), the probe `select` reads from it, and that probe
+    run to the deadline. Whatever it raises is the sampler's `capacity probe failed`."""
+
+    def measure(deadline: float) -> Measured:
+        host = new_host()
+        return select(host, choice, nvidia=nvidia, apple=apple)(host, deadline)
+
+    return measure
 
 
 # --- The sampler (REQ-16, "Freshness"; Q5, Q6) ----------------------------------------------------

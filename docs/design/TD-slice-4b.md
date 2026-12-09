@@ -129,6 +129,66 @@ every check misses is still a residual risk once committed (§2.7).
      fallback; and usable memory is capped at the device's total. *Proposed in S4b-2b, for
      the maintainer's confirmation.*
 
+- **S4b-3's details.** What the code fixed: `apple.probe` follows §2.3's rules in order,
+  reading `hw.optional.arm64` only when Metal can't be read and nothing after a rule that
+  ends the probe; `select` takes `nvidia.probe` and `apple.probe` as passed in (each imports
+  `capacity`, so `capacity` can't import them); the recordings are a darwin one (Metal
+  readable, wired limit 0, pressure 1) and a `none` one from a Linux host with no
+  `nvidia-smi` (`once` holding only `which`). Gaps the TD left, each filled as below,
+  **proposed in S4b-3, for the maintainer's confirmation**:
+  1. **`capacity.measurement`**, the sampler's `measure`: `measurement(new_host, choice, *,
+     nvidia, apple)` gives a function of the deadline that takes `new_host()` (the one
+     `RealHost`, whose abandoned child must outlive a measurement, or a new `ReplayHost`,
+     which serves one measurement from the start), the probe `select` reads from it, and
+     runs it. S4b-4's lifespan builds the sampler on it; CP6, M12 and M13 use it now.
+     *Proposed in S4b-3, for the maintainer's confirmation.*
+  2. **Figures no Mac gives** (only an edited recording can): a `hw.memsize` of 0 or less is
+     `hw.memsize unreadable`, as a missing OID is; a negative `iogpu.wired_limit_mb` reads as
+     a failed read (`wired_limit_mb: null`); a negative `recommendedMaxWorkingSetSize` makes
+     Metal count as unreadable (so `hw.optional.arm64` decides unified memory, and no budget
+     is negative), while 0 is a budget of 0. So every Apple report validates against
+     `Capacity`'s minimums (K-CAP1). *Proposed in S4b-3, for the maintainer's
+     confirmation.*
+  3. **`hw.optional.arm64`:** only 1 is unified memory; any other integer (0, 2, a negative)
+     is `none`, as §2.3's "`== 1`" reads. A missing pressure OID is `pressure level
+     unreadable`, as a failed read is. *Proposed in S4b-3, for the maintainer's
+     confirmation.*
+  4. **The Apple probe's deadline** is taken, as `Probe` has it, and unused: none of its
+     reads can be bounded (Q6's risk), and it sets no `at`, so `measured_at` is the end of
+     the measurement (§2.1). *Proposed in S4b-3, for the maintainer's confirmation.*
+  5. **The Apple and `none` fixtures:** a case's size suffix is `hw.memsize` in GiB
+     (`-128g`, and `-96g` derived with `hw.memsize` and Metal's working set at 3/4); M15
+     checks that every suffix is the first device's total, or the Apple total, in GiB. Their
+     cases have `attempts_used` 0 and `trimmed: false` (nothing is dropped), and each
+     recording is committed once as recorded (`derived` null: `metal-wired-unset-128g`,
+     `no-nvidia-smi-linux`). *Proposed in S4b-3, for the maintainer's confirmation.*
+  6. **Which probe a case is replayed with:** a case holds no choice. M15 replays every case
+     with `auto`, except a `darwin` recording with `nvidia-smi` found (M6's
+     `service-lookup-not-supported`, an NVIDIA probe pinned on macOS), replayed with
+     `nvidia-smi` pinned. M12 replays committed cases under each pinned choice in the test;
+     for the Apple probe pinned on Linux, `none.json`'s `apple-reads-failing-linux` adds the
+     Apple reads as `RealHost` answers them off macOS (Metal null, each `sysctl` failed),
+     which `auto` never asks for. *Proposed in S4b-3, for the maintainer's confirmation.*
+  7. **`failure.json`'s cases** are named apart from `nvidia_a2.json`'s
+     (`inventory-times-out` is M7's there), so M13's timeout is inventory B's; it adds exit
+     127 (a command gone since `which`, §2.4) and the refusal, and its overflow exits 1, as
+     the job object kills on Windows. *Proposed in S4b-3, for the maintainer's
+     confirmation.*
+  8. **K-CAP1's M part** is checked on the report of every committed fixture case, replayed
+     through the selection with the context settings set; a test's own edit of a case is
+     compared with a case's `expected` or with fixed figures, not checked again. *Proposed
+     in S4b-3, for the maintainer's confirmation.*
+  9. **M16's scan** flags a number of absolute value 1 MiB or more, an integer or a float,
+     and exempts only `capacity.py`'s own `MIB = <literal>`. *Proposed in S4b-3, for the
+     maintainer's confirmation.*
+  10. **CP6** points the real host's `/api/ps` at a loopback port where nothing listens, so
+      no test reads a real Ollama. Off macOS it asserts `none` where `nvidia-smi` is not on
+      `PATH` (every CI runner), and `nvidia-smi` or `unavailable` on a development host that
+      has it. *Proposed in S4b-3, for the maintainer's confirmation.*
+  11. **SPEC REQ-16's selection text** names `SERIATIM_NODE_CAPACITY_PROBE` now, with the
+      note that it is read from S4b-4, since §7 gives S4b-3 the selection's text and S4b-4
+      the setting (REQ-23). *Proposed in S4b-3, for the maintainer's confirmation.*
+
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
 ADR T12's edit records Q16 (a) as a risk the maintainer accepted (§7). Q13 (a) came with a
@@ -426,7 +486,9 @@ def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
 
 S4b-1a builds the skeleton: the rules below, with the two probes passed in, so it is tested
 with fakes before they exist. S4b-2 and S4b-3 pass `nvidia.probe` and `apple.probe` (each
-bound to its settings and clock), and M12 tests the selection with them.
+bound to its settings and clock), and M12 tests the selection with them. S4b-3 adds
+`measurement(new_host, choice, *, nvidia, apple)`, the sampler's `measure`: a host for each
+measurement, the probe `select` reads from it, run to the deadline (S4b-3's details, 1).
 
 `SERIATIM_NODE_CAPACITY_PROBE` is `auto` (the default), `nvidia-smi`, `apple-metal` or
 `none` (Q2):
@@ -764,7 +826,8 @@ In order, the first rule that applies:
    not mapped`, or `pressure level unreadable`). The rest of the report stands.
 
 `devices` is always empty. Memory other programs use is not subtracted (REQ-16, "The
-limitation").
+limitation"). Figures no Mac gives (a total of 0 or less, a negative wired limit or working
+set) are read as S4b-3's details, 2, give them.
 
 ### 2.4 `host.py` (the real host)
 
@@ -1629,6 +1692,11 @@ mutates each part of `nvidia.py` in the PR that tests it:
   and tests. **Measured:** about 114 KB in 5 files, its review's fixes included
   (`nvidia_b.json` 47,881 bytes: 29 cases, 34 recorded attempts), within the gate, so S4b-2b
   is one PR.
+
+**S4b-3, measured:** about 88.5 KB in 10 files (`apple.json` 28,204 bytes, 34 cases;
+`none.json` 1,611, 3 cases; `failure.json` 7,829, 7 cases, no recorded attempt past the
+first), within the gate; its fixtures, 37,644 bytes, are under the 100 KB at which
+`failure.json` would move, so S4b-3 is one PR and `failure.json` stays in it.
 
 Every NVIDIA file is loaded by M15. **If a half still passes the gate,** it splits again by test
 group, each group's code with its tests and cases (M6 alone is the likeliest), decided from

@@ -1,0 +1,59 @@
+{"schema": 1,
+ "cases": {
+  "inventory-exits-non-zero": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory A exiting 9, its output dropped"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":9,"overflow":false,"refused":false,"stdout":""},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"nvidia-smi exited 9"}},
+  "inventory-not-started": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory A not started (exit 127, as the real host answers a command gone since `which`), its output dropped"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":127,"overflow":false,"refused":false,"stdout":""},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"nvidia-smi exited 127"}},
+  "inventory-b-exits-non-zero": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory B exiting 9, its output dropped"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":9,"overflow":false,"refused":false,"stdout":""}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"nvidia-smi exited 9"}},
+  "inventory-b-times-out": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory B timed out (exit_code null), its output dropped"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":null,"overflow":false,"refused":false,"stdout":""}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"nvidia-smi timed out"}},
+  "inventory-overflow": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory A's output past the cap (overflow, killed: exit 1, as the job object's), its output dropped"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":1,"overflow":true,"refused":false,"stdout":""},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"malformed nvidia-smi output"}},
+  "inventory-no-rows": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory A exiting 0 with no rows"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"nvidia-smi listed no devices"}},
+  "inventory-refused": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; no model; inventory A refused (an abandoned child still running)"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":null,"overflow":false,"refused":true,"stdout":""},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"an abandoned probe command is still running"}}
+ }}
