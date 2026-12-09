@@ -5,7 +5,7 @@
 #
 # Images are pinned by digest (multi-arch index); Dependabot's docker-compose ecosystem proposes
 # digest bumps (.github/dependabot.yml, SPEC §7.9).
-#   ollama/ollama:0.40.19  https://hub.docker.com/r/ollama/ollama
+#   ollama/ollama:0.40.21  https://hub.docker.com/r/ollama/ollama
 #   nicolaka/netshoot:v0.17 https://github.com/nicolaka/netshoot (ships tcpdump and socat)
 #   python:3.12.16-slim-trixie https://hub.docker.com/_/python (runs the sidecar, node-a)
 #
@@ -20,7 +20,7 @@ name: seriatim-ppe
 
 services:
   ollama-a:
-    image: ollama/ollama:0.40.19@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+    image: ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
     environment:
       # Bound to loopback inside its own network namespace, as in production.
       OLLAMA_HOST: "127.0.0.1:11435"

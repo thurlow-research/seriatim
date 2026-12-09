@@ -1302,7 +1302,7 @@ also run on `windows-latest` and `macos-latest`.
 |---|---|---|
 | K1 | Table-driven `classify`, with the expected (kind, scope, known) for every pair in §2.2 rules 2 to 4, including `POST /api/create` → gated, admin, known. Also gated + admin + `known=False`: `OPTIONS /api/tags`, `GET /api/chat`, `POST /api/chat/`, `POST /API/CHAT`, `post /api/chat`, `PUT /api/chat`, `POST /api/blobs`, `POST /api/blobs/sha256:XYZ`, `GET /api/unknown`, `POST /api/new-feature`. `SERIATIM` gives 200 with scope `none` for `GET /seriatim/health`, and, with scope `admin` from S2 (TD-slice-2 S2-R3), 405 for `POST` and `HEAD /seriatim/health` and 404 for `GET /seriatim/nope`, `GET /seriatim` and `GET /seriatim/` | 5 |
 | K2 | `check_raw_path` raises for: `/api/chat/../show`, `/api/./chat`, `/api//chat`, `/api/%2e%2e/show`, `/api/%2E%2e/show`, `/api%2fchat`, `/api%2Fchat`, `/api%5cchat`, `/api\chat`, `/api/chat%00`, `/api/chat\x01`, `api/chat` and `//api/chat`. It accepts `/api/blobs/sha256:<hex>` and `/api/show%20x`. Hypothesis: any path containing a `.`/`..` segment or a listed escape raises | 20a |
-| K3 | The pairs in `UNGATED_INFER`, `UNGATED_ADMIN` and `GATED_INFER` equal `tests/fixtures/route-pairs.json`, and equal the contract's paths. Every pair is marked `exists: true` in the route probe in `tests/fixtures/ollama-0.40.19.json` (see Appendix B for what "exists" means) | 5 |
+| K3 | The pairs in `UNGATED_INFER`, `UNGATED_ADMIN` and `GATED_INFER` equal `tests/fixtures/route-pairs.json`, and equal the contract's paths. Every pair is marked `exists: true` in the route probe in `tests/fixtures/ollama-<pin>.json` (see Appendix B for what "exists" means) | 5 |
 | K4 | Every forbidden byte, not one sample: `/api/chat` followed by each of `0x00`–`0x1f` and `0x7f` (33 cases) → `PathError`. Allowed escapes pass unchanged and are classified by their raw bytes: `/api/chat%41`, `/api/chat%252e`, `/api/%252e%252e/show` and `/api/chat%20` pass `check_raw_path` and are gated, admin, `known=False` (never `/api/chat`) | 20a, 5 |
 | K5 | Blob digests. `HEAD` and `POST` on `/api/blobs/sha256:` followed by 63 hex digits, 65 hex digits, 64 upper-case hex digits, or 64 hex digits and `/` → gated, admin, `known=False`; 64 hex digits and `\n` → `PathError`. Exactly 64 lower-case hex digits → ungated, admin | 5, 20a |
 | K6 | Look-alikes of Seriatim's paths are not Seriatim's: `/seriatimx`, `/seriatim-health` and `/Seriatim/health` → gated, admin, `known=False` (REQ-5 rule 5: an unknown path is forwarded, gated), never `SERIATIM` | 5 |
@@ -1763,8 +1763,9 @@ A log line, one per request:
       its total (unchecked mutants), or if the score is below 75 %.
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services:
-    - `ollama-a`: `ollama/ollama:0.40.19`, with env `OLLAMA_HOST=127.0.0.1:11435`,
-      `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_CONTEXT_LENGTH=2048`, and a debug port published
+    - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118
+      and #198), with env `OLLAMA_HOST=127.0.0.1:11435`, `OLLAMA_NUM_PARALLEL=1` and
+      `OLLAMA_CONTEXT_LENGTH=2048`, and a debug port published
       on loopback only, through a small `socat` helper, for direct comparison;
     - `cap-a`: tcpdump in `ollama-a`'s network namespace, with the filter
       `tcp dst port 11435` and the capabilities `NET_RAW` and `NET_ADMIN` only;
@@ -1798,7 +1799,7 @@ A log line, one per request:
       proves the route exists. A `HEAD` answer has no body to tell the two apart, so for
       `HEAD` any 404 means the route is absent (the blob is created first, so a 404 there
       means the route has gone). The script removes anything machine-specific (no IPs, no host names) and writes
-    `tests/fixtures/ollama-0.40.19.json`.
+    `tests/fixtures/ollama-<pin>.json` (now `ollama-0.40.21.json`).
 
 ## Appendix C — The #15 scenarios: where each one is tested
 

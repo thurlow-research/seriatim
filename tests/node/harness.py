@@ -68,7 +68,7 @@ TIMING_BOUND_S = 0.5 if os.environ.get("CI") == "true" else 0.1
 TICK_S = time.get_clock_info("monotonic").resolution
 STALL_LIMIT_S = 30.0  # a stalled fake gives up after this, so teardown can never hang
 WAIT_S = 5.0  # TD §7: tests wait on events for at most this long, so a hang fails the test
-FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ollama-0.40.19.json"
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ollama-0.40.21.json"
 # Resolved from this file, so the same path works when mutmut copies tests/ and contract/ into
 # node/ (tools/ci/mutation.py).
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contract" / "openapi.yaml"
