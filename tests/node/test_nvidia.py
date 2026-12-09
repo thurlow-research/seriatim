@@ -457,6 +457,19 @@ def test_an_error_exactly_the_slack_short_of_the_deadline_is_a_cut(call):
 
 
 @pytest.mark.td("M7")
+def test_an_error_inside_the_slack_with_its_own_2_s_is_no_cut():
+    # The tree starts with exactly 2 s left, so its timeout is its own, and returns inside
+    # the slack: no cut, so `/api/ps` still starts. (Dyadic figures: exact in floats.)
+    step = 1.96875
+    tree = Tree(frozenset(), "service manager did not answer")
+    rec = with_attempt(recording(IDLE), 0, service_tree=tree)
+    m, replay, host = measure(rec, deadline=2 * step + 2.0, step=step)
+    assert host.seen[2] == ("ollama-service", 2.0)
+    assert replay.calls[-1] == "api_ps"
+    assert m == Measured("unavailable", error=TIMED_OUT)  # inventory B had nothing left
+
+
+@pytest.mark.td("M7")
 @pytest.mark.parametrize("call", list(SLACK))
 def test_an_error_a_millisecond_more_short_is_no_cut(call):
     rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
@@ -615,6 +628,7 @@ def test_the_uuids_compare_case_insensitively():
 # --- Q20: a bracketed `process_name` ------------------------------------------------------------
 
 UNKNOWN_NAMES = ("[Insufficient Permissions]", "[N/A]")
+U0_ID = "GPU-00000000-0000-0000-0000-000000000000"
 
 
 @pytest.mark.td("M2")
@@ -710,6 +724,14 @@ def test_indices_map_through_each_inventorys_own_bus_order():
     rec = replace(rec, attempts=(replace(first, inventory_b=Ran(0, swapped)), first))
     m, replay, _ = measure(rec)
     assert replay.attempts_used == 2
+    assert doc(m) == CASES[name]["expected"]
+
+
+@pytest.mark.td("M8")
+def test_uuid_entries_naming_every_device_show_them_all():
+    name = "two-devices-largest-24g"
+    every = f"{U0_ID},GPU-00000000-0000-0000-0000-000000000001"
+    m, _, _ = measure(replace(recording(name), cuda_visible_devices=every))
     assert doc(m) == CASES[name]["expected"]
 
 
