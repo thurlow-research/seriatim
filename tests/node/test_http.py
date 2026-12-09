@@ -994,6 +994,21 @@ def _chat(car, body: bytes = CHAT) -> httpx.Response:
     return httpx.post(car.url + "/api/chat", content=body, timeout=WAIT_S)
 
 
+def test_show_replayed_byte_for_byte_with_the_fields_0_40_21_added(fake_ollama, sidecar):
+    """The captured `/api/show` answer arrives unchanged, including the two fields Ollama
+    0.40.21 added (`licenses`, `serving_context_length`): the sidecar passes fields it
+    doesn't know through (REQ-7), #185."""
+    fake_ollama.script("POST", "/api/show", replay("show"))
+    car = sidecar(fake_ollama.url)
+    captured = exchange("show")
+    resp = httpx.post(
+        car.url + "/api/show", content=captured["request"]["body"].encode(), timeout=WAIT_S
+    )
+    assert resp.status_code == captured["response"]["status"] == 200
+    assert resp.content == exchange_body("show")
+    assert {"licenses", "serving_context_length"} <= json.loads(resp.content).keys()
+
+
 @pytest.mark.td("H1")
 def test_h1_non_streaming_chat_replayed(fake_ollama, sidecar):
     fake_ollama.script("POST", "/api/chat", replay("chat.nostream"))

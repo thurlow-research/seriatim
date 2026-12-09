@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURES = ROOT / "tests" / "fixtures" / "ollama-0.40.19.json"
+FIXTURES = ROOT / "tests" / "fixtures" / "ollama-0.40.21.json"
 _spec = importlib.util.spec_from_file_location(
     "capture_fixtures", ROOT / "tools" / "capture_fixtures.py"
 )
@@ -31,7 +31,7 @@ _spec.loader.exec_module(capture_fixtures)
 pytestmark = pytest.mark.behaviour
 
 BASE_URL = os.environ.get("SERIATIM_PPE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_VERSION = "0.40.19"
+OLLAMA_VERSION = "0.40.21"
 # The real parameter_size Ollama reports, as a range: the PPE's size routing (max_params_b)
 # is set between these, so each must be distinct and in its band.
 SIZES = {
