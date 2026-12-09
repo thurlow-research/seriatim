@@ -646,11 +646,14 @@ def test_a_bracketed_process_name_is_unknown_not_unexpected(name):
 
 
 @pytest.mark.td("M2")
-def test_a_name_only_partly_bracketed_is_still_compared():
+@pytest.mark.parametrize(
+    ("name", "base"), [("[x]\\proc-0", "proc-0"), ("[a] x [b]", "[a] x [b]"), ("[a]b", "[a]b")]
+)
+def test_a_name_only_partly_bracketed_is_still_compared(name, base):
     rec = recording("cross-check-fails-then-passes-24g")
-    apps = Ran(0, "GPU-00000000-0000-0000-0000-000000000000, 101, [x]\\proc-0, 16000\n")
+    apps = Ran(0, f"GPU-00000000-0000-0000-0000-000000000000, 101, {name}, 16000\n")
     m, _, _ = measure(with_attempt(rec, 1, apps=apps))
-    assert m.unexpected_names == ((101, "proc-0"),)
+    assert m.unexpected_names == ((101, base),)
 
 
 # --- M8: `CUDA_VISIBLE_DEVICES` -----------------------------------------------------------------
@@ -733,6 +736,45 @@ def test_uuid_entries_naming_every_device_show_them_all():
     every = f"{U0_ID},GPU-00000000-0000-0000-0000-000000000001"
     m, _, _ = measure(replace(recording(name), cuda_visible_devices=every))
     assert doc(m) == CASES[name]["expected"]
+
+
+BUS_UNKNOWN = "pci.bus_id unknown or repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped"
+BUSES = {"bracketed": ("[N/A]", "[N/A]"), "repeated": ("00000000:00:00.0",) * 2}
+BUSES |= {
+    "one bracketed": ("[N/A]", "00000000:00:00.0"),
+    "one empty": ("", "00000000:00:00.0"),
+    "case only": ("0000000A:00:00.0", "0000000a:00:00.0"),
+}
+
+
+def with_buses(rec: Recording, call: str, buses: tuple[str, str]) -> Recording:
+    """`call`'s inventory with its two rows' bus ids replaced (a form no fixture holds)."""
+    rows = getattr(rec.attempts[0], call).stdout.splitlines(keepends=True)
+    edited = "".join(
+        r.rsplit(", ", 1)[0] + f", {bus}\n" for r, bus in zip(rows, buses, strict=True)
+    )
+    return with_attempt(rec, 0, **{call: Ran(0, edited)})
+
+
+@pytest.mark.td("M8")
+@pytest.mark.parametrize("call", ["inventory_a", "inventory_b"])
+@pytest.mark.parametrize("buses", list(BUSES.values()), ids=list(BUSES))
+def test_indices_need_known_distinct_bus_ids(call, buses):
+    rec = with_buses(recording("visible-index-bus-order-24g"), call, buses)
+    m, replay, _ = measure(rec)
+    assert m == Measured("unavailable", error=BUS_UNKNOWN)
+    assert replay.calls[-1] == call  # fatal there, no further call
+
+
+@pytest.mark.td("M8")
+@pytest.mark.parametrize("buses", list(BUSES.values()), ids=list(BUSES))
+def test_uuids_and_every_device_need_no_bus_ids(buses):
+    for name in ("visible-uuid-one-of-two-24g", "two-devices-largest-24g"):
+        rec = recording(name)
+        for call in ("inventory_a", "inventory_b"):
+            rec = with_buses(rec, call, buses)
+        m, _, _ = measure(rec)
+        assert doc(m) == CASES[name]["expected"]
 
 
 @pytest.mark.td("M8")

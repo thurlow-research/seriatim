@@ -60,10 +60,12 @@ TREE_FAILED = "attribution unavailable: {}"  # with the tree's own error (§4)
 HIDES_EVERY_GPU = "CUDA_VISIBLE_DEVICES hides every GPU"
 MIG_UNSUPPORTED = "MIG devices are not supported"
 NO_MATCH = "CUDA_VISIBLE_DEVICES entry matches no device"
+BUS_UNKNOWN = "pci.bus_id unknown or repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped"
 
-# A bracketed `process_name` (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on
-# Windows prints it): the name is unknown, so it is neither Ollama's nor unexpected (Q20).
-_UNKNOWN_NAME = re.compile(r"\[.*\]")
+# A wholly bracketed field, one `[...]` and nothing else: no value. A `process_name` so
+# (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on Windows prints it) is
+# unknown, neither Ollama's nor unexpected (Q20); a `pci.bus_id` so can't order devices.
+_BRACKETED = re.compile(r"\[[^\]]*\]")
 
 Outcome = Literal["lists differ", "figures differ", "check failed", "agreed"]
 Basis = Literal["free_plus_ollama", "free_plus_ps", "free_only"]
@@ -108,7 +110,7 @@ class _Sample:
 
     a: dict[str, InventoryRow]  # inventory A's visible rows by UUID, lower-cased
     b: list[InventoryRow]  # inventory B's visible rows, in `index` order
-    apps: list[AppRow] | None  # the rows on visible devices; None: the query failed
+    apps: list[AppRow] | None  # every row, hidden devices' too; None: the query failed
     tree: Tree
     ps: int | None  # Σ size_vram; None: `/api/ps` failed
     at: float  # the wall time inventory B returned
@@ -214,7 +216,8 @@ def _shown(rows: list[InventoryRow], visible: Visible) -> frozenset[str]:
     """The UUIDs (lower-cased) of the rows `CUDA_VISIBLE_DEVICES` leaves visible, chosen in
     the unfiltered inventory: by full UUID, any case, or by index in the `pci.bus_id` order
     (compared as text, any case), never by `nvidia-smi`'s own `index`. An entry that matches
-    nothing is fatal (§2.2, "Which devices")."""
+    nothing is fatal, and so, for indices, is a bus id that is empty, bracketed or repeated,
+    since the order can't then be known (§2.2, "Which devices")."""
     if visible.kind == "all":
         return frozenset(r.uuid.lower() for r in rows)
     if visible.kind == "uuids":
@@ -223,6 +226,9 @@ def _shown(rows: list[InventoryRow], visible: Visible) -> frozenset[str]:
         if not wanted <= listed:
             raise _Fatal(NO_MATCH)
         return wanted
+    buses = [r.bus_id.lower() for r in rows]
+    if len(set(buses)) < len(buses) or any(not b or _BRACKETED.fullmatch(b) for b in buses):
+        raise _Fatal(BUS_UNKNOWN)
     by_bus = sorted(rows, key=lambda r: r.bus_id.lower())
     if any(i >= len(by_bus) for i in visible.indices):
         raise _Fatal(NO_MATCH)
@@ -277,7 +283,8 @@ def _attempt(
 ) -> _Sample:
     """One attempt, in REQ-16's order, the tree read after the process query, so every Ollama
     process the query lists already existed when the tree was read. Each output is validated
-    unfiltered; only then are the hidden devices' rows dropped (§2.2, "The order")."""
+    unfiltered; only then are the hidden devices' inventory rows dropped (§2.2, "The
+    order")."""
     rows_a = _inventory(host, path, deadline, clock)
     shown_a = _shown(rows_a, settings.visible)
     apps = _apps(host, path, deadline, clock, {r.uuid.lower(): r for r in rows_a})
@@ -288,8 +295,8 @@ def _attempt(
     at = clock.wall()
     a = {r.uuid.lower(): r for r in rows_a if r.uuid.lower() in shown_a}
     b = sorted((r for r in rows_b if r.uuid.lower() in shown_b), key=lambda r: r.index)
-    if apps is not None:
-        apps = [r for r in apps if r.gpu_uuid.lower() in shown_a]
+    # The process rows need no filter of their own: each is read only through its visible
+    # device's UUID (`_tree_rows`), so a hidden device's rows count nowhere.
     return _Sample(a, b, apps, tree, ps, at)
 
 
@@ -376,7 +383,7 @@ def _measured(s: _Sample, *, attribution: bool, warnings: tuple[str, ...] = ()) 
             ollama_used, basis = ollama * MIB, "free_plus_ollama"
             for row in _tree_rows(s, r):  # credited: the name is cross-checked (Q20)
                 name = row.process_name
-                if not is_ollama(name) and not _UNKNOWN_NAME.fullmatch(name):
+                if not is_ollama(name) and not _BRACKETED.fullmatch(name):
                     names.setdefault(row.pid, basename(name))
         elif len(s.b) > 1:
             ollama_used, basis = None, "free_only"
