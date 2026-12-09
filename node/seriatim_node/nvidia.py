@@ -193,10 +193,10 @@ def _apps(
     """The process query, validated against inventory A's UUIDs."""
     timeout = _timeout(deadline, clock)
     ran = host.run((path, *APPS[1:]), timeout)
+    if ran.overflow:  # malformed even if it ran out at the deadline: never a cut
+        raise _Fatal(MALFORMED)
     if ran.exit_code is None and not ran.refused and _was_cut(timeout, deadline, clock):
         raise _Cut
-    if ran.overflow:
-        raise _Fatal(MALFORMED)
     if ran.exit_code != 0:  # a timeout at its own 2 s, a refusal or a non-zero exit
         raise NotImplementedError("a failed process query's fallback is S4b-2b's")
     try:
@@ -343,7 +343,9 @@ def _measured(s: _Sample, *, attribution: bool, warnings: tuple[str, ...] = ()) 
 
 def _transition(s: _Sample) -> Measured:
     """Figures differed on the last complete attempt: every device `free_only` from it, the
-    smaller free and the larger used of A and B, and `transition` (REQ-16)."""
+    smaller free and the larger used of A and B, and `transition` (REQ-16). The tree's
+    warnings stay, as in every report (§2.2, step 3); no device's `free_only` warning is
+    added, every device being `free_only` by this rule."""
     devices = []
     for r in s.b:
         a = s.a[r.uuid.lower()]
@@ -361,4 +363,4 @@ def _transition(s: _Sample) -> Measured:
                 basis="free_only",
             )
         )
-    return _node(s, devices, transition=True)
+    return _node(s, devices, transition=True, warnings=s.tree.warnings)

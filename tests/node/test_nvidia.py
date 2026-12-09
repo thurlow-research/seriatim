@@ -341,6 +341,26 @@ def test_a_step_cut_in_a_later_attempt_leaves_the_last_complete_one_to_decide(ca
     assert replay.calls[-1] == call  # no call after the cut
 
 
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", ["apps", "inventory_b"])
+def test_an_overflow_that_runs_out_at_the_deadline_is_malformed_not_a_cut(call):
+    # As a cut step would: its timeout was what was left, and it returns at the deadline.
+    rec = with_attempt(recording(EVERY), 1, **{call: Ran(None, "", overflow=True)})
+    m, _, _ = measure(rec, deadline=AT[call] + 1.0, step=1.0)
+    assert m == Measured("unavailable", error="malformed nvidia-smi output")
+
+
+@pytest.mark.td("M7")
+def test_a_transition_keeps_the_trees_warning():
+    warning = "cgroup v1: re-parented runners are not found"
+    rec = recording(EVERY)
+    for i in range(len(rec.attempts)):
+        tree = replace(rec.attempts[i].service_tree, warnings=(warning,))
+        rec = with_attempt(rec, i, service_tree=tree)
+    m, _, _ = measure(rec)
+    assert doc(m) == {**transition(4), "warnings": [warning]}
+
+
 def test_a_failure_that_is_no_cut_is_the_steps_own():
     rec = recording(EVERY)
     for call in ("apps", "service_tree"):  # S4b-2b: the fallback
