@@ -2,7 +2,8 @@
 
 One measurement is up to `ATTEMPTS` samples (Q4), each REQ-16's steps in order: inventory A,
 the process query, the Ollama service's process tree, `/api/ps` and inventory B. A and B
-bracket the rest; the figures reported come from B. Memory is credited to Ollama through
+bracket the rest; the figures reported come from B (a transition report's: the smaller free
+and the larger used of A and B). Memory is credited to Ollama through
 the tree only, or, where a tree row's memory is unknown (WDDM's `[N/A]`), through `/api/ps`
 (the fallback). The first attempt whose inventories agree and whose check passes is
 reported; if none does, the last complete one decides (Q19, Q18).
@@ -45,6 +46,9 @@ from seriatim_node.probe_raw import (
 )
 
 ATTEMPTS = 4  # the first and REQ-16's three retries (Q4)
+# How far short of the deadline the clock may read after a step the deadline cut: Python's
+# `time.monotonic` on Windows ticks every ~15.6 ms, so it can read one tick early.
+CUT_SLACK_S = 0.05
 
 # The report's fixed errors and warnings (§4).
 MALFORMED = "malformed nvidia-smi output"
@@ -158,10 +162,17 @@ def _timeout(deadline: float, clock: Clock) -> float:
     return min(COMMAND_TIMEOUT_S, left)
 
 
-def _was_cut(timeout: float, deadline: float, clock: Clock) -> bool:
-    """Whether a call that ran out was cut by the deadline rather than timing out at its own
-    2 s: its timeout was what was left, and the deadline has passed (§2.1)."""
-    return timeout < COMMAND_TIMEOUT_S and clock.monotonic() >= deadline
+def _run_cut(timeout: float) -> bool:
+    """Whether a command that timed out was cut by the deadline rather than timing out at
+    its own 2 s: its timeout was what was left (§2.1). A host can't time a command out
+    before its timeout, so no clock is read."""
+    return timeout < COMMAND_TIMEOUT_S
+
+
+def _error_cut(timeout: float, deadline: float, clock: Clock) -> bool:
+    """Whether the tree's or `/api/ps`'s error was the deadline's: its timeout was what was
+    left, and the clock is at or past the deadline, within `CUT_SLACK_S` (§2.1)."""
+    return timeout < COMMAND_TIMEOUT_S and clock.monotonic() >= deadline - CUT_SLACK_S
 
 
 def _inventory(host: Host, path: str, deadline: float, clock: Clock) -> list[InventoryRow]:
@@ -173,7 +184,7 @@ def _inventory(host: Host, path: str, deadline: float, clock: Clock) -> list[Inv
     if ran.overflow:  # also when the child outlived the kill (exit_code None)
         raise _Fatal(MALFORMED)
     if ran.exit_code is None:
-        if _was_cut(timeout, deadline, clock):
+        if _run_cut(timeout):
             raise _Cut
         raise _Fatal(NVIDIA_TIMED_OUT)
     if ran.exit_code != 0:
@@ -195,7 +206,7 @@ def _apps(
     ran = host.run((path, *APPS[1:]), timeout)
     if ran.overflow:  # malformed even if it ran out at the deadline: never a cut
         raise _Fatal(MALFORMED)
-    if ran.exit_code is None and not ran.refused and _was_cut(timeout, deadline, clock):
+    if ran.exit_code is None and not ran.refused and _run_cut(timeout):
         raise _Cut
     if ran.exit_code != 0:  # a timeout at its own 2 s, a refusal or a non-zero exit
         raise NotImplementedError("a failed process query's fallback is S4b-2b's")
@@ -212,7 +223,7 @@ def _tree(host: Host, settings: NvidiaSettings, deadline: float, clock: Clock) -
     timeout = _timeout(deadline, clock)
     tree = host.service_tree(settings.ollama_service, timeout)
     if tree.error is not None:
-        if _was_cut(timeout, deadline, clock):
+        if _error_cut(timeout, deadline, clock):
             raise _Cut
         raise NotImplementedError("a tree error's fallback is S4b-2b's")
     return tree
@@ -221,7 +232,7 @@ def _tree(host: Host, settings: NvidiaSettings, deadline: float, clock: Clock) -
 def _ps(host: Host, deadline: float, clock: Clock) -> int | None:
     timeout = _timeout(deadline, clock)
     models, error = host.api_ps(timeout)
-    if error is not None and _was_cut(timeout, deadline, clock):
+    if error is not None and _error_cut(timeout, deadline, clock):
         raise _Cut
     if error is not None or models is None:
         return None

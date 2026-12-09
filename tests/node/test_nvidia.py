@@ -72,6 +72,24 @@ IDS = {
         "two-devices-unknown",
         "two-devices-ps-without-tree-memory",
     ),
+    "M7": (
+        "figures-within-1-percent",
+        "used-past-1-percent",
+        "free-past-1-percent",
+        "figures-differ-every-attempt",
+        "two-devices-one-differs-every-attempt",
+        "device-lists-differ-then-agree",
+        "totals-differ-then-agree",
+        "device-lists-differ-every-attempt",
+        "check-fails-then-agrees",
+        "figures-differ-then-check-fails-last",
+        "check-fails-then-figures-differ-last",
+        "two-devices-check-fails-every-attempt",
+        "figures-differ-then-device-lists-differ-last",
+        "device-lists-differ-then-figures-differ-last",
+        "inventory-exits-after-figures-differ",
+        "inventory-times-out",
+    ),
 }
 # A tree PID whose process row has another basename is credited, and named once (Q20).
 UNEXPECTED = {f"whose-memory-by-tree-{s}g": ((103, "proc-0"),) for s in (24, 48)}
@@ -82,7 +100,7 @@ def shape(name: str) -> str:
 
 
 def td_id(name: str) -> str:
-    return next((tid for tid, shapes in IDS.items() if shape(name) in shapes), "M7")
+    return next(tid for tid, shapes in IDS.items() if shape(name) in shapes)
 
 
 class Ticks:
@@ -198,7 +216,7 @@ def test_every_case_is_derived_sanitised_trimmed_and_at_two_sizes():
         else:  # only a report with no memory figure is at one size (Q13)
             assert case["expected"]["source"] == "unavailable", name
     assert all(sizes == {"24", "48"} for sizes in shapes.values()), shapes
-    assert {s for group in IDS.values() for s in group} <= set(shapes)
+    assert {s for group in IDS.values() for s in group} == {shape(n) for n in CASES}
 
 
 # --- M3: `/api/ps`'s figures ----------------------------------------------------------------------
@@ -311,8 +329,10 @@ def test_an_inventory_cut_by_the_deadline_is_a_timeout_not_the_tools():
     assert m.error == "nvidia-smi timed out"
     m, _, _ = measure(rec, deadline=1.5, step=1.5)  # returned at the deadline itself
     assert m.error == TIMED_OUT
-    m, _, _ = measure(rec, deadline=1.5, step=1.0)  # ran out before the deadline: the tool's
-    assert m.error == "nvidia-smi timed out"
+    # A run's timeout below 2 s makes its timeout a cut whatever the clock then reads: a
+    # host can't time a command out early, and a coarse clock may read short (§2.1).
+    m, _, _ = measure(rec, deadline=1.5, step=1.0)
+    assert m.error == TIMED_OUT
 
 
 @pytest.mark.td("M7")
@@ -341,6 +361,19 @@ def test_a_step_cut_in_a_later_attempt_leaves_the_last_complete_one_to_decide(ca
     assert replay.calls[-1] == call  # no call after the cut
 
 
+TICK = 0.016  # Python's `time.monotonic` on Windows ticks every ~15.6 ms
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", list(CUT))
+def test_a_cut_step_whose_clock_reads_one_tick_short_is_still_cut(call):
+    # The step returns at AT + 1 s, one tick before the deadline; its timeout was 1.016 s.
+    rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
+    m, replay, _ = measure(rec, deadline=AT[call] + 1.0 + TICK, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == call  # no call after the cut
+
+
 @pytest.mark.td("M7")
 @pytest.mark.parametrize("call", ["apps", "inventory_b"])
 def test_an_overflow_that_runs_out_at_the_deadline_is_malformed_not_a_cut(call):
@@ -363,9 +396,11 @@ def test_a_transition_keeps_the_trees_warning():
 
 def test_a_failure_that_is_no_cut_is_the_steps_own():
     rec = recording(EVERY)
-    for call in ("apps", "service_tree"):  # S4b-2b: the fallback
-        with pytest.raises(NotImplementedError):
-            measure(with_attempt(rec, 1, **{call: CUT[call]}), deadline=AT[call] + 1.5, step=1.0)
+    with pytest.raises(NotImplementedError):  # S4b-2b: the fallback; its own 2 s ran out
+        measure(with_attempt(rec, 1, apps=CUT["apps"]), step=1.0)
+    with pytest.raises(NotImplementedError):  # an error 0.5 s before the deadline: no cut
+        tree = with_attempt(rec, 1, service_tree=CUT["service_tree"])
+        measure(tree, deadline=AT["service_tree"] + 1.5, step=1.0)
     with pytest.raises(NotImplementedError):  # a refusal is no timeout, whatever the clock
         measure(with_attempt(rec, 1, apps=Ran(None, "", refused=True)), deadline=7.0, step=1.0)
     m, _, _ = measure(with_attempt(rec, 1, inventory_b=CUT["inventory_b"]), step=1.0)
