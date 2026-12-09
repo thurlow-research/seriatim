@@ -2363,7 +2363,8 @@ command output, and never just says "tests pass".
     copy of a CI capture, never edited by hand.
 - **Probe fixtures, not hardware (REQ-16).** Capacity tests replay recorded probe output
   under `tests/fixtures/probes/`, one JSON file per group, each holding its cases:
-  - `nvidia.json`:
+  - the NVIDIA cases, in one file per part of the PR that builds the probe
+    (`nvidia_a1.json`, `nvidia_a2.json` and `nvidia_b.json`; TD-slice-4b Q14):
     - inventories for one and for two devices;
     - an idle GPU (no process rows);
     - Ollama's service tree using memory, and another process using memory;
