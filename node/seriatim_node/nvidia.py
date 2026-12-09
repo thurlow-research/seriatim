@@ -83,7 +83,6 @@ class _Fatal(Exception):
 class _Sample:
     """One complete attempt."""
 
-    a: dict[str, InventoryRow]  # inventory A by UUID, lower-cased
     b: list[InventoryRow]  # inventory B, in `index` order
     apps: list[AppRow]
     tree: Tree
@@ -190,7 +189,7 @@ def _attempt(
     tree = _tree(host, settings, deadline, clock)
     ps = _ps(host, deadline, clock)
     b = sorted(_inventory(host, path, deadline, clock), key=lambda r: r.index)
-    return _Sample(a, b, apps, tree, ps, clock.wall())
+    return _Sample(b, apps, tree, ps, clock.wall())
 
 
 # --- Whose memory -------------------------------------------------------------------------------
