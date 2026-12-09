@@ -518,12 +518,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       names are reported. It must equal the Ollama service's `CUDA_VISIBLE_DEVICES`, and the
       local-only check (REQ-53) verifies that it does.
       - **Full UUIDs** (`GPU-` followed by the whole UUID) are matched against the
-        inventory's `uuid`. CUDA also accepts unique prefixes, but Seriatim deliberately
+        inventory's `uuid`, the hex part case-insensitively and the `GPU-` prefix as
+        written. CUDA also accepts unique prefixes, but Seriatim deliberately
         rejects them as a configuration error, so that both sides name exactly one device.
       - **Indices** are accepted only if the Ollama service also sets
         `CUDA_DEVICE_ORDER=PCI_BUS_ID`, verified by REQ-53. The probe never assumes that a
         CUDA index equals `nvidia-smi`'s `index`. It queries `pci.bus_id` too, sorts the
-        devices by bus id, and maps CUDA index *n* to the *n*-th device's UUID.
+        devices by bus id, and maps CUDA index *n* to the *n*-th device's UUID. Bus ids
+        that are not all known and distinct (empty, bracketed such as `[N/A]`, or
+        repeated) give no order: the probe reports `unavailable` with the error
+        `pci.bus_id unknown or repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped`.
       - **An empty value, or `-1`,** hides every GPU, as it does for CUDA. The probe then
         reports `source: none`, with a warning.
       - **Other forms**, such as negative numbers or text, are configuration errors. An
@@ -534,8 +538,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **MIG entries** (`MIG-…`) are not supported in v1. The probe reports `unavailable`
         with the error `MIG devices are not supported`, without running `nvidia-smi`.
       - **The filter comes after the checks.** Each inventory and the process query are
-        validated whole first; then a hidden device's rows are dropped, so a process on a
-        hidden GPU is neither malformed nor counted.
+        validated whole first; then a hidden device's inventory rows are dropped, and a
+        process row counts only through a visible device's UUID, so a process on a hidden
+        GPU is neither malformed nor counted.
     - **More than one device.** Every device's figures are listed. The node's `usable_bytes`
       is the **largest single device's** `usable`, because Ollama's split of a model across
       GPUs is not exposed. The node's `basis` is that device's basis; a tie goes to the

@@ -81,21 +81,32 @@ every check misses is still a residual risk once committed (§2.7).
 - **S4b-2b's details.** What the code fixed: a failed process query and a tree with an
   error each give the fallback, a cross-check that fails makes the attempt a failed check,
   and `NvidiaSettings` carries `visible`, `probe_raw.parse_visible`'s result, `all` by
-  default (§2.2). Five gaps the TD left, each filled as below, **proposed in S4b-2b, for
+  default (§2.2); indices need known, distinct bus ids (§2.2, "Which devices"; §4). Six gaps the TD left, each filled as below, **proposed in S4b-2b, for
   the maintainer's confirmation**:
   1. **A bracketed `process_name`** (Q20's note): a tree row whose `process_name` is
-     wholly bracketed (`[Insufficient Permissions]`, `[N/A]`) is unknown, not unexpected:
-     its memory is credited by the tree's rule as any row's, and nothing goes into
-     `Measured.unexpected_names`. A name only partly bracketed is compared as any other.
+     wholly bracketed, one `[...]` and nothing else (`[Insufficient Permissions]`,
+     `[N/A]`), is unknown, not unexpected: its memory is credited by the tree's rule as any
+     row's, and nothing goes into `Measured.unexpected_names`. A name only partly
+     bracketed (`[x]\proc-0`, `[a] x [b]`) is compared as any other. `probe_raw`'s
+     bracketed `used_memory` keeps its wider form (`[` to `]`, Q12): there any such value
+     only means "no figure", which moves a device to the fallback and never credits memory.
      `capture.py` is unchanged, so its sanitiser still maps such a name to `proc-<n>`, and
      M2 tests the rule with rows written in the test (§2.2, "Whose memory"). *Decided by
      S4b-2b; proposed, for the maintainer's confirmation.*
   2. **`CUDA_VISIBLE_DEVICES` per inventory:** the visible set is chosen in each
      inventory, A and B, unfiltered (by UUID, or by index in that inventory's bus-id
-     order), and the process rows are filtered by A's. An entry that matches nothing in
-     either is `CUDA_VISIBLE_DEVICES entry matches no device` at once, as any fatal step;
-     indices that map to other devices in B than in A make the lists differ (a retry).
-     *Proposed in S4b-2b, for the maintainer's confirmation.*
+     order); the process rows are read only through a visible device's UUID, so a hidden
+     device's rows count nowhere. An entry that matches nothing in either is
+     `CUDA_VISIBLE_DEVICES entry matches no device` at once, as any fatal step; indices
+     that map to other devices in B than in A make the lists differ (a retry). **Note the
+     case this decides:** a device named by the setting (by UUID or index) that drops off
+     the bus between A and B is fatal (`entry matches no device`), not "lists differ"
+     with its retries; the alternative is to treat an entry unmatched in B as lists
+     differing. With indices, an inventory whose `pci.bus_id` values are empty, bracketed
+     or repeated (compared case-insensitively) is fatal too, `pci.bus_id unknown or
+     repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped`, since no order can be
+     known; UUIDs and an unset value need no bus id (PR review D1). *Proposed in S4b-2b,
+     for the maintainer's confirmation.*
   3. **Nothing run for a `MIG-` entry:** like an empty value or `-1`, a `MIG-` entry is
      answered before any `nvidia-smi` run (`attempts_used` 0), since no inventory can make
      it supported. *Proposed in S4b-2b, for the maintainer's confirmation.*
@@ -104,8 +115,19 @@ every check misses is still a residual risk once committed (§2.7).
      and a transition report keeps it as it keeps the tree's other warnings (gap 3).
      *Proposed in S4b-2b, for the maintainer's confirmation.*
   5. **A failed process query on several devices:** every visible device is `free_only`
-     with its own warning, as for `[N/A]` rows (§2.2, "Usable memory"). *Proposed in
-     S4b-2b, for the maintainer's confirmation.*
+     with its own warning, as for `[N/A]` rows (§2.2, "Usable memory"). On one device it
+     is `free_plus_ps` with **no** warning, unlike a tree error, which carries one: this
+     asymmetry is deliberate, since SPEC REQ-16 sends a failed query to the WDDM rule
+     ("attribution is unavailable, and the WDDM rule below applies"), whose `free_plus_ps`
+     carries no warning, and §4 names a warning for the tree's errors only. A warning for
+     a failed query (say `attribution unavailable: the process query failed`) is open to
+     the maintainer. *Proposed in S4b-2b, for the maintainer's confirmation.*
+  6. **A row forged by a `\n` in a process path** (§2.2, "The commands"): accepted as a
+     residual risk, within these bounds: a forged row counts only for a PID in Ollama's
+     tree and a UUID in the inventory; the check `ollama_used ≤ min(used_A, used_B)`
+     limits what it can credit, a breach being retried and, on the last attempt, the
+     fallback; and usable memory is capped at the device's total. *Proposed in S4b-2b, for
+     the maintainer's confirmation.*
 
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
@@ -538,9 +560,11 @@ never by `str.splitlines`, which also breaks on `\x0b`, `\x0c`, `\x1c` to `\x1e`
 U+2028 and U+2029: such a character in a process's path stays in its field, so it can
 neither make the query malformed nor forge a row. **`\n` itself is the one separator the
 parser can't defend against:** a POSIX path may hold it, and if `nvidia-smi` prints it
-unescaped (unknown), a user who can start a GPU process can add a row. A **residual risk
-for S4b-2 to settle**: such a row counts only if its PID is in Ollama's tree and its UUID
-in the inventory, and usable memory stays capped at the total. A decimal field is at most
+unescaped (unknown), a user who can start a GPU process can add a row. It is an **accepted
+residual risk**, within bounds (proposed in S4b-2b, its details' gap 6): such a row counts
+only if its PID is in Ollama's tree and its UUID in the inventory; `ollama_used ≤
+min(used_A, used_B)` limits what it can credit (a breach is retried, and on the last
+attempt gives the fallback); and usable memory stays capped at the total. A decimal field is at most
 30 ASCII digits. Then:
 - **an inventory row** has at least 7 fields: the first two are `index` and `uuid`, the last
   four `memory.total`, `memory.used`, `memory.free` and `pci.bus_id`, and `name` is what lies
@@ -598,11 +622,16 @@ The visible set comes from `SERIATIM_NODE_CUDA_VISIBLE_DEVICES`, parsed at load 
 - **unset:** every device of the inventory;
 - **empty, or exactly `-1`:** `source: none` with the warning `CUDA_VISIBLE_DEVICES hides
   every GPU`, and `nvidia-smi` is never run;
-- **full UUIDs** (`GPU-` and the whole UUID, compared case-insensitively): the inventory rows
+- **full UUIDs** (`GPU-` and the whole UUID; the hex part compared case-insensitively, the
+  `GPU-` prefix as written, since load accepts only `GPU-`, §2.6): the inventory rows
   with that `uuid`;
 - **indices** (only with `SERIATIM_NODE_CUDA_DEVICE_ORDER=PCI_BUS_ID`, Q11): the inventory
   sorted by `pci.bus_id` (compared as text, case-insensitively), and index *n* is the *n*-th
-  row. `nvidia-smi`'s own `index` is never used for this;
+  row. `nvidia-smi`'s own `index` is never used for this. An inventory whose bus ids are
+  not all known and distinct (one empty, bracketed such as `[N/A]`, or repeated,
+  case-insensitively) can't be ordered: `unavailable`, `pci.bus_id unknown or repeated:
+  CUDA_VISIBLE_DEVICES indices cannot be mapped` (proposed in S4b-2b). UUIDs and an unset
+  value read no bus id;
 - **an entry that matches nothing** (a UUID not in the inventory, an index past its end):
   `unavailable`, `CUDA_VISIBLE_DEVICES entry matches no device`;
 - **a `MIG-` entry:** `unavailable`, `MIG devices are not supported`. It is well-formed, so
@@ -610,14 +639,14 @@ The visible set comes from `SERIATIM_NODE_CUDA_VISIBLE_DEVICES`, parsed at load 
 
 **The order.** Each inventory and the process query are first parsed and validated
 **unfiltered**: field counts, integers, repeated UUIDs or indices, and every apps row's
-`gpu_uuid` against inventory A's full list. Only then is the filter applied, to inventory A,
-inventory B and the apps rows: a hidden device's rows are dropped, so a process on a hidden
-GPU is neither malformed nor counted (M8). From there on a device outside the set is never
+`gpu_uuid` against inventory A's full list. Only then is the filter applied, to inventory A
+and inventory B; the apps rows need no filter of their own, since each is read only
+through a visible device's UUID, so a process on a hidden GPU is neither malformed nor
+counted (M8). From there on a device outside the set is never
 reported, checked or counted, the consistency check compares the visible devices only, and
 "one visible device" (the fallback below) counts after the filter. An index entry maps
 through the unfiltered inventory's bus-id order, each inventory's own; an entry that matches
-nothing in A or in B is fatal there, and the process rows are filtered by A's set (proposed
-in S4b-2b). A `MIG-` entry, an empty value and `-1` are answered before any run.
+nothing in A or in B is fatal there (proposed in S4b-2b). A `MIG-` entry, an empty value and `-1` are answered before any run.
 
 #### Whose memory (REQ-16, "Whose memory it is")
 
@@ -1308,6 +1337,7 @@ fixed `error`; status still answers 200 (REQ-17, TD-slice-4a §2.3). The errors:
 | device lists or totals differ on every attempt | `inventory changed` |
 | a `MIG-` entry in `CUDA_VISIBLE_DEVICES` | `MIG devices are not supported` |
 | an entry matching no device | `CUDA_VISIBLE_DEVICES entry matches no device` |
+| indices, and an inventory's `pci.bus_id` empty, bracketed or repeated | `pci.bus_id unknown or repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped` |
 | `hw.memsize` unreadable | `hw.memsize unreadable` |
 | `hw.optional.arm64` unreadable (not missing) with Metal unreadable | `hw.optional.arm64 unreadable` |
 | no raised wired limit and Metal unreadable | `no GPU budget: wired limit unset and Metal unreadable` |
