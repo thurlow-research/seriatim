@@ -1,7 +1,7 @@
 {"schema": 1,
  "cases": {
   "no-nvidia-smi-linux": {
-   "derived": null,
+   "derived": {"from": "capacity-linux-20261209T213852Z-4242.json", "edit": "none: the recording as the tool wrote it; its file name was given on the command line (--out), not by the recording script, and its process-id part (4242) was chosen, not a process's"},
    "attempts_used": 0, "trimmed": false,
    "recorded": {"platform": "linux", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
     "once": {"which": {"nvidia-smi": null}},

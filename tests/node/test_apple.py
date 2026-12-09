@@ -28,6 +28,7 @@ from seriatim_node.capacity import (
     Recording,
     ReplayHost,
     SysctlFailed,
+    SysctlMissing,
     parse_recording,
     report,
 )
@@ -56,6 +57,9 @@ IDS = {
         "no-metal-arm64-missing",
         "no-metal-arm64-unreadable",
         "no-unified-memory",
+        "intel-mac-arm64-missing",
+        "intel-mac-arm64-zero",
+        "metal-arm64-unreadable",
         "memsize-unreadable",
         "memsize-missing",
     ),
@@ -141,9 +145,20 @@ def test_every_case_is_the_recording_or_derived_sanitised_and_at_two_sizes():
 
 
 @pytest.mark.td("M9")
-def test_with_metal_readable_arm64_is_never_read():
+def test_arm64_is_read_though_metal_is_readable():
     _, host = measure(recording(BASE))
-    assert host.calls == ["metal", "sysctl", "sysctl", "sysctl"]  # total, limit, pressure
+    assert host.calls == ["metal", "sysctl", "sysctl", "sysctl", "sysctl"]  # arm64 first
+
+
+@pytest.mark.td("M10")
+@pytest.mark.parametrize("arm64", [SysctlMissing(), 0])
+def test_an_intel_mac_whose_metal_is_unified_is_none(arm64):
+    # Its integrated GPU reports unified memory; only hw.optional.arm64 tells it apart.
+    rec = with_sysctl(recording(BASE), "hw.optional.arm64", arm64)
+    assert rec.metal == Metal(True, 115448725504)
+    m, host = measure(rec)
+    assert m == Measured("none")
+    assert host.calls == ["metal", "sysctl"]
 
 
 @pytest.mark.td("M10")
@@ -166,13 +181,22 @@ def test_only_an_arm64_of_1_is_apple_silicon(value):
 def test_a_total_that_is_no_size_is_unreadable(total):
     m, host = measure(with_sysctl(recording(BASE), "hw.memsize", total))
     assert m == Measured("unavailable", error="hw.memsize unreadable")
-    assert host.calls == ["metal", "sysctl"]  # nothing read after it
+    assert host.calls == ["metal", "sysctl", "sysctl"]  # arm64, the total, nothing after it
 
 
 @pytest.mark.td("M9")
 def test_a_total_of_one_byte_is_a_total():
     m, _ = measure(with_sysctl(recording(BASE), "hw.memsize", 1))
-    assert (m.total_bytes, m.usable_bytes) == (1, 115448725504)  # the budget is Metal's own
+    assert (m.total_bytes, m.usable_bytes) == (1, 1)  # Metal's budget, capped at the total
+    assert m.basis == "recommended_working_set"
+
+
+@pytest.mark.td("M9")
+def test_metals_budget_is_capped_at_the_total_and_only_there():
+    total = 137438953472
+    for rmws, usable in ((total + 1, total), (total, total), (total - 1, total - 1)):
+        m, _ = measure(with_metal(recording(BASE), Metal(True, rmws)))
+        assert (m.usable_bytes, m.basis) == (usable, "recommended_working_set")
 
 
 @pytest.mark.td("M9")
@@ -194,7 +218,7 @@ def test_a_working_set_of_zero_is_metals_answer():
     rec = with_metal(recording(BASE), Metal(True, 0))
     m, host = measure(rec)
     assert (m.usable_bytes, m.basis) == (0, "recommended_working_set")
-    assert host.calls == ["metal", "sysctl", "sysctl", "sysctl"]
+    assert host.calls == ["metal", "sysctl", "sysctl", "sysctl", "sysctl"]
 
 
 @pytest.mark.td("M10")

@@ -540,19 +540,23 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **The filter comes after the checks.** Each inventory and the process query are
         validated whole first; then a hidden device's inventory rows are dropped, and a
         process row counts only through a visible device's UUID, so a process on a hidden
-        GPU is neither malformed nor counted.
+        GPU is neither malformed nor counted. The visible devices are chosen from each
+        inventory as soon as it is validated, so an entry that matches nothing in inventory
+        A (or bus ids that can't be ordered) ends the measurement right after it, before the
+        process query runs.
     - **More than one device.** Every device's figures are listed. The node's `usable_bytes`
       is the **largest single device's** `usable`, because Ollama's split of a model across
       GPUs is not exposed. The node's `basis` is that device's basis; a tie goes to the
       lowest index.
   - **Apple Silicon** (`source: apple-metal`):
-    - **Unified memory is required.** The probe reports `apple-metal` only on a machine
-      with unified memory: Metal's `hasUnifiedMemory` is true or, when Metal can't be read,
-      `sysctl hw.optional.arm64` is 1. Any other Mac is `source: none`.
+    - **Apple Silicon is required.** The probe reports `apple-metal` only when `sysctl
+      hw.optional.arm64` is 1 and, when Metal can be read, Metal's `hasUnifiedMemory` is
+      true. Metal's flag alone is not enough: an Intel Mac's integrated GPU reports unified
+      memory too. Any other Mac is `source: none`.
       - **A missing OID** (`unknown oid`) for `hw.optional.arm64` means "not Apple
-        Silicon", so `source: none`, not a probe failure. Any other failed read of it, with
-        Metal unreadable, is `unavailable` with the error `hw.optional.arm64 unreadable`:
-        the probe can't tell whether the machine has unified memory.
+        Silicon", so `source: none`, not a probe failure. Any other failed read of it is
+        `unavailable` with the error `hw.optional.arm64 unreadable`: the probe can't tell
+        whether the machine is Apple Silicon.
       - **"Metal can't be read"** covers: the binding is not installed, the import fails,
         or `MTLCreateSystemDefaultDevice()` returns `None`, as it can in a daemon or
         headless context; and, so no budget is ever negative, a negative
@@ -573,6 +577,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
          read through the `pyobjc-framework-Metal` dependency, which every macOS install
          has (its marker is `sys_platform == 'darwin'`; `basis: recommended_working_set`). It is Apple's *recommended* budget
          for keeping performance, not a measurement of free memory, and not a hard cap.
+         Like the wired limit, it is capped at `hw.memsize`.
       3. **Neither** (no raised limit, and Metal unavailable): the probe reports `unavailable`
          with an error. There is no fallback to a fraction of RAM.
 

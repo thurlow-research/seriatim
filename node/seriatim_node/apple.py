@@ -1,13 +1,15 @@
 """The Apple Silicon probe (TD-slice-4b §2.3; SPEC REQ-16): pure logic over the `Host` interface.
 
 In order, the first rule that applies:
-1. **Unified memory**, from Metal's `hasUnifiedMemory`, or, when Metal can't be read, from
-   `sysctl hw.optional.arm64` being 1 (a missing OID: not Apple Silicon). Without it, `none`;
+1. **Apple Silicon:** `sysctl hw.optional.arm64` is 1, and Metal, when it can be read, has
+   unified memory. Metal's flag alone is not enough: an Intel Mac's integrated GPU has it
+   too. A missing OID, any other value or Metal without unified memory is `none`; a failed
+   read of the OID is `unavailable`;
 2. **the total**, `sysctl hw.memsize`; unreadable, `unavailable`;
 3. **the wired limit**, `sysctl iogpu.wired_limit_mb`: 0 when unset, null when unreadable;
-4. **the budget**: a raised wired limit (`wired_limit`, capped at the total), else Metal's
-   recommended working set (`recommended_working_set`), else `unavailable`, never a fraction
-   of RAM;
+4. **the budget**: a raised wired limit, else Metal's recommended working set, each capped
+   at the total (`wired_limit`, `recommended_working_set`), else `unavailable`, never a
+   fraction of RAM;
 5. **pressure**, `sysctl kern.memorystatus_vm_pressure_level` through `PRESSURE`; any other
    value or a failed read is null with a `pressure_error`, and the rest of the report stands.
 
@@ -40,17 +42,14 @@ def probe(host: Host, deadline: float) -> Measured:
     metal = host.metal()
     if metal is not None and metal.recommended_max_working_set < 0:
         metal = None  # no budget can be negative: as if Metal couldn't be read
-    if metal is not None:
-        unified = metal.has_unified_memory
-    else:
-        arm64 = host.sysctl(ARM64)
-        if isinstance(arm64, SysctlMissing):  # an unknown OID: not Apple Silicon
-            unified = False
-        elif isinstance(arm64, int):
-            unified = arm64 == 1
-        else:
-            return unavailable(ARM64_UNREADABLE)
-    if not unified:
+    if metal is not None and not metal.has_unified_memory:
+        return Measured("none")  # no Apple Silicon GPU lacks it: nothing more to read
+    arm64 = host.sysctl(ARM64)  # read whatever Metal says: an Intel Mac's GPU is unified too
+    if isinstance(arm64, SysctlMissing):  # an unknown OID: not Apple Silicon
+        return Measured("none")
+    if not isinstance(arm64, int):
+        return unavailable(ARM64_UNREADABLE)
+    if arm64 != 1:
         return Measured("none")
     total = host.sysctl(MEMSIZE)
     if not isinstance(total, int) or total <= 0:
@@ -60,14 +59,16 @@ def probe(host: Host, deadline: float) -> Measured:
     if wired_mb:
         usable, basis = min(wired_mb * MIB, total), "wired_limit"
     elif metal is not None:
-        usable, basis = metal.recommended_max_working_set, "recommended_working_set"
+        usable, basis = min(metal.recommended_max_working_set, total), "recommended_working_set"
     else:
         return unavailable(NO_BUDGET)
     level = host.sysctl(PRESSURE_LEVEL)
-    pressure = PRESSURE.get(level) if isinstance(level, int) else None
-    error = None
-    if pressure is None:
-        error = PRESSURE_UNMAPPED.format(level) if isinstance(level, int) else PRESSURE_UNREADABLE
+    pressure: str | None = None
+    if isinstance(level, int):
+        pressure = PRESSURE.get(level)
+        error = None if pressure is not None else PRESSURE_UNMAPPED.format(level)
+    else:
+        error = PRESSURE_UNREADABLE
     return Measured(
         "apple-metal",
         usable_bytes=usable,

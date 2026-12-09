@@ -1236,13 +1236,16 @@ def test_each_shape_with_a_memory_figure_is_at_two_sizes():
 
 @pytest.mark.td("M15")
 def test_a_case_as_recorded_and_a_trimmed_case_are_told_apart():
-    # Each recording committed as it is: the darwin and the linux one, neither trimmed.
+    # Each recording committed as it is, neither trimmed: the darwin one, and the linux one,
+    # whose note says its file name was given on the command line, not by the script.
     as_recorded = [(f, n) for f, n in EVERY_CASE if case(f, n)["derived"] is None]
-    assert as_recorded == [
-        ("apple.json", "metal-wired-unset-128g"),
-        ("none.json", "no-nvidia-smi-linux"),
-    ]
-    assert all(case(f, n)["trimmed"] is False for f, n in as_recorded)
+    assert as_recorded == [("apple.json", "metal-wired-unset-128g")]
+    linux = case("none.json", "no-nvidia-smi-linux")
+    assert linux["derived"]["edit"].startswith("none: the recording as the tool wrote it")
+    assert all(
+        case(f, n)["trimmed"] is False
+        for f, n in [*as_recorded, ("none.json", "no-nvidia-smi-linux")]
+    )
 
 
 # --- M12: the selection, with the real probes -------------------------------------------------
@@ -1374,11 +1377,14 @@ def test_a_probe_that_raises_is_unavailable_with_an_error_line():
 
 def kcap1(doc: dict[str, Any], schema: jsonschema.Draft202012Validator) -> None:
     """The contract's arithmetic (K-CAP): each device's free and usable at most its total; on
-    NVIDIA the node's figure and basis the largest device's, the lowest index on a tie. And
-    the document valid against `Capacity`, its `allOf` branches included."""
+    NVIDIA the node's figure and basis the largest device's, the lowest index on a tie; on
+    Apple the budget at most the total. And the document valid against `Capacity`, its
+    `allOf` branches included."""
     schema.validate(doc)
     for d in doc["devices"]:
         assert d["free_bytes"] <= d["total_bytes"] and d["usable_bytes"] <= d["total_bytes"]
+    if doc["source"] == "apple-metal":
+        assert doc["usable_bytes"] <= doc["total_bytes"]
     if doc["source"] == "nvidia-smi":
         best = max(doc["devices"], key=lambda d: (d["usable_bytes"], -d["index"]))
         assert (doc["usable_bytes"], doc["basis"]) == (best["usable_bytes"], best["basis"])
@@ -1408,6 +1414,12 @@ def test_the_arithmetic_check_refuses_a_report_that_breaks_it(capacity_schema):
         edit(broken)
         with pytest.raises((AssertionError, jsonschema.ValidationError)):
             kcap1(broken, capacity_schema)
+    m, _ = replay(case("apple.json", "metal-wired-unset-128g")["recorded"])
+    doc = report(m, Context(), AT)
+    kcap1(doc, capacity_schema)
+    doc["usable_bytes"] = doc["total_bytes"] + 1
+    with pytest.raises(AssertionError):
+        kcap1(doc, capacity_schema)
 
 
 # --- M16: no memory size in the probes ------------------------------------------------------------

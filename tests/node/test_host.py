@@ -8,7 +8,9 @@ from __future__ import annotations
 import ctypes
 import errno
 import functools
+import json
 import os
+import platform
 import signal
 import socket
 import stat
@@ -1440,7 +1442,7 @@ def test_a_reader_that_cannot_start_kills_and_closes_the_child(monkeypatch):
 
 
 @pytest.mark.td("CP6")
-def test_auto_measures_this_runner_through_the_real_host():
+def test_auto_measures_this_runner_through_the_real_host(request):
     # Its `/api/ps` is a loopback port where nothing listens: no test reads a real Ollama.
     host = real()
     settings = nvidia.NvidiaSettings(default_service(sys.platform))
@@ -1452,15 +1454,19 @@ def test_auto_measures_this_runner_through_the_real_host():
     )
     m = measure(time.monotonic() + 10.0)
     doc = report(m, Context(), rfc3339(time.time()))
-    print(f"capacity on {sys.platform}: {doc}")  # on record in the job's log, error and all
+    # On record, error and all, in the JUnit file CI uploads: pytest keeps no output of a pass.
+    # A user property, as conftest writes `td` (`record_property` warns under xunit2).
+    request.node.user_properties.append(("capacity", json.dumps({"platform": sys.platform, **doc})))
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
     components = contract["components"]
     jsonschema.Draft202012Validator(
         {**components["schemas"]["Capacity"], "components": components},
         format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
     ).validate(doc)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and platform.machine() == "arm64":
         assert doc["source"] in ("apple-metal", "unavailable")
+    elif sys.platform == "darwin":  # an Intel Mac: `none` too (`apple-metal` under Rosetta)
+        assert doc["source"] in ("apple-metal", "unavailable", "none")
     elif host.which("nvidia-smi") is None:  # every CI runner: no GPU
         assert (doc["source"], doc["usable_bytes"], doc["devices"]) == ("none", None, [])
     else:  # a development host with a GPU
