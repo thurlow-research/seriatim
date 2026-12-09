@@ -421,8 +421,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       field (`[N/A]`, `[Not Supported]`) makes the inventory malformed.
     - **Three outcomes of the process query are kept apart:**
       - **Succeeded and empty** (exit 0, no rows): no compute processes.
-      - **Failed** (non-zero exit or timeout): attribution is unavailable, and the WDDM rule
-        below applies.
+      - **Failed** (a non-zero exit, a timeout at its own 2 s, or a run refused because an
+        abandoned probe command still runs): attribution is unavailable on every device,
+        and the WDDM rule below applies.
       - **Malformed** (a row with the wrong field count, or a UUID not in the inventory): the
         sample is discarded, and the probe reports `unavailable` with an error.
     - **Whose memory it is.** Memory is credited to Ollama only through the **process tree
@@ -447,8 +448,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         process rows whose memory is credited: a row whose PID is in the tree and whose
         basename is not one of Ollama's executables is still counted, and that basename is
         logged once per PID. The tree's processes without a process row (such as a service
-        wrapper) are not compared (TD-slice-4b Q20).
-      - **If the service PID can't be found,** attribution is unavailable.
+        wrapper) are not compared (TD-slice-4b Q20). A `process_name` that is wholly
+        bracketed (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on Windows
+        prints it) is unknown, not unexpected: the row is counted by the rule above, and
+        nothing is logged.
+      - **If the service PID can't be found,** or the tree can't be read, attribution is
+        unavailable on every device, and the report carries the warning `attribution
+        unavailable: <the tree's error>`.
     - **Usable memory, per device.**
       `usable = min(total, free + ollama_used)`, with `basis: free_plus_ollama`. Each device
       reports `ollama_used_bytes`: the attributed figure, the credited `/api/ps` figure under
@@ -520,10 +526,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         devices by bus id, and maps CUDA index *n* to the *n*-th device's UUID.
       - **An empty value, or `-1`,** hides every GPU, as it does for CUDA. The probe then
         reports `source: none`, with a warning.
-      - **Other forms**, such as negative numbers or text, are configuration errors.
-        So is an entry that matches nothing.
+      - **Other forms**, such as negative numbers or text, are configuration errors. An
+        entry that matches nothing (a UUID no device has, an index past the last device) is
+        found by the probe, which reports `unavailable` with the error
+        `CUDA_VISIBLE_DEVICES entry matches no device` (TD-slice-4b Q10); each inventory is
+        matched as it lists the devices.
       - **MIG entries** (`MIG-…`) are not supported in v1. The probe reports `unavailable`
-        with the error `MIG devices are not supported`.
+        with the error `MIG devices are not supported`, without running `nvidia-smi`.
+      - **The filter comes after the checks.** Each inventory and the process query are
+        validated whole first; then a hidden device's rows are dropped, so a process on a
+        hidden GPU is neither malformed nor counted.
     - **More than one device.** Every device's figures are listed. The node's `usable_bytes`
       is the **largest single device's** `usable`, because Ollama's split of a model across
       GPUs is not exposed. The node's `basis` is that device's basis; a tie goes to the

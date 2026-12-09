@@ -78,6 +78,35 @@ every check misses is still a residual risk once committed (§2.7).
      memory figure is two cases named `<shape>-<n>g`, `<n>` the size in GB of its first
      device (Appendix A, Q13). *Proposed in S4b-2a-1, for the maintainer's confirmation.*
 
+- **S4b-2b's details.** What the code fixed: a failed process query and a tree with an
+  error each give the fallback, a cross-check that fails makes the attempt a failed check,
+  and `NvidiaSettings` carries `visible`, `probe_raw.parse_visible`'s result, `all` by
+  default (§2.2). Five gaps the TD left, each filled as below, **proposed in S4b-2b, for
+  the maintainer's confirmation**:
+  1. **A bracketed `process_name`** (Q20's note): a tree row whose `process_name` is
+     wholly bracketed (`[Insufficient Permissions]`, `[N/A]`) is unknown, not unexpected:
+     its memory is credited by the tree's rule as any row's, and nothing goes into
+     `Measured.unexpected_names`. A name only partly bracketed is compared as any other.
+     `capture.py` is unchanged, so its sanitiser still maps such a name to `proc-<n>`, and
+     M2 tests the rule with rows written in the test (§2.2, "Whose memory"). *Decided by
+     S4b-2b; proposed, for the maintainer's confirmation.*
+  2. **`CUDA_VISIBLE_DEVICES` per inventory:** the visible set is chosen in each
+     inventory, A and B, unfiltered (by UUID, or by index in that inventory's bus-id
+     order), and the process rows are filtered by A's. An entry that matches nothing in
+     either is `CUDA_VISIBLE_DEVICES entry matches no device` at once, as any fatal step;
+     indices that map to other devices in B than in A make the lists differ (a retry).
+     *Proposed in S4b-2b, for the maintainer's confirmation.*
+  3. **Nothing run for a `MIG-` entry:** like an empty value or `-1`, a `MIG-` entry is
+     answered before any `nvidia-smi` run (`attempts_used` 0), since no inventory can make
+     it supported. *Proposed in S4b-2b, for the maintainer's confirmation.*
+  4. **The tree's error in the report:** `attribution unavailable: <tree error>` is one of
+     the tree's warnings, before its own (the cgroup v1 warning), so gap 2's order holds
+     and a transition report keeps it as it keeps the tree's other warnings (gap 3).
+     *Proposed in S4b-2b, for the maintainer's confirmation.*
+  5. **A failed process query on several devices:** every visible device is `free_only`
+     with its own warning, as for `[N/A]` rows (§2.2, "Usable memory"). *Proposed in
+     S4b-2b, for the maintainer's confirmation.*
+
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
 ADR T12's edit records Q16 (a) as a risk the maintainer accepted (§7). Q13 (a) came with a
@@ -469,7 +498,8 @@ def probe(host: Host, path: str, deadline: float, *, settings: NvidiaSettings,
           clock: Clock = SYSTEM_CLOCK) -> Measured
 # path: nvidia-smi's, as `which` gave it; bound to settings and clock (functools.partial),
 # it is §2.1's NvidiaProbe. Clock: `monotonic` for the deadline, `wall` for `Measured.at`.
-# NvidiaSettings: `ollama_service` (S4b-2a); S4b-2b adds the parsed CUDA_VISIBLE_DEVICES.
+# NvidiaSettings: `ollama_service`, and `visible`, CUDA_VISIBLE_DEVICES as parse_visible
+# gives it (`all` by default).
 def ps_vram(models: list[Any]) -> int | None  # Σ size_vram; None: a model's is not valid
 
 # probe_raw.py: the raw calls, imported by nvidia.py, config.py and the capture tool
@@ -585,7 +615,9 @@ inventory B and the apps rows: a hidden device's rows are dropped, so a process 
 GPU is neither malformed nor counted (M8). From there on a device outside the set is never
 reported, checked or counted, the consistency check compares the visible devices only, and
 "one visible device" (the fallback below) counts after the filter. An index entry maps
-through the unfiltered inventory's bus-id order.
+through the unfiltered inventory's bus-id order, each inventory's own; an entry that matches
+nothing in A or in B is fatal there, and the process rows are filtered by A's set (proposed
+in S4b-2b). A `MIG-` entry, an empty value and `-1` are answered before any run.
 
 #### Whose memory (REQ-16, "Whose memory it is")
 
@@ -598,7 +630,10 @@ through the unfiltered inventory's bus-id order.
   `ollama_llama_server.exe`) is still counted, and its `(pid, basename)` goes into
   `Measured.unexpected_names`, which the sampler logs once per PID (§2.1, §2.8). The tree's
   own processes without a GPU row are not compared: on Windows the service's main PID is the
-  WinSW wrapper (SPEC §7.3), which would be logged on every node.
+  WinSW wrapper (SPEC §7.3), which would be logged on every node. A `process_name` that is
+  wholly bracketed (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on Windows
+  prints it) is **unknown**, not unexpected: the row is counted by the tree's rule, and
+  nothing is logged (Q20; proposed in S4b-2b).
 - **Attribution is unavailable for a device** when the tree has an error, when the process
   query failed, or when any of the tree's rows on that device has unknown `used_memory`.
   Otherwise attribution is **available**, and `ollama_used` is the sum of the tree's rows on
@@ -606,7 +641,8 @@ through the unfiltered inventory's bus-id order.
   the tree changes nothing: that memory is in `memory.used` already.
 - **The cross-check.** With one visible device whose attribution is available, if
   `/api/ps`'s `Σ size_vram > 0` and no tree row on it has memory, the sample counts as a
-  transition (retried; Q4, Q18). Where attribution is already unavailable (WDDM's `[N/A]`
+  failed check (retried; if the last complete attempt's check fails, Q18's fallback, below).
+  Where attribution is already unavailable (WDDM's `[N/A]`
   rows, a tree error, a failed process query), the cross-check is not evaluated: there is
   nothing for it to doubt, and the fallback applies from the first attempt.
 
@@ -1379,9 +1415,12 @@ Following S3-R17, each PR carries the SPEC text for what it starts to enforce:
     `CUDA_VISIBLE_DEVICES` filter; the tree read in each attempt, after the process query;
     the cross-check and `ollama_used ≤ min(used_A, used_B)` evaluated only on a device whose
     attribution is otherwise available (the tree read, the process query succeeded, the
-    tree's rows numeric), so the cross-check sentence carries that guard; a `size_vram` that
+    tree's rows numeric), so the cross-check sentence carries that guard, and a cross-check
+    that fails makes the sample a failed check; a `size_vram` that
     is not a non-negative integer makes the `/api/ps` read count as failed; the names
-    compared are the process rows' of tree PIDs (Q20).
+    compared are the process rows' of tree PIDs, a bracketed name being unknown (Q20); a
+    failed process query includes a timeout at its own 2 s and a refusal; a tree's error is
+    reported as the warning `attribution unavailable: <error>`.
   - **SPEC REQ-16, "Which devices".** "So is an entry that matches nothing" becomes: an
     entry that matches nothing is found by the probe, which reports `unavailable` with
     `CUDA_VISIBLE_DEVICES entry matches no device` (Q10); load refuses only the forms.
@@ -1432,7 +1471,7 @@ the context settings and `measured_at` aside.
 | id | test | REQ |
 |---|---|---|
 | M1 | NVIDIA, one device, attribution available: an idle GPU (no process rows) → `free_plus_ollama`, `ollama_used_bytes` 0; Ollama's tree using memory → `usable = min(total, free + ollama_used)`; another process using memory → that memory stays out of `usable`; `free + ollama_used > total` (a derived case) → `usable_bytes` is `total_bytes`. Each shape at two memory sizes (Q13), so no size is special. Figures are MiB × 1 048 576 | 16 |
-| M2 | NVIDIA, whose memory: a PID outside the tree with an Ollama executable name is not counted; a tree PID whose process row has another basename is counted, and returned once in `Measured.unexpected_names` (the line is M14's); Windows full-path, mixed-case process names match by basename; a replayed tree holding a re-parented runner's PID counts its row (the tree's construction is CP7's); **a model loads during the measurement:** attempt 1's inventories differ, attempt 2's tree holds the new runner's PID and the process query its row → the runner's memory is credited to Ollama, `free_plus_ollama`, no warning, `attempts_used` 2 | 16, 22 |
+| M2 | NVIDIA, whose memory: a PID outside the tree with an Ollama executable name is not counted; a tree PID whose process row has another basename is counted, and returned once in `Measured.unexpected_names` (the line is M14's); one whose `process_name` is wholly bracketed (`[Insufficient Permissions]`) is counted and not returned (Q20, rows written in the test, S4b-2b); Windows full-path, mixed-case process names match by basename; a replayed tree holding a re-parented runner's PID counts its row (the tree's construction is CP7's); **a model loads during the measurement:** attempt 1's inventories differ, attempt 2's tree holds the new runner's PID and the process query its row → the runner's memory is credited to Ollama, `free_plus_ollama`, no warning, `attempts_used` 2 | 16, 22 |
 | M3 | NVIDIA, attribution unavailable, one visible device: `used_memory` `[N/A]` with `/api/ps` read → `free_plus_ps`, `ollama_used = min(Σ size_vram, total − free)`; `Σ size_vram > total − free` → `ollama_used` is `total − free`; with `/api/ps` failing → `free_only`; mixed numeric and `[N/A]` rows of the tree on the device → the fallback, never the two figures added; `[Insufficient Permissions]` treated as `[N/A]` (Q12); **WDDM:** every tree row `[N/A]` and `Σ size_vram > 0` → `free_plus_ps` from the first attempt, no cross-check, no warning; `[N/A]` only on a row outside the tree, the tree's rows numeric → `free_plus_ollama`; `/api/ps` answering 200 with a model whose `size_vram` is missing, negative, a string, a float or a bool → the read counts as failed (`free_only`), never a negative or fractional credit, never `capacity probe failed`. Every case here has `attempts_used` 1 | 16 |
 | M4 | NVIDIA, more than one device: every device listed in `index` order; the node's `usable_bytes` is the largest device's, and its `basis` that device's; a tie → the lowest index; `[N/A]` on two visible devices → each `free_only`, with a warning naming it; two visible devices, one with numeric tree rows and one with a tree row `[N/A]` → the first `free_plus_ollama`, the second `free_only` with its warning, the node's figure from the larger; `Σ size_vram > 0` with no tree row holding memory → no cross-check (it is one-device only), `attempts_used` 1 | 16 |
 | M5 | NVIDIA, the process query: succeeded and empty → attribution available with 0; failed (non-zero exit; a timeout at its own 2 s; a refusal) → the fallback, and with `Σ size_vram > 0` on one device the fallback from the first attempt, no cross-check, `attempts_used` 1; cut by the deadline → the attempt is incomplete, never the fallback; a `gpu_uuid` not in the inventory → `unavailable`, `malformed nvidia-smi output`; a process row `parse_apps` refuses → the same (one case, its row written in the test). The row-level parsing (too few fields, a non-integer `pid`, an unbracketed non-integer or signed `used_memory`, a `process_name` holding a comma) is M17's | 16 |
@@ -1550,16 +1589,16 @@ mutates each part of `nvidia.py` in the PR that tests it:
   reads, the multi-device paths, and the consistency check with its retry loop and the
   deadline; `nvidia_a.json` (split again, as `nvidia_a1.json` and `nvidia_a2.json`, below);
   M1 to M4 and M7. M2's two-attempt case (a model loaded
-  mid-measurement) is here, since the retry loop is. A tree error, a failed process query,
-  the cross-check and `CUDA_VISIBLE_DEVICES` are not yet in the code: settings stay unread
-  until S4b-4 (no guard is needed, as above), and until S4b-2b a tree error or a failed
-  query gives `unavailable`, `capacity probe failed: <type>` through the sampler's catch,
-  which no PR exposes before S4b-4. Rough fixture bytes: 75 to 90 KB, most of it M7's multi-attempt
-  cases, plus about 25 KB of `nvidia.py` and `test_nvidia.py`.
+  mid-measurement) is here, since the retry loop is. Rough fixture bytes: 75 to 90 KB, most
+  of it M7's multi-attempt cases, plus about 25 KB of `nvidia.py` and `test_nvidia.py`.
 - **S4b-2b:** the process-query failures and the fallback (M5), the service-tree errors and
   the cross-check (M6), and the `CUDA_VISIBLE_DEVICES` filter (M8), each as code in
-  `nvidia.py` with its cases in `nvidia_b.json`. Rough fixture bytes: 70 to 90 KB, M6's four-attempt
-  cross-check cases being the largest, plus about 20 KB of code and tests.
+  `nvidia.py` with its cases in `nvidia_b.json`; with it `nvidia.py` is whole, and the
+  settings stay unread until S4b-4 (no guard is needed, as above). Rough fixture bytes: 70
+  to 90 KB, M6's four-attempt cross-check cases being the largest, plus about 20 KB of code
+  and tests. **Measured:** about 103 KB in 5 files
+  (`nvidia_b.json` 47,881 bytes: 29 cases, 34 recorded attempts), within the gate, so S4b-2b
+  is one PR.
 
 Every NVIDIA file is loaded by M15. **If a half still passes the gate,** it splits again by test
 group, each group's code with its tests and cases (M6 alone is the likeliest), decided from
@@ -1610,7 +1649,7 @@ S4b-5, as S4a's went in with S4a-5.
 | Q17 | S4b-R17: (a), (a) | How does the sidecar log capacity, and how does it read `sysctl`? | Logging: (a) an `event: capacity` line on change only, `WARNING` for `unavailable` or a transition, plus a once-per-PID line for an unexpected name in the tree; (b) a line per measurement at `DEBUG`; (c) none. `sysctl`: (a) `sysctlbyname` through `ctypes`, an unknown OID as `ENOENT`; (b) the `sysctl -n` command, an unknown OID from its error text | **a, a.** On change only, a healthy node writes one line, as S4a-R10 did for the exposure check, and a failing one says so once per change rather than every 5 s of polling. REQ-16 requires the name line. `ctypes` gives the errno, where `sysctl`'s error text varies by macOS version, and spawns no process for the four reads each measurement makes |
 | Q18 | S4b-R18: (a) | REQ-16 counts a failed cross-check (`size_vram` with no tree memory; `ollama_used` above `used`) as a transition, but the contract's `transition` means "inventories disagreed on every retry". What is reported when the check fails on every attempt while the inventories agree? | (a) the last attempt with attribution unavailable (the fallback: `free_plus_ps` on one device, `free_only` on several), the warning `attribution cross-check failed`, `transition` unset; (b) the transition rule: `min`/`max`, `free_only`, `transition: true`; (c) `unavailable` | **a.** The inventories agree, so their figures are sound; only attribution is in doubt, and the fallback is REQ-16's own answer to doubtful attribution. (b) misreports a stable sample as a transition; (c) throws a sound measurement away **Risk** of (a): a check that fails on every attempt can mean that `/api/ps` or the tree is wrong (a wrong `SERIATIM_NODE_OLLAMA_SERVICE`, say), not the attribution alone; the fallback then credits `min(Σ size_vram, total − free)`, which may include another program's memory, so `usable_bytes` can be too high by that much. REQ-16 prescribes that fallback; the warning `attribution cross-check failed` tells the operator to look |
 | Q19 | S4b-R19: (a) | REQ-16 says what is reported when the figures differ on every attempt, or a check fails on every attempt, but not when no attempt agreed and the outcomes are mixed: figures differ on some attempts and a check fails on others, or figures differ and then the device lists differ on the last | (a) the last complete attempt decides: its outcome picks the rule (lists differ → `inventory changed`; figures differ → the transition rule; check failed → Q18's fallback), from that attempt's figures; (b) the worst outcome over all complete attempts decides, in the order lists differ, figures differ, check failed, with the last attempt's figures; (c) any mixture is `unavailable`, `inventory changed` | **a.** The last attempt is the newest view of the device, and the reported figures already come from it (inventory B); it needs no memory of earlier attempts, and each mixture has one defined answer (§2.2, M7). (b) lets one early hot-plug blip turn a later stable sample into `inventory changed`. (c) throws away a measurement every time the load shifts during a retry. **Risk:** with (a), lists that differ only on the last attempt give `inventory changed` even if the three before only had figures differing; the next measurement, 5 s later, retries |
-| Q20 | S4b-R20: (a) | Which names does REQ-16's name cross-check compare? "A PID in the tree whose basename is not one of Ollama's executables is logged", but on Windows the service's main PID is the WinSW wrapper (SPEC §7.3), and the tree holds other helpers that never touch the GPU | (a) the process rows' `process_name` for tree PIDs that have a row in the process query: the processes whose memory is credited to Ollama; `Tree` holds PIDs only, and `Measured.unexpected_names` carries `(pid, basename)` to the sampler, which logs; (b) every tree PID's own name (`psutil`'s `Process.name()`), as REQ-16 reads, with the wrapper's name added to the expected ones; `Tree.names` carries them, and the sanitiser maps them as it maps the rows' | **a.** The check exists to catch memory credited to a process that isn't Ollama, and only processes with a GPU row are credited. (b) logs the wrapper on every Windows node unless its name is listed, and the wrapper's executable name is the install script's choice (WinSW is usually renamed after its service), so the list would track S5's choices; it also puts every tree process's name into the fixtures. REQ-16's sentence changes in S4b-2 (§7). **Risk** of (a): a non-Ollama process in the tree that holds no GPU memory is never named; it costs nothing, since nothing of it is credited. **For S4b-2b, proposed:** on a non-admin Windows node `nvidia-smi` prints `[Insufficient Permissions]` for `process_name` as well as for `used_memory`, so a bracketed `process_name` should count as unknown, not as an unexpected name, and not be logged. A replay can't show it yet: the capture tool's sanitiser maps a bracketed name, as any basename not Ollama's, to `proc-<n>`, and `check_sanitised` accepts no other, so `nvidia_a1.json`'s `insufficient-permissions` cases hold `proc-0`; keeping a bracketed name as recorded is a change to `capture.py` |
+| Q20 | S4b-R20: (a) | Which names does REQ-16's name cross-check compare? "A PID in the tree whose basename is not one of Ollama's executables is logged", but on Windows the service's main PID is the WinSW wrapper (SPEC §7.3), and the tree holds other helpers that never touch the GPU | (a) the process rows' `process_name` for tree PIDs that have a row in the process query: the processes whose memory is credited to Ollama; `Tree` holds PIDs only, and `Measured.unexpected_names` carries `(pid, basename)` to the sampler, which logs; (b) every tree PID's own name (`psutil`'s `Process.name()`), as REQ-16 reads, with the wrapper's name added to the expected ones; `Tree.names` carries them, and the sanitiser maps them as it maps the rows' | **a.** The check exists to catch memory credited to a process that isn't Ollama, and only processes with a GPU row are credited. (b) logs the wrapper on every Windows node unless its name is listed, and the wrapper's executable name is the install script's choice (WinSW is usually renamed after its service), so the list would track S5's choices; it also puts every tree process's name into the fixtures. REQ-16's sentence changes in S4b-2 (§7). **Risk** of (a): a non-Ollama process in the tree that holds no GPU memory is never named; it costs nothing, since nothing of it is credited. **Decided by S4b-2b, proposed for the maintainer's confirmation:** on a non-admin Windows node `nvidia-smi` prints `[Insufficient Permissions]` for `process_name` as well as for `used_memory`, so a wholly bracketed `process_name` counts as unknown, not as an unexpected name, and is not logged; its row is still counted by the tree's rule (§2.2, S4b-2b's details). A replay can't show it: the capture tool's sanitiser maps a bracketed name, as any basename not Ollama's, to `proc-<n>`, and `check_sanitised` accepts no other, so `nvidia_a1.json`'s `insufficient-permissions` cases hold `proc-0`; M2 tests the rule with rows written in the test. Keeping a bracketed name as recorded would be a change to `capture.py`, which S4b-2b leaves to the maintainer |
 | Q21 | S4b-R21: (a) | How are the platform-marked wheels audited? `pip-audit` runs on `ubuntu-latest` only and skips a requirement whose marker is false there, so S4b-1's three `sys_platform == 'darwin'` packages (and `colorama` on Windows, already) are never audited (Q15) | (a) the `pip-audit` job runs on `ubuntu`, `macos` and `windows`, each auditing the export as its own platform installs it; (b) one `ubuntu` run on an export with the platform markers removed, so every locked package is audited; (c) accept the gap: Dependabot's updates move the packages, and a known vulnerability reaches us only through its update or an advisory read by hand | **a.** Each leg audits exactly what that platform installs, with no rewriting of the export; the `security` roll-up waits for all three. (b) is one job, but a script rewrites the requirements file, and two pins of one package under different markers would then collide (pip-audit refuses a repeated requirement). (c) leaves native code in the sidecar's process on every Mac unaudited. **Cost** of (a): two more jobs per PR, the `macos` one at the higher runner rate; `security.yml` and SPEC §7.9's pip-audit text change in S4b-1, with the lock that adds the packages (§7, §9) |
 
 ## Appendix A — Data shapes
