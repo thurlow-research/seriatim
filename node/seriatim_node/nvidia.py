@@ -5,19 +5,16 @@ the process query, the Ollama service's process tree, `/api/ps` and inventory B.
 bracket the rest; the figures reported come from B (a transition report's: the smaller free
 and the larger used of A and B). Memory is credited to Ollama through
 the tree only, or, where a tree row's memory is unknown (WDDM's `[N/A]`), through `/api/ps`
-(the fallback). The first attempt whose inventories agree and whose check passes is
+(the fallback), as it is on every device when the process query failed or the tree could not
+be read. Only the devices `CUDA_VISIBLE_DEVICES` leaves visible are reported, checked or
+counted. The first attempt whose inventories agree and whose checks pass (`ollama_used ≤
+min(used_A, used_B)`, and on one visible device the cross-check against `/api/ps`) is
 reported; if none does, the last complete one decides (Q19, Q18).
-
-S4b-2 is built in three parts (§9): S4b-2a-1 the sample, attribution through a tree that
-reads and the multi-device paths; S4b-2a-2 the consistency check with its retries and the
-deadline's cuts. S4b-2b adds the rest of §2.2: a failed process query and a tree with an
-error (each the fallback), the cross-check and `CUDA_VISIBLE_DEVICES`. Until then those two
-failures raise `NotImplementedError`, which the sampler reports as `capacity probe failed:
-NotImplementedError`; no route reads this module before S4b-4.
 """
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +36,7 @@ from seriatim_node.probe_raw import (
     AppRow,
     InventoryRow,
     Malformed,
+    Visible,
     basename,
     is_ollama,
     parse_apps,
@@ -58,6 +56,16 @@ ABANDONED = "an abandoned probe command is still running"
 INVENTORY_CHANGED = "inventory changed"
 CHECK_FAILED = "attribution cross-check failed"
 SEVERAL = "attribution unavailable on device {}: more than one visible device"
+TREE_FAILED = "attribution unavailable: {}"  # with the tree's own error (§4)
+HIDES_EVERY_GPU = "CUDA_VISIBLE_DEVICES hides every GPU"
+MIG_UNSUPPORTED = "MIG devices are not supported"
+NO_MATCH = "CUDA_VISIBLE_DEVICES entry matches no device"
+BUS_UNKNOWN = "pci.bus_id unknown or repeated: CUDA_VISIBLE_DEVICES indices cannot be mapped"
+
+# A wholly bracketed field, one `[...]` and nothing else: no value. A `process_name` so
+# (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on Windows prints it) is
+# unknown, neither Ollama's nor unexpected (Q20); a `pci.bus_id` so can't order devices.
+_BRACKETED = re.compile(r"\[[^\]]*\]")
 
 Outcome = Literal["lists differ", "figures differ", "check failed", "agreed"]
 Basis = Literal["free_plus_ollama", "free_plus_ps", "free_only"]
@@ -65,9 +73,11 @@ Basis = Literal["free_plus_ollama", "free_plus_ps", "free_only"]
 
 @dataclass(frozen=True)
 class NvidiaSettings:
-    """What the probe reads of the settings. S4b-2b adds `CUDA_VISIBLE_DEVICES`."""
+    """What the probe reads of the settings: the Ollama service's name, and
+    `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` as `probe_raw.parse_visible` gives it."""
 
     ollama_service: str
+    visible: Visible = Visible("all")
 
 
 @dataclass(frozen=True)
@@ -98,9 +108,9 @@ class _Fatal(Exception):
 class _Sample:
     """One complete attempt."""
 
-    a: dict[str, InventoryRow]  # inventory A by UUID, lower-cased
-    b: list[InventoryRow]  # inventory B, in `index` order
-    apps: list[AppRow]
+    a: dict[str, InventoryRow]  # inventory A's visible rows by UUID, lower-cased
+    b: list[InventoryRow]  # inventory B's visible rows, in `index` order
+    apps: list[AppRow] | None  # every row, hidden devices' too; None: the query failed
     tree: Tree
     ps: int | None  # Σ size_vram; None: `/api/ps` failed
     at: float  # the wall time inventory B returned
@@ -128,6 +138,10 @@ def probe(
 ) -> Measured:
     """The NVIDIA report (§2.2). `path` is `nvidia-smi`'s, as `which` gave it; `deadline` is
     a monotonic instant. Bound to `settings` and `clock`, it is `capacity.NvidiaProbe`."""
+    if settings.visible.kind == "none":  # empty or `-1`: nothing is run
+        return Measured("none", warnings=(HIDES_EVERY_GPU,))
+    if any(u.startswith("MIG-") for u in settings.visible.uuids):  # refused before any run
+        return unavailable(MIG_UNSUPPORTED)
     last: tuple[_Sample, Outcome] | None = None
     for _ in range(ATTEMPTS):
         try:
@@ -198,18 +212,43 @@ def _inventory(host: Host, path: str, deadline: float, clock: Clock) -> list[Inv
     return rows
 
 
+def _shown(rows: list[InventoryRow], visible: Visible) -> frozenset[str]:
+    """The UUIDs (lower-cased) of the rows `CUDA_VISIBLE_DEVICES` leaves visible, chosen in
+    the unfiltered inventory: by full UUID, any case, or by index in the `pci.bus_id` order
+    (compared as text, any case), never by `nvidia-smi`'s own `index`. An entry that matches
+    nothing is fatal, and so, for indices, is a bus id that is empty, bracketed or repeated,
+    since the order can't then be known (§2.2, "Which devices")."""
+    if visible.kind == "all":
+        return frozenset(r.uuid.lower() for r in rows)
+    if visible.kind == "uuids":
+        listed = {r.uuid.lower() for r in rows}
+        wanted = frozenset(u.lower() for u in visible.uuids)
+        if not wanted <= listed:
+            raise _Fatal(NO_MATCH)
+        return wanted
+    buses = [r.bus_id.lower() for r in rows]
+    if len(set(buses)) < len(buses) or any(not b or _BRACKETED.fullmatch(b) for b in buses):
+        raise _Fatal(BUS_UNKNOWN)
+    by_bus = sorted(rows, key=lambda r: r.bus_id.lower())
+    if any(i >= len(by_bus) for i in visible.indices):
+        raise _Fatal(NO_MATCH)
+    return frozenset(by_bus[i].uuid.lower() for i in visible.indices)
+
+
 def _apps(
     host: Host, path: str, deadline: float, clock: Clock, uuids: dict[str, InventoryRow]
-) -> list[AppRow]:
-    """The process query, validated against inventory A's UUIDs."""
+) -> list[AppRow] | None:
+    """The process query, validated against inventory A's UUIDs, all of them. None: it
+    failed (a timeout at its own 2 s, a refusal or a non-zero exit), so attribution is
+    unavailable on every device."""
     timeout = _timeout(deadline, clock)
     ran = host.run((path, *APPS[1:]), timeout)
     if ran.overflow:  # malformed even if it ran out at the deadline: never a cut
         raise _Fatal(MALFORMED)
     if ran.exit_code is None and not ran.refused and _run_cut(timeout):
         raise _Cut
-    if ran.exit_code != 0:  # a timeout at its own 2 s, a refusal or a non-zero exit
-        raise NotImplementedError("a failed process query's fallback is S4b-2b's")
+    if ran.exit_code != 0:
+        return None
     try:
         rows = parse_apps(ran.stdout)
     except Malformed:
@@ -220,12 +259,12 @@ def _apps(
 
 
 def _tree(host: Host, settings: NvidiaSettings, deadline: float, clock: Clock) -> Tree:
+    """The service's tree. One with an error (not the deadline's) is returned as it is:
+    attribution is then unavailable on every device."""
     timeout = _timeout(deadline, clock)
     tree = host.service_tree(settings.ollama_service, timeout)
-    if tree.error is not None:
-        if _error_cut(timeout, deadline, clock):
-            raise _Cut
-        raise NotImplementedError("a tree error's fallback is S4b-2b's")
+    if tree.error is not None and _error_cut(timeout, deadline, clock):
+        raise _Cut
     return tree
 
 
@@ -243,13 +282,22 @@ def _attempt(
     host: Host, path: str, deadline: float, settings: NvidiaSettings, clock: Clock
 ) -> _Sample:
     """One attempt, in REQ-16's order, the tree read after the process query, so every Ollama
-    process the query lists already existed when the tree was read."""
-    a = {r.uuid.lower(): r for r in _inventory(host, path, deadline, clock)}
-    apps = _apps(host, path, deadline, clock, a)
+    process the query lists already existed when the tree was read. Each output is validated
+    unfiltered; only then are the hidden devices' inventory rows dropped (§2.2, "The
+    order")."""
+    rows_a = _inventory(host, path, deadline, clock)
+    shown_a = _shown(rows_a, settings.visible)
+    apps = _apps(host, path, deadline, clock, {r.uuid.lower(): r for r in rows_a})
     tree = _tree(host, settings, deadline, clock)
     ps = _ps(host, deadline, clock)
-    b = sorted(_inventory(host, path, deadline, clock), key=lambda r: r.index)
-    return _Sample(a, b, apps, tree, ps, clock.wall())
+    rows_b = _inventory(host, path, deadline, clock)
+    shown_b = _shown(rows_b, settings.visible)
+    at = clock.wall()
+    a = {r.uuid.lower(): r for r in rows_a if r.uuid.lower() in shown_a}
+    b = sorted((r for r in rows_b if r.uuid.lower() in shown_b), key=lambda r: r.index)
+    # The process rows need no filter of their own: each is read only through its visible
+    # device's UUID (`_tree_rows`), so a hidden device's rows count nowhere.
+    return _Sample(a, b, apps, tree, ps, at)
 
 
 # --- Whose memory, and the consistency check ----------------------------------------------------
@@ -258,12 +306,15 @@ def _attempt(
 def _tree_rows(s: _Sample, device: InventoryRow) -> list[AppRow]:
     """The process rows on `device` whose PID is in Ollama's tree."""
     uuid = device.uuid.lower()
-    return [r for r in s.apps if r.gpu_uuid.lower() == uuid and r.pid in s.tree.pids]
+    return [r for r in s.apps or () if r.gpu_uuid.lower() == uuid and r.pid in s.tree.pids]
 
 
 def _ollama_mib(s: _Sample, device: InventoryRow) -> int | None:
-    """The tree's memory on `device`, in MiB; None when a tree row's is unknown, so
-    attribution is unavailable there. An unknown row outside the tree changes nothing."""
+    """The tree's memory on `device`, in MiB; None when attribution is unavailable there: the
+    process query failed, the tree has an error, or a tree row's memory is unknown. An
+    unknown row outside the tree changes nothing."""
+    if s.apps is None or s.tree.error is not None:
+        return None
     total = 0
     for r in _tree_rows(s, device):
         if r.used_mib is None:
@@ -293,6 +344,10 @@ def _outcome(s: _Sample) -> Outcome:
         ollama = _ollama_mib(s, r)
         if ollama is not None and ollama > min(s.a[r.uuid.lower()].used_mib, r.used_mib):
             return "check failed"
+    # The cross-check (REQ-16): on one visible device whose attribution is available,
+    # `/api/ps` holding memory while no tree row on it does.
+    if len(s.b) == 1 and s.ps and _ollama_mib(s, s.b[0]) == 0:
+        return "check failed"
     return "agreed"
 
 
@@ -317,7 +372,7 @@ def _measured(s: _Sample, *, attribution: bool, warnings: tuple[str, ...] = ()) 
     """The attempt's report from inventory B: per device, attribution where it is available
     (and `attribution` allows it), else the fallback (§2.2, "Usable memory, per device")."""
     devices: list[Device] = []
-    notes: list[str] = list(s.tree.warnings)
+    notes: list[str] = list(_tree_warnings(s))
     names: dict[int, str] = {}
     for r in s.b:
         total, free = r.total_mib * MIB, r.free_mib * MIB
@@ -327,8 +382,9 @@ def _measured(s: _Sample, *, attribution: bool, warnings: tuple[str, ...] = ()) 
         if ollama is not None:
             ollama_used, basis = ollama * MIB, "free_plus_ollama"
             for row in _tree_rows(s, r):  # credited: the name is cross-checked (Q20)
-                if not is_ollama(row.process_name):
-                    names.setdefault(row.pid, basename(row.process_name))
+                name = row.process_name
+                if not is_ollama(name) and not _BRACKETED.fullmatch(name):
+                    names.setdefault(row.pid, basename(name))
         elif len(s.b) > 1:
             ollama_used, basis = None, "free_only"
             notes.append(SEVERAL.format(r.index))
@@ -374,4 +430,11 @@ def _transition(s: _Sample) -> Measured:
                 basis="free_only",
             )
         )
-    return _node(s, devices, transition=True, warnings=s.tree.warnings)
+    return _node(s, devices, transition=True, warnings=_tree_warnings(s))
+
+
+def _tree_warnings(s: _Sample) -> tuple[str, ...]:
+    """The tree's warnings, which every report carries: its error's, then its own (§4)."""
+    if s.tree.error is None:
+        return s.tree.warnings
+    return (TREE_FAILED.format(s.tree.error), *s.tree.warnings)
