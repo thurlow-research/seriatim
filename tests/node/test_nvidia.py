@@ -1,0 +1,310 @@
+"""`nvidia.py` (TD-slice-4b §2.2), S4b-2a-1's part: M1, M2 (but its two-attempt case), M3
+and M4.
+
+Each case of the fixture files is replayed through `ReplayHost` and its whole report
+compared with the case's `expected`, written from the raw figures by REQ-16's rules (SPEC
+§8.1), the context settings and `measured_at` aside. Every case is derived from the one
+NVIDIA recording by the edit it states (Q13). Cases a sanitised fixture can't hold (a
+`size_vram` that is a string or a bool) are edits of a fixture case made here. Unmarked:
+the inventory failures M13 tests with `failure.json` (S4b-3), the process-query outcomes M5
+tests (S4b-2b), and the interim `NotImplementedError` of a failed process query or a tree
+error, which S4b-2b replaces.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from seriatim_node.capacity import (
+    Context,
+    Measured,
+    PsRead,
+    Ran,
+    Recording,
+    ReplayHost,
+    Tree,
+    parse_recording,
+    report,
+)
+from seriatim_node.capture import check_sanitised
+from seriatim_node.nvidia import Clock, NvidiaSettings, probe, ps_vram
+from seriatim_node.probe_raw import APPS, INVENTORY
+
+PROBES = Path(__file__).parents[1] / "fixtures" / "probes"
+FILES = ("nvidia_a1.json",)
+CASES: dict[str, Any] = {}
+for _file in FILES:
+    CASES.update(json.loads((PROBES / _file).read_text(encoding="utf-8"))["cases"])
+SOURCE = "capacity-win32-20261209T081404Z-7324.json"
+PATH = "C:\\placeholder\\nvidia-smi.exe"
+SETTINGS = NvidiaSettings("ollama-service")
+WALL = 1_796_637_600.123
+MIB = 1_048_576
+CONTEXT_KEYS = ("default_num_ctx", "kv_cache_type", "flash_attention", "measured_at")
+SIZE = re.compile(r"-(24|48)g$")
+
+IDS = {
+    "M1": (
+        "idle",
+        "tree-and-another-process-using-memory",
+        "another-process-using-memory",
+        "free-plus-ollama-above-total",
+    ),
+    "M2": ("whose-memory-by-tree", "reparented-runner"),
+    "M3": (
+        "tree-rows-unknown",
+        "size-vram-above-total-minus-free",
+        "tree-rows-unknown-ps-failed",
+        "tree-rows-mixed",
+        "insufficient-permissions",
+        "unknown-outside-tree",
+    ),
+    "M4": (
+        "two-devices-largest",
+        "two-devices-tie",
+        "two-devices-unknown",
+        "two-devices-ps-without-tree-memory",
+    ),
+}
+# A tree PID whose process row has another basename is credited, and named once (Q20).
+UNEXPECTED = {f"whose-memory-by-tree-{s}g": ((103, "proc-0"),) for s in (24, 48)}
+
+
+def shape(name: str) -> str:
+    return SIZE.sub("", name)
+
+
+def td_id(name: str) -> str:
+    return next(tid for tid, shapes in IDS.items() if shape(name) in shapes)
+
+
+class Ticks:
+    """A monotonic clock the test moves; `Stepping` moves it by `step` on each attempt call,
+    as if each took that long."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Stepping:
+    """A `ReplayHost` whose every attempt call takes `step` seconds of the clock, and which
+    keeps each call's argument and timeout."""
+
+    def __init__(self, inner: ReplayHost, ticks: Ticks, step: float) -> None:
+        self.inner, self.ticks, self.step = inner, ticks, step
+        self.platform = inner.platform
+        self.seen: list[tuple[object, float]] = []
+
+    def _took(self, arg: object, timeout_s: float) -> None:
+        self.seen.append((arg, timeout_s))
+        self.ticks.t += self.step
+
+    def run(self, argv: Sequence[str], timeout_s: float) -> Ran:
+        ran = self.inner.run(argv, timeout_s)
+        self._took(tuple(argv), timeout_s)
+        return ran
+
+    def service_tree(self, service: str, timeout_s: float) -> Tree:
+        tree = self.inner.service_tree(service, timeout_s)
+        self._took(service, timeout_s)
+        return tree
+
+    def api_ps(self, timeout_s: float) -> PsRead:
+        read = self.inner.api_ps(timeout_s)
+        self._took("api_ps", timeout_s)
+        return read
+
+    def __getattr__(self, name: str) -> Any:  # the `once` calls, which no NVIDIA probe makes
+        return getattr(self.inner, name)
+
+
+def recording(name: str) -> Recording:
+    return parse_recording(CASES[name]["recorded"])
+
+
+def measure(
+    rec: Recording, *, deadline: float = 1e9, step: float = 0.0
+) -> tuple[Measured, ReplayHost, Stepping]:
+    replay = ReplayHost(rec)
+    ticks = Ticks()
+    host = Stepping(replay, ticks, step)
+    m = probe(host, PATH, deadline, settings=SETTINGS, clock=Clock(ticks, lambda: WALL))
+    return m, replay, host
+
+
+def doc(m: Measured) -> dict[str, object]:
+    d = report(m, Context(), "unused")
+    return {k: v for k, v in d.items() if k not in CONTEXT_KEYS}
+
+
+def with_attempt(rec: Recording, i: int, **calls: Any) -> Recording:
+    attempts = list(rec.attempts)
+    attempts[i] = replace(attempts[i], **calls)
+    return replace(rec, attempts=tuple(attempts))
+
+
+# --- The fixtures' cases --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name", [pytest.param(n, marks=pytest.mark.td(td_id(n)), id=n) for n in CASES]
+)
+def test_each_case_reports_its_expected_report(name):
+    case = CASES[name]
+    m, replay, _ = measure(recording(name))
+    assert doc(m) == case["expected"]
+    assert replay.attempts_used == case["attempts_used"]
+    assert m.at == (WALL if m.source == "nvidia-smi" else None)  # inventory B's wall time
+    assert m.unexpected_names == UNEXPECTED.get(name, ())
+
+
+def test_every_case_is_derived_sanitised_trimmed_and_at_two_sizes():
+    shapes: dict[str, set[str]] = {}
+    for name, case in CASES.items():
+        assert check_sanitised(case["recorded"]) == [], name
+        assert case["derived"]["from"] == SOURCE and case["derived"]["edit"], name
+        assert case["trimmed"] is True
+        assert len(case["recorded"]["attempts"]) == case["attempts_used"], name
+        sized = SIZE.search(name)
+        if sized:
+            shapes.setdefault(shape(name), set()).add(sized.group(1))
+        else:  # only a report with no memory figure is at one size (Q13)
+            assert case["expected"]["source"] == "unavailable", name
+    assert all(sizes == {"24", "48"} for sizes in shapes.values()), shapes
+    assert {s for group in IDS.values() for s in group} <= set(shapes)
+
+
+# --- M3: `/api/ps`'s figures ----------------------------------------------------------------------
+
+
+@pytest.mark.td("M3")
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"name": "model-0"},
+        {"name": "model-0", "size_vram": -1},
+        {"name": "model-0", "size_vram": "16762714191"},
+        {"name": "model-0", "size_vram": 16762714191.0},
+        {"name": "model-0", "size_vram": True},
+    ],
+    ids=["missing", "negative", "string", "float", "bool"],
+)
+def test_a_size_vram_that_is_not_a_count_fails_the_read(model):
+    for size in (24, 48):
+        rec = recording(f"tree-rows-unknown-{size}g")
+        m, _, _ = measure(with_attempt(rec, 0, api_ps=([model], None)))
+        assert doc(m) == CASES[f"tree-rows-unknown-ps-failed-{size}g"]["expected"]
+
+
+def test_ps_vram_sums_counts_only():
+    assert ps_vram([]) == 0
+    assert ps_vram([{"size_vram": 0}, {"size_vram": 7}]) == 7
+    assert ps_vram([{"size_vram": 3}, {"size_vram": 7}]) == 10
+    assert ps_vram([{"size_vram": 7}, {"size_vram": None}]) is None
+    assert ps_vram(["model"]) is None
+
+
+def test_an_answer_without_models_or_error_is_a_failed_read():
+    rec = recording("tree-rows-unknown-24g")
+    m, _, _ = measure(with_attempt(rec, 0, api_ps=(None, None)))
+    assert doc(m) == CASES["tree-rows-unknown-ps-failed-24g"]["expected"]
+
+
+# --- The calls ------------------------------------------------------------------------------------
+
+
+def test_each_call_runs_the_given_path_with_its_query_and_the_time_left():
+    m, _, host = measure(recording("idle-24g"), deadline=4.5, step=1.0)
+    assert m.source == "nvidia-smi"
+    assert (
+        host.seen
+        == [
+            ((PATH, *INVENTORY[1:]), 2.0),  # the smaller of 2 s and what is left
+            ((PATH, *APPS[1:]), 2.0),
+            ("ollama-service", 2.0),
+            ("api_ps", 1.5),
+            ((PATH, *INVENTORY[1:]), 0.5),
+        ]
+    )
+
+
+# --- Inventory and process-query failures (M13's and M5's, S4b-3 and S4b-2b) ---------------------
+
+IDLE = "idle-24g"
+ROW = "0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"
+
+
+@pytest.mark.parametrize("call", ["inventory_a", "inventory_b"])
+@pytest.mark.parametrize(
+    ("ran", "error"),
+    [
+        (Ran(None, "", refused=True), "an abandoned probe command is still running"),
+        (Ran(None, ""), "nvidia-smi timed out"),
+        (Ran(-9, "", overflow=True), "malformed nvidia-smi output"),
+        (Ran(0, "0, GPU-x, gpu-0, [N/A], 1, 1, 00000000:00:00.0\n"), "malformed nvidia-smi output"),
+        (Ran(0, "\n"), "nvidia-smi listed no devices"),
+        (Ran(3, ""), "nvidia-smi exited 3"),
+    ],
+)
+def test_an_inventory_failure_is_fatal(call, ran, error):
+    m, _, _ = measure(with_attempt(recording(IDLE), 0, **{call: ran}))
+    assert m == Measured("unavailable", error=error)
+
+
+@pytest.mark.parametrize(
+    "apps",
+    [
+        Ran(-9, "", overflow=True),
+        Ran(0, "GPU-00000000-0000-0000-0000-000000000000, x, proc-0, 1\n"),
+        Ran(0, "GPU-00000000-0000-0000-0000-000000000009, 101, proc-0, 1\n"),
+    ],
+    ids=["overflow", "malformed", "a device not in inventory A"],
+)
+def test_a_malformed_process_query_is_fatal(apps):
+    m, _, _ = measure(with_attempt(recording(IDLE), 0, apps=apps))
+    assert m == Measured("unavailable", error="malformed nvidia-smi output")
+
+
+@pytest.mark.parametrize("apps", [Ran(1, ""), Ran(None, "", refused=True), Ran(None, "")], ids=str)
+def test_until_s4b_2b_a_failed_process_query_raises(apps):
+    with pytest.raises(NotImplementedError):
+        measure(with_attempt(recording(IDLE), 0, apps=apps))
+
+
+def test_until_s4b_2b_a_tree_error_raises():
+    tree = Tree(frozenset(), "Ollama's process tree is not readable")  # as recorded
+    with pytest.raises(NotImplementedError):
+        measure(with_attempt(recording(IDLE), 0, service_tree=tree))
+
+
+def test_a_tree_read_with_a_warning_puts_it_in_the_report():
+    warning = "cgroup v1: re-parented runners are not found"
+    tree = Tree(frozenset({101}), None, (warning,))
+    m, _, _ = measure(with_attempt(recording(IDLE), 0, service_tree=tree))
+    assert m.warnings == (warning,)
+    assert doc(m) == {**CASES[IDLE]["expected"], "warnings": [warning]}
+
+
+def test_the_uuids_compare_case_insensitively():
+    uuid = "GPU-ABCDEF00-0000-0000-0000-000000000000"
+    row = ROW.replace("GPU-00000000", "GPU-ABCDEF00")
+    rec = with_attempt(
+        recording(IDLE),
+        0,
+        inventory_a=Ran(0, row),
+        apps=Ran(0, f"{uuid.lower()}, 101, ollama.exe, 1000\n"),
+        inventory_b=Ran(0, row.replace("ABCDEF", "abcdef")),
+    )
+    m, _, _ = measure(rec)
+    assert m.devices[0].ollama_used_bytes == 1000 * MIB
+    assert m.devices[0].uuid == uuid.replace("ABCDEF", "abcdef")  # B's, as B reports

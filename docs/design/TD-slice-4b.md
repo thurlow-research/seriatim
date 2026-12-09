@@ -51,6 +51,19 @@ every check misses is still a residual risk once committed (§2.7).
   `TMPDIR` (`TEMP`); `shellcheck` is required on Linux in CI (the `CI` variable set) and
   skipped elsewhere when missing.
 
+- **S4b-2a's details** (what the code fixed): `probe` takes `nvidia-smi`'s path, as
+  `NvidiaProbe` passes it, with `settings` and `clock` bound by keyword (§2.2); a step was
+  **cut** when it failed as a timeout fails (a run's `exit_code` null and not refused,
+  `api_ps`'s or the tree's error), its timeout was the time left (under 2 s), and the
+  monotonic clock is past the deadline when it returns, so a replay tells a cut from a
+  timeout by the injected clock alone (§2.1); the report's warnings are the tree's, then
+  each device's `free_only` warning in index order, then `attribution cross-check failed`;
+  a transition report carries no warning, and neither it nor Q18's fallback carries
+  `unexpected_names`, since nothing of a process row is credited there (Q20); a fixture
+  case's `derived` is `{"from": <recording file name>, "edit": <the edit>}`, or null for a
+  case as recorded, and a shape with a memory figure is two cases named `<shape>-<n>g`,
+  `<n>` the size in GB of its first device (Appendix A, Q13).
+
 **Revision 4** applies the rulings S4b-R1 to S4b-R21: §10's Ruling column is filled, and
 text only an unchosen option needed is gone (§1, §2.2, §2.6, §2.7, §6, §7, §9, Appendix A).
 ADR T12's edit records Q16 (a) as a risk the maintainer accepted (§7). Q13 (a) came with a
@@ -432,8 +445,11 @@ give up, and an earlier complete attempt is reported, not lost (§2.2, "The dead
 
 ```python
 # nvidia.py: the probe
-def probe(host: Host, settings: NvidiaSettings, deadline: float, clock: Clock) -> Measured
-# clock: the monotonic time for the deadline, and the wall time for `Measured.at`
+def probe(host: Host, path: str, deadline: float, *, settings: NvidiaSettings,
+          clock: Clock = SYSTEM_CLOCK) -> Measured
+# path: nvidia-smi's, as `which` gave it; bound to settings and clock (functools.partial),
+# it is §2.1's NvidiaProbe. Clock: `monotonic` for the deadline, `wall` for `Measured.at`.
+# NvidiaSettings: `ollama_service` (S4b-2a); S4b-2b adds the parsed CUDA_VISIBLE_DEVICES.
 def ps_vram(models: list[Any]) -> int | None  # Σ size_vram; None: a model's is not valid
 
 # probe_raw.py: the raw calls, imported by nvidia.py, config.py and the capture tool
@@ -1592,6 +1608,12 @@ expectation.
                  "ollama_used_bytes": 8598323200, "usable_bytes": 24920457216,
                  "basis": "free_plus_ollama"}]}}}}
 ```
+
+(A case derived from a recording by an edit (Q13) has `"derived": {"from":
+"capacity-win32-….json", "edit": "…"}`: the handed-over file's name, which names no machine,
+and the edit in words; a case as recorded has `"derived": null`. A shape whose expected
+report carries a memory figure is two cases, `<shape>-24g` and `<shape>-48g` say, the suffix
+the first device's size in GB, which M15 pairs; a case with no suffix has no figure.)
 
 (The figures above illustrate the layout only; the real cases come from recordings, Q13. The
 `expected` of a real case is checked by hand against its raw figures, as §8.1 asks. The keys

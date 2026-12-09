@@ -399,17 +399,26 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     set those numbers from real data. Routing does not use it (REQ-32). Automatic admission
     from measured capacity is a later slice, "Measured fit" (ADR-001 D14).
   - **NVIDIA** (`source: nvidia-smi`). One sample is these steps, in this order:
-    1. **Inventory A:** `nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,memory.free
-       --format=csv,noheader,nounits`.
+    1. **Inventory A:** `nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,memory.free,pci.bus_id
+       --format=csv,noheader,nounits` (the bus id for the index rule below, TD-slice-4b Q12).
     2. **Processes:** `nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory
        --format=csv,noheader,nounits`.
-    3. **Ollama's view:** `GET /api/ps` on the local Ollama.
-    4. **Inventory B:** the same query as step 1.
+    3. **The tree:** the Ollama service's process tree (below), read in every sample, after
+       the process query, so every Ollama process the query lists already existed when the
+       tree was read, and a runner a model load starts during a measurement is found by the
+       sample that lists it.
+    4. **Ollama's view:** `GET /api/ps` on the local Ollama.
+    5. **Inventory B:** the same query as step 1.
 
     Figures are MiB, converted to bytes as × 1 048 576.
     - **The inventory is authoritative.** The process rows' `gpu_uuid` values must be a
       **subset** of the inventory's UUIDs. A device with no process rows has
-      `ollama_used = 0`; an idle GPU is normal, not an error.
+      `ollama_used = 0`; an idle GPU is normal, not an error. An inventory that fails (a
+      non-zero exit, a timeout at its own 2 s, output that is malformed or past the output
+      cap) ends the measurement with its error, and one that lists no device is
+      `unavailable` with the error `nvidia-smi listed no devices`: a host with `nvidia-smi`
+      and no device is a broken GPU host, not one with no GPU. A bracketed inventory memory
+      field (`[N/A]`, `[Not Supported]`) makes the inventory malformed.
     - **Three outcomes of the process query are kept apart:**
       - **Succeeded and empty** (exit 0, no rows): no compute processes.
       - **Failed** (non-zero exit or timeout): attribution is unavailable, and the WDDM rule
@@ -432,8 +441,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         unavailable (below), and the sample counts as a transition (retried). Matching on executable names is
       not enough, because another Ollama could run on the same machine.
       - **Names are compared by basename, case-insensitively.** Windows reports
-        `process_name` as a full path in varying case. Names are only a cross-check: a PID in
-        the tree whose basename is not one of Ollama's executables is logged.
+        `process_name` as a full path in varying case. Names are only a cross-check, on the
+        process rows whose memory is credited: a row whose PID is in the tree and whose
+        basename is not one of Ollama's executables is still counted, and that basename is
+        logged once per PID. The tree's processes without a process row (such as a service
+        wrapper) are not compared (TD-slice-4b Q20).
       - **If the service PID can't be found,** attribution is unavailable.
     - **Usable memory, per device.**
       `usable = min(total, free + ollama_used)`, with `basis: free_plus_ollama`. Each device
@@ -442,8 +454,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       models can be evicted, so they don't reduce capacity; memory used by any other process
       does.
     - **When per-process attribution is unavailable for a device**, it falls back as below.
-      That happens when any row of Ollama's tree on that device has `used_memory` `[N/A]`
-      (as under the Windows WDDM driver), when the process query failed, or when the
+      That happens when any row of Ollama's tree on that device has an unknown
+      `used_memory`: any bracketed value, `[N/A]` (as under the Windows WDDM driver),
+      `[Insufficient Permissions]` and the like (TD-slice-4b Q12). An unknown figure on a
+      row outside the tree changes nothing, since that memory is in `memory.used` already.
+      It also happens when the process query failed, or when the
       service's process tree could not be read, including descendants it was denied
       access to. The process figures and the `/api/ps` credit are never added together
       for the same device. The fallback:
@@ -451,7 +466,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         restricted to one device counts as one):
         `ollama_used = min(Σ size_vram from /api/ps, total − free)`, with
         `basis: free_plus_ps`. So the memory Ollama already holds is still counted as its
-        own, and a second request for a loaded model does not see a smaller GPU.
+        own, and a second request for a loaded model does not see a smaller GPU. Each
+        model's `size_vram` must be an integer of 0 or more; a model whose `size_vram` is
+        missing or anything else makes the `/api/ps` read count as failed (below), so no
+        credit is ever negative or fractional.
       - **More than one visible device:** `/api/ps` doesn't say which device holds what, so
         each device reports `usable = free`, with `basis: free_only`, and a warning.
       - **If `/api/ps` also fails,** `basis: free_only`.
@@ -460,14 +478,29 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **What must agree.** A and B must list the same UUIDs with the same totals.
         `memory.used` and `memory.free` on every device must each differ by at most 1 % of
         that device's total.
-      - **If the device lists or totals differ** on every attempt, there is no pair to
-        compare. The report is `source: unavailable`, with the error `inventory changed`.
-      - **If only the figures differ,** the probe retries, up to 3 times. If none agree,
-        every device reports, from the last attempt, `free_bytes = min(free_A, free_B)`,
-        `used_bytes = max(used_A, used_B)`, `usable = free_bytes` and `basis: free_only`,
-        and the report has `transition: true`.
-      - **Also checked:** `ollama_used ≤ min(used_A, used_B)` on every device. A sample that
-        breaks it counts as a transition.
+      - **Also checked:** `ollama_used ≤ min(used_A, used_B)` on every device whose
+        attribution is available (the tree read, the process query succeeded, the tree's
+        rows numeric). A sample that breaks it is retried.
+      - **Retries.** A sample whose device lists or totals differ, whose figures differ, or
+        whose check fails is retried: up to 3 retries, so at most 4 samples, within the
+        measurement's time bound (TD-slice-4b Q4). The first sample that agrees and passes
+        is reported.
+      - **If none agrees, the last complete sample decides** (TD-slice-4b Q19), whatever
+        the earlier ones gave:
+        - **its device lists or totals differ:** there is no pair to compare. The report
+          is `source: unavailable`, with the error `inventory changed`;
+        - **its figures differ:** every device reports, from that sample,
+          `free_bytes = min(free_A, free_B)`, `used_bytes = max(used_A, used_B)`,
+          `usable = free_bytes` and `basis: free_only`, and the report has
+          `transition: true`;
+        - **its check failed:** that sample is reported with attribution unavailable on
+          every device (the fallback above), with the warning `attribution cross-check
+          failed`, and without `transition`: the inventories agree, so only the
+          attribution is in doubt (TD-slice-4b Q18).
+      - **The time bound.** A sample the measurement's time bound cuts short is
+        incomplete and ignored, and the probe makes no further call; a command cut by it
+        is not a tool failure. If no sample completed, the report is `unavailable` with
+        the error `capacity probe timed out`.
       - **What the check can't catch.** A model that loads and unloads between A and B, or
         memory that moves between Ollama and another process at a constant total. The
         report is therefore a measurement with an uncertainty of up to that 1 % plus one
