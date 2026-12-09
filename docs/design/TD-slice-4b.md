@@ -55,11 +55,15 @@ every check misses is still a residual risk once committed (§2.7).
   `nvidia-smi`'s path, as `NvidiaProbe` passes it, with `settings` and `clock` bound by
   keyword (§2.2). Four gaps the TD left, each filled as below, **proposed in S4b-2a-1, for
   the maintainer's confirmation**:
-  1. **The cut** (built in S4b-2a-2): a step was cut when it failed as a timeout fails (a
-     run's `exit_code` null and not refused, `api_ps`'s or the tree's error), its timeout
-     was the time left (under 2 s), and the monotonic clock is past the deadline when it
-     returns, so a replay tells a cut from a timeout by the injected clock alone (§2.1).
-     *Proposed in S4b-2a-1, for the maintainer's confirmation.*
+  1. **The cut** (built in S4b-2a-2): a step starts only while time is left (the clock
+     before the deadline); at or past it the attempt is cut. A run that timed out
+     (`exit_code` null, not refused, no overflow) was cut when its timeout was the time
+     left (under 2 s), with no clock read, since a host can't time a command out before its
+     timeout. The tree's or `api_ps`'s error was a cut when its timeout was the time left
+     and the monotonic clock, read when it returns, is at or past the deadline less
+     `CUT_SLACK_S` (0.05 s), since Python's `time.monotonic` on Windows ticks every ~15.6 ms
+     and can read one tick short (§2.1). *Proposed in S4b-2a-1, for the maintainer's
+     confirmation.*
   2. **The warnings' order:** the tree's, then each device's `free_only` warning in index
      order, then `attribution cross-check failed`. *Proposed in S4b-2a-1, for the
      maintainer's confirmation.*
@@ -288,10 +292,15 @@ selection (below); the gate and the router never change (REQ-46).
 
 **The deadline.** `deadline` is a monotonic instant. Each command's timeout is the smaller of
 `COMMAND_TIMEOUT_S` (2 s, REQ-16's figure) and what is left (`run(argv, min(2, deadline -
-now))`), and a step that would start with nothing left ends the probe (§2.2, "The deadline";
-Q3). A command whose timeout was what was left, and which ran out, was **cut** by the
-deadline; one that ran out its own 2 s **timed out**. The two are reported differently (§2.2).
-The same holds for `service_tree`'s and `api_ps`'s timeouts. After a cut the probe makes no
+now))`), and a step that would start with nothing left (the clock at or past the deadline)
+ends the probe (§2.2, "The deadline"; Q3). A command whose timeout was what was left (under
+2 s), and which ran out, was **cut** by the deadline, whatever the clock reads after it: a
+host can't time a command out before its timeout. One that ran out its own 2 s **timed
+out**. The two are reported differently (§2.2). `service_tree`'s and `api_ps`'s errors don't
+say whether they timed out, so one is a cut when its timeout was what was left and the
+clock, read when it returns, is at or past the deadline less `nvidia.CUT_SLACK_S` (0.05 s:
+Python's `time.monotonic` on Windows ticks every ~15.6 ms, so it can read short of a
+deadline it has passed). After a cut the probe makes no
 further call and returns, so a probe ends by the deadline plus one `run`'s post-kill wait
 (`KILL_WAIT_S`, §2.4) and its own arithmetic.
 
@@ -343,7 +352,8 @@ answer: `RecordingHost` runs or reads nothing for a refused call. **Each measure
 a fixture measures the same thing every time. `ReplayError` becomes `unavailable`
 (`capacity probe failed: ReplayError`), which the M tests assert never happens for a good
 fixture (M15). A replayed timeout (`exit_code: null`) returns at once: a fixture never
-sleeps; whether it was a cut or a timeout is told by the injected clock, as in M7.
+sleeps; whether it was a cut or a timeout is told by the timeout it was given, which the
+injected clock sets, as in M7.
 
 **The recording doesn't depend on the probes.** `seriatim_node/capture.py` (§2.7) records a
 fixed script of raw calls, not what a probe asks for, so it works from S4b-1, before
@@ -645,8 +655,11 @@ fallback; figures differing on attempts 1 to 3 and the device lists differing on
 give `inventory changed`; the reverse orders give a transition. A fatal step on any attempt
 ends the measurement with its own error (above). M7 tests each.
 
-**The deadline.** An attempt starts only if the deadline hasn't passed; each command's timeout
-is the smaller of 2 s and what is left (§2.1), and so are the tree's and `/api/ps`'s. If the
+**The deadline.** A step starts only while time is left: with the clock at or past the
+deadline the attempt is cut. Each command's timeout is the smaller of 2 s and what is left
+(§2.1), and so are the tree's and `/api/ps`'s; which of their failures are cuts is §2.1's
+rule (a run's timeout under 2 s; the tree's or `/api/ps`'s error with the clock within
+`CUT_SLACK_S` of the deadline or past it). If the
 deadline cuts an attempt short, that attempt is incomplete and ignored, the probe makes no
 further call, and the last **complete** attempt decides as above. If no attempt completed,
 the result is `unavailable`, `capacity probe timed out`. So the deadline
