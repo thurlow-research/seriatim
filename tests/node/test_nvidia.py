@@ -1,15 +1,13 @@
-"""`nvidia.py` (TD-slice-4b §2.2), S4b-2a's parts: M1 to M4 (S4b-2a-1) and M7 with M2's
-two-attempt case (S4b-2a-2).
+"""`nvidia.py` (TD-slice-4b §2.2): M1 to M4 (S4b-2a-1), M7 with M2's two-attempt case
+(S4b-2a-2), and M5, M6 and M8 (S4b-2b).
 
 Each case of the fixture files is replayed through `ReplayHost` and its whole report
 compared with the case's `expected`, written from the raw figures by REQ-16's rules (SPEC
 §8.1), the context settings and `measured_at` aside. Every case is derived from the one
 NVIDIA recording by the edit it states (Q13). Cases a sanitised fixture can't hold (a
-`size_vram` that is a string or a bool) and the deadline's cases, which need a clock, are
-edits of a fixture case made here. Unmarked:
-the inventory failures M13 tests with `failure.json` (S4b-3), the process-query outcomes M5
-tests (S4b-2b), and the interim `NotImplementedError` of a failed process query or a tree
-error, which S4b-2b replaces.
+`size_vram` that is a string or a bool, a bracketed `process_name`, a UUID in upper case)
+and the deadline's cases, which need a clock, are edits of a fixture case made here.
+Unmarked: the inventory failures M13 tests with `failure.json` (S4b-3).
 """
 
 from __future__ import annotations
@@ -36,11 +34,11 @@ from seriatim_node.capacity import (
     report,
 )
 from seriatim_node.capture import check_sanitised
-from seriatim_node.nvidia import Clock, NvidiaSettings, _differ, probe, ps_vram
-from seriatim_node.probe_raw import APPS, INVENTORY
+from seriatim_node.nvidia import CUT_SLACK_S, Clock, NvidiaSettings, _differ, probe, ps_vram
+from seriatim_node.probe_raw import APPS, INVENTORY, Visible, parse_visible
 
 PROBES = Path(__file__).parents[1] / "fixtures" / "probes"
-FILES = ("nvidia_a1.json", "nvidia_a2.json")
+FILES = ("nvidia_a1.json", "nvidia_a2.json", "nvidia_b.json")
 CASES: dict[str, Any] = {}
 for _file in FILES:
     CASES.update(json.loads((PROBES / _file).read_text(encoding="utf-8"))["cases"])
@@ -71,6 +69,25 @@ IDS = {
         "two-devices-tie",
         "two-devices-unknown",
         "two-devices-ps-without-tree-memory",
+    ),
+    "M5": ("apps-exits-non-zero", "apps-times-out", "apps-refused"),
+    "M6": (
+        "tree-not-readable",
+        "service-not-found",
+        "service-manager-did-not-answer",
+        "service-lookup-not-supported",
+        "cross-check-fails-every-attempt",
+        "cross-check-fails-then-passes",
+    ),
+    "M8": (
+        "visible-uuid-one-of-two",
+        "visible-index-bus-order",
+        "hidden-device-process",
+        "visible-uuid-matches-nothing",
+        "visible-index-past-the-end",
+        "visible-mig",
+        "visible-empty",
+        "visible-minus-one",
     ),
     "M7": (
         "figures-within-1-percent",
@@ -157,16 +174,22 @@ def path(rec: Recording) -> str:
     return found
 
 
+def settings(rec: Recording) -> NvidiaSettings:
+    """The recording's settings, as load parses them (§2.6)."""
+    visible = parse_visible(rec.cuda_visible_devices, rec.cuda_device_order)
+    return NvidiaSettings(rec.ollama_service, visible)
+
+
 def measure(
     rec: Recording, *, deadline: float = 1e9, step: float = 1.0
 ) -> tuple[Measured, ReplayHost, Stepping]:
-    """Replays `rec` with its own path and service. The wall clock moves with the monotonic
-    one, so `Measured.at` shows which call it was read after."""
+    """Replays `rec` with its own path, service and visible devices. The wall clock moves
+    with the monotonic one, so `Measured.at` shows which call it was read after."""
     replay = ReplayHost(rec)
     ticks = Ticks()
     host = Stepping(replay, ticks, step)
     clock = Clock(ticks, lambda: WALL + ticks.t)
-    m = probe(host, path(rec), deadline, settings=NvidiaSettings(rec.ollama_service), clock=clock)
+    m = probe(host, path(rec), deadline, settings=settings(rec), clock=clock)
     return m, replay, host
 
 
@@ -214,7 +237,7 @@ def test_every_case_is_derived_sanitised_trimmed_and_at_two_sizes():
         if sized:
             shapes.setdefault(shape(name), set()).add(sized.group(1))
         else:  # only a report with no memory figure is at one size (Q13)
-            assert case["expected"]["source"] == "unavailable", name
+            assert case["expected"]["source"] in ("unavailable", "none"), name
     assert all(sizes == {"24", "48"} for sizes in shapes.values()), shapes
     assert {s for group in IDS.values() for s in group} == {shape(n) for n in CASES}
 
@@ -394,19 +417,54 @@ def test_a_transition_keeps_the_trees_warning():
     assert doc(m) == {**transition(4), "warnings": [warning]}
 
 
+@pytest.mark.td("M5")
 def test_a_failure_that_is_no_cut_is_the_steps_own():
     rec = recording(EVERY)
-    with pytest.raises(NotImplementedError):  # S4b-2b: the fallback; its own 2 s ran out
-        measure(with_attempt(rec, 1, apps=CUT["apps"]), step=1.0)
-    with pytest.raises(NotImplementedError):  # an error 0.5 s before the deadline: no cut
-        tree = with_attempt(rec, 1, service_tree=CUT["service_tree"])
-        measure(tree, deadline=AT["service_tree"] + 1.5, step=1.0)
-    with pytest.raises(NotImplementedError):  # a refusal is no timeout, whatever the clock
-        measure(with_attempt(rec, 1, apps=Ran(None, "", refused=True)), deadline=7.0, step=1.0)
+    # The process query ran out its own 2 s: a failed query, so the attempt completes.
+    m, replay, _ = measure(with_attempt(rec, 1, apps=CUT["apps"]), step=1.0)
+    assert doc(m) == transition(4)
+    assert replay.attempts_used == 4
+    # A tree error 0.5 s before the deadline: no cut, so `/api/ps` is still read.
+    tree = with_attempt(rec, 1, service_tree=CUT["service_tree"])
+    m, replay, _ = measure(tree, deadline=AT["service_tree"] + 1.5, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == "api_ps"
+    # A refusal is no timeout, whatever its timeout: the tree is still read.
+    refused = with_attempt(rec, 1, apps=Ran(None, "", refused=True))
+    m, replay, _ = measure(refused, deadline=AT["apps"] + 1.5, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == "service_tree"
     m, _, _ = measure(with_attempt(rec, 1, inventory_b=CUT["inventory_b"]), step=1.0)
     assert m.error == "nvidia-smi timed out"
     m, _, _ = measure(with_attempt(rec, 1, api_ps=CUT["api_ps"]), step=1.0)  # a failed read
     assert doc(m) == transition(4)
+
+
+# The cut's slack (§2.1): a tree or `/api/ps` error with the clock `CUT_SLACK_S` short of the
+# deadline is the deadline's; a millisecond more short, and it is the step's own failure.
+SLACK = {"service_tree": "api_ps", "api_ps": "inventory_b"}  # each step, and the call after it
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", list(SLACK))
+def test_an_error_exactly_the_slack_short_of_the_deadline_is_a_cut(call):
+    rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
+    deadline = AT[call] + 1.0 + CUT_SLACK_S  # the step returns at AT + 1 s
+    assert AT[call] + 1.0 == deadline - CUT_SLACK_S  # exact in binary floating point
+    m, replay, _ = measure(rec, deadline=deadline, step=1.0)
+    assert doc(m) == transition(1)
+    assert replay.calls[-1] == call  # no call after the cut
+
+
+@pytest.mark.td("M7")
+@pytest.mark.parametrize("call", list(SLACK))
+def test_an_error_a_millisecond_more_short_is_no_cut(call):
+    rec = with_attempt(recording(EVERY), 1, **{call: CUT[call]})
+    m, replay, _ = measure(rec, deadline=AT[call] + 1.0 + 0.051, step=1.0)
+    assert replay.calls[-1] == SLACK[call]  # the next step started: no cut
+    # The tree's error leaves `/api/ps` to run into the deadline, so inventory B is cut;
+    # `/api/ps`'s failure leaves inventory B, which completes the attempt.
+    assert doc(m) == transition(1 if call == "service_tree" else 2)
 
 
 # --- Inventory and process-query failures (M13's and M5's, S4b-3 and S4b-2b) ---------------------
@@ -434,6 +492,7 @@ def test_an_inventory_failure_is_fatal(call, ran, error):
     assert m == Measured("unavailable", error=error)
 
 
+@pytest.mark.td("M5")
 @pytest.mark.parametrize(
     "apps",
     [
@@ -448,18 +507,63 @@ def test_a_malformed_process_query_is_fatal(apps):
     assert m == Measured("unavailable", error="malformed nvidia-smi output")
 
 
+@pytest.mark.td("M5")
+def test_a_process_query_that_succeeds_empty_is_attribution_with_nothing():
+    m, _, _ = measure(recording(IDLE))  # exit 0, no rows
+    assert [(d.basis, d.ollama_used_bytes) for d in m.devices] == [("free_plus_ollama", 0)]
+
+
+@pytest.mark.td("M5")
+def test_a_process_query_cut_by_the_deadline_is_incomplete_never_the_fallback():
+    rec = recording("apps-times-out-24g")
+    m, replay, _ = measure(rec, deadline=2.5, step=1.0)  # its timeout was the 1.5 s left
+    assert m == Measured("unavailable", error=TIMED_OUT)
+    assert replay.calls == ["inventory_a", "apps"]
+
+
+@pytest.mark.td("M5")
 @pytest.mark.parametrize("apps", [Ran(1, ""), Ran(None, "", refused=True), Ran(None, "")], ids=str)
-def test_until_s4b_2b_a_failed_process_query_raises(apps):
-    with pytest.raises(NotImplementedError):
-        measure(with_attempt(recording(IDLE), 0, apps=apps))
+def test_a_failed_process_query_on_two_devices_is_free_only_on_each(apps):
+    # As `two-devices-unknown`'s rows do: no device has attribution, and several are visible.
+    for size in (24, 48):
+        m, _, _ = measure(with_attempt(recording(f"two-devices-largest-{size}g"), 0, apps=apps))
+        expected = CASES[f"two-devices-unknown-{size}g"]["expected"]
+        assert [d.basis for d in m.devices] == ["free_only", "free_only"]
+        assert [d.ollama_used_bytes for d in m.devices] == [None, None]
+        assert [d.usable_bytes for d in m.devices] == [d.free_bytes for d in m.devices]
+        assert list(m.warnings) == expected["warnings"]
 
 
-def test_until_s4b_2b_a_tree_error_raises():
-    tree = Tree(frozenset(), "Ollama's process tree is not readable")  # as recorded
-    with pytest.raises(NotImplementedError):
-        measure(with_attempt(recording(IDLE), 0, service_tree=tree))
+@pytest.mark.td("M6")
+def test_a_tree_error_on_every_attempt_of_a_transition_keeps_its_warning():
+    error = "Ollama service not found"
+    rec = recording(EVERY)
+    for i in range(len(rec.attempts)):
+        rec = with_attempt(rec, i, service_tree=Tree(frozenset(), error))
+    m, _, _ = measure(rec)
+    assert doc(m) == {**transition(4), "warnings": [f"attribution unavailable: {error}"]}
 
 
+@pytest.mark.td("M6")
+def test_a_tree_error_comes_before_the_trees_own_warnings():
+    warning = "cgroup v1: re-parented runners are not found"
+    tree = Tree(frozenset(), "service manager did not answer", (warning,))
+    m, _, _ = measure(with_attempt(recording("tree-rows-unknown-24g"), 0, service_tree=tree))
+    assert m.warnings == ("attribution unavailable: service manager did not answer", warning)
+
+
+@pytest.mark.td("M6")
+def test_the_cross_check_is_not_made_without_memory_in_api_ps():
+    # One device, attribution available, no tree row with memory, and `/api/ps` holding
+    # none (or failing): nothing to doubt, so the first attempt is reported.
+    for ps in (([], None), (None, "ollama unreachable")):
+        rec = with_attempt(recording("cross-check-fails-every-attempt-24g"), 0, api_ps=ps)
+        m, replay, _ = measure(rec)
+        assert replay.attempts_used == 1
+        assert m.basis == "free_plus_ollama" and m.warnings == ()
+
+
+@pytest.mark.td("M6")
 def test_a_tree_read_with_a_warning_puts_it_in_the_report():
     warning = "cgroup v1: re-parented runners are not found"
     tree = Tree(frozenset({101}), None, (warning,))
@@ -506,3 +610,109 @@ def test_the_uuids_compare_case_insensitively():
     m, _, _ = measure(rec)
     assert m.devices[0].ollama_used_bytes == 1000 * MIB
     assert m.devices[0].uuid == uuid.replace("ABCDEF", "abcdef")  # B's, as B reports
+
+
+# --- Q20: a bracketed `process_name` ------------------------------------------------------------
+
+UNKNOWN_NAMES = ("[Insufficient Permissions]", "[N/A]")
+
+
+@pytest.mark.td("M2")
+@pytest.mark.parametrize("name", UNKNOWN_NAMES)
+def test_a_bracketed_process_name_is_unknown_not_unexpected(name):
+    # A non-admin `nvidia-smi` on Windows prints `[Insufficient Permissions]` for the name;
+    # the capture tool maps it to `proc-<n>`, so the row is written here (Q20, proposed).
+    for size in (24, 48):
+        case = f"cross-check-fails-then-passes-{size}g"
+        rec = recording(case)
+        apps = Ran(0, f"GPU-00000000-0000-0000-0000-000000000000, 101, {name}, 16000\n")
+        m, _, _ = measure(with_attempt(rec, 1, apps=apps))
+        assert doc(m) == CASES[case]["expected"]  # credited through the tree, as ollama.exe
+        assert m.unexpected_names == ()
+
+
+@pytest.mark.td("M2")
+def test_a_name_only_partly_bracketed_is_still_compared():
+    rec = recording("cross-check-fails-then-passes-24g")
+    apps = Ran(0, "GPU-00000000-0000-0000-0000-000000000000, 101, [x]\\proc-0, 16000\n")
+    m, _, _ = measure(with_attempt(rec, 1, apps=apps))
+    assert m.unexpected_names == ((101, "proc-0"),)
+
+
+# --- M8: `CUDA_VISIBLE_DEVICES` -----------------------------------------------------------------
+
+
+@pytest.mark.td("M8")
+@pytest.mark.parametrize("name", ["visible-empty", "visible-minus-one", "visible-mig"])
+def test_a_hidden_or_mig_setting_runs_nothing(name):
+    m, replay, host = measure(recording(name))
+    assert doc(m) == CASES[name]["expected"]
+    assert replay.calls == [] and host.seen == []
+
+
+@pytest.mark.td("M8")
+def test_a_uuid_entry_matches_in_any_case():
+    # The placeholders' hex digits are all digits, so the case is changed in the test.
+    rec = recording("visible-uuid-one-of-two-24g")
+    upper = "GPU-00000000-0000-0000-0000-00000000000A"
+    attempt = rec.attempts[0]
+    rows = {
+        k: Ran(0, getattr(attempt, k).stdout.replace("000000000001", "00000000000a"))
+        for k in ("inventory_a", "apps", "inventory_b")
+    }
+    rec = with_attempt(replace(rec, cuda_visible_devices=upper), 0, **rows)
+    m, _, _ = measure(rec)
+    assert [d.uuid for d in m.devices] == ["GPU-00000000-0000-0000-0000-00000000000a"]
+    assert m.devices[0].basis == "free_plus_ps"
+
+
+@pytest.mark.td("M8")
+def test_a_process_on_a_device_in_neither_set_is_malformed():
+    rec = recording("hidden-device-process-24g")
+    apps = Ran(0, "GPU-00000000-0000-0000-0000-000000000009, 101, ollama.exe, 1\n")
+    m, _, _ = measure(with_attempt(rec, 0, apps=apps))
+    assert m == Measured("unavailable", error="malformed nvidia-smi output")
+
+
+@pytest.mark.td("M8")
+def test_the_hidden_devices_figures_count_nowhere():
+    # The hidden device's figures change between A and B; the visible one's agree.
+    rec = recording("hidden-device-process-24g")
+    b = rec.attempts[0].inventory_b
+    moved = b.stdout.replace("17629, 6694", "1000, 23323")
+    m, replay, _ = measure(with_attempt(rec, 0, inventory_b=Ran(0, moved)))
+    assert doc(m) == CASES["hidden-device-process-24g"]["expected"]
+    assert replay.attempts_used == 1
+
+
+@pytest.mark.td("M8")
+def test_an_entry_matching_nothing_in_inventory_b_is_fatal():
+    # Each inventory is matched as it is: a device gone by B leaves an entry with no device.
+    rec = recording("visible-uuid-one-of-two-24g")
+    b = rec.attempts[0].inventory_b.stdout.splitlines(keepends=True)[0]  # device 0 alone
+    m, replay, _ = measure(with_attempt(rec, 0, inventory_b=Ran(0, b)))
+    assert m == Measured("unavailable", error="CUDA_VISIBLE_DEVICES entry matches no device")
+    assert replay.calls[-1] == "inventory_b"
+
+
+@pytest.mark.td("M8")
+def test_indices_map_through_each_inventorys_own_bus_order():
+    # Attempt 1's B lists the devices on swapped buses, so CUDA index 0 is device 0 there:
+    # A and B show different devices, and attempt 2, as recorded, is reported.
+    name = "visible-index-bus-order-24g"
+    rec = recording(name)
+    first = rec.attempts[0]
+    swapped = (
+        first.inventory_b.stdout.replace("00000000:01:00.0", "bus")
+        .replace("00000000:00:00.0", "00000000:01:00.0")
+        .replace("bus", "00000000:00:00.0")
+    )
+    rec = replace(rec, attempts=(replace(first, inventory_b=Ran(0, swapped)), first))
+    m, replay, _ = measure(rec)
+    assert replay.attempts_used == 2
+    assert doc(m) == CASES[name]["expected"]
+
+
+@pytest.mark.td("M8")
+def test_the_default_setting_shows_every_device():
+    assert NvidiaSettings("ollama-service").visible == Visible("all")

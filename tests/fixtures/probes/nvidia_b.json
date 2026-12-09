@@ -1,0 +1,240 @@
+{"schema": 1,
+ "cases": {
+  "apps-exits-non-zero-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; the process query exits 1, its output dropped; tree [101]; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":1,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}]}},
+  "apps-exits-non-zero-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as apps-exits-non-zero-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":1,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}]}},
+  "apps-times-out-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; the process query times out at its own 2 s (exit_code null), its output dropped; tree [101]; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":null,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}]}},
+  "apps-times-out-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as apps-times-out-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":null,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}]}},
+  "apps-refused-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; the process query refused (an abandoned child still lives), its output dropped; tree [101]; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":null,"overflow":false,"refused":true,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}]}},
+  "apps-refused-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as apps-refused-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":null,"overflow":false,"refused":true,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}]}},
+  "tree-not-readable-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped; the tree's error as recorded (Ollama's process tree is not readable: AccessDenied on a non-admin node); process row 101 proc-0 [Insufficient Permissions], as a non-admin nvidia-smi on Windows prints it; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, proc-0, [Insufficient Permissions]\n"},"service_tree":{"pids":[],"error":"Ollama's process tree is not readable","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: Ollama's process tree is not readable"]}},
+  "tree-not-readable-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as tree-not-readable-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, proc-0, [Insufficient Permissions]\n"},"service_tree":{"pids":[],"error":"Ollama's process tree is not readable","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: Ollama's process tree is not readable"]}},
+  "service-not-found-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped; the tree's error Ollama service not found, no PIDs; no process rows; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"Ollama service not found","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: Ollama service not found"]}},
+  "service-not-found-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as service-not-found-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"Ollama service not found","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: Ollama service not found"]}},
+  "service-manager-did-not-answer-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped; platform linux, nvidia-smi at the POSIX placeholder; the tree's error service manager did not answer (systemctl timed out), no PIDs; no process rows; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "linux", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "/placeholder/nvidia-smi"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"service manager did not answer","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: service manager did not answer"]}},
+  "service-manager-did-not-answer-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as service-manager-did-not-answer-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "linux", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "/placeholder/nvidia-smi"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"service manager did not answer","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: service manager did not answer"]}},
+  "service-lookup-not-supported-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped; platform darwin (a pinned NVIDIA probe on macOS), nvidia-smi at the POSIX placeholder; the tree's error service lookup is not supported on this platform, no PIDs; no process rows; model-0 as recorded"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "darwin", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "/placeholder/nvidia-smi"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"service lookup is not supported on this platform","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: service lookup is not supported on this platform"]}},
+  "service-lookup-not-supported-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as service-lookup-not-supported-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "darwin", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "/placeholder/nvidia-smi"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[],"error":"service lookup is not supported on this platform","warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}],"warnings":["attribution unavailable: service lookup is not supported on this platform"]}},
+  "cross-check-fails-every-attempt-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; attempts 1 to 4 alike; process row 102 ollama.exe 16000 MiB, outside the tree [101] (another Ollama); model-0 as recorded, so the tree holds no memory while /api/ps does"},
+   "attempts_used": 4, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22733305935,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16762714191,"usable_bytes":22733305935,"basis":"free_plus_ps"}],"warnings":["attribution cross-check failed"]}},
+  "cross-check-fails-every-attempt-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as cross-check-fails-every-attempt-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 4, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48503109711,"basis":"free_plus_ps","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16762714191,"usable_bytes":48503109711,"basis":"free_plus_ps"}],"warnings":["attribution cross-check failed"]}},
+  "cross-check-fails-then-passes-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; attempts 1 and 2; tree [101], model-0 as recorded; no process rows in attempt 1, process row 101 ollama.exe 16000 MiB in attempt 2"},
+   "attempts_used": 2, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22747807744,"basis":"free_plus_ollama","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16777216000,"usable_bytes":22747807744,"basis":"free_plus_ollama"}]}},
+  "cross-check-fails-then-passes-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as cross-check-fails-then-passes-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 2, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}},
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48517611520,"basis":"free_plus_ollama","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16777216000,"usable_bytes":48517611520,"basis":"free_plus_ollama"}]}},
+  "visible-uuid-one-of-two-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; a second device, index 1 (used 17629 MiB, free 6694 MiB); process row 101 ollama.exe [N/A] on device 1; tree [101]; model-0 as recorded; cuda_visible_devices device 1's UUID"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:01:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000001, 101, C:\\placeholder\\ollama.exe, [N/A]\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:01:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":23781881935,"basis":"free_plus_ps","devices":[{"index":1,"uuid":"GPU-00000000-0000-0000-0000-000000000001","name":"gpu-1","total_bytes":25769803776,"used_bytes":18485346304,"free_bytes":7019167744,"ollama_used_bytes":16762714191,"usable_bytes":23781881935,"basis":"free_plus_ps"}]}},
+  "visible-uuid-one-of-two-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as visible-uuid-one-of-two-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000001", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:01:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000001, 101, C:\\placeholder\\ollama.exe, [N/A]\n"},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:01:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":49551685711,"basis":"free_plus_ps","devices":[{"index":1,"uuid":"GPU-00000000-0000-0000-0000-000000000001","name":"gpu-1","total_bytes":51539607552,"used_bytes":18485346304,"free_bytes":32788971520,"ollama_used_bytes":16762714191,"usable_bytes":49551685711,"basis":"free_plus_ps"}]}},
+  "visible-index-bus-order-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; a second device, index 1 (used 17629 MiB, free 6694 MiB), on bus 00 and device 0 on bus 01; process rows 101 ollama.exe 16000 MiB on device 0 and 102 ollama.exe 15000 MiB on device 1; tree [101, 102]; model-0 as recorded; cuda_visible_devices 0 with cuda_device_order PCI_BUS_ID"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "0", "cuda_device_order": "PCI_BUS_ID", "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:01:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, C:\\placeholder\\ollama.exe, 16000\nGPU-00000000-0000-0000-0000-000000000001, 102, C:\\placeholder\\ollama.exe, 15000\n"},"service_tree":{"pids":[101,102],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:01:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22747807744,"basis":"free_plus_ollama","devices":[{"index":1,"uuid":"GPU-00000000-0000-0000-0000-000000000001","name":"gpu-1","total_bytes":25769803776,"used_bytes":18485346304,"free_bytes":7019167744,"ollama_used_bytes":15728640000,"usable_bytes":22747807744,"basis":"free_plus_ollama"}]}},
+  "visible-index-bus-order-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as visible-index-bus-order-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "0", "cuda_device_order": "PCI_BUS_ID", "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:01:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000000, 101, C:\\placeholder\\ollama.exe, 16000\nGPU-00000000-0000-0000-0000-000000000001, 102, C:\\placeholder\\ollama.exe, 15000\n"},"service_tree":{"pids":[101,102],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:01:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48517611520,"basis":"free_plus_ollama","devices":[{"index":1,"uuid":"GPU-00000000-0000-0000-0000-000000000001","name":"gpu-1","total_bytes":51539607552,"used_bytes":18485346304,"free_bytes":32788971520,"ollama_used_bytes":15728640000,"usable_bytes":48517611520,"basis":"free_plus_ollama"}]}},
+  "hidden-device-process-24g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; a second device, index 1 (used 17629 MiB, free 6694 MiB); process rows 101 ollama.exe 9000 MiB on device 1 and 102 ollama.exe 16000 MiB on device 0; tree [101, 102]; model-0 as recorded; cuda_visible_devices device 0's UUID"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000000", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:01:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000001, 101, C:\\placeholder\\ollama.exe, 9000\nGPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101,102],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 24576, 17629, 6694, 00000000:01:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":22747807744,"basis":"free_plus_ollama","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":25769803776,"used_bytes":19533922304,"free_bytes":5970591744,"ollama_used_bytes":16777216000,"usable_bytes":22747807744,"basis":"free_plus_ollama"}]}},
+  "hidden-device-process-48g": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "as hidden-device-process-24g, memory.total and memory.free +24576 MiB"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000000", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:01:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":"GPU-00000000-0000-0000-0000-000000000001, 101, C:\\placeholder\\ollama.exe, 9000\nGPU-00000000-0000-0000-0000-000000000000, 102, C:\\placeholder\\ollama.exe, 16000\n"},"service_tree":{"pids":[101,102],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 49152, 18629, 30270, 00000000:00:00.0\n1, GPU-00000000-0000-0000-0000-000000000001, gpu-1, 49152, 17629, 31270, 00000000:01:00.0\n"}}]},
+   "expected": {"source":"nvidia-smi","usable_bytes":48517611520,"basis":"free_plus_ollama","devices":[{"index":0,"uuid":"GPU-00000000-0000-0000-0000-000000000000","name":"gpu-0","total_bytes":51539607552,"used_bytes":19533922304,"free_bytes":31740395520,"ollama_used_bytes":16777216000,"usable_bytes":48517611520,"basis":"free_plus_ollama"}]}},
+  "visible-uuid-matches-nothing": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; model-0 as recorded; cuda_visible_devices a UUID no device has"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "GPU-00000000-0000-0000-0000-000000000002", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"CUDA_VISIBLE_DEVICES entry matches no device"}},
+  "visible-index-past-the-end": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "each attempt from recorded attempt 1 (all 8 alike), the lookup dropped, the tree readable; no process rows; tree [101]; model-0 as recorded; cuda_visible_devices 1 with cuda_device_order PCI_BUS_ID, past the one device"},
+   "attempts_used": 1, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "1", "cuda_device_order": "PCI_BUS_ID", "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": [
+     {"inventory_a":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"},"apps":{"exit_code":0,"overflow":false,"refused":false,"stdout":""},"service_tree":{"pids":[101],"error":null,"warnings":[]},"api_ps":{"models":[{"name":"model-0","size":16762714191,"size_vram":16762714191}],"error":null},"inventory_b":{"exit_code":0,"overflow":false,"refused":false,"stdout":"0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 00000000:00:00.0\n"}}]},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"CUDA_VISIBLE_DEVICES entry matches no device"}},
+  "visible-mig": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "the lookup and every attempt dropped, since nothing is run; cuda_visible_devices a MIG- UUID"},
+   "attempts_used": 0, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "MIG-00000000-0000-0000-0000-000000000000", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": []},
+   "expected": {"source":"unavailable","usable_bytes":null,"basis":null,"devices":[],"error":"MIG devices are not supported"}},
+  "visible-empty": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "the lookup and every attempt dropped, since nothing is run; cuda_visible_devices empty"},
+   "attempts_used": 0, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": []},
+   "expected": {"source":"none","usable_bytes":null,"basis":null,"devices":[],"warnings":["CUDA_VISIBLE_DEVICES hides every GPU"]}},
+  "visible-minus-one": {
+   "derived": {"from": "capacity-win32-20261209T081404Z-7324.json", "edit": "the lookup and every attempt dropped, since nothing is run; cuda_visible_devices -1"},
+   "attempts_used": 0, "trimmed": true,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": "-1", "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": "C:\\placeholder\\nvidia-smi.exe"}},
+    "attempts": []},
+   "expected": {"source":"none","usable_bytes":null,"basis":null,"devices":[],"warnings":["CUDA_VISIBLE_DEVICES hides every GPU"]}}
+ }}
