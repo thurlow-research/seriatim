@@ -1596,7 +1596,7 @@ mutates each part of `nvidia.py` in the PR that tests it:
   `nvidia.py` with its cases in `nvidia_b.json`; with it `nvidia.py` is whole, and the
   settings stay unread until S4b-4 (no guard is needed, as above). Rough fixture bytes: 70
   to 90 KB, M6's four-attempt cross-check cases being the largest, plus about 20 KB of code
-  and tests. **Measured:** about 103 KB in 5 files
+  and tests. **Measured:** about 105 KB in 5 files
   (`nvidia_b.json` 47,881 bytes: 29 cases, 34 recorded attempts), within the gate, so S4b-2b
   is one PR.
 
