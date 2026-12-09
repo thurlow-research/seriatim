@@ -23,7 +23,7 @@ dev = [
     "openapi-spec-validator",
     "jsonschema",
     "pyyaml",
-    "mutmut>=3.9.0,<4",
+    "mutmut>=3.10.0,<4",
     "ruff",
     "mypy",
     # psutil ships no types; mypy --strict needs them (TD-slice-4b Q15).
