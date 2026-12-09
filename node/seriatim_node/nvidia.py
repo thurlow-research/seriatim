@@ -8,7 +8,8 @@ credited to Ollama through the tree only, or, where a tree row's memory is unkno
 S4b-2 is built in three parts (§9). S4b-2a-1, this one, builds the sample, attribution
 through a tree that reads and the multi-device paths, and reports the first complete
 attempt. S4b-2a-2 adds the consistency check of A and B, its retries and the deadline's
-cuts; until then a command's timeout is only the smaller of 2 s and what is left. S4b-2b
+cuts; until then a command's timeout is only the smaller of 2 s and what is left, and a
+step run past the deadline reads as that step's own timeout. S4b-2b
 adds a failed process query and a tree with an error (each the fallback), the cross-check
 and `CUDA_VISIBLE_DEVICES`; until then those two failures raise `NotImplementedError`, which
 the sampler reports as `capacity probe failed: NotImplementedError`. No route reads this
@@ -132,10 +133,10 @@ def _inventory(host: Host, path: str, deadline: float, clock: Clock) -> list[Inv
     ran = host.run((path, *INVENTORY[1:]), _timeout(deadline, clock))
     if ran.refused:
         raise _Fatal(ABANDONED)
+    if ran.overflow:  # also when the child outlived the kill (exit_code None)
+        raise _Fatal(MALFORMED)
     if ran.exit_code is None:
         raise _Fatal(NVIDIA_TIMED_OUT)
-    if ran.overflow:
-        raise _Fatal(MALFORMED)
     if ran.exit_code != 0:
         raise _Fatal(f"nvidia-smi exited {ran.exit_code}")
     try:

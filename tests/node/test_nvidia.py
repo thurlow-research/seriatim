@@ -43,8 +43,6 @@ CASES: dict[str, Any] = {}
 for _file in FILES:
     CASES.update(json.loads((PROBES / _file).read_text(encoding="utf-8"))["cases"])
 SOURCE = "capacity-win32-20261209T081404Z-7324.json"
-PATH = "C:\\placeholder\\nvidia-smi.exe"
-SETTINGS = NvidiaSettings("ollama-service")
 WALL = 1_796_637_600.123
 MIB = 1_048_576
 CONTEXT_KEYS = ("default_num_ctx", "kv_cache_type", "flash_attention", "measured_at")
@@ -132,13 +130,23 @@ def recording(name: str) -> Recording:
     return parse_recording(CASES[name]["recorded"])
 
 
+def path(rec: Recording) -> str:
+    """`nvidia-smi`'s path as the case recorded it, as `NvidiaProbe` passes it."""
+    found = rec.which["nvidia-smi"]
+    assert found is not None
+    return found
+
+
 def measure(
-    rec: Recording, *, deadline: float = 1e9, step: float = 0.0
+    rec: Recording, *, deadline: float = 1e9, step: float = 1.0
 ) -> tuple[Measured, ReplayHost, Stepping]:
+    """Replays `rec` with its own path and service. The wall clock moves with the monotonic
+    one, so `Measured.at` shows which call it was read after."""
     replay = ReplayHost(rec)
     ticks = Ticks()
     host = Stepping(replay, ticks, step)
-    m = probe(host, PATH, deadline, settings=SETTINGS, clock=Clock(ticks, lambda: WALL))
+    clock = Clock(ticks, lambda: WALL + ticks.t)
+    m = probe(host, path(rec), deadline, settings=NvidiaSettings(rec.ollama_service), clock=clock)
     return m, replay, host
 
 
@@ -161,11 +169,18 @@ def with_attempt(rec: Recording, i: int, **calls: Any) -> Recording:
 )
 def test_each_case_reports_its_expected_report(name):
     case = CASES[name]
-    m, replay, _ = measure(recording(name))
+    rec = recording(name)
+    m, replay, host = measure(rec)
     assert doc(m) == case["expected"]
     assert replay.attempts_used == case["attempts_used"]
-    assert m.at == (WALL if m.source == "nvidia-smi" else None)  # inventory B's wall time
+    # Inventory B's wall time: each call takes 1 s, and B is an attempt's fifth.
+    assert m.at == (WALL + 5.0 * case["attempts_used"] if m.source == "nvidia-smi" else None)
     assert m.unexpected_names == UNEXPECTED.get(name, ())
+    for arg, _ in host.seen:  # the recorded path and service, whatever the platform
+        if isinstance(arg, tuple):
+            assert arg[0] == rec.which["nvidia-smi"]
+        elif arg != "api_ps":
+            assert arg == rec.ollama_service
 
 
 def test_every_case_is_derived_sanitised_trimmed_and_at_two_sizes():
@@ -224,16 +239,19 @@ def test_an_answer_without_models_or_error_is_a_failed_read():
 
 
 def test_each_call_runs_the_given_path_with_its_query_and_the_time_left():
-    m, _, host = measure(recording("idle-24g"), deadline=4.5, step=1.0)
+    rec = recording("idle-24g")
+    m, _, host = measure(rec, deadline=4.5, step=1.0)
     assert m.source == "nvidia-smi"
+    smi = "C:\\placeholder\\nvidia-smi.exe"
+    assert path(rec) == smi
     assert (
         host.seen
         == [
-            ((PATH, *INVENTORY[1:]), 2.0),  # the smaller of 2 s and what is left
-            ((PATH, *APPS[1:]), 2.0),
+            ((smi, *INVENTORY[1:]), 2.0),  # the smaller of 2 s and what is left
+            ((smi, *APPS[1:]), 2.0),
             ("ollama-service", 2.0),
             ("api_ps", 1.5),
-            ((PATH, *INVENTORY[1:]), 0.5),
+            ((smi, *INVENTORY[1:]), 0.5),
         ]
     )
 
@@ -251,6 +269,8 @@ ROW = "0, GPU-00000000-0000-0000-0000-000000000000, gpu-0, 24576, 18629, 5694, 0
         (Ran(None, "", refused=True), "an abandoned probe command is still running"),
         (Ran(None, ""), "nvidia-smi timed out"),
         (Ran(-9, "", overflow=True), "malformed nvidia-smi output"),
+        # An overflowing child that outlived the kill (host.py): overflow, not a timeout.
+        (Ran(None, "", overflow=True), "malformed nvidia-smi output"),
         (Ran(0, "0, GPU-x, gpu-0, [N/A], 1, 1, 00000000:00:00.0\n"), "malformed nvidia-smi output"),
         (Ran(0, "\n"), "nvidia-smi listed no devices"),
         (Ran(3, ""), "nvidia-smi exited 3"),
@@ -293,6 +313,31 @@ def test_a_tree_read_with_a_warning_puts_it_in_the_report():
     m, _, _ = measure(with_attempt(recording(IDLE), 0, service_tree=tree))
     assert m.warnings == (warning,)
     assert doc(m) == {**CASES[IDLE]["expected"], "warnings": [warning]}
+
+
+@pytest.mark.td("M4")
+@pytest.mark.parametrize("size", [24, 48])
+def test_several_devices_warn_whether_or_not_api_ps_read(size):
+    # Several devices come before a failed `/api/ps`: each device still warns.
+    name = f"two-devices-unknown-{size}g"
+    rec = with_attempt(recording(name), 0, api_ps=(None, "ollama unreachable"))
+    m, _, _ = measure(rec)
+    assert doc(m) == CASES[name]["expected"]
+    assert len(m.warnings) == 2
+
+
+@pytest.mark.td("M4")
+def test_the_trees_warning_comes_before_the_devices():
+    name = "two-devices-unknown-24g"
+    warning = "cgroup v1: re-parented runners are not found"
+    rec = recording(name)
+    tree = replace(rec.attempts[0].service_tree, warnings=(warning,))
+    m, _, _ = measure(with_attempt(rec, 0, service_tree=tree))
+    assert m.warnings == (
+        warning,
+        "attribution unavailable on device 0: more than one visible device",
+        "attribution unavailable on device 1: more than one visible device",
+    )
 
 
 def test_the_uuids_compare_case_insensitively():
