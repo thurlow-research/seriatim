@@ -125,7 +125,7 @@ jobs:
         id: models
         with:
           path: ppe/data/ollama/models
-          key: ppe-models-ollama-0.40.19-qwen2.5-0.5b-1.5b-all-minilm-22m-v1
+          key: ppe-models-ollama-0.40.21-qwen2.5-0.5b-1.5b-all-minilm-22m-v1
       # node-a runs the sidecar from ppe/data/node (gitignored), mounted read-only: this
       # checkout's package and its runtime dependencies, installed only from uv.lock's hashes,
       # as wheels for the container's Python. No image is built. A local pre-check run stages
@@ -138,18 +138,18 @@ jobs:
         env:
           SERIATIM_PPE_URL: http://127.0.0.1:11434
           SERIATIM_BASE_URL: http://127.0.0.1:11436
-          SERIATIM_PPE_CAPTURE_OUT: ${{ runner.temp }}/ollama-0.40.19.json
+          SERIATIM_PPE_CAPTURE_OUT: ${{ runner.temp }}/ollama-0.40.21.json
         run: >-
           uv run --frozen pytest -m behaviour tests/behaviour -rA
           --junitxml="$RUNNER_TEMP/junit-ppe.xml"
-      # The fresh capture, for review: committed as tests/fixtures/ollama-0.40.19.json when a
+      # The fresh capture, for review: committed as tests/fixtures/ollama-0.40.21.json when a
       # fixture changes (#26; SPEC §8.1). The shape check above compares it with the committed
       # file.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: ppe-capture
-          path: ${{ runner.temp }}/ollama-0.40.19.json
+          path: ${{ runner.temp }}/ollama-0.40.21.json
           if-no-files-found: warn
           retention-days: 30
       - name: What ran

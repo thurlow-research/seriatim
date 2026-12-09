@@ -557,7 +557,7 @@ def test_k3_tables_equal_the_route_pairs_fixture():
 
 @pytest.mark.td("K3")
 def test_k3_every_pair_exists_in_the_route_probe():
-    probe = json.loads((FIXTURES / "ollama-0.40.19.json").read_text(encoding="utf-8"))
+    probe = json.loads((FIXTURES / "ollama-0.40.21.json").read_text(encoding="utf-8"))
     seen = {(r["method"], r["path"]): r["exists"] for r in probe["route_probe"]}
     for cls, pairs in _route_pairs().items():
         for method, path in pairs:
