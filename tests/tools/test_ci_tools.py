@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -193,6 +194,13 @@ def test_changed_files_needs_a_sha():
         b"sha256:abcdef0123456789",
         b"Ruby::Cafe and Foo::Bar::baz and key:::1 and IP:" + b":".join([b"", b"", b"1"]),
         b"2026-11-16T10:00:00.123Z",
+        # Slices are not addresses (#207).
+        b"xs[0::2] and xs[::2] and a[:, 0::2] and a[1::3, ::2] and xs[a::b] and f(x)[::2]",
+        # The unspecified addresses, like 0.0.0.0.
+        b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
+        b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
+        # A version after a "v" word is not an address.
+        b"v1." + b"2.3.4 and V10." + b"0.0.1 and 1.2.3.4.5",
     ],
 )
 def test_ip_allowed_or_not_an_address(text):
@@ -235,6 +243,35 @@ def v6(*groups: str) -> str:
         (f"address:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
         (f"ipv6:{v6('fe80', '', '1')}.", v6("fe80", "", "1")),
         (f"x_y-z:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
+        # Dotted and chained labels don't hide one either (#207).
+        (f"host.ip:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
+        (f"ns:host:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
+        (f"a.b-c.d:host:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
+        ("g:h:i:j:k:l:m:n:o:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # Zero-padded octets, and a dot or name before a dotted quad.
+        (v4("010", "001", "002", "003"), v4("010", "001", "002", "003")),
+        (f".{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
+        (f"name.{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
+        # Brackets that aren't an index (a URL, a list) still hold addresses.
+        (f"http://[{v6('1', '', '2')}]/", v6("1", "", "2")),
+        (f"[{v6('1', '', '2')}]:443", v6("1", "", "2")),
+        (f"x = [{v6('a', '', '2')}]", v6("a", "", "2")),
+        (f"xs[{v6('a', '', '2')}:", v6("a", "", "2")),
+        # A slice needs a short start (an address's first group has four digits), and a
+        # comma counts only inside an open index bracket.
+        (f"Use a, {v6('2600', '', '1')}, or b.", v6("2600", "", "1")),
+        (f"dns: [{v6('2600', '', '1')}]", v6("2600", "", "1")),
+        (f"dns: [x, {v6('2606', '', '2')}]", v6("2606", "", "2")),
+        (f"name,{v6('2600', '', '1')},22", v6("2600", "", "1")),
+        (f"x,{v6('2600', '', '')},y", v6("2600", "", "")),
+        (f"ok,{v6('20', '', '2')},x", v6("20", "", "2")),
+        (f"backend[{v6('2600', '', '1')}]:443", v6("2600", "", "1")),
+        (f"[ref][{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        (f"xs[{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        (f"a[:, {v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        # Only a "v" word marks a version.
+        (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
+        (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
     ],
 )
 def test_ip_disallowed(text, literal):
@@ -243,6 +280,14 @@ def test_ip_disallowed(text, literal):
 
 def test_ip_reports_line_numbers():
     assert ip_literals.find(f"a\nb\n{v4(10, 0, 0, 1)}\n".encode()) == [(3, v4(10, 0, 0, 1))]
+
+
+@pytest.mark.parametrize("text", [b"ab:" * 5000 + b"zz", b"a:" * 5000 + b"g", b"1:" * 5000 + b"g"])
+def test_ip_long_colon_runs_take_linear_time(text):
+    # A quadratic or worse match takes minutes on these; linear takes milliseconds.
+    start = time.monotonic()
+    ip_literals.find(text * 4)
+    assert time.monotonic() - start < 2
 
 
 # --- git fixtures -------------------------------------------------------------------------
@@ -290,6 +335,62 @@ def commit(repo: Path, files: dict[str, str | None], message: str = "change") ->
     run_git(repo, "add", "-A")
     run_git(repo, "commit", "-q", "-m", message)
     return run_git(repo, "rev-parse", "HEAD")
+
+
+# --- IP literals over the repository (REQ-51, #207) ---------------------------------------
+
+
+@needs_git
+def test_ip_scans_the_whole_repo_from_a_subdirectory(repo, monkeypatch, capsys):
+    commit(repo, {"top.txt": f"host {v4(10, 9, 8, 7)}\n", "sub/dir/ok.txt": "fine\n"})
+    monkeypatch.chdir(repo / "sub" / "dir")
+    assert ip_literals.main() == 1
+    out = capsys.readouterr().out
+    assert "file=top.txt,line=1::IP literal" in out and v4(10, 9, 8, 7) in out
+
+
+@needs_git
+def test_ip_skips_submodules_and_missing_files(repo, monkeypatch, capsys):
+    head = run_git(repo, "rev-parse", "HEAD")
+    run_git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+    commit(repo, {"gone.txt": "x\n"})
+    (repo / "gone.txt").unlink()  # tracked, deleted from the working tree
+    monkeypatch.chdir(repo)
+    assert ip_literals.tracked_files() == ["README"]
+    assert ip_literals.main() == 0
+    assert "no disallowed IP literals" in capsys.readouterr().out
+
+
+@needs_git
+def test_ip_lists_an_unmerged_file_once(repo, monkeypatch):
+    commit(repo, {"c.txt": "base\n"})
+    run_git(repo, "checkout", "-q", "-b", "other")
+    commit(repo, {"c.txt": "other\n"})
+    run_git(repo, "checkout", "-q", "main")
+    commit(repo, {"c.txt": "main\n"})
+    run_git(repo, "merge", "-q", "other", check=False)  # conflicts: c.txt has stages 1-3
+    monkeypatch.chdir(repo)
+    assert ip_literals.tracked_files() == ["README", "c.txt"]
+
+
+@needs_git
+@posix_only
+def test_ip_skips_symlinks_and_reads_any_file_name(repo, monkeypatch, capsys):
+    (repo / "adir").mkdir()
+    (repo / "adir" / "f.txt").write_text("ok\n")
+    os.symlink("adir", repo / "to_dir")
+    os.symlink("nowhere", repo / "dangling")
+    try:
+        (repo / os.fsdecode(b"bad\xff.txt")).write_text(f"{v4(10, 0, 0, 2)}\n")
+    except OSError:
+        pytest.skip("this file system refuses a name that isn't UTF-8")
+    commit(repo, {})
+    monkeypatch.chdir(repo)
+    assert sorted(ip_literals.tracked_files()) == sorted(
+        ["README", "adir/f.txt", os.fsdecode(b"bad\xff.txt")]
+    )
+    assert ip_literals.main() == 1
+    assert "file=bad\\xff.txt,line=1" in capsys.readouterr().out
 
 
 # --- PR size (REQ-63) ---------------------------------------------------------------------

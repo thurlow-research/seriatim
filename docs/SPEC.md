@@ -1776,18 +1776,25 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
   are welcome and that features start as an issue.
 - **REQ-51. No identifying data.**
   - The repository holds no host names, no IP addresses other than the allowed ones, and no
-    keys or tokens. The allowed addresses are loopback (`127.0.0.0/8` and `::1`), `0.0.0.0`
-    and the RFC 5737 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`,
-    `203.0.113.0/24`).
+    keys or tokens. The allowed addresses are loopback (`127.0.0.0/8` and `::1`), the
+    unspecified addresses (`0.0.0.0` and `::`, however written) and the RFC 5737
+    documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
     - An IPv4-mapped IPv6 address (in `::ffff:0:0/96`, the IPv4 part written dotted or in
       hex) is judged by the IPv4 address it maps to, so a hex form can't hide a private
       address.
     - Every other IPv6 address is refused, the IPv6 documentation prefix (RFC 3849)
-      included. A bare `::` is punctuation, not an address.
-    - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor a label
-      straight before one (`IP:`, `address:`, any word starting with a letter or `_`)
-      hides it. `Ruby::Cafe`-style names, `std::vector` and hash prefixes such as
-      `sha256:` are not addresses.
+      included.
+    - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
+      straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
+      `_`, dots allowed; up to 32 of them) hides it. Nor does a dot or a name before a dotted quad, or
+      zero-padded octets. `Ruby::Cafe`-style names, `std::vector`, hash prefixes such as
+      `sha256:` and versions after a `v` word (`v1.2.3.4`) are not addresses.
+    - Nor is a slice: a start of at most three hex digits, `::` and a step, inside an index
+      bracket (`xs[0::2]`, `xs[a::b]`), or decimal after a comma inside one
+      (`a[:, 0::2]`). A start of four hex digits is always an address's first group.
+    - The check scans every tracked regular file of the whole repository, from wherever it
+      runs. Submodules, symlinks and tracked files missing from the working tree are
+      skipped.
   - It holds no personal names other than the licence's copyright line, and no
     developer-workflow tooling.
   - CI enforces this (REQ-63).
