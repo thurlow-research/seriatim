@@ -6,7 +6,7 @@ maintainer ruled Q13 (a) and Q16 (a) himself, and the review proxy decided the o
 its comment on #38 (7492508863), about PR #170, which he left standing. The rulings are recorded as S4b-R1 to S4b-R21: S4b-Rn rules
 Qn (§10). Q1 is SPEC §10's open question S4b-Q1, so S4b-R1 rules it (a).
 
-Enforced: no
+Enforced: yes
 
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4b's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
@@ -1663,7 +1663,7 @@ the context settings and `measured_at` aside.
 | S4b-2b | `nvidia.py`'s process-query failures and fallback, tree errors, the cross-check and the `CUDA_VISIBLE_DEVICES` filter; `tests/fixtures/probes/nvidia_b.json`, `test_nvidia.py`; the rest of SPEC REQ-16's NVIDIA text (§7) | M5, M6, M8 | S4b-2a-2 |
 | S4b-3 | `apple.py`, `apple.json`, `none.json`, `failure.json`, `test_apple.py`, the selection in `capacity.py`, `test_capacity.py`'s fixture and lint tests (M15, M16 over the five probe modules), `test_host.py`'s real-probe test (CP6); SPEC REQ-16's Apple and `none` text, §8.1's memory sizes (Q13) | M9–M13, M15, M16, K-CAP1 (the M reports), CP6 | S4b-1b, S4b-2b, an Apple recording and a `none` one |
 | S4b-4 | the wiring: `status.py`, `app.py`, `config.py` and `.env.example`, the harness, `test_status.py`, `test_http_status.py` (CP2 and K-CAP1's status part), `test_config.py`, `test_process.py`, M16's scan extended to `config.py`'s S4b settings in `test_capacity.py`; the S4a tests of Appendix B; SPEC REQ-5, REQ-16, REQ-22, REQ-23, REQ-53; ADR T12; TD-slice-4a's ST4 (§7) | CP1–CP3, K-CAP1 (the status documents) | S4b-2b, S4b-3 |
-| S4b-5 | the PPE (Q1): `compose.yaml`'s one variable, P12 in `test_sidecar.py`; SPEC §8.3, §9's rulings, §10's S4b-Q1; the ADR §10 row; `Enforced: yes`. Closes #38 | P12 | S4b-4 |
+| S4b-5 | the PPE (Q1): `compose.yaml`'s one variable, P12 in `test_sidecar.py`; SPEC §8.3, §9's rulings, §10's S4b-Q1; the ADR §10 row; `Enforced: yes`. Closes #38. **Done** | P12 | S4b-4 |
 
 **Why this split.** mutmut mutates every changed Python file whole. `app.py` and `status.py`
 change once, in S4b-4. The probes are new modules, mutated alone, and reviewed one after
