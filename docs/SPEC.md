@@ -1803,7 +1803,9 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       string, single, double or triple-quoted, such as `a["(", 0::2]`, doesn't count; a
       string may have opened before the 200 characters looked at). With a space
       before the bracket (`xs [0::2]`), which prose has too, the start is one decimal
-      digit. Slices are recognised within one line (the 200 characters before them). A
+      digit. Slices are recognised within one line (the 200 characters before them),
+      and the closing `]` or `,` must come within the 80 characters after them,
+      only spaces and tabs between; one further away is reported as an address. A
       start of four hex digits is always an address's first group.
     - The check scans every tracked regular file of the whole repository, from wherever it
       runs. Submodules, symlinks and tracked files missing from the working tree are

@@ -241,6 +241,14 @@ def test_ip_allowed_or_not_an_address(text):
     assert ip_literals.find(text) == []
 
 
+@pytest.mark.parametrize("spaces, reported", [(79, False), (80, True)])
+def test_ip_slice_closing_bracket_within_80(spaces, reported):
+    # REQ-51: a slice's "]" must come within the 80 characters after it (#213 review F10).
+    literal = "::".join(("1", "2"))
+    found = ip_literals.find(("xs[" + literal + " " * spaces + "]").encode())
+    assert bool(found) is reported
+
+
 def v4(*octets: int) -> str:
     """Build an address at run time, so the IP-literal check doesn't flag this file."""
     return ".".join(map(str, octets))
