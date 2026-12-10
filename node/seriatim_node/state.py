@@ -1,0 +1,423 @@
+"""The admin switch's durable state: `node-state.json` (SPEC REQ-19a; TD-slice-4c §2.1).
+
+This module owns the file and nothing else: its format, the per-OS state directory, the
+atomic and durable write (POSIX and Windows), the fail-closed read, the ownership check and
+`seriatim-node init-state`. The switch that uses it, its admin lock and its commit point are
+`admin.py`'s (S4c-2).
+
+Every OS call of a write goes through an `Fs`, so tests inject a failure at each step (AS7,
+AS8) without a real disk fault.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal, Protocol
+
+log = logging.getLogger(__name__)
+
+FILE_NAME = "node-state.json"
+FORMAT = 1
+ZERO_EPOCH = "0" * 32
+MISSING: Literal["state file missing"] = "state file missing"
+UNREADABLE: Literal["state file unreadable"] = "state file unreadable"
+NO_DIRECTORY = "state directory missing: re-run the install step"
+MOVE_RETRIES = 5  # MoveFileExW's retries on a sharing or access-denied error (REQ-19a)
+MOVE_RETRY_S = 0.1
+_EPOCH = re.compile(r"^[0-9a-f]{32}$")
+_FIELDS = ("offline", "reason", "since", "changed_by", "epoch", "revision")
+_STALE = re.compile(r"^node-state\.json\..+\.tmp$")
+# Windows error codes MoveFileExW's failure is retried on.
+_ERROR_ACCESS_DENIED = 5
+_ERROR_SHARING_VIOLATION = 32
+
+
+@dataclass(frozen=True)
+class AdminState:
+    """The persisted admin state (contract `AdminState`, without the derived light)."""
+
+    offline: bool
+    reason: str | None
+    since: str | None  # RFC 3339 UTC
+    changed_by: str | None  # the key id; None in test mode and after init-state
+    epoch: str  # 32 lowercase hex characters, never the zero epoch
+    revision: int  # >= 0
+
+
+@dataclass(frozen=True)
+class Lost:
+    """No usable state: the node starts offline in a new epoch (REQ-19a). `reason` is the
+    operator-facing one; `detail` says why, for the `ERROR` line."""
+
+    reason: Literal["state file missing", "state file unreadable"]
+    detail: str
+
+
+@dataclass(frozen=True)
+class Written:
+    pass
+
+
+@dataclass(frozen=True)
+class FailedBefore:
+    """Failed before the rename: nothing changed, the temporary file is gone."""
+
+    error: str
+
+
+@dataclass(frozen=True)
+class FailedAfter:
+    """Failed after the rename: the file may hold the new state, which may not survive a
+    power loss."""
+
+    error: str
+
+
+WriteResult = Written | FailedBefore | FailedAfter
+
+
+@dataclass(frozen=True)
+class InitResult:
+    outcome: Literal["created", "already", "unreadable", "failed"]
+    detail: str = ""
+
+
+def new_epoch() -> str:
+    """32 random lowercase hex characters, never the zero epoch."""
+    while True:
+        epoch = secrets.token_hex(16)
+        if epoch != ZERO_EPOCH:
+            return epoch
+
+
+def default_state_dir(platform: str = sys.platform, env: Mapping[str, str] = os.environ) -> Path:
+    """The persistent state directory per OS (REQ-19a), separate from the lock directory."""
+    if platform == "win32":
+        return Path(env.get("ProgramData", r"C:\ProgramData")) / "seriatim" / "state"
+    if platform == "darwin":
+        return Path("/Library/Application Support/seriatim/state")
+    return Path("/var/lib/seriatim")
+
+
+# --- the file's format ---------------------------------------------------------------------
+
+
+def encode(state: AdminState) -> bytes:
+    return (json.dumps({"format": FORMAT, **asdict(state)}, indent=2) + "\n").encode()
+
+
+def decode(data: bytes) -> AdminState:
+    """The state in `data`, or `ValueError` naming what is wrong. Strict (TD §2.1): exactly
+    the six fields and `format: 1`, each of its type."""
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"not JSON: {e}") from None
+    if not isinstance(doc, dict):
+        raise ValueError("not a JSON object")
+    keys = set(doc)
+    expected = {"format", *_FIELDS}
+    if keys != expected:
+        extra, missing = sorted(keys - expected), sorted(expected - keys)
+        raise ValueError(f"keys: extra {extra}, missing {missing}")
+    if type(doc["format"]) is not int or doc["format"] != FORMAT:
+        raise ValueError(f"format {doc['format']!r}")
+    if type(doc["offline"]) is not bool:
+        raise ValueError("offline is not a boolean")
+    for name in ("reason", "since", "changed_by"):
+        if doc[name] is not None and not isinstance(doc[name], str):
+            raise ValueError(f"{name} is not a string or null")
+    epoch = doc["epoch"]
+    if not isinstance(epoch, str) or not _EPOCH.match(epoch) or epoch == ZERO_EPOCH:
+        raise ValueError("epoch is not 32 lowercase hex characters, or is the zero epoch")
+    if type(doc["revision"]) is not int or doc["revision"] < 0:
+        raise ValueError("revision is not an integer >= 0")
+    if not doc["offline"] and doc["reason"] is not None:
+        raise ValueError("an online state with a reason")
+    return AdminState(**{name: doc[name] for name in _FIELDS})
+
+
+# --- the OS seam ---------------------------------------------------------------------------
+
+
+class Fs(Protocol):
+    def exists(self, path: Path) -> bool: ...
+    def mkdir(self, path: Path, mode: int) -> None: ...
+    def open_excl(self, path: Path, mode: int) -> int: ...
+    def write(self, fd: int, data: bytes) -> None: ...
+    def fsync(self, fd: int) -> None: ...
+    def close(self, fd: int) -> None: ...
+    def replace(self, src: Path, dst: Path) -> None: ...
+    def fsync_dir(self, path: Path) -> None: ...
+    def move_file_ex(self, src: Path, dst: Path) -> None: ...
+    def remove(self, path: Path) -> None: ...
+
+
+def _full_fsync(fd: int) -> None:
+    """fsync, or on macOS `F_FULLFSYNC`, since macOS's fsync doesn't flush the drive's cache."""
+    if sys.platform == "darwin":  # pragma: no cover - macOS only
+        import fcntl
+
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)  # type: ignore[attr-defined,unused-ignore]
+    else:
+        os.fsync(fd)
+
+
+class RealFs:
+    """The real OS calls (the default `Fs`)."""
+
+    def exists(self, path: Path) -> bool:
+        return os.path.lexists(path)
+
+    def mkdir(self, path: Path, mode: int) -> None:
+        os.mkdir(path, mode)
+        if sys.platform != "win32":
+            os.chmod(path, mode)  # the umask may have taken bits off; never adds any
+
+    def open_excl(self, path: Path, mode: int) -> int:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        return os.open(path, flags, mode)
+
+    def write(self, fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def fsync(self, fd: int) -> None:
+        _full_fsync(fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def replace(self, src: Path, dst: Path) -> None:
+        os.replace(src, dst)
+
+    def fsync_dir(self, path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            _full_fsync(fd)
+        finally:
+            os.close(fd)
+
+    def move_file_ex(self, src: Path, dst: Path) -> None:  # pragma: no cover - Windows only
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        flags = 0x1 | 0x8  # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if not kernel32.MoveFileExW(str(src), str(dst), flags):
+            code = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+            raise OSError(None, ctypes.FormatError(code), str(src), code)  # type: ignore[attr-defined,unused-ignore]
+
+    def remove(self, path: Path) -> None:
+        os.remove(path)
+
+
+REAL_FS: Fs = RealFs()
+
+
+# --- writing -------------------------------------------------------------------------------
+
+
+def _discard(fs: Fs, path: Path) -> None:
+    try:
+        if fs.exists(path):
+            fs.remove(path)
+    except OSError as e:
+        log.warning("cannot remove the temporary state file %s: %s", path, e)
+
+
+def _retryable(e: OSError) -> bool:
+    return getattr(e, "winerror", None) in (_ERROR_ACCESS_DENIED, _ERROR_SHARING_VIOLATION)
+
+
+def write_atomic(
+    directory: Path,
+    state: AdminState,
+    *,
+    create_dir: bool = False,
+    fs: Fs = REAL_FS,
+    platform: str = sys.platform,
+    sleep: Callable[[float], None] = time.sleep,
+) -> WriteResult:
+    """Write `state` atomically and durably (REQ-19a; TD §2.1). Runs in a worker thread.
+
+    A missing directory is created (mode 0700) only with `create_dir`, which `init-state` and
+    test mode pass: in production its parent is an administrator's, so it is the install
+    step's to recreate (TD §2.1)."""
+    if not fs.exists(directory):
+        if not create_dir:
+            return FailedBefore(NO_DIRECTORY)
+        try:
+            fs.mkdir(directory, 0o700)
+        except OSError as e:
+            return FailedBefore(f"cannot create {directory}: {e}")
+    target = directory / FILE_NAME
+    tmp = directory / f"{FILE_NAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        fd = fs.open_excl(tmp, 0o600)
+    except OSError as e:
+        return FailedBefore(f"cannot open {tmp}: {e}")
+    try:
+        try:
+            fs.write(fd, encode(state))
+            fs.fsync(fd)
+        finally:
+            fs.close(fd)
+    except OSError as e:
+        _discard(fs, tmp)
+        return FailedBefore(f"cannot write {tmp}: {e}")
+
+    if platform == "win32":
+        return _move_windows(fs, tmp, target, sleep)
+    try:
+        fs.replace(tmp, target)
+    except OSError as e:
+        _discard(fs, tmp)
+        return FailedBefore(f"cannot rename {tmp}: {e}")
+    try:
+        fs.fsync_dir(directory)
+    except OSError as e:
+        return FailedAfter(f"cannot fsync {directory}: {e}")
+    return Written()
+
+
+def _move_windows(fs: Fs, tmp: Path, target: Path, sleep: Callable[[float], None]) -> WriteResult:
+    """MoveFileExW with write-through: the rename and its flush are one call, so on a failure
+    the temporary file's existence says which side of the rename it is on (REQ-19a)."""
+    for attempt in range(MOVE_RETRIES + 1):
+        try:
+            fs.move_file_ex(tmp, target)
+            return Written()
+        except OSError as e:
+            if _retryable(e) and attempt < MOVE_RETRIES:
+                sleep(MOVE_RETRY_S)
+                continue
+            if fs.exists(tmp):
+                _discard(fs, tmp)
+                return FailedBefore(f"cannot move {tmp}: {e}")
+            return FailedAfter(f"the move of {tmp} failed after the rename: {e}")
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def remove_stale(directory: Path, fs: Fs = REAL_FS) -> list[Path]:
+    """Remove the temporary files a kill mid-write left (TD §2.1), after the file is read."""
+    removed: list[Path] = []
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return removed
+    for name in names:
+        if _STALE.match(name):
+            path = directory / name
+            try:
+                fs.remove(path)
+                removed.append(path)
+            except OSError as e:
+                log.warning("cannot remove the stale temporary state file %s: %s", path, e)
+    return removed
+
+
+# --- reading -------------------------------------------------------------------------------
+
+
+def check_ownership(
+    directory: Path,
+    test_mode: bool,
+    *,
+    lstat: Callable[[Path], os.stat_result] = os.lstat,
+    euid: int | None = None,
+) -> str | None:
+    """None if `directory` and its parents are as REQ-19a requires on POSIX, else what is
+    wrong, naming the path and the bit (TD §2.1). In test mode only the directory itself is
+    checked, since CI's temporary directories sit under parents that are not root's."""
+    me = os.geteuid() if euid is None else euid  # type: ignore[attr-defined,unused-ignore]
+    st = lstat(directory)
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{directory} is not a directory"
+    if st.st_uid != me:
+        return f"{directory} is owned by uid {st.st_uid}, not the sidecar's uid {me}"
+    if st.st_mode & 0o077:
+        return f"{directory} has group or other permission bits ({stat.filemode(st.st_mode)})"
+    if test_mode:
+        return None
+    for parent in directory.parents:
+        st = lstat(parent)
+        if st.st_uid != 0:
+            return f"{parent} is owned by uid {st.st_uid}, not root"
+        if st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return f"{parent} is group or other writable ({stat.filemode(st.st_mode)})"
+    return None
+
+
+def load(
+    directory: Path,
+    *,
+    test_mode: bool = False,
+    platform: str = sys.platform,
+    lstat: Callable[[Path], os.stat_result] = os.lstat,
+) -> AdminState | Lost:
+    """The persisted state, or `Lost` (REQ-19a: a missing directory or file, or a file that
+    can't be read or parsed). A failed ownership check is `state file unreadable`, logged at
+    `ERROR` naming the path and the bit (TD §2.1)."""
+    if not os.path.lexists(directory):
+        return Lost(MISSING, f"{directory} does not exist")
+    if platform != "win32":
+        try:
+            problem = check_ownership(directory, test_mode, lstat=lstat)
+        except OSError as e:
+            problem = f"cannot check {directory}: {e}"
+        if problem:
+            log.error("state directory refused: %s", problem)
+            return Lost(UNREADABLE, problem)
+    path = directory / FILE_NAME
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return Lost(MISSING, f"{path} does not exist")
+    except OSError as e:
+        return Lost(UNREADABLE, f"cannot read {path}: {e}")
+    try:
+        return decode(data)
+    except ValueError as e:
+        return Lost(UNREADABLE, f"{path}: {e}")
+
+
+# --- init-state ----------------------------------------------------------------------------
+
+
+def init_state(directory: Path, *, fs: Fs = REAL_FS, platform: str = sys.platform) -> InitResult:
+    """`seriatim-node init-state` (REQ-19a): an online state with a new epoch. A valid file
+    is left unchanged; an unreadable one is never overwritten. Creates the directory (0700)
+    if it is missing; an existing one owned by this account is set to 0700, since an install
+    step or a container volume makes it with the default umask (TD-slice-4c §2.1, S4c-1)."""
+    if fs.exists(directory) and platform != "win32":
+        try:
+            st = os.lstat(directory)
+            if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o700:  # type: ignore[attr-defined,unused-ignore]
+                os.chmod(directory, 0o700)
+        except OSError as e:
+            return InitResult("failed", f"cannot set {directory}'s mode: {e}")
+    path = directory / FILE_NAME
+    if fs.exists(path):
+        try:
+            decode(path.read_bytes())
+        except (OSError, ValueError) as e:
+            return InitResult("unreadable", f"{path}: {e}")
+        return InitResult("already", str(path))
+    state = AdminState(
+        offline=False, reason=None, since=None, changed_by=None, epoch=new_epoch(), revision=0
+    )
+    result = write_atomic(directory, state, create_dir=True, fs=fs, platform=platform)
+    if isinstance(result, Written):
+        return InitResult("created", str(path))
+    return InitResult("failed", result.error)

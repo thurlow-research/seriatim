@@ -46,6 +46,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route as StarletteRoute
 
+from seriatim_node import state
 from seriatim_node.auth import Decision, Verdict, authorise, keygen
 from seriatim_node.config import (
     ALLOW_WARNING,
@@ -1023,7 +1024,35 @@ def acquire_singleton(settings: Settings) -> None:
     _SINGLETON_FD = fd
 
 
-USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|admin]"
+USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|admin | init-state]"
+
+
+def init_state_command() -> int:
+    """`seriatim-node init-state` (SPEC REQ-19a; TD-slice-4c §2.1): a first-install step that
+    writes an online state with a new epoch in the state directory. Exit 0 when it is created
+    or already valid, 1 when the file is unreadable (never overwritten) or the write failed, 2
+    for invalid configuration. It never takes the lock or starts uvicorn."""
+    try:
+        settings = load_settings()
+    except ConfigError as e:
+        print(f"seriatim-node: {e}", file=sys.stderr)
+        return 2
+    result = state.init_state(settings.state_dir)
+    if result.outcome == "created":
+        print(f"seriatim-node: init-state: created {result.detail}")
+        return 0
+    if result.outcome == "already":
+        print(f"seriatim-node: init-state: already initialised, left unchanged: {result.detail}")
+        return 0
+    if result.outcome == "unreadable":
+        print(
+            f"seriatim-node: init-state: the state file is unreadable and was not overwritten:"
+            f" {result.detail}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"seriatim-node: init-state: failed: {result.detail}", file=sys.stderr)
+    return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1037,6 +1066,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["keygen"]:
         return keygen(args[1:], sys.stdout)
+    if args == ["init-state"]:
+        return init_state_command()
     if args:
         print(USAGE, file=sys.stderr)
         return 2

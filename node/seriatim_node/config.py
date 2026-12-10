@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from . import auth, probe_raw
+from . import auth, probe_raw, state
 from .auth import KeyEntry, Keyring
 from .gate import Scope
 from .num_ctx import MAX_LIMIT, Limits, LimitsError, Pattern
@@ -49,6 +49,7 @@ URL_VAR = "SERIATIM_NODE_OLLAMA_URL"
 HOST_VAR = "SERIATIM_NODE_LISTEN_HOST"
 PORT_VAR = "SERIATIM_NODE_LISTEN_PORT"
 LOCK_VAR = "SERIATIM_NODE_LOCK_DIR"
+STATE_VAR = "SERIATIM_NODE_STATE_DIR"
 ALLOW_VAR = "SERIATIM_NODE_ALLOW_UNAUTHENTICATED"
 KEYS_VAR = "SERIATIM_NODE_KEYS"
 LIMITS_VAR = "SERIATIM_NODE_NUM_CTX_LIMITS"
@@ -127,6 +128,7 @@ class Settings(BaseSettings):
     exposure_fixture: Path | None = None  # test mode only (TD-slice-4a Q14)
     allow_unauthenticated: bool = False
     lock_dir: Path = Field(default_factory=default_lock_dir)
+    state_dir: Path = Field(default_factory=state.default_state_dir)  # test mode only (REQ-19a)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     keys: tuple[KeyConfig, ...] = ()  # from the TOML file only (S2-R4)
     num_ctx_limits: tuple[NumCtxLimit, ...] = ()  # from the TOML file only (TD-slice-3 Q10)
@@ -271,12 +273,14 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
     # 5. The listen address and port (TD-slice-4a §2.6; REQ-15, Q15).
     _check_listen(settings)
 
-    # 6. The lock directory, and the exposure fixture (TD-slice-4a Q14): test mode only.
+    # 6. The lock and state directories, and the fixtures (TD-slice-4a Q14): test mode only.
     if not settings.allow_unauthenticated and settings.lock_dir != default_lock_dir():
         raise ConfigError(
             f"{LOCK_VAR}: only the default {str(default_lock_dir())!r} is allowed"
             f" unless {ALLOW_VAR}=true"
         )
+    if not settings.allow_unauthenticated and "state_dir" in values:  # TD-slice-4c §6
+        raise ConfigError(f"{STATE_VAR}: allowed only with {ALLOW_VAR}=true")
     if not settings.allow_unauthenticated and settings.exposure_fixture is not None:
         raise ConfigError(FIXTURE_NEEDS_ALLOW)
     if not settings.allow_unauthenticated and settings.probe_fixture is not None:

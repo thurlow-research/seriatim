@@ -867,6 +867,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **owned by the sidecar's service account,** with every parent directory owned by an
       administrator (`root:wheel` on macOS, `root` on Linux), so no other account can
       rename or replace it;
+    - **checked at startup on POSIX, not set** (TD-slice-4c §2.1): the directory is owned by
+      the process's effective uid and has no group or other permission bit, and every parent
+      up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
+      bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
+      the bit, and the state is treated as unreadable (below). In test mode only the
+      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked by
+      the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
       runs in from S4a-5;
@@ -908,9 +915,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       epoch is new (REQ-42a), whatever revision it held before. An explicit `offline` call
       also writes a fresh file (`revision: 1`), keeping the node offline with the
       operator's reason.
-    - **A missing state directory** is recreated by every write, `offline` and `online`
-      alike, with the ownership and permissions or ACL above, before the temporary file is
-      opened.
+    - **A missing state directory is the install step's to recreate** (TD-slice-4c §2.1).
+      Its parent is an administrator's, so the service account cannot create it there. In
+      production a write to a missing directory fails before the rename (500 `INTERNAL`,
+      "state directory missing: re-run the install step"), and the node stays offline. The
+      recovery is the install scripts' step: create the directory as an administrator, then
+      `init-state` as the service account (REQ-57, REQ-58). In test mode
+      (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
+      a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
+      install step or a container volume makes it with the default umask.
+    - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
+      removed at startup, after the file is read.
+    - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
+      default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
+      node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
       where the lock directory is on a tmpfs.
 
@@ -1065,10 +1083,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
     Anything else is exit code 2 naming the variable. The cache's 5 s, the 3 retries, each
     command's 2 s and the 1 % tolerance are not settings (REQ-16).
+  - **The admin state's directory** (slice S4c-1; TD-slice-4c §6):
+    `SERIATIM_NODE_STATE_DIR`, a path, default the OS's persistent state directory
+    (REQ-19a). It is accepted only with `ALLOW_UNAUTHENTICATED=true`; set outside test mode
+    it stops startup with exit code 2 naming it.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
-  TD-slice-4b §8: CP1.
+  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
@@ -2693,6 +2715,10 @@ command output, and never just says "tests pass".
       `[[keys]]` tables (digests only), to `ppe/data/config/node.toml`, which the sidecar
       mounts read-only. Both are under the gitignored `ppe/data/`; no key is ever committed.
       `up` recreates the containers, so the sidecar always starts with the keys just written.
+    - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
+      volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up` runs
+      `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
+      `purge` deletes it.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

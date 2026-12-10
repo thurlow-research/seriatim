@@ -118,8 +118,18 @@ services:
         read_only: true
       - type: tmpfs
         target: /run/seriatim
+      # The persistent state directory, Linux's default (SPEC REQ-19a; TD-slice-4c §9,
+      # S4c-1), apart from the tmpfs lock directory above. A named volume, so it outlives
+      # `down` and a recreate; `ppe/ppe up` runs `seriatim-node init-state` in it when it
+      # creates the volume, and `ppe/ppe purge` deletes it.
+      - type: volume
+        source: state-a
+        target: /var/lib/seriatim
     deploy:
       resources:
         limits:
           cpus: "0.5"
           memory: 384M
+
+volumes:
+  state-a: {}
