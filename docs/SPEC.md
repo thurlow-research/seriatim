@@ -1046,7 +1046,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal
       error, so the gateway's polling adds no lines at `INFO` (Q12); a status line has the
-      `infer` scope and the key's `client`;
+      `any` scope (any configured key; `infer` before S4c-2a, TD-slice-4c §2.4) and the
+      key's `client`;
     - each check's result is an `event: exposure` line with its state, reason, port, the
       number of addresses probed, the addresses that accepted and those that timed out or
       failed: `INFO` for a pass when it is the first result or a change, `ERROR` for an
