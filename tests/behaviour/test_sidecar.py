@@ -1020,8 +1020,15 @@ def test_p12_status_reports_the_real_probe_s_none_on_the_cpu_only_node():
 
     second, sent2, answered2 = timed_status(infer())
     at2 = epoch_ms(second["capacity"]["measured_at"])
-    if at2 != at:  # the cache aged out between the two: a new measurement, in its own window
-        assert at < at2 and sent2 - CAPACITY_MAX_AGE_S * 1000 <= at2 <= answered2, (at, at2)
+    # A new measurement only if the first could have expired: the sampler reuses a report
+    # while it is at most max_age_s old, so by the second answer, at the latest, the first
+    # must be that old. Less 1 ms as a safety margin on the millisecond rounding (#221).
+    expired = answered2 - at >= CAPACITY_MAX_AGE_S * 1000 - 1
+    # Cached or not, the second report is inside the second request's own window.
+    assert sent2 - CAPACITY_MAX_AGE_S * 1000 <= at2 <= answered2, (sent2, at2, answered2)
+    if at2 != at:  # the cache aged out between the two: a new measurement
+        assert expired, f"remeasured after {answered2 - at} ms, under max_age_s: {(at, at2)}"
+        assert at < at2, (at, at2)
     assert {k: v for k, v in second["capacity"].items() if k != "measured_at"} == {
         k: v for k, v in capacity.items() if k != "measured_at"
     }
