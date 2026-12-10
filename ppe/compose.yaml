@@ -107,6 +107,11 @@ services:
       # The keys and the num_ctx limits, which are set in this file only, never in the
       # environment (TD-slice-3 §6, Q13; SPEC REQ-23): mounted read-only below.
       SERIATIM_NODE_CONFIG: /opt/seriatim-config/node.toml
+      # The sidecar's copy of ollama-a's OLLAMA_CONTEXT_LENGTH, reported in status as
+      # capacity's default_num_ctx (SPEC REQ-16, REQ-23). P12 checks it end to end. The
+      # capacity probe is the real `auto`: this container has no nvidia-smi, so it reports
+      # source none, as a CPU-only host does (TD-slice-4b §6, S4b-R1).
+      SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH: "2048"
     volumes:
       - type: bind
         source: ./data/node

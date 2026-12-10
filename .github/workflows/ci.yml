@@ -104,7 +104,7 @@ jobs:
 
   # The PPE (SPEC §8.3; #9): CPU-only micro-models in Docker Compose, started through the guard.
   # S0b checks that Ollama answers and the models are real; S1-14 adds the sidecar (node-a) and
-  # its P tests, P1-P11 from S4a-5 (tests/behaviour/test_sidecar.py).
+  # its P tests, P1-P12 from S4b-5 (tests/behaviour/test_sidecar.py).
   ppe:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -134,7 +134,7 @@ jobs:
         run: python3 -I tools/ppe_stage_node.py
       - name: Start the PPE through the guard
         run: ppe/ppe up --ci
-      - name: S0b checks and P1-P11 (tests/behaviour)
+      - name: S0b checks and P1-P12 (tests/behaviour)
         env:
           SERIATIM_PPE_URL: http://127.0.0.1:11434
           SERIATIM_BASE_URL: http://127.0.0.1:11436

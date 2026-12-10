@@ -651,7 +651,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
   *Tests:* M1–M17 and K-CAP1, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
   with a replayed probe), CP3 (the probe fixture in a real process); ST4 (the document
-  against the contract, with a replayed `none` report).
+  against the contract, with a replayed `none` report); P12 (S4b: the real probes' `none` in
+  the PPE, with `default_num_ctx` configured, and the cache).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:
   - Ollama's `/api/ps` list, unchanged. If `/api/ps` fails or cannot be parsed, the field is
     `loaded_models: null` with `loaded_models_error`, never an empty list.
@@ -681,7 +682,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
   *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
   `infer` keys, the contract, and the route); P10 (S4a: status in the PPE, for both keys,
-  against Ollama's own answers).
+  against Ollama's own answers); P12 (S4b: capacity in the PPE's status, and its cache).
 - **REQ-18. Health (slice S1, extended in S4a and S4c).** `GET /seriatim/health` requires no
   authentication.
   - It returns 200 `{"status":"ok"}` only when all of these hold:
@@ -2674,12 +2675,15 @@ command output, and never just says "tests pass".
 
   The PPE nodes have no GPU. Size routing there goes through `max_params_b`, set between
   those sizes and checked against Ollama's real `details.parameter_size`, and through an
-  eligible-nodes list. Until S4b each sidecar reports the staged `capacity` (REQ-16). A probe
-  fixture is accepted only in test mode, which the PPE no longer runs in (S4a-R16), so what
-  the PPE reports from S4b, shown in `/seriatim/nodes` next to the rules, is open question
-  S4b-Q1 (§10). The PPE does not use `ollama cp` aliases, which keep the source model's
-  metadata. `size_overrides` is tested separately. The models are cached
-  between CI runs.
+  eligible-nodes list. From S4b each sidecar runs the real capacity probes (`auto`, REQ-16;
+  ruling S4b-R1): its container has no `nvidia-smi`, so it reports `source: none`, as a
+  CPU-only host does. A probe fixture is accepted only in test mode, which the PPE no longer
+  runs in (S4a-R16), so the PPE never shows a GPU's figures; those stay with the recorded
+  fixtures of the component tests (M1–M13) and CP2. `node-a` sets
+  `SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH` to `ollama-a`'s `OLLAMA_CONTEXT_LENGTH`, so the
+  report carries a configured `default_num_ctx`. The PPE does not use `ollama cp` aliases,
+  which keep the source model's metadata. `size_overrides` is tested separately. The models
+  are cached between CI runs.
 - **Topology.**
   - Each node is an Ollama container with the sidecar in its network namespace. Ollama binds
     `127.0.0.1:11435` inside that namespace, as in production.
@@ -2705,7 +2709,10 @@ command output, and never just says "tests pass".
   a stream holds the slot and against Ollama's own `/api/version` and `/api/ps`; P11 starts
   a `socat` listener on the namespace's own address at Ollama's port, with `docker compose
   exec` in the debug container, restarts the sidecar around it, and always stops it (ruling
-  S4a-R17).
+  S4a-R17). P12 checks capacity (from S4b): status with the `infer` key reports `source:
+  none`, no figures and no devices, `default_num_ctx` as configured, and a `measured_at`
+  inside REQ-16's 5 s cache, the same on a second request unless the cache aged out between
+  them (ruling S4b-R1).
   P-GW1–P-GW7 cover the gateway (from S10).
 
 ### 8.4 CI checks (rules as checks, not prose)
@@ -3074,31 +3081,40 @@ Qn. They are applied as follows:
 | S4a-R17 | Q17: A. P11 shows an exposed node with a `socat` listener on the namespace's address at Ollama's port, started and stopped with `docker compose exec` in `dbg-a`, with `node-a` restarted around it | §8.3 (Suites); TD-slice-4a §8, P11 |
 | S4a-R18 | Q18: A. An IPv6 link-local `TIMEOUT` doesn't count once another address answered `REFUSED` or `CONNECTED`; it stays in `failed` | REQ-19; TD-slice-4a §2.1, X3, X8 |
 
+**Issue #38 (2026-12-07), slice S4b.** The questions of TD-slice-4b §10 were ruled, each
+with its recommendation. The review proxy decided Q1 to Q12, Q13's second part, Q14, Q15 and
+Q17 to Q21 under the maintainer's rule that a question with a clear best answer is decided
+without him
+(https://github.com/thurlow-research/seriatim/issues/38#issuecomment-7492508863), and he
+overruled none of them. He ruled Q13 (a) and Q16 (a) himself
+(https://github.com/thurlow-research/seriatim/issues/38#issuecomment-7493297839). S4b-Rn
+rules Qn; S4b-R1 rules this SPEC's open question S4b-Q1. They are applied as follows:
+
+| # | ruling | where applied |
+|---|---|---|
+| S4b-R1 | Q1 (S4b-Q1): A. The PPE runs the real probes and reports `source: none`; no probe fixture and no test mode there | §8.3 (Models, Suites); TD-slice-4b §6, P12 |
+| S4b-R2 | Q2: B. `auto` selects by platform (macOS → Apple; elsewhere NVIDIA if `nvidia-smi` is on PATH, else `none`), and `SERIATIM_NODE_CAPACITY_PROBE` can pin one; a pinned probe that can't run is `unavailable` | REQ-16, REQ-23; TD-slice-4b §2.1, M12 |
+| S4b-R3 | Q3: D. `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S` (`0 < t ≤ 30`, default 10) bounds the whole measurement, and each command also stops at REQ-16's 2 s | REQ-16, REQ-23; TD-slice-4b §2.1, M14, CP1 |
+| S4b-R4 | Q4: A. "Retries up to 3 times" is three retries: at most 4 attempts, within the deadline | REQ-16; TD-slice-4b §2.2, M7 |
+| S4b-R5 | Q5: A. Measured on demand, cached at most 5 s from the measurement's end, one measurement shared by concurrent requests, failures cached too | REQ-16; TD-slice-4b §2.1, M14, CP2 |
+| S4b-R6 | Q6: A. Synchronous probes in a daemon thread per measurement, with a bounded `Popen` and an `httpx.Client` of their own for `/api/ps` | REQ-16; TD-slice-4b §2.1, §2.4, M14, CP4, CP8 |
+| S4b-R7 | Q7: A. The NVIDIA probe reads `/api/ps` itself, at step 3 of each attempt | REQ-16; TD-slice-4b §2.2, M3, M7 |
+| S4b-R8 | Q8: A. The tree lookup supports the Service Control Manager and systemd; launchd is not built, and `SERIATIM_NODE_OLLAMA_SERVICE` keeps its macOS default for REQ-53 | REQ-16, REQ-53; TD-slice-4b §2.4, CP7 |
+| S4b-R9 | Q9: A. Five modules: `capacity.py`, `probe_raw.py`, `nvidia.py`, `apple.py`, `host.py` | TD-slice-4b §1, §2 |
+| S4b-R10 | Q10: A. `SERIATIM_NODE_CUDA_VISIBLE_DEVICES`' form is checked at load (exit 2); an unmatched or `MIG-` entry is found by the probe (`unavailable`) | REQ-16, REQ-23; TD-slice-4b §2.6, M8, CP1 |
+| S4b-R11 | Q11: A. The sidecar keeps a copy, `SERIATIM_NODE_CUDA_DEVICE_ORDER`, checked against the service by REQ-53; indices without `PCI_BUS_ID` exit 2 | REQ-16, REQ-23, REQ-53; TD-slice-4b §2.6, M8, CP1 |
+| S4b-R12 | Q12: A. `pci.bus_id` is appended to both inventory queries; any bracketed `used_memory` is unknown, and any bracketed inventory memory field is malformed | REQ-16; TD-slice-4b §2.2, M3, M17 |
+| S4b-R13 | Q13: A, on the condition its recommendation set on the recordings. Fixtures are recorded with `seriatim-capture` on real nodes for every shape the fleet has, the others derived by a stated edit; second part: A, only shapes whose expected report carries a memory figure appear at more than one memory size | §8.1; TD-slice-4b §2.7, M15 |
+| S4b-R14 | Q14: A. One fixture file per group, each a map of named cases | §8.1; TD-slice-4b §9, App. A, M15 |
+| S4b-R15 | Q15: A. `psutil` pinned and hash-locked everywhere; `pyobjc-framework-Metal` a dependency on `sys_platform == 'darwin'`; `types-psutil` a dev dependency | REQ-16, §7.4, ADR-001 D7, T14; TD-slice-4b §7 |
+| S4b-R16 | Q16: A. Capacity is shown whole to every key; a risk the maintainer accepted | REQ-5, ADR-001 T12; TD-slice-4b §2.5, CP2 |
+| S4b-R17 | Q17: A, A. An `event: capacity` line on change only (`WARNING` for `unavailable` or a transition) and a once-per-PID line for an unexpected name; `sysctl` read through `sysctlbyname` | REQ-22; TD-slice-4b §2.3, §2.8, M14, CP4 |
+| S4b-R18 | Q18: A. A cross-check that fails on every attempt while the inventories agree reports the last attempt's fallback with `attribution cross-check failed`, `transition` unset | REQ-16; TD-slice-4b §2.2, M6, M7 |
+| S4b-R19 | Q19: A. When no attempt agreed and the outcomes are mixed, the last complete attempt decides | REQ-16; TD-slice-4b §2.2, M7 |
+| S4b-R20 | Q20: A. The name cross-check compares the process rows' `process_name` of tree PIDs | REQ-16, REQ-22; TD-slice-4b §2.2, M2 |
+| S4b-R21 | Q21: A. `pip-audit` runs on `ubuntu`, `macos` and `windows`, each auditing its own platform's export | §7.9; TD-slice-4b §7 |
+
 ## 10. Open questions
 
 None remain from revision 1. New questions found during implementation are raised in that
 slice's TD, with a recommendation, the options and the risks.
-
-**S4b-Q1. What capacity does the PPE report from S4b?** (Found in S4a-5; for
-TD-slice-4b. Named for its slice, so it is not taken for a TD's own Q12. TD-slice-4b §10
-carries it as its Q1, and ruling S4b-R1 rules it (a); the entry moves to §9's rulings with
-S4b's last code PR, S4b-5, as S4a's rulings did.)
-*Recommendation: (a), the real probes.*
-- (a) The real probes. The PPE's nodes have no GPU, so each reports `source: none`.
-  - Pros: no test mode, so the PPE stays a node as S4a-R16 ruled; it runs the probe
-    selection a CPU-only host really runs.
-  - Cons: the PPE never shows a GPU's figures; those stay with the recorded fixtures of the
-    component tests (M1–M16).
-- (b) A probe fixture, which needs test mode.
-  - Pros: a GPU-shaped report end to end.
-  - Cons: undoes S4a-R16's "as a node": with the flag, a non-loopback listen address is
-    refused whatever the keys (S2-R2), so node-a goes back to loopback behind a forwarder
-    (`fwd-a`), and the hourly test-mode `WARNING` returns. Keys and the real exposure check
-    stay: with keys configured the flag does not disable authentication, and the check has
-    no off switch (REQ-15).
-- (c) Accept `SERIATIM_NODE_PROBE_FIXTURE` outside test mode in the PPE only.
-  - Pros: a GPU-shaped report with keys and the real check.
-  - Cons: a production sidecar could then report a capacity it never measured, which
-    REQ-16's "none is ever estimated or invented" forbids.
-- Risk: with (a), a fault that only a GPU-shaped report shows (in the gateway's
-  `/seriatim/nodes`, say) reaches no end-to-end test.

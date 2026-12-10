@@ -1,6 +1,6 @@
 """S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), S3's, P8 and P9 (TD-slice-3 §8), and
-S4a's, P10 and P11 (TD-slice-4a §8), run only by the `ppe` job against a PPE started with
-`ppe/ppe up --ci`.
+S4a's, P10 and P11 (TD-slice-4a §8), and S4b's, P12 (TD-slice-4b §8), run only by the `ppe` job
+against a PPE started with `ppe/ppe up --ci`.
 
 Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
 - the sidecar, node-a, at SERIATIM_BASE_URL;
@@ -11,7 +11,7 @@ Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
   except P10's two refusal requests (no key, and a key no table holds): the `infer` key, or
   the `admin` key on the admin routes (P4's pull and delete) and on the gate probe, an
   unknown gated pair, which needs `admin` (REQ-5);
-- the contract, `contract/openapi.yaml`, for P10's status documents;
+- the contract, `contract/openapi.yaml`, for P10's and P12's status documents;
 - for P7 and P11 only, `docker compose` on node-a (kill or stop, then start) and, for P11, `exec`
   in dbg-a.
 
@@ -37,6 +37,7 @@ import tomllib
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -973,6 +974,62 @@ def test_p10_status_through_the_sidecar_for_the_infer_and_the_admin_key():
         assert MODEL in {m["name"] for m in doc["loaded_models"]}
         assert all(slot["state"] == "free" for slot in doc["slots"]), doc["slots"]
         print(f"P10 {name}: Ollama {version}, {len(ps)} loaded, equal; exposure local_only")
+
+
+# --- S4b: capacity (TD-slice-4b §8) -------------------------------------------------------------
+
+CAPACITY_MAX_AGE_S = 5.0  # REQ-16's cache age, which no setting changes (TD-slice-4b §6)
+# The sidecar's copy of ollama-a's OLLAMA_CONTEXT_LENGTH, reported as default_num_ctx.
+CONTEXT_LENGTH = int(NODE_ENV["SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH"])
+
+
+def epoch_ms(stamp: str) -> int:
+    """A contract `date-time` (`…T…Z`, to the millisecond) as milliseconds since the epoch."""
+    return round(datetime.fromisoformat(stamp).timestamp() * 1000)
+
+
+def timed_status(headers: dict[str, str]) -> tuple[dict, int, int]:
+    """`status()` with the wall clock read just before it is sent and just after it answers,
+    each rounded outward to the millisecond."""
+    sent = math.floor(time.time() * 1000)
+    doc = status(headers)
+    return doc, sent, math.ceil(time.time() * 1000)
+
+
+@pytest.mark.td("P12")
+def test_p12_status_reports_the_real_probe_s_none_on_the_cpu_only_node():
+    # S4b-R1: node-a runs the real probes (`auto`); its container has no nvidia-smi, so it
+    # reports `none`, as a CPU-only host does, with no figures and no devices.
+    assert CONTEXT_LENGTH == int(
+        yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]["ollama-a"]["environment"][
+            "OLLAMA_CONTEXT_LENGTH"
+        ]
+    ), "node-a's copy of OLLAMA_CONTEXT_LENGTH differs from ollama-a's"
+    first, sent, answered = timed_status(infer())  # validated against NodeStatus
+    capacity = first["capacity"]
+    assert capacity["source"] == "none", capacity
+    assert capacity["usable_bytes"] is None and capacity["basis"] is None, capacity
+    assert capacity["devices"] == [], capacity
+    assert capacity["default_num_ctx"] == CONTEXT_LENGTH, capacity
+    assert capacity["kv_cache_type"] is None and capacity["flash_attention"] is None, capacity
+    assert "error" not in capacity, capacity
+    # The cache: P10 called status moments ago, so this report may be that one, no older
+    # than max_age_s before this request was sent, and never later than its answer.
+    at = epoch_ms(capacity["measured_at"])
+    assert sent - CAPACITY_MAX_AGE_S * 1000 <= at <= answered, (sent, at, answered)
+
+    second, sent2, answered2 = timed_status(infer())
+    at2 = epoch_ms(second["capacity"]["measured_at"])
+    if at2 != at:  # the cache aged out between the two: a new measurement, in its own window
+        assert at < at2 and sent2 - CAPACITY_MAX_AGE_S * 1000 <= at2 <= answered2, (at, at2)
+    assert {k: v for k, v in second["capacity"].items() if k != "measured_at"} == {
+        k: v for k, v in capacity.items() if k != "measured_at"
+    }
+    summary(
+        f"P12: capacity source none, default_num_ctx {CONTEXT_LENGTH}; measured_at "
+        f"{(answered - at) / 1000:.1f} s before the answer, second "
+        f"{'cached' if at2 == at else 'remeasured'}"
+    )
 
 
 def namespace_address() -> str:
