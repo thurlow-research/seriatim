@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import sys
 import time
 import uuid
@@ -298,6 +299,15 @@ class NoCookies(http.cookiejar.CookieJar):
         super().__init__(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
 
 
+# The TLS context every upstream client shares, built once at import (#183). Without it, httpx
+# builds a default context for every client, parsing the CA bundle on the event loop, and every
+# gated request gets its own client. The upstream is always plain `http://` (config allows no
+# other scheme), so the context is never used. It loads no CA bundle and keeps the client
+# defaults (certificate and host name checked), so a TLS upstream would fail closed, never pass
+# unverified.
+UPSTREAM_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 def new_client(
     settings: Settings, *, limits: httpx.Limits, timeout: httpx.Timeout
 ) -> httpx.AsyncClient:
@@ -310,6 +320,7 @@ def new_client(
         follow_redirects=False,
         headers={},
         cookies=NoCookies(),
+        verify=UPSTREAM_TLS,
         limits=limits,
         timeout=timeout,
     )

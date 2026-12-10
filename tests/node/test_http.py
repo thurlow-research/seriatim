@@ -23,6 +23,7 @@ import logging
 import random
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -77,6 +78,7 @@ from openapi_spec_validator import OpenAPIV31SpecValidator, validate
 import seriatim_node.proxy as proxy_module
 from seriatim_node.app import (
     ERROR_TABLE,
+    UPSTREAM_TLS,
     ErrorCode,
     ErrorFactory,
     ErrorSpec,
@@ -86,6 +88,7 @@ from seriatim_node.app import (
     _Dispatcher,
     create_app,
     new_health_client,
+    new_status_client,
     request_id_from,
 )
 from seriatim_node.gate import BLOB_RE, Gate, Kind, Route, Scope, classify
@@ -1843,8 +1846,36 @@ def test_proxy_client_settings(factory, connections, keepalive, read):
         assert str(client.base_url) == "http://127.0.0.1:11435/"
         assert client.follow_redirects is False and client._trust_env is False
         assert isinstance(client.cookies.jar, NoCookies)
+        assert pool._ssl_context is UPSTREAM_TLS
     finally:
         anyio.run(client.aclose)
+
+
+def test_upstream_tls_is_built_once_and_fails_closed(monkeypatch):
+    """#183: no client builds a TLS context of its own (each gated request gets a new client,
+    and a default context parses the CA bundle on the event loop). The shared one loads no CA
+    bundle and checks certificates and host names, so a TLS upstream could never go unverified."""
+    built = []
+
+    class Counting(ssl.SSLContext):
+        def __new__(cls, *args, **kwargs):
+            built.append(args)
+            return super().__new__(cls, *args, **kwargs)
+
+    monkeypatch.setattr(ssl, "SSLContext", Counting)
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: built.append(a))
+    settings = make_settings("http://127.0.0.1:11435")
+    factories = [new_health_client, new_status_client] + [proxy_module.new_gated_client] * 3
+    clients = [make(settings) for make in [*factories, proxy_module.new_ungated_client]]
+    try:
+        assert built == []
+        assert {id(_pool(c)._ssl_context) for c in clients} == {id(UPSTREAM_TLS)}
+    finally:
+        for client in clients:
+            anyio.run(client.aclose)
+    assert UPSTREAM_TLS.verify_mode == ssl.CERT_REQUIRED
+    assert UPSTREAM_TLS.check_hostname is True
+    assert UPSTREAM_TLS.cert_store_stats() == {"crl": 0, "x509": 0, "x509_ca": 0}
 
 
 def test_create_app_uses_an_injected_shared_client():
