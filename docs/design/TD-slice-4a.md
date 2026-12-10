@@ -76,7 +76,7 @@ install scripts of S5 (Windows) or S6 (macOS).
 | 2 | `node/seriatim_node/status.py` (new) | the status document: slots, redaction, `/api/ps`, the staged `capacity` and `admin_state` (§2.2) |
 | 3 | `node/seriatim_node/app.py` | the lifespan runs the first check before the listener opens and then the monitor's loop; health's exposure reasons; `new_status_client` and `GET /seriatim/status` (§2.3) |
 | 4 | `node/seriatim_node/proxy.py` | the exposure refusals, right before `try_acquire` (§2.4) |
-| 5 | `node/seriatim_node/gate.py` | `/seriatim/status` in `SERIATIM_ROUTES`, with the `infer` scope (§2.5) |
+| 5 | `node/seriatim_node/gate.py` | `/seriatim/status` in `SERIATIM_ROUTES`, with the `infer` scope (§2.5); `any` (any configured key) from S4c-2a, TD-slice-4c §2.4 |
 | 6 | `node/seriatim_node/config.py` | `exposure_probe_timeout_s` and `exposure_fixture` (S4a-3, which first reads them); load step 5 lifted (S4a-4) (§2.6) |
 | 7 | `node/pyproject.toml` and `uv.lock` | `ifaddr`, hash-pinned (Q1) |
 | 8 | `tests/node/test_exposure.py` (new) | X1 to X4, X8 |
@@ -93,7 +93,8 @@ install scripts of S5 (Windows) or S6 (macOS).
 | 19 | `docs/design/TD-slice-4a.md` | the details fixed by the code, and `Enforced: yes` in S4a-5 |
 
 **No contract change.** `contract/openapi.yaml` already has everything S4a serves:
-`/seriatim/status` with `x-seriatim-scope: infer` and its redaction note, `NodeStatus`,
+`/seriatim/status` with `x-seriatim-scope: infer` (`any` from S4c-2a, TD-slice-4c §2.4) and
+its redaction note, `NodeStatus`,
 `Slot`, `AdminState`, `Capacity` (whose `unavailable` branch the staged report fits), health's
 `ollama_exposed` and `exposure_unverified` reasons, and both codes with their flags and
 `Retry-After` rules. ST4 validates every status document against it. **One new runtime
@@ -456,9 +457,10 @@ def build_status(*, ...) -> dict[str, object]
   health's probe (TD-slice-1 §3.4: 200, a JSON object, a non-empty string `version`), and
   `exposure` (`monitor.current()`).
 - **`full`** is true for an `admin` key, and for unauthenticated test mode, where there are
-  no keys and every route passes (Q11; TD-slice-2 Q12). It is false for an `infer` key.
+  no keys and every route passes (Q11; TD-slice-2 Q12). It is false for an `infer` key, and
+  from S4c-2a for a `control` key (TD-slice-4c §2.4).
   `admin_state.reason` and `changed_by` are null in the staged state anyway; S4c redacts
-  them for `infer` keys through the same flag.
+  them for `infer` and `control` keys through the same flag.
 
 **Fixed by S4a-2** (§1 rows 2 and 9):
 - **The reads live in `status.py`,** so S4a-3's handler stays short and `app.py`, the
@@ -500,7 +502,7 @@ def build_status(*, ...) -> dict[str, object]
   so no `parse_constant` or `parse_float` hook is needed. Integers of any size, and surrogate
   pairs, are kept.
 - **`full_view(principal)`** gives `full`: True for None (test mode) and for an `admin`
-  principal, False for `infer`.
+  principal, False for `infer` (and, from S4c-2a, `control`).
 - **`slot_doc(view, now, *, full)`** takes no `wall`: `started_at` comes from the holder's
   `started_wall`. `build_status` is keyword-only and pure: `node`, `starting` and `slots`
   (read from the gate first), `now` (the gate's monotonic clock, read after the slots, so
@@ -560,7 +562,8 @@ def build_status(*, ...) -> dict[str, object]
   shows as `reachable: false` in status, never in health.
 - **`_health_route` becomes `_seriatim_route(handler, …)`**, shared by both routes: the same
   one line once the response is sent, the same handling of a failed write. Health keeps
-  `scope: none`, `client: null` and `DEBUG`. Status logs `scope: infer`, the key's `client`,
+  `scope: none`, `client: null` and `DEBUG`. Status logs `scope: infer` (`any` from S4c-2a, TD-slice-4c
+  §2.4), the key's `client`,
   `model: null`, `outcome: ok`, at `DEBUG` for a 200 and `ERROR` for an internal error (Q12).
 
 **Fixed by S4a-3** (§1 rows 3 to 6, 12, 13, 16 and 17; §2.3 to §2.6):
@@ -583,7 +586,8 @@ def build_status(*, ...) -> dict[str, object]
   `Allow` reads its `methods`. **`Gate.now()`** gives the gate's monotonic clock, for
   `build_status`'s `now`.
 - **`_seriatim_route(scope, receive, send, where)`** takes the dispatcher's route fields, so
-  health's line is unchanged and status's has `scope: infer` and the key's `client` (null in
+  health's line is unchanged and status's has `scope: infer` (`any` from S4c-2a) and the
+  key's `client` (null in
   test mode). Both handlers leave their status under one scope key, and share one outcome
   table (200 `ok`, 503 `degraded`; anything else is `internal_error`, at `ERROR`).
 - **The handler** reads Ollama first, then `gate.starting()`, `gate.slots()` and `gate.now()`,
@@ -669,7 +673,8 @@ def build_status(*, ...) -> dict[str, object]
 ### 2.5 `gate.py`
 
 - `SERIATIM_ROUTES` maps each path to its methods **and its scope**:
-  `/seriatim/health` → `GET`, `none`; `/seriatim/status` → `GET`, `infer`.
+  `/seriatim/health` → `GET`, `none`; `/seriatim/status` → `GET`, `infer`. From S4c-2a
+  (TD-slice-4c §2.4, #131) status's scope is `any`, so a `control` key reads it too.
 - `classify` returns that scope for a known pair. A wrong method or an unknown
   `/seriatim/*` path keeps the `admin` scope (S2-R3). So `GET /seriatim/status` needs any
   key, and `POST /seriatim/status` gets 401, 403 with an `infer` key, and 405 with an
@@ -995,7 +1000,7 @@ issuecomment-7444376370):
 | ST2 | `slot_doc` and `build_status`, with an admin view: a free slot (every holder field null); a held one (`path`, the raw `model`, `request_id`, `started_at` from the injected wall clock, `elapsed_s` from the injected monotonic clock); a draining one (`drain_remaining_s`); a stuck one (the holder kept); slots in the gate's order. `starting` follows the quarantine; `version` is the package's; `ollama.reachable` and `ollama.version` follow `/api/version` (200 with a version; down; 200 `{}`) | 17 |
 | ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
 | ST4 | The staged placeholders: `capacity` (until S4b-4; from S4b-4 the report `build_status` is given, shown as given to every key, and CP2 checks the sampler's through the route, TD-slice-4b Appendix B) is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included (from S4b-4, with a replayed `none` report and an `unavailable` one) | 16, 17, 19a |
-| ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers before `health_probe_timeout_s` plus `TIMING_BOUND_S`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within the same bound, with `reachable: true` and the captured `loaded_models` (it reads through `status_client`). The reverse: with status's `/api/ps` stalled by `fake_ollama`, a health probe started while it is stalled gets 200 within `TIMING_BOUND_S` of starting, **before** status's `/api/ps` deadline (asserted as an ordering, health's answer before status's, as HL8 does); this holds because `health_probe_timeout_s` (2 s) exceeds `TIMING_BOUND_S` (0.5 s on CI), and it fails if status shares health's one connection, where health would wait for status's read to time out. With `/api/version` answered and `/api/ps` stalled, status answers within the same bound with `reachable: true`, `loaded_models: null` and `loaded_models_error` set. Served during the quarantine and while exposed. Its line: `scope: infer`, the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
+| ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers before `health_probe_timeout_s` plus `TIMING_BOUND_S`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within the same bound, with `reachable: true` and the captured `loaded_models` (it reads through `status_client`). The reverse: with status's `/api/ps` stalled by `fake_ollama`, a health probe started while it is stalled gets 200 within `TIMING_BOUND_S` of starting, **before** status's `/api/ps` deadline (asserted as an ordering, health's answer before status's, as HL8 does); this holds because `health_probe_timeout_s` (2 s) exceeds `TIMING_BOUND_S` (0.5 s on CI), and it fails if status shares health's one connection, where health would wait for status's read to time out. With `/api/version` answered and `/api/ps` stalled, status answers within the same bound with `reachable: true`, `loaded_models: null` and `loaded_models_error` set. Served during the quarantine and while exposed. Its line: `scope: infer` (`any` from S4c-2a, TD-slice-4c §2.4), the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12) | 17, 5, 22 |
 | P10 | PPE, first a gated `POST /api/chat` with no key and one with a key in `keygen`'s format that no table holds: 401 `AUTH_MISSING` and `AUTH_INVALID`, each with `WWW-Authenticate: Bearer`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, the request's `X-Request-Id`, and an `ErrorEnvelope` with A6's fixed `error`, `retryable: false`, `replay_safe: true` and no `hint` (S4a-5's review). Then status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19, 13 |
 | P11 | PPE, exposure: a `socat` listener on the namespace's own address at Ollama's port, forwarding to `127.0.0.1:11435`, started with `docker compose exec -d` in `dbg-a` (Q17); `node-a` restarted → a gated request gets 503 `OLLAMA_EXPOSED` with `X-Seriatim-Gate: refused`, health 503 with `ollama_exposed`, status `exposure: exposed`. The listener stopped and `node-a` restarted → the gate probe is served once the quarantine ends. The listener is stopped whatever happens | 19, 18 |
 
@@ -1145,11 +1150,11 @@ An `exposure` line, and a refused request's line:
   accepted case. Their rows say so (S4a-4).
 - **K-OAS1** (`test_http.py`) checks the contract's `/seriatim/*` paths S1 serves itself
   (`S1_SERIATIM_PATHS`). It gains `/seriatim/status`, whose `x-seriatim-scope: infer` now
-  agrees with `classify()` (S4a-3).
+  agrees with `classify()` (S4a-3); both become `any` in S4c-2a (TD-slice-4c §2.4).
 - **HL6** still holds: with a passing monitor, the reasons are unchanged. X5 adds the
   exposure reason after `starting`.
 - **`test_authorise_reads_every_other_seriatim_route`** (`test_auth.py`) already covers a
-  known `/seriatim/*` route with the `infer` scope; it gains `classify("GET",
+  known `/seriatim/*` route with the `infer` scope (`ANY_KEY` from S4c-2a); it gains `classify("GET",
   b"/seriatim/status")` itself (S4a-3).
 - **TD-slice-2 §4's** status row loses its "S4a:" prefix, and **§3 step 9** names the
   exposure codes as built (S4a-4; planned for S4a-3, moved for its file budget).

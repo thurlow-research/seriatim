@@ -78,7 +78,7 @@ package, so `config.py` and `app.py` can both import it without a cycle. It neve
 @dataclass(frozen=True, slots=True)
 class Principal:                       # the key a request was authenticated with
     id: str                            # the key id: logged, never the key
-    scope: Scope                       # Scope.INFER or Scope.ADMIN
+    scope: Scope                       # Scope.INFER, CONTROL (TD-slice-4c §2.4) or ADMIN
 
 @dataclass(frozen=True, slots=True)
 class KeyEntry:
@@ -159,7 +159,10 @@ and a slow hash would only add latency.
 
 **`allows(have, need)`**: `need` is `NONE` → true; `need` is `INFER` → `have` is `INFER` or
 `ADMIN`; `need` is `ADMIN` → `have` is `ADMIN`. An `admin` key may use `infer` routes, and an
-`infer` key never uses `admin` ones (REQ-14).
+`infer` key never uses `admin` ones (REQ-14). From S4c-2a (TD-slice-4c §2.4, #131), also:
+`need` is `ANY_KEY` → `have` is a key's scope (`INFER`, `CONTROL` or `ADMIN`); `need` is
+`CONTROL` → `have` is `CONTROL` or `ADMIN`. So a `control` key passes only `control` routes and
+those any key may use, and never reaches Ollama.
 
 **`authorise(route, headers, keyring)`** is the one place a request's credentials are judged.
 `keyring` is `None` only in unauthenticated test mode (no keys, and
@@ -183,7 +186,8 @@ calls `authorise` until S2-3.
 - **`MAX_KEYS` lives in `auth.py`**, because `Keyring` refuses more than 256 entries and
   `auth.py` cannot import `config.py`. S2-2's `config.py` uses `auth.MAX_KEYS` (§2.2) rather
   than a second constant.
-- **`Keyring` also refuses** an entry whose scope is not `INFER` or `ADMIN`, and one whose
+- **`Keyring` also refuses** an entry whose scope is not `INFER`, `CONTROL` (from S4c-2a,
+  TD-slice-4c §2.4) or `ADMIN`, so never `NONE` or `ANY_KEY`, and one whose
   digest is not 32 bytes, with `ValueError`, as it does 0 or 257 entries, a repeated id and a
   repeated digest. Each message names the key id, never a digest. It keeps the entries as a
   tuple, in the order given.
@@ -217,7 +221,7 @@ calls `authorise` until S2-3.
 ```python
 class KeyConfig(BaseModel):            # one [[keys]] table in the TOML file
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")   # Q3
-    scope: Literal["infer", "admin"]
+    scope: Literal["infer", "control", "admin"]   # control from S4c-2a (TD-slice-4c §2.4)
     sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     model_config = ConfigDict(extra="forbid")
 
@@ -333,9 +337,10 @@ becomes the scope the request needs (REQ-5, "Their scopes are fixed by the contr
   `admin` scope" states too. So an `admin` key gets the 404 or 405, and an `infer` key gets
   403 `FORBIDDEN_SCOPE`: the answer it gets from `/seriatim/admin/*` once S4c serves those
   routes, and before. That includes `POST` and `HEAD` on `/seriatim/health`. S4a and S4c add
-  their routes to `SERIATIM_ROUTES` with their contract scopes (`/seriatim/status`: `infer`;
-  `/seriatim/admin/*`: `admin`). The maintainer confirmed that the rule covers `/seriatim/*`
-  (S2-R3).
+  their routes to `SERIATIM_ROUTES` with their contract scopes (`/seriatim/status`: `any`,
+  any configured key; the switch, `/seriatim/admin/offline` and `/online`: `control`; both
+  from S4c-2a, TD-slice-4c §2.4, #131). The maintainer confirmed that the rule covers
+  `/seriatim/*` (S2-R3); the 404 and 405 keep `admin`.
 
 That keeps ADR-001 D6's rule that the scope a route needs comes from the same `classify()`
 that decides admission. K1's three `/seriatim/*` rows change with it (Appendix B).
@@ -370,7 +375,7 @@ one log line:
 | `AMBIGUOUS` | 400 `AUTH_AMBIGUOUS` | `ambiguous credentials: <reason>` | — |
 | `MISSING` | 401 `AUTH_MISSING` | `a Bearer key is required`; with `hint: "X-API-Key is not accepted; send Authorization: Bearer <key>"` when `api_key_seen` (Q11) | `WWW-Authenticate: Bearer` |
 | `INVALID` | 401 `AUTH_INVALID` | `the key is not valid` | `WWW-Authenticate: Bearer` |
-| `FORBIDDEN` | 403 `FORBIDDEN_SCOPE` | `this route needs the admin scope` | — |
+| `FORBIDDEN` | 403 `FORBIDDEN_SCOPE` | `this route needs the <scope> scope`, naming the route's scope (`infer`, `control` or `admin`); until S4c-2a it was always `admin` (TD-slice-4c §2.4) | — |
 
 - `retryable: false` and `replay_safe: true` come from `ERROR_TABLE`, as for every code.
 - **`X-Seriatim-Gate: ungated`.** No slot was asked for. None of these codes is `refused`,
@@ -630,7 +635,7 @@ sha256 = "<64 hex digits>"
 |---|---|
 | `keys` | 0 to 256 tables (Q3), only in the TOML file; `SERIATIM_NODE_KEYS` in the environment → exit 2 (S2-R4) |
 | `keys[].id` | `^[a-z0-9][a-z0-9-]{0,31}$`, unique (Q3) |
-| `keys[].scope` | `infer` or `admin` |
+| `keys[].scope` | `infer`, `control` (from S4c-2a, TD-slice-4c §2.4) or `admin` |
 | `keys[].sha256` | 64 hex digits, either case; unique as bytes |
 | any other key in a table | exit 2, naming it |
 
@@ -698,11 +703,11 @@ reworded in S2-2 (Appendix B).
 ## 7. `keygen`
 
 ```text
-seriatim-node keygen --id <id> --scope infer|admin
+seriatim-node keygen --id <id> --scope infer|control|admin
 ```
 
-- **Arguments.** Both are required. `--id` follows the key-id rule of §6; `--scope` is `infer`
-  or `admin`. A missing or invalid argument, or any other argument, prints argparse's usage on
+- **Arguments.** Both are required. `--id` follows the key-id rule of §6; `--scope` is `infer`,
+  `control` (from S4c-2a, TD-slice-4c §2.4) or `admin`. A missing or invalid argument, or any other argument, prints argparse's usage on
   stderr and exits 2. argparse's default `store` action keeps the last of a repeated option,
   so both options use a small `store` action, `Once`, that calls `parser.error(…)` when its
   option has already been given: `--id a --id b` and `--scope infer --scope admin` also exit 2
@@ -767,7 +772,7 @@ seriatim-node keygen --id <id> --scope infer|admin
 **Details fixed by the code (S2-4).** S2-4 adds `keygen` to `auth.py`, `main(argv)` to
 `app.py`, and `.gitleaks.toml`.
 - **The parser.** `prog` is `seriatim-node keygen`, so the usage line is `usage:
-  seriatim-node keygen --id ID --scope {infer,admin}`. It has `add_help=False`, since `-h` and
+  seriatim-node keygen --id ID --scope {infer,control,admin}`. It has `add_help=False`, since `-h` and
   `--help` are "any other argument" and exit 2 like one, and `allow_abbrev=False`, so `--i` is
   not taken for `--id`. `Once`'s error is `argument --id: given more than once` (or
   `--scope`). `keygen` catches the `SystemExit` that argparse's `error` raises and returns 2,
@@ -780,7 +785,8 @@ seriatim-node keygen --id <id> --scope infer|admin
   exactly the form `harness.key_tables()` writes.
 - **`main(argv)`** dispatches on `argv[:1] == ["keygen"]`. Any other non-empty `argv`,
   including an empty first argument, prints `USAGE` (`usage: seriatim-node [keygen --id <id>
-  --scope infer|admin]`, in `app.py`) on stderr and returns 2. `keygen` gets `sys.stdout` as
+  --scope infer|control|admin | init-state]`, in `app.py`; `control` from S4c-2a, `init-state`
+  from S4c-1) on stderr and returns 2. `keygen` gets `sys.stdout` as
   it is at the call, so pytest's `capsys` sees it.
 - **`main()` under pytest.** With no argument, `main()` reads `sys.argv[1:]`, which under
   pytest is pytest's own command line. So the A4 and C8 tests call `main([])`, and A5 sets
@@ -813,7 +819,7 @@ committed. The http tests write their `[[keys]]` file under `tmp_path`.
 | id | test | tier | REQ |
 |---|---|---|---|
 | A1 | `read_credentials`, table-driven: no header → `Missing`; `Authorization:` with an empty value → `Missing`; `Bearer` alone → `Missing`; `Bearer <key>` → `Presented` with the exact bytes; `bearer <key>` and `BEARER <key>` → `Presented` (Q8); `Bearer  <key>` (two spaces) → `Presented` (Q9); two `Authorization` headers, equal and different, one of them valid → `Ambiguous("two Authorization headers")`; `Basic <b64>`, `Digest x`, `Token <key>` → `Ambiguous("a scheme other than Bearer")`; `Bearer a b`, `Bearer a\tb`, `Bearer a, Bearer b`, `Bearer\t<key>` and `Bearer \t<key>` (a tab in the separator) → `Ambiguous("whitespace in the key")`. `X-API-Key: <key>` alone, `Cookie: key=<key>`, `Proxy-Authorization: Bearer <key>` alone, and a key only in the query string → `Missing` (S2-R6). Hypothesis: any token of `b64token` characters round-trips to `Presented` with the same bytes, and any token with an embedded space or tab is `Ambiguous` | unit | 13 |
-| A2 | `Keyring.match` and `allows`. With 5 keys, `hmac.compare_digest` (patched in `auth`, counting) is called exactly 5 times when the key matches the first entry, the third, the last, and none; SHA-256 is computed once per call. The matching entry's `Principal` (id and scope) is returned; a key differing in one character, the key's hex hash sent as the key, and an empty token → `None`. `allows` for every (have, need) pair of `INFER`/`ADMIN` × `NONE`/`INFER`/`ADMIN`: only `INFER` needing `ADMIN` is false. `Keyring` refuses 0 entries, 257 entries, a repeated id and a repeated digest (`ValueError`). `new_key()` (S2-1): `seriatim_` followed by 43 base64url characters that decode to 32 bytes, and 100 calls give 100 different keys | unit | 13, 14, §6.2 |
+| A2 | `Keyring.match` and `allows`. With 5 keys, `hmac.compare_digest` (patched in `auth`, counting) is called exactly 5 times when the key matches the first entry, the third, the last, and none; SHA-256 is computed once per call. The matching entry's `Principal` (id and scope) is returned; a key differing in one character, the key's hex hash sent as the key, and an empty token → `None`. `allows` for every (have, need) pair of `INFER`/`ADMIN` × `NONE`/`INFER`/`ADMIN`: only `INFER` needing `ADMIN` is false. From S4c-2a (TD-slice-4c §2.4), every pair of `Scope` × `Scope`, with `CONTROL` and `ANY_KEY` added, against §2.1's rule: a `NONE` need passes every `have`, an `ANY_KEY` need passes the three key scopes, an `ADMIN` key passes every need, and each key scope passes its own need; every other pair is false. `Keyring` refuses 0 entries, 257 entries, a repeated id and a repeated digest (`ValueError`). `new_key()` (S2-1): `seriatim_` followed by 43 base64url characters that decode to 32 bytes, and 100 calls give 100 different keys | unit | 13, 14, §6.2 |
 | A3 | Loading keys. A config file with an `infer` and an `admin` key → `settings.keys` in order, and `keyring(settings)` matches each key with its id and scope; `sha256` in upper case is accepted and equal to the lower-case one. Each of these → `ConfigError` naming `SERIATIM_NODE_KEYS[<i>].<field>` or `SERIATIM_NODE_KEYS`: a table with no `id`, `scope` or `sha256`; an unknown field; `scope = "read"`; an id `Client`, `-a`, 33 characters or empty; a `sha256` of 63 or 65 digits, or with a non-hex digit; `keys = "x"`; 257 tables; two tables with one id (the message names the id); two tables with one hash in different cases (the message names both ids). `SERIATIM_NODE_KEYS` set in the environment → `ConfigError` naming it, even when it is valid JSON (REQ-23; S2-R4). No error message contains a configured `sha256` in either case, including the messages for a malformed `sha256` and a duplicate one | unit | 23, 13 |
 | A4 | Startup refusals (REQ-15). No keys and no `ALLOW_UNAUTHENTICATED` → `ConfigError` naming `SERIATIM_NODE_KEYS`, and `main()` exits 2 with that message on stderr and never calls `uvicorn.run`. No keys with `ALLOW_UNAUTHENTICATED=true` → starts, `keyring` is `None`, the startup `WARNING` is captured. Keys with `ALLOW_UNAUTHENTICATED=true` → starts with a `Keyring`, and the startup `WARNING` is the "keys are enforced" one (S2-R1). `LISTEN_HOST` = `0.0.0.0`, `::` or `192.0.2.10` → `ConfigError` naming `SERIATIM_NODE_LISTEN_HOST` in all four combinations of keys or none, and the flag set or not (S2-R2: the flag never relaxes it); `main()` then exits 2 without calling `uvicorn.run`. From S4a-4 (TD-slice-4a Appendix B) those hosts are refused with no keys, and with the flag whatever the keys, and the message names what is missing; with keys and no flag they are X7's accepted case. `create_app` given `Settings(keys=(), allow_unauthenticated=False)` built directly → `ConfigError` | process | 15, 23 |
 | A5 | `keygen`. `main(["keygen", "--id", "client-a", "--scope", "infer"])` exits 0 and prints the key, a blank line and the table; the key has the Q2 form and decodes to 32 bytes; the table's `sha256` is the SHA-256 of the printed key; written to a config file, the table loads (A3) and the sidecar built from it accepts the printed key with id `client-a` and scope `infer` (one http request). Two runs print different keys. It succeeds with an invalid `SERIATIM_NODE_SLOTS` and an unreadable `SERIATIM_NODE_CONFIG` in the environment (it reads neither), creates no file in the working directory or the lock directory, and calls neither `acquire_singleton` nor `uvicorn.run` (patched). `--scope read`, `--id Bad`, a missing `--id`, a repeated `--id` (`--id a --id b`), a repeated `--scope` (even with the same value), an extra argument, `main(["keygen"])` and `main(["nope"])` each exit 2 with usage on stderr and print no key. `main([])` serves as in S1 (TD-slice-1 C8) | process | §6.2, 23 |
