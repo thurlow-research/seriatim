@@ -14,9 +14,10 @@
   every status document where a test module collects them (`collect_status_bodies`).
 
 Servers run in their own thread and event loop, so tests stay synchronous and work the same
-on Linux, macOS and Windows. Every socket is bound by the harness to an ephemeral port before
-the server starts, so a test always knows the port, and a port can be held closed ("Ollama is
-down") and started later on the same socket.
+on Linux, macOS and Windows. Every in-process server's socket is bound by the harness to an
+ephemeral port before the server starts, so a test always knows the port, and a port can be
+held closed ("Ollama is down") and started later on the same socket. A subprocess sidecar
+binds its own listen port, which the harness picks with `closed_port()`.
 """
 
 from __future__ import annotations
@@ -121,7 +122,7 @@ def _bind_fresh() -> socket.socket:
     The caller holds `_HANDED_OUT_LOCK`. A skipped socket is closed at once, not held: held
     bound but not listening, a dead upstream's port would drop a SYN on macOS instead of
     refusing it, for as long as the search took. A bind that fails closes its socket before
-    the error propagates, as the `with` block on main did."""
+    the error propagates, so no socket is left to the garbage collector."""
     for _ in range(_PORT_TRIES):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:

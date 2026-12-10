@@ -112,17 +112,18 @@ def test_reserve_socket_gives_up_after_its_tries(ports):
     assert all(s.closed for s in FakeSocket.made)
 
 
+@pytest.mark.parametrize("method", ["bind", "getsockname"])
 @pytest.mark.parametrize("helper", ["reserve_socket", "closed_port"])
-def test_a_failed_bind_closes_its_socket(ports, monkeypatch, helper):
-    """A bind error propagates, and the socket it was made on is closed at once rather than
-    left for the garbage collector (a retained traceback keeps it alive)."""
-    ports()
+def test_a_failed_bind_closes_its_socket(ports, monkeypatch, helper, method):
+    """A bind (or getsockname) error propagates, and the socket it was made on is closed at
+    once rather than left for the garbage collector (a retained traceback keeps it alive)."""
+    ports(5000)
 
-    def bind(self, addr):
-        raise OSError("bind failed")
+    def fail(self, *args):
+        raise OSError(f"{method} failed")
 
-    monkeypatch.setattr(FakeSocket, "bind", bind)
-    with pytest.raises(OSError, match="bind failed"):
+    monkeypatch.setattr(FakeSocket, method, fail)
+    with pytest.raises(OSError, match=f"{method} failed"):
         getattr(harness, helper)()
     assert len(FakeSocket.made) == 1
     assert FakeSocket.made[0].closed
