@@ -518,7 +518,9 @@ cases of §3.3 and §5 and tests the ungated pool and its timeouts over the wire
   run has one effective end and one log line.
 - **S14 and F2 use 32 MiB**, far more than every socket buffer on the path, so the fake can
   never finish while the other side stalls: in S14 the client sets a 4 KiB receive buffer
-  and reads nothing, and the fake's `sendall` fails when the sidecar closes at the deadline;
+  and reads nothing, and the fake's `sendall` fails when the sidecar closes at the deadline
+  (the hold is timed to the slot's drain, which follows the close; the failed `sendall` only
+  proves the close, since it can be reported later than the close itself, #161);
   in F2 the fake reads only the headers, and the client half-closes its socket, which
   uvicorn takes as a disconnect. **"The write was cut short" is checked on POSIX only.**
   On POSIX, anyio's close aborts the transport, so the bytes it had not yet written are
