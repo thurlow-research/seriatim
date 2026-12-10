@@ -28,17 +28,20 @@ ALLOWED_V4 = [
 # A dot before one is fine when it follows a name (".a.b.c.d", "name.a.b.c.d"), and a
 # "v" word before one makes it a version ("v1.2.3.4").
 V4_RE = re.compile(rb"(?<!\d)(?<!\d\.)(?<!\b[vV])(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
-# Hex-and-colon runs not touching a word character or another colon; checked by ipaddress.
-V6_RE = re.compile(rb"(?<![\w:.])([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)(?![\w:])")
-# The same, straight after one or more "label:"s such as "IP:", "host.ip:" or "ns:host:",
+# Hex-and-colon runs (two colons at least) not touching a word character or another colon;
+# checked by ipaddress. The first two groups hold no colon, so the match is linear in the
+# run's length.
+V6 = rb"([0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)(?![\w:])"
+V6_RE = re.compile(rb"(?<![\w:.])" + V6)
+# The same, straight after one to eight "label:"s such as "IP:", "host.ip:" or "ns:host:",
 # which V6_RE's lookbehind skips. A label starts with a letter or "_" and may hold dots.
-V6_LABELLED_RE = re.compile(
-    rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:)+?([0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)(?![\w:])"
-)
-# A slice's start, "::" and step: any names inside index brackets ("xs[a::b]"), or decimals
-# between brackets or commas ("a[:, 0::2]").
-SLICE_RE = re.compile(rb"[0-9A-Fa-f]*::[0-9A-Fa-f]*")
-DECIMAL_SLICE_RE = re.compile(rb"\d*::\d*")
+# The bound keeps a long run of labels ("a:a:a:...") from taking quadratic time.
+V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,8}?" + V6)
+# A slice's start, "::" and step ("xs[0::2]", "xs[a::b]", "a[:, ::2]"). A start of four hex
+# digits is an address's first group, never a slice: every global, unique-local or
+# link-local IPv6 prefix starts with a four-digit group.
+SLICE_RE = re.compile(rb"[0-9A-Fa-f]{0,3}::[0-9A-Fa-f]*")
+DECIMAL_SLICE_RE = re.compile(rb"\d{0,3}::\d*")
 
 
 def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -52,16 +55,21 @@ def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 def is_slice(data: bytes, start: int, end: int) -> bool:
     """Whether data[start:end] is a slice such as xs[0::2], xs[::2] or a[:, 0::2]."""
     text = data[start:end]
-    before = data[max(0, start - 80) : start].rstrip(b" \t")  # a window: no copy of the file
+    # A window of the same line: no copy of the whole file per candidate.
+    window = data[max(0, start - 200) : start]
+    line = window[window.rfind(b"\n") + 1 :]
+    before = line.rstrip(b" \t")
     after = data[end : end + 80].lstrip(b" \t")
     # An index bracket follows a name or a closing bracket (xs[, f(x)[, m[0][), unlike the
     # bracket around an address in a URL or a list.
     index = before.endswith(b"[") and re.search(rb"[\w\])]$", before[:-1]) is not None
     if SLICE_RE.fullmatch(text) and index and after.startswith(b"]"):
         return True
+    # After a comma, only inside an index bracket still open on this line ("a[:, 0::2]").
+    open_index = re.search(rb"[\w\])]\[[^\[\]]*$", before) is not None
     return bool(
         DECIMAL_SLICE_RE.fullmatch(text)
-        and (index or before.endswith(b","))
+        and (index or (before.endswith(b",") and open_index))
         and after[:1] in (b"]", b",")
     )
 
@@ -123,7 +131,7 @@ GITLINK, SYMLINK = "160000", "120000"
 
 
 def tracked_files() -> list[str]:
-    """Every tracked regular file in the whole repository, as paths from its top.
+    """Every tracked regular file under the current directory (main() moves to the top).
 
     Submodules and symlinks are skipped (a symlink's target is either tracked itself or
     outside the repository), and so is a tracked file deleted from the working tree.
@@ -148,10 +156,9 @@ def shown(path: str) -> str:
 
 
 def main() -> int:
-    top = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True, text=True
-    ).stdout.rstrip("\n")
-    os.chdir(top)  # scan the whole repository, wherever this runs from
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True)
+    # Scan the whole repository, wherever this runs from.
+    os.chdir(os.fsdecode(top.stdout.rstrip(b"\n")))
     bad = 0
     for path in tracked_files():
         try:

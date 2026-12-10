@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -255,6 +256,21 @@ def v6(*groups: str) -> str:
         (f"[{v6('1', '', '2')}]:443", v6("1", "", "2")),
         (f"x = [{v6('a', '', '2')}]", v6("a", "", "2")),
         (f"xs[{v6('a', '', '2')}:", v6("a", "", "2")),
+        # A slice needs a short start (an address's first group has four digits), and a
+        # comma counts only inside an open index bracket.
+        (f"Use a, {v6('2600', '', '1')}, or b.", v6("2600", "", "1")),
+        (f"dns: [{v6('2600', '', '1')}]", v6("2600", "", "1")),
+        (f"dns: [x, {v6('2606', '', '2')}]", v6("2606", "", "2")),
+        (f"name,{v6('2600', '', '1')},22", v6("2600", "", "1")),
+        (f"x,{v6('2600', '', '')},y", v6("2600", "", "")),
+        (f"ok,{v6('20', '', '2')},x", v6("20", "", "2")),
+        (f"backend[{v6('2600', '', '1')}]:443", v6("2600", "", "1")),
+        (f"[ref][{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        (f"xs[{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        (f"a[:, {v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        # Only a "v" word marks a version.
+        (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
+        (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
     ],
 )
 def test_ip_disallowed(text, literal):
@@ -263,6 +279,14 @@ def test_ip_disallowed(text, literal):
 
 def test_ip_reports_line_numbers():
     assert ip_literals.find(f"a\nb\n{v4(10, 0, 0, 1)}\n".encode()) == [(3, v4(10, 0, 0, 1))]
+
+
+@pytest.mark.parametrize("text", [b"ab:" * 5000 + b"zz", b"a:" * 5000 + b"g", b"1:" * 5000 + b"g"])
+def test_ip_long_colon_runs_take_linear_time(text):
+    # A quadratic or worse match takes minutes on these; linear takes milliseconds.
+    start = time.monotonic()
+    ip_literals.find(text * 4)
+    assert time.monotonic() - start < 2
 
 
 # --- git fixtures -------------------------------------------------------------------------
@@ -334,6 +358,18 @@ def test_ip_skips_submodules_and_missing_files(repo, monkeypatch, capsys):
     assert ip_literals.tracked_files() == ["README"]
     assert ip_literals.main() == 0
     assert "no disallowed IP literals" in capsys.readouterr().out
+
+
+@needs_git
+def test_ip_lists_an_unmerged_file_once(repo, monkeypatch):
+    commit(repo, {"c.txt": "base\n"})
+    run_git(repo, "checkout", "-q", "-b", "other")
+    commit(repo, {"c.txt": "other\n"})
+    run_git(repo, "checkout", "-q", "main")
+    commit(repo, {"c.txt": "main\n"})
+    run_git(repo, "merge", "-q", "other", check=False)  # conflicts: c.txt has stages 1-3
+    monkeypatch.chdir(repo)
+    assert ip_literals.tracked_files() == ["README", "c.txt"]
 
 
 @needs_git

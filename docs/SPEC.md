@@ -1762,13 +1762,15 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       hex) is judged by the IPv4 address it maps to, so a hex form can't hide a private
       address.
     - Every other IPv6 address is refused, the IPv6 documentation prefix (RFC 3849)
-      included. A bare `::` is punctuation, not an address.
+      included.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
       straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
       `_`, dots allowed) hides it. Nor does a dot or a name before a dotted quad, or
       zero-padded octets. `Ruby::Cafe`-style names, `std::vector`, hash prefixes such as
-      `sha256:`, versions after a `v` and slices (`xs[0::2]`, `a[:, ::2]`) are not
-      addresses.
+      `sha256:` and versions after a `v` word (`v1.2.3.4`) are not addresses.
+    - Nor is a slice: a start of at most three hex digits, `::` and a step, inside an index
+      bracket (`xs[0::2]`, `xs[a::b]`), or decimal after a comma inside one
+      (`a[:, 0::2]`). A start of four hex digits is always an address's first group.
     - The check scans every tracked regular file of the whole repository, from wherever it
       runs. Submodules, symlinks and tracked files missing from the working tree are
       skipped.
