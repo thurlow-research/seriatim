@@ -158,6 +158,26 @@ jobs:
           docker compose -p seriatim-ppe -f ppe/compose.yaml ps
           docker compose -p seriatim-ppe -f ppe/compose.yaml logs --no-color --tail 50 ollama-a
           docker compose -p seriatim-ppe -f ppe/compose.yaml logs --no-color --tail 100 node-a
+      # On a failure or a cancellation (the job's timeout included), every container's whole
+      # log, timestamped, as the artifact `ppe-logs` (#163): the tail above starts after the
+      # failing test's window, so it can't show what Ollama or the sidecar were doing then.
+      # Taken before "Stop the PPE" removes the containers. Kept 30 days, like ppe-capture,
+      # because the flake it is for is rare. Diagnostics only: no test or gate reads it.
+      - name: Keep the full container logs
+        if: failure() || cancelled()
+        run: |
+          mkdir -p "$RUNNER_TEMP/ppe-logs"
+          for svc in $(docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a --services); do
+            docker compose -p seriatim-ppe -f ppe/compose.yaml logs --no-color --timestamps \
+              "$svc" > "$RUNNER_TEMP/ppe-logs/$svc.log" 2>&1 || true
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: failure() || cancelled()
+        with:
+          name: ppe-logs
+          path: ${{ runner.temp }}/ppe-logs
+          if-no-files-found: warn
+          retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
