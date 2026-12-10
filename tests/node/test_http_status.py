@@ -273,6 +273,31 @@ def test_a_stalled_ollama_is_in_the_document(behaviour, fake_ollama, sidecar):
 
 
 @pytest.mark.td("ST5")
+def test_status_serializes_a_holder_model_with_a_lone_surrogate(fake_ollama, sidecar):
+    """#209: a `model` written as a lone surrogate escape is valid JSON, and `json.loads` keeps
+    the surrogate, which UTF-8 can't encode. The holder shows it as U+FFFD, as Go reads it, so
+    status still answers 200 while that request holds the slot; the body goes up unchanged."""
+    hold = Hold()
+    fake_ollama.script("POST", "/api/chat", hold)
+    ollama_ok(fake_ollama)
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0])
+    body = b'{"model":"m\\ud800","messages":[]}'
+    headers = {"x-request-id": "rid-surrogate"}
+    held = in_background(httpx.post, car.url + "/api/chat", content=body, headers=headers)
+    try:
+        hold.wait_entered()
+        resp = get_status(car)
+        assert resp.status_code == 200
+        (slot,) = resp.json()["slots"]
+        assert (slot["state"], slot["model"]) == ("held", "m" + chr(0xFFFD))
+    finally:
+        hold.release()
+    assert held.result(WAIT_S).status_code == 200
+    (req,) = [r for r in fake_ollama.requests if r.raw_path == b"/api/chat"]
+    assert req.body == body
+
+
+@pytest.mark.td("ST5")
 def test_status_reads_beside_a_full_ungated_pool(fake_ollama, sidecar):
     """Every connection of the shared ungated client is held by an `/api/tags` the fake keeps
     open: status still answers at once, through its own client."""
