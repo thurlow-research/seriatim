@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 from harness import (
+    NONE_CASE,
     PROCESS_S,
     TIMING_BOUND_S,
     WAIT_S,
@@ -30,6 +31,7 @@ from harness import (
     fixture_file,
     probe_case,
     probe_fixture_file,
+    process_env,
     raw_connect,
     status,
     wait_for,
@@ -439,6 +441,12 @@ def test_cp3_the_default_fixture_reports_none(fake_ollama, sidecar_process):
     capacity = _capacity(car)
     assert (capacity["source"], capacity["devices"]) == ("none", [])
     assert "error" not in capacity
+    # A runner with no GPU reports `none` without a fixture too, so check that the child was
+    # given one: the harness's environment names it, and it holds `none.json`'s case.
+    (written,) = (car.stderr_path.parent).glob(f"sidecar-{car.port}-*-probe.json")
+    env = process_env(fake_ollama.url, car.lock_dir, car.port, written, written)
+    assert env["SERIATIM_NODE_PROBE_FIXTURE"] == str(written)
+    assert json.loads(written.read_text(encoding="utf-8")) == probe_case(*NONE_CASE)
 
 
 @pytest.mark.process

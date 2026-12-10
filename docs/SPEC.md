@@ -649,7 +649,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     settings null, `measured_at` the request's time and `error: "capacity probe not built"`
     (TD-slice-4a §2.2). From S4b-4 it reports the measured one.
 
-  *Tests:* M1–M16, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
+  *Tests:* M1–M17 and K-CAP1, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
   with a replayed probe), CP3 (the probe fixture in a real process); ST4 (the document
   against the contract, with a replayed `none` report).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:

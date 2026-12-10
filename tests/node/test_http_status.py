@@ -37,6 +37,7 @@ from harness import (
     log_lines,
     monitor_for,
     probe_case,
+    probe_fixture_file,
     raw_connect,
     read_response,
     ready_gate,
@@ -592,7 +593,7 @@ def test_a_held_probe_and_a_stalled_ollama_take_the_larger_bound_not_the_sum(fak
     fake_ollama.script("GET", "/api/version", stall_headers())
     fake_ollama.script("GET", "/api/ps", stall_headers())
     measure = HeldMeasure()
-    timeout_s, probe_s = 0.5, 2.0  # the capacity's bound, 2.0 s with GRACE_S, and Ollama's
+    timeout_s, probe_s = 0.5, 3.0  # the capacity's bound, 2.0 s with GRACE_S, and Ollama's
     car = sidecar(
         fake_ollama.url,
         gate=ready_gate()[0],
@@ -613,5 +614,46 @@ def test_a_held_probe_and_a_stalled_ollama_take_the_larger_bound_not_the_sum(fak
     assert resp.status_code == 200
     assert larger - timer_slack() < elapsed < larger + TIMING_BOUND_S
     doc = resp.json()
-    assert doc["capacity"]["error"] == TIMED_OUT
+    assert doc["capacity"]["error"] == TIMED_OUT  # the shorter bound's result, kept
     assert doc["loaded_models_error"] == "ollama unreachable"
+
+
+@pytest.mark.td("CP2")
+@pytest.mark.parametrize(("choice", "source"), [("auto", "nvidia-smi"), ("none", "none")])
+def test_the_lifespans_own_sampler_follows_the_settings(
+    choice, source, fake_ollama, sidecar, tmp_path
+):
+    """No sampler given: the lifespan builds it (TD-slice-4b §2.5) from the settings, over a
+    `ReplayHost` of test mode's probe fixture, with the probe choice, the timeout and the
+    context the settings name."""
+    ollama_ok(fake_ollama)
+    recorded = probe_case("nvidia_a1.json", "idle-24g")
+    fixture = probe_fixture_file(tmp_path / "probe.json", recorded)
+    car = sidecar(
+        fake_ollama.url,
+        gate=ready_gate()[0],
+        capacity=lambda s: None,
+        probe_fixture=fixture,
+        capacity_probe=choice,
+        capacity_probe_timeout_s=7.5,
+        ollama_service=recorded["settings"]["ollama_service"],
+        ollama_context_length=4096,
+        ollama_kv_cache_type="f16",
+        ollama_flash_attention="false",
+    )
+    capacity = get_status(car).json()["capacity"]
+    assert capacity["source"] == source
+    assert (
+        capacity["default_num_ctx"],
+        capacity["kv_cache_type"],
+        capacity["flash_attention"],
+    ) == (
+        4096,
+        "f16",
+        False,
+    )
+    assert car.app.capacity._timeout_s == 7.5  # the setting, not another timeout
+    fixture.unlink()  # read at each measurement: once the cache ages out, a ReplayError
+    car.app.capacity._max_age_s = 0.0
+    capacity = get_status(car).json()["capacity"]
+    assert capacity["error"] == "capacity probe failed: ReplayError"

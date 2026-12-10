@@ -592,7 +592,8 @@ def node_status():
 )
 def test_the_capacity_is_the_report_given_for_every_key(capacity):
     """TD-slice-4b §2.5: the sampler's report, unchanged and unredacted for any key (S4b-R16),
-    and a copy, so a document's change never reaches the sampler's cache."""
+    and a copy at the top level, so replacing a field in a document never reaches the
+    sampler's cache (`devices` is shared; nothing changes it)."""
     gate, clock = scenario()
     kept = copy.deepcopy(capacity)
     for full in (True, False):
