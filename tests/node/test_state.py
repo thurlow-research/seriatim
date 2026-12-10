@@ -296,7 +296,10 @@ UNREADABLE_CASES = {
     "bool-revision": json.dumps(_doc(revision=True)).encode(),
     "float-revision": json.dumps(_doc(revision=1.0)).encode(),
     "online-with-reason": json.dumps(_doc(offline=False)).encode(),
-    "duplicate-key": json.dumps(_doc()).encode()[:-1] + b', "offline": false}',
+    "newline-epoch": json.dumps(_doc(epoch="a" * 32 + "\n")).encode(),
+    "zero-newline-epoch": json.dumps(_doc(epoch="0" * 32 + "\n")).encode(),
+    # Valid whichever copy wins, so only the duplicate check refuses it.
+    "duplicate-key": json.dumps(_doc()).encode()[:-1] + b', "revision": 7}',
 }
 
 
@@ -395,6 +398,27 @@ def test_init_state_tightens_an_existing_directory(tmp_path):
     assert state.init_state(d, test_mode=True).outcome == "created"
     assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
     assert isinstance(read(d), AdminState)
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX modes")
+def test_init_state_leaves_a_symlink_or_file_untouched(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    os.chmod(target, 0o755)  # nosec B103 # a mode init-state must not change through a link
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    result = state.init_state(link, test_mode=True)
+    assert result.outcome == "failed" and "not a directory" in result.detail
+    assert stat.S_IMODE(os.stat(target).st_mode) == 0o755
+    assert list(target.iterdir()) == []
+
+    plain = tmp_path / "plain"
+    plain.write_bytes(b"content")
+    os.chmod(plain, 0o644)
+    result = state.init_state(plain, test_mode=True)
+    assert result.outcome == "failed" and "not a directory" in result.detail
+    assert stat.S_IMODE(os.stat(plain).st_mode) == 0o644
+    assert plain.read_bytes() == b"content"
 
 
 def test_init_state_reports_a_failed_write(tmp_path):

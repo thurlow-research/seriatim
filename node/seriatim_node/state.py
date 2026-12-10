@@ -34,9 +34,9 @@ UNREADABLE: Literal["state file unreadable"] = "state file unreadable"
 NO_DIRECTORY = "state directory missing: re-run the install step"
 MOVE_RETRIES = 5  # MoveFileExW's retries on a sharing or access-denied error (REQ-19a)
 MOVE_RETRY_S = 0.1
-_EPOCH = re.compile(r"^[0-9a-f]{32}$")
+_EPOCH = re.compile(r"[0-9a-f]{32}")  # fullmatch: no trailing newline
 _FIELDS = ("offline", "reason", "since", "changed_by", "epoch", "revision")
-_STALE = re.compile(r"^node-state\.json\..+\.tmp$")
+_STALE = re.compile(r"node-state\.json\..+\.tmp")  # fullmatch
 # Windows error codes MoveFileExW's failure is retried on.
 _ERROR_ACCESS_DENIED = 5
 _ERROR_SHARING_VIOLATION = 32
@@ -145,7 +145,7 @@ def decode(data: bytes) -> AdminState:
         if doc[name] is not None and not isinstance(doc[name], str):
             raise ValueError(f"{name} is not a string or null")
     epoch = doc["epoch"]
-    if not isinstance(epoch, str) or not _EPOCH.match(epoch) or epoch == ZERO_EPOCH:
+    if not isinstance(epoch, str) or not _EPOCH.fullmatch(epoch) or epoch == ZERO_EPOCH:
         raise ValueError("epoch is not 32 lowercase hex characters, or is the zero epoch")
     if type(doc["revision"]) is not int or doc["revision"] < 0:
         raise ValueError("revision is not an integer >= 0")
@@ -331,7 +331,7 @@ def remove_stale(directory: Path, fs: Fs = REAL_FS) -> list[Path]:
     except OSError:
         return removed
     for name in names:
-        if _STALE.match(name):
+        if _STALE.fullmatch(name):
             path = directory / name
             try:
                 fs.remove(path)
@@ -427,6 +427,7 @@ def init_state(
     is left unchanged; an unreadable one is never overwritten. Creates the directory (0700)
     if it is missing; an existing one owned by this account is set to 0700, since an install
     step or a container volume makes it with the default umask (TD-slice-4c §2.1, S4c-1).
+    A path that is a symlink or not a directory is refused and left untouched (POSIX).
     On POSIX it then runs the startup's ownership check, so it never reports success on a
     directory the sidecar would refuse. It is an install step: run it while the sidecar is
     stopped, since a write the sidecar makes between its check and its write is replaced."""
@@ -445,6 +446,8 @@ def _init_state(directory: Path, *, fs: Fs, platform: str) -> InitResult:
     if fs.exists(directory) and platform != "win32":
         try:
             st = os.lstat(directory)
+            if not stat.S_ISDIR(st.st_mode):  # a symlink or a file: never chmod or write through it
+                return InitResult("failed", f"{directory} is not a directory")
             if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) != 0o700:  # type: ignore[attr-defined,unused-ignore]
                 os.chmod(directory, 0o700)
         except OSError as e:

@@ -923,7 +923,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `init-state` as the service account (REQ-57, REQ-58). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
       a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
-      install step or a container volume makes it with the default umask.
+      install step or a container volume makes it with the default umask. A path that is a
+      symlink or not a directory is refused, and left untouched.
     - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
@@ -954,9 +955,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **cancellation and crashes:** a client disconnect during an `offline` call, and a
     process kill between persisting and publishing, each leave memory and disk agreeing
     after restart;
-  - **sidecar-side recovery:** after corruption, `online` recreates the directory if needed
-    and reports `revision: 1` in a new epoch, and so does `offline`, staying offline (the
-    gateway side is GA, in S8);
+  - **sidecar-side recovery:** after corruption, `online` reports `revision: 1` in a new
+    epoch, and so does `offline`, staying offline (the gateway side is GA, in S8); in test
+    mode `online` also recreates a missing directory, while in production a write to a
+    missing directory fails (500 `INTERNAL`, the node stays offline) until the install
+    step and `init-state` recreate it;
   - a repeated `online` on an online node writes nothing and keeps `revision`;
   - gated admin requests (`/api/create`, an unknown endpoint) get `NODE_OFFLINE`, while
     ungated admin requests are served;
