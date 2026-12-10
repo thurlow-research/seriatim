@@ -1786,12 +1786,16 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       included.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
       straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
-      `_`, dots allowed; up to 32 of them) hides it. Nor does a dot or a name before a dotted quad, or
-      zero-padded octets. `Ruby::Cafe`-style names, `std::vector`, hash prefixes such as
+      `_`, dots allowed, or runs of hex digits such as `a:` and `12:`; up to 32 of them)
+      hides it. A run of hex labels and an address is reported as the longest address at
+      its end. Nor does a dot or a name before a dotted quad, or zero-padded octets. `Ruby::Cafe`-style names, `std::vector`, hash prefixes such as
       `sha256:` and versions after a `v` word (`v1.2.3.4`) are not addresses.
-    - Nor is a slice: a start of at most three hex digits, `::` and a step, inside an index
-      bracket (`xs[0::2]`, `xs[a::b]`), or decimal after a comma inside one
-      (`a[:, 0::2]`). A start of four hex digits is always an address's first group.
+    - Nor is a slice: a start of at most three hex digits, `::` and a step, straight after
+      an index bracket (`xs[0::2]`, `xs [0::2]`, `xs[a::b, :]`), or decimal after a comma
+      inside one (`a[:, 0::2]`, `a[b[0], 0::2]`), followed by `]` or `,`. An index bracket
+      follows a name or a closing bracket, and is the innermost bracket still open.
+      Slices are recognised within one line. A start of four hex digits is always an
+      address's first group.
     - The check scans every tracked regular file of the whole repository, from wherever it
       runs. Submodules, symlinks and tracked files missing from the working tree are
       skipped.

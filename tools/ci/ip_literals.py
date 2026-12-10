@@ -6,10 +6,10 @@ loopback (127.0.0.0/8 and ::1), the unspecified addresses (0.0.0.0 and ::), and 
 documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24). An IPv4-mapped IPv6
 address (in ::ffff:0:0/96, dotted or hex) is judged by the IPv4 address it maps to. Every other
 IPv6 address fails, the IPv6 documentation prefix (RFC 3849) included. A slice such as
-xs[0::2] is not an address. Sentence punctuation after an address, a
-name or dot before a dotted quad, a chain of "label:"s before an IPv6 address ("IP:",
-"host.ip:" or "ns:host:"), and zero-padded octets don't hide it. A version such as v1.2.3.4
-is not an address.
+xs[0::2] is not an address; slices are recognised within one line. Sentence punctuation
+after an address, a name or dot before a dotted quad, a chain of up to 32 "label:"s before
+an IPv6 address ("IP:", "host.ip:", "ns:host:" or hex-only ones such as "a:b:"), and
+zero-padded octets don't hide it. A version such as v1.2.3.4 is not an address.
 """
 
 from __future__ import annotations
@@ -37,11 +37,15 @@ V6_RE = re.compile(rb"(?<![\w:.])" + V6)
 # which V6_RE's lookbehind skips. A label starts with a letter or "_" and may hold dots.
 # The bound keeps a long run of labels ("a:a:a:...") from taking quadratic time.
 V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,32}?" + V6)
+# The most "label:"s peeled off the front of a hex-and-colon run (REQ-51's bound).
+MAX_LABELS = 32
 # A slice's start, "::" and step ("xs[0::2]", "xs[a::b]", "a[:, ::2]"). A start of four hex
 # digits is an address's first group, never a slice: every global, unique-local or
 # link-local IPv6 prefix starts with a four-digit group.
 SLICE_RE = re.compile(rb"[0-9A-Fa-f]{0,3}::[0-9A-Fa-f]*")
 DECIMAL_SLICE_RE = re.compile(rb"\d{0,3}::\d*")
+# A name or a closing bracket before an index bracket (xs[, xs [, f(x)[, m[0][).
+INDEXED_RE = re.compile(rb"[\w\])][ \t]*$")
 
 
 def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -52,26 +56,68 @@ def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(addr in n for n in ALLOWED_V4)
 
 
+def open_bracket(line: bytes) -> int | None:
+    """The position of the innermost "[" still open at the end of line, if that is a "["."""
+    depth = 0
+    for i in range(len(line) - 1, -1, -1):
+        c = line[i : i + 1]
+        if c in (b")", b"]"):
+            depth += 1
+        elif c in (b"(", b"["):
+            if depth == 0:
+                return i if c == b"[" else None
+            depth -= 1
+    return None
+
+
 def is_slice(data: bytes, start: int, end: int) -> bool:
-    """Whether data[start:end] is a slice such as xs[0::2], xs[::2] or a[:, 0::2]."""
+    """Whether data[start:end] is a slice such as xs[0::2], xs[::2] or a[b[0], 0::2].
+
+    Only the same line is looked at.
+    """
     text = data[start:end]
     # A window of the same line: no copy of the whole file per candidate.
     window = data[max(0, start - 200) : start]
-    line = window[window.rfind(b"\n") + 1 :]
-    before = line.rstrip(b" \t")
+    before = window[window.rfind(b"\n") + 1 :].rstrip(b" \t")
     after = data[end : end + 80].lstrip(b" \t")
-    # An index bracket follows a name or a closing bracket (xs[, f(x)[, m[0][), unlike the
-    # bracket around an address in a URL or a list.
-    index = before.endswith(b"[") and re.search(rb"[\w\])]$", before[:-1]) is not None
-    if SLICE_RE.fullmatch(text) and index and after.startswith(b"]"):
-        return True
-    # After a comma, only inside an index bracket still open on this line ("a[:, 0::2]").
-    open_index = re.search(rb"[\w\])]\[[^\[\]]*$", before) is not None
-    return bool(
-        DECIMAL_SLICE_RE.fullmatch(text)
-        and (index or (before.endswith(b",") and open_index))
-        and after[:1] in (b"]", b",")
-    )
+    if after[:1] not in (b"]", b","):
+        return False
+    if before.endswith(b"["):
+        pattern = SLICE_RE
+    elif before.endswith(b","):
+        pattern = DECIMAL_SLICE_RE  # after a comma, decimal only ("a[:, 0::2]")
+    else:
+        return False
+    if not pattern.fullmatch(text):
+        return False
+    # The bracket it sits in is an index bracket, unlike one around an address in a URL or
+    # a list.
+    i = open_bracket(before)
+    return i is not None and INDEXED_RE.search(before[:i]) is not None
+
+
+def parse_v6(text: str) -> tuple[int, str, ipaddress.IPv6Address] | None:
+    """Find the address in a hex-and-colon run: (offset in text, literal, address).
+
+    Up to MAX_LABELS "label:"s of any kind ("a:", "ns:") are peeled off the front, longest
+    address first, and sentence punctuation after it is dropped.
+    """
+    offset = 0
+    for _ in range(MAX_LABELS + 1):
+        rest = text[offset:]
+        while rest:
+            try:
+                return offset, rest, ipaddress.IPv6Address(rest)
+            except ValueError:
+                if rest[-1] not in ".:":
+                    break
+                rest = rest[:-1]  # sentence punctuation after an address
+        colon = text.find(":", offset)
+        # A label is one or more characters, then a single colon: "::" never ends one.
+        if colon <= offset or text[colon + 1 : colon + 2] in (":", ""):
+            return None
+        offset = colon + 1
+    return None
 
 
 def parse_v4(text: str) -> ipaddress.IPv4Address | None:
@@ -101,18 +147,14 @@ def find(data: bytes) -> list[tuple[int, str]]:
             continue  # a bare "::" is punctuation, not an address
         if is_slice(data, m.start(1), m.end(1)):
             continue
-        addr = None
-        while text:
-            try:
-                addr = ipaddress.IPv6Address(text)
-                break
-            except ValueError:
-                if text[-1] not in ".:":
-                    break
-                text = text[:-1]  # sentence punctuation after an address
-        if addr is None:
+        parsed = parse_v6(text)
+        if parsed is None:
             continue
-        v6_spans.append((m.start(1), m.start(1) + len(text)))
+        offset, text, addr = parsed
+        span = (m.start(1) + offset, m.start(1) + offset + len(text))
+        if span in v6_spans:
+            continue  # the same address, found by the other pattern
+        v6_spans.append(span)
         if not allowed(addr):
             found.append((data.count(b"\n", 0, m.start()) + 1, text))
     for m in V4_RE.finditer(data):

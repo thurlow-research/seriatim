@@ -196,6 +196,10 @@ def test_changed_files_needs_a_sha():
         b"2026-11-16T10:00:00.123Z",
         # Slices are not addresses (#207).
         b"xs[0::2] and xs[::2] and a[:, 0::2] and a[1::3, ::2] and xs[a::b] and f(x)[::2]",
+        # A nested index, a space before the bracket, a hex slice then a comma (#212).
+        b"a[b[0], 0::2] and xs [0::2] and a[a::b, :] and a[f(x), 0::2] and m[0] [1::2]",
+        # Two "::"s are no address, and no label is peeled off one (#212).
+        b"ab::cd::ef and 12:30:45",
         # The unspecified addresses, like 0.0.0.0.
         b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
         b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
@@ -269,6 +273,17 @@ def v6(*groups: str) -> str:
         (f"[ref][{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
         (f"xs[{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
         (f"a[:, {v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        # A comma or bracket outside an open index bracket is no slice (#212).
+        (f"f(a, {v6('', '', '2')}]", v6("", "", "2")),
+        (f"a[b], {v6('', '', '2')}]", v6("", "", "2")),
+        (f"a[b, {v6('a', '', '2')}]", v6("a", "", "2")),
+        # Hex-only labels don't hide an address either (#212). The literal reported is the
+        # longest valid address at the run's end.
+        ("a:" * 7 + v6("fe80", "", "1"), v6(*"aaaaa", "fe80", "", "1")),
+        ("a:" * 32 + v6("fe80", "", "1"), v6(*"aaaaa", "fe80", "", "1")),
+        ("1:" * 32 + v6("fe80", "", "1"), v6(*"11111", "fe80", "", "1")),
+        ("ab:cd:" * 16 + v6("fe80", "", "1."), v6(*["cd", "ab"] * 2, "cd", "fe80", "", "1")),
+        ("zz:a:" * 16 + v6("fe80", "", "1"), v6("a", "fe80", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -276,6 +291,24 @@ def v6(*groups: str) -> str:
 )
 def test_ip_disallowed(text, literal):
     assert ip_literals.find(text.encode()) == [(1, literal)]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Up to 32 labels are peeled off; the 33rd leaves no address (an over-long run).
+        ("b:" * 32 + v6(*"12345678"), (64, v6(*"12345678"))),
+        ("b:" * 33 + v6(*"12345678"), None),
+        (v6("fe80", "", "1") + ":.", (0, v6("fe80", "", "1"))),
+        # No label before "::", and none that is empty.
+        (v6("a", "", "", "b"), None),
+        (":" + v6("fe80", "", "1") + "g", None),
+        ("a:", None),
+    ],
+)
+def test_ip_parse_v6_peels_labels(text, expected):
+    got = ip_literals.parse_v6(text)
+    assert (got and got[:2]) == expected
 
 
 def test_ip_reports_line_numbers():
