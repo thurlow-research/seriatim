@@ -1048,10 +1048,14 @@ def test_s14_a_slow_reader_until_the_hold_deadline(raw_upstream, sidecar, capsys
         started = time.perf_counter()
         sock.connect(("127.0.0.1", car.port))
         sock.sendall(_request(b"/api/chat", b"{}"))
-        wait_for(lambda: written["failed_at"] is not None)
+        # Timed to the drain, the sidecar's own act once its close of upstream is done (§3.3
+        # (a) then (b)). The fake's failed `sendall` only proves the close: it can be reported
+        # later than the close itself, so it is not timed (#161).
         wait_for(lambda: _slot_states(gate) == ["draining"])
+        drained_at = time.perf_counter()
+        wait_for(lambda: written["failed_at"] is not None)
     assert written["bytes"] < BIG  # the fake's writes blocked: the upstream reads paused
-    assert 1 - timer_slack() <= written["failed_at"] - started < 1 + TIMING_BOUND_S
+    assert 1 - timer_slack() <= drained_at - started < 1 + TIMING_BOUND_S
     (line,) = _chat_lines(capsys, 1)
     assert (line["level"], line["outcome"], line["slot_end"]) == (
         "CRITICAL",
