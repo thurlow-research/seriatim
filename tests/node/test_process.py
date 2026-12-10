@@ -10,6 +10,7 @@ that coverage and mutation testing see the lock code too.
 from __future__ import annotations
 
 import errno
+import json
 import os
 import stat
 import sys
@@ -27,6 +28,8 @@ from harness import (
     SidecarProcess,
     closed_port,
     fixture_file,
+    probe_case,
+    probe_fixture_file,
     raw_connect,
     status,
     wait_for,
@@ -413,3 +416,73 @@ def test_lock_uses_msvcrt_on_windows(monkeypatch):
     monkeypatch.setattr(app.sys, "platform", "win32")
     app._lock(7)
     assert calls == [(7, 2, 1)]
+
+
+# --- CP3: the probe fixture in a real process (TD-slice-4b §2.5, §2.6) ---------------------------
+
+
+def _capacity(car: SidecarProcess) -> dict:
+    resp = httpx.get(car.url + "/seriatim/status", timeout=WAIT_S)
+    assert resp.status_code == 200
+    capacity: dict = resp.json()["capacity"]
+    return capacity
+
+
+@pytest.mark.process
+@pytest.mark.td("CP3")
+def test_cp3_the_default_fixture_reports_none(fake_ollama, sidecar_process):
+    """The harness's default fixture (`none.json`'s case) gives every process test a known
+    report, so a development host with a GPU doesn't change R1 to R9."""
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car = sidecar_process(fake_ollama.url)
+    car.wait_listening()
+    capacity = _capacity(car)
+    assert (capacity["source"], capacity["devices"]) == ("none", [])
+    assert "error" not in capacity
+
+
+@pytest.mark.process
+@pytest.mark.td("CP3")
+def test_cp3_a_fixture_reports_its_capacity(fake_ollama, sidecar_process, tmp_path):
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    file, name = "nvidia_a1.json", "two-devices-largest-24g"
+    recorded = probe_case(file, name)
+    fixture = probe_fixture_file(tmp_path / "probe-nvidia.json", recorded)
+    car = sidecar_process(
+        fake_ollama.url,
+        probe_fixture=fixture,
+        ollama_service=recorded["settings"]["ollama_service"],
+        ollama_context_length=2048,
+    )
+    car.wait_listening()
+    capacity = _capacity(car)
+    probes = Path(__file__).resolve().parents[1] / "fixtures" / "probes"
+    expected = json.loads((probes / file).read_text(encoding="utf-8"))["cases"][name]["expected"]
+    assert {k: capacity[k] for k in expected} == expected
+    assert capacity["default_num_ctx"] == 2048
+
+
+@pytest.mark.process
+@pytest.mark.td("CP3")
+@pytest.mark.parametrize("content", [None, "not json", '{"platform": "linux"}'])
+def test_cp3_a_missing_or_malformed_fixture_starts_and_reports_unavailable(
+    content, fake_ollama, sidecar_process, tmp_path
+):
+    """The fixture is read at each measurement, never at startup: the sidecar starts and is
+    healthy, and status reports the failure."""
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    fixture = tmp_path / "probe-bad.json"
+    if content is not None:
+        fixture.write_text(content, encoding="utf-8")
+    car = sidecar_process(fake_ollama.url, drain_s=DRAIN_S, probe_fixture=fixture)
+    car.wait_listening()
+
+    def healthy() -> bool:
+        return httpx.get(car.url + "/seriatim/health", timeout=WAIT_S).status_code == 200
+
+    wait_for(healthy, DRAIN_S + WAIT_S)  # past the startup quarantine
+    capacity = _capacity(car)
+    assert capacity["source"] == "unavailable"
+    assert capacity["error"] == "capacity probe failed: ReplayError"
+    health = httpx.get(car.url + "/seriatim/health", timeout=WAIT_S)
+    assert (health.status_code, health.json()) == (200, {"status": "ok"})

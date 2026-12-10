@@ -17,7 +17,7 @@ import operator
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,7 @@ import anyio
 import jsonschema
 import pytest
 import yaml
-from harness import CONTRACT_PATH, TIMING_BOUND_S, WAIT_S
+from harness import CONTRACT_PATH, TIMING_BOUND_S, WAIT_S, kcap1
 
 import seriatim_node
 from seriatim_node import apple, capacity, nvidia
@@ -1375,22 +1375,6 @@ def test_a_probe_that_raises_is_unavailable_with_an_error_line():
 # --- K-CAP1: the arithmetic of every M report ---------------------------------------------------
 
 
-def kcap1(doc: dict[str, Any], schema: jsonschema.Draft202012Validator) -> None:
-    """The contract's arithmetic (K-CAP): each device's free and usable at most its total; on
-    NVIDIA the node's figure and basis the largest device's, the lowest index on a tie; on
-    Apple the budget at most the total. And the document valid against `Capacity`, its
-    `allOf` branches included."""
-    schema.validate(doc)
-    for d in doc["devices"]:
-        assert d["free_bytes"] <= d["total_bytes"] and d["usable_bytes"] <= d["total_bytes"]
-    if doc["source"] == "apple-metal":
-        assert doc["usable_bytes"] <= doc["total_bytes"]
-    if doc["source"] == "nvidia-smi":
-        best = max(doc["devices"], key=lambda d: (d["usable_bytes"], -d["index"]))
-        assert (doc["usable_bytes"], doc["basis"]) == (best["usable_bytes"], best["basis"])
-        assert [d["index"] for d in doc["devices"]] == sorted(d["index"] for d in doc["devices"])
-
-
 @pytest.mark.td("K-CAP1")
 @pytest.mark.parametrize(("file", "name"), EVERY_CASE, ids=[f"{f}:{n}" for f, n in EVERY_CASE])
 def test_every_fixture_report_keeps_the_contracts_arithmetic(file, name, capacity_schema):
@@ -1496,6 +1480,56 @@ def test_no_memory_size_in_the_probe_modules(module):
     path = Path(seriatim_node.__file__).parent / module
     source = path.read_text(encoding="utf-8")
     assert sizes(source, mib_defined_here=module == "capacity.py") == []
+
+
+S4B_SETTINGS = (
+    "capacity_probe",
+    "capacity_probe_timeout_s",
+    "ollama_service",
+    "cuda_visible_devices",
+    "cuda_device_order",
+    "ollama_context_length",
+    "ollama_kv_cache_type",
+    "ollama_flash_attention",
+    "probe_fixture",
+)
+
+
+def settings_fields(source: str, names: Sequence[str]) -> dict[str, str]:
+    """The source of each named field's value in `config.py`'s `Settings` (its default, or
+    its `Field(...)` with the bounds); a named field that isn't there fails, so a rename can't
+    empty the scan."""
+    tree = ast.parse(source)
+    (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Settings"]
+    found: dict[str, str] = {}
+    for node in cls.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in names and node.value is not None:
+                segment = ast.get_source_segment(source, node.value)
+                assert segment is not None
+                found[node.target.id] = segment
+    assert sorted(found) == sorted(names), "a capacity setting is missing from Settings"
+    return found
+
+
+@pytest.mark.td("M16")
+def test_no_memory_size_in_the_capacity_settings():
+    """From S4b-4: in `config.py`, only the S4b settings' defaults and bounds, by name. The
+    rest of the file is S1's to S4a's and holds sizes that aren't capacity defaults."""
+    source = (Path(seriatim_node.__file__).parent / "config.py").read_text(encoding="utf-8")
+    for name, value in settings_fields(source, S4B_SETTINGS).items():
+        assert sizes(value) == [], name
+
+
+@pytest.mark.td("M16")
+def test_the_settings_scan_sees_a_size_and_a_missing_field():
+    source = "class Settings:\n    a: int = Field(1 << 20, ge=1)\n    b: int = 2\n    c: int\n"
+    assert settings_fields(source, ("a", "b")) == {"a": "Field(1 << 20, ge=1)", "b": "2"}
+    assert sizes(settings_fields(source, ("a",))["a"]) != []
+    with pytest.raises(AssertionError):
+        settings_fields(source, ("a", "gone"))
+    with pytest.raises(AssertionError):
+        settings_fields(source, ("c",))  # no value: nothing to scan, so it counts as missing
 
 
 @pytest.mark.td("M16")

@@ -179,6 +179,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `admin_state` and slots. An `admin` key sees everything. The fields stay present, so the
       schema is the same for both. In unauthenticated test mode, where no key is presented
       and every route passes, status is shown in full (TD-slice-4a Q11).
+    - **Capacity is not redacted** (TD-slice-4b Q16, S4b-R16). Status's `capacity` is the
+      same for every key, each device's `uuid`, `name` and figures included: it is
+      information for operators, and a GPU's identity gives an `infer` holder nothing to act
+      on. The risk this leaves is ADR-001's T12.
   - **Explicit allowlist (ungated).** Exact method and path pairs, each verified to exist in
     the supported Ollama version. S0b probes every listed pair against that version and
     records the result, and a test checks the allowlist against the record:
@@ -452,6 +456,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         bracketed (`[Insufficient Permissions]`, as a non-admin `nvidia-smi` on Windows
         prints it) is unknown, not unexpected: the row is counted by the rule above, and
         nothing is logged.
+      - **Which service managers.** The lookup is built for the Service Control Manager and
+        systemd, where NVIDIA nodes run. launchd's is not: no supported Mac has an NVIDIA
+        GPU, and the Apple probe never attributes, so on macOS the setting's default,
+        `org.seriatim.ollama`, is read only by REQ-53's check (TD-slice-4b Q8). The name is
+        1 to 256 characters, without control characters, and MUST NOT begin with `-`, since
+        it is passed to `systemctl`; anything else is exit code 2.
       - **If the service PID can't be found,** or the tree can't be read, attribution is
         unavailable on every device, and the report carries the warning `attribution
         unavailable: <the tree's error>`.
@@ -594,8 +604,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     AMD or Intel graphics, or a Mac without unified memory. `usable_bytes: null`, and no
     devices.
   - **Which probe runs** (TD-slice-4b Q2) is decided at each measurement, by
-    `SERIATIM_NODE_CAPACITY_PROBE` (read from slice S4b-4; until then status keeps the
-    staged report below):
+    `SERIATIM_NODE_CAPACITY_PROBE`:
     - **`auto`** (the default): on macOS the Apple probe, which itself reports
       `apple-metal` or `none` (above). Anywhere else the NVIDIA probe when `nvidia-smi` is
       on the sidecar's `PATH`, and otherwise `source: none`: a Linux or Windows host without
@@ -605,27 +614,44 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       found`, never `none`, so a GPU node that lost its tool is not reported as having no
       GPU. A pinned Apple probe off macOS reads nothing it can use, and is `unavailable`.
     - **`none`** reports `source: none` without running anything.
-  - **A probe that fails, times out (2 s) or returns malformed output** gives
+  - **A probe that fails, times out or returns malformed output** gives
     `source: unavailable`, `usable_bytes: null`, no devices and an `error`. The contract
     has one shape for every failure, whatever the platform.
+  - **The time bound** (TD-slice-4b Q3). Each command stops at 2 s, and the whole
+    measurement, retries included, at `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`
+    (`0 < t ≤ 30`, default 10 s). A measurement that hasn't handed its result back 1.5 s
+    after that (the wait for a cut command, and the probe's own work) is `unavailable`
+    with the error `capacity probe timed out`.
   - **Context and cache settings** are reported for the operator and for the later "Measured
     fit" slice: `default_num_ctx`, `kv_cache_type` and `flash_attention`. They come from
     `SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH`, `SERIATIM_NODE_OLLAMA_KV_CACHE_TYPE` and
     `SERIATIM_NODE_OLLAMA_FLASH_ATTENTION`, which must equal the Ollama service's own
     settings. The local-only check (REQ-53) verifies that they do. Each is `null` when unset.
-  - **Freshness.** The sidecar measures again on each status request, caching for at most
-    5 s. Every report carries `measured_at`.
+  - **Freshness** (TD-slice-4b Q5). The sidecar measures on a status request, and caches the
+    report for at most 5 s from the end of its measurement; a failed report is cached like
+    any other. One measurement runs at a time: requests that arrive while it runs wait for
+    it, and none starts a second, so a node measures at most once per 5 s however often
+    status is polled. Every report carries `measured_at`, the moment its figures describe.
+  - **Status waits for it, but nothing else does.** Status reads Ollama (REQ-17) and the
+    capacity at the same time, so it answers within the larger of
+    `SERIATIM_NODE_HEALTH_PROBE_TIMEOUT_S` and the capacity's bound above, never their sum.
+    No measurement happens at startup. Capacity is information: no probe outcome changes
+    health, admission or a refusal.
+  - **The same for every key** (TD-slice-4b Q16). The report is not redacted for `infer`
+    keys (REQ-5).
   - **Pluggable probes.** Each probe is a small platform adapter behind one interface, so
     support for another platform can be added without touching the gate or the router.
   - **Fixtures, not hardware.** In tests, and only in test mode, probes can replay recorded
     output (`SERIATIM_NODE_PROBE_FIXTURE`, accepted only with `ALLOW_UNAUTHENTICATED`). No
     test needs a real GPU.
-  - **Until S4b** (slice S4a), status reports the staged `capacity`: `source: unavailable`,
-    `usable_bytes` and `basis` null, no devices, the context and cache settings null,
-    `measured_at` the request's time and `error: "capacity probe not built"`, the
-    `unavailable` branch of `Capacity` (TD-slice-4a §2.2).
+  - **Before S4b-4** (slices S4a to S4b-3), status reported a staged `capacity`:
+    `source: unavailable`, `usable_bytes` and `basis` null, no devices, the context and cache
+    settings null, `measured_at` the request's time and `error: "capacity probe not built"`
+    (TD-slice-4a §2.2). From S4b-4 it reports the measured one.
 
-  *Tests:* M1–M16, with the recorded probe fixtures (§8.1); ST4 (S4a: the staged report).
+  *Tests:* M1–M16, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
+  with a replayed probe), CP3 (the probe fixture in a real process); ST4 (the document
+  against the contract, with a replayed `none` report).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:
   - Ollama's `/api/ps` list, unchanged. If `/api/ps` fails or cannot be parsed, the field is
     `loaded_models: null` with `loaded_models_error`, never an empty list.
@@ -987,9 +1013,19 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       exposed result or a failed check, `WARNING` for any other unverified one. Addresses
       appear in this local log only, never in health, status, an error body or a metric
       (Q10; threat T12).
+  - **Capacity** (slice S4b; TD-slice-4b §2.8, Q17, Q20):
+    - an `event: capacity` line when a measurement's `source`, `basis`, `error`,
+      `transition` or set of warnings differs from the previous one's, and for the first:
+      `WARNING` for `unavailable` or a transition, `INFO` otherwise, with `source`, `basis`,
+      `error`, `warnings` and `usable_bytes`. A probe that raised is an `ERROR` line on
+      every such measurement, with the exception's type only, in `exception`;
+    - an `event: capacity_tree_name` line at `INFO`, once per PID, for a process row in
+      Ollama's tree whose executable is not one of Ollama's, with that basename only;
+    - the probe's commands, their `stderr`, the `/api/ps` body, device names, UUIDs, PIDs
+      and paths are never logged.
 
   *Tests:* L1–L3, H18, HL9; TD-slice-2 §8: A11; TD-slice-3 §8: N8, N9; TD-slice-4a §8: X1,
-  X5, X6, ST5.
+  X5, X6, ST5; TD-slice-4b §8: M14.
 - **REQ-23. Configuration.**
   - The sidecar reads only `SERIATIM_NODE_*` environment variables, plus an optional TOML file
     named by `SERIATIM_NODE_CONFIG`; environment variables take precedence. The gateway reads
@@ -1008,9 +1044,31 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `SERIATIM_NODE_EXPOSURE_FIXTURE`, a path, accepted only with
     `ALLOW_UNAUTHENTICATED=true`, like REQ-16's probe fixture; otherwise exit code 2 naming
     it (Q14). The check's intervals (300 s and 30 s) are not settings.
+  - **The capacity settings** (slice S4b-4; TD-slice-4b §2.6, §6), each read from S4b-4:
+    - `SERIATIM_NODE_CAPACITY_PROBE`: `auto` (the default), `nvidia-smi`, `apple-metal` or
+      `none` (Q2);
+    - `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`: a float, `0 < t ≤ 30`, default 10 (Q3);
+    - `SERIATIM_NODE_OLLAMA_SERVICE`: the Ollama service's name, not beginning with `-`,
+      default `seriatim-ollama` on Windows, `ollama.service` on Linux and
+      `org.seriatim.ollama` on macOS (Q8);
+    - `SERIATIM_NODE_CUDA_VISIBLE_DEVICES`: unset, empty, `-1`, full `GPU-` UUIDs and `MIG-`
+      entries, or decimal indices without sign or leading zero, comma-separated, never mixed
+      or repeated (Q10);
+    - `SERIATIM_NODE_CUDA_DEVICE_ORDER` (new in S4b): unset, `PCI_BUS_ID` or
+      `FASTEST_FIRST`, the sidecar's copy of the service's `CUDA_DEVICE_ORDER`; indices in
+      `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` need `PCI_BUS_ID` (Q11);
+    - `SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH` (an integer, 1 or more),
+      `SERIATIM_NODE_OLLAMA_KV_CACHE_TYPE` (1 to 32 of `[a-z0-9_]`) and
+      `SERIATIM_NODE_OLLAMA_FLASH_ATTENTION` (a boolean), each unset by default;
+    - `SERIATIM_NODE_PROBE_FIXTURE`: a path, accepted only with
+      `ALLOW_UNAUTHENTICATED=true` (REQ-16).
+
+    Anything else is exit code 2 naming the variable. The cache's 5 s, the 3 retries, each
+    command's 2 s and the 1 % tolerance are not settings (REQ-16).
   - Only `.env.example`, with placeholder values, is committed.
 
-  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9.
+  *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
+  TD-slice-4b §8: CP1.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
@@ -1956,10 +2014,14 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - Ollama's own auto-start (the tray app or login item) is disabled;
   - the Ollama service environment sets `OLLAMA_HOST` and `OLLAMA_NUM_PARALLEL=1`;
   - the sidecar's copies of the Ollama settings it reports (REQ-16) equal the Ollama
-    service's own: `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_FLASH_ATTENTION`
-    and `CUDA_VISIBLE_DEVICES`. Each must be either unset on both sides or equal;
+    service's own: `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_FLASH_ATTENTION`,
+    `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` (`SERIATIM_NODE_CUDA_DEVICE_ORDER`,
+    TD-slice-4b Q11). Each must be either unset on both sides or equal;
   - when `CUDA_VISIBLE_DEVICES` uses indices, the Ollama service sets
     `CUDA_DEVICE_ORDER=PCI_BUS_ID`;
+  - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
+    macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
+    TD-slice-4b Q8). S5 and S6 build this check;
   - the firewall has no rule for 11435.
 
   - **When it runs:** after install, after every model update by `update-models` (REQ-54),

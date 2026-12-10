@@ -1004,7 +1004,8 @@ made **per call** and closed when the read ends, so no connection outlives a rea
 
 - **`status.build_status`** gains a keyword `capacity: Mapping[str, object]` and puts it where
   `staged_capacity` was; `staged_capacity` and `CAPACITY_NOT_BUILT` are removed. Nothing in
-  the document is redacted for capacity (Q16).
+  the document is redacted for capacity (Q16). Its `wall` argument goes too: the request's
+  time served only the staged report's `measured_at`, and the report now carries its own.
 - **The lifespan** builds the sampler, as it builds the monitor: `create_app(…,
   capacity: CapacitySampler | None = None)`; None builds the real one, over `host.RealHost`,
   or over `ReplayHost(load_recording(probe_fixture))` when `probe_fixture` is set (test mode
@@ -1018,7 +1019,10 @@ made **per call** and closed when the read ends, so no connection outlives a rea
   **at the same time**, in one task group, then the gate. So status answers within the larger
   of `health_probe_timeout_s` and `capacity_probe_timeout_s + GRACE_S`, never their sum.
 - **`create_app` refuses `probe_fixture` outside test mode** (`ConfigError`, the same
-  message as `load_settings`), as it refuses the exposure fixture (TD-slice-4a §2.3).
+  message as `load_settings`), as it refuses the exposure fixture (TD-slice-4a §2.3). It also
+  runs `config.check_capacity`, load step 6a's check of `ollama_service` and
+  `cuda_visible_devices` (§2.6), so `Settings` built directly can't reach the probes with a
+  service name that looks like an option or a visible-devices value the parser refuses.
 - **Health is unchanged.** Capacity is information (REQ-16, D14): no probe outcome changes
   health, admission or a refusal.
 

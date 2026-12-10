@@ -16,6 +16,11 @@ lifts REQ-15's loopback-only rule (§2.6, Q15): a non-loopback listen address ne
 no `ALLOW_UNAUTHENTICATED`, now that the exposure check runs in every sidecar. The ruling on
 #164 keeps the listen host to loopback, a wildcard, or a unicast address: link-local,
 multicast and IPv4-mapped addresses, among others, are refused in every mode.
+
+TD-slice-4b's S4b-4 adds the capacity settings (§2.6, §6), read here and not before: the
+probe and its timeout, the Ollama service's name, the sidecar's copies of the service's
+`CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER` and context settings, and the probe fixture,
+in test mode only (Q1).
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ from urllib.parse import urlsplit
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from . import auth
+from . import auth, probe_raw
 from .auth import KeyEntry, Keyring
 from .gate import Scope
 from .num_ctx import MAX_LIMIT, Limits, LimitsError, Pattern
@@ -51,6 +56,10 @@ FIXTURE_VAR = "SERIATIM_NODE_EXPOSURE_FIXTURE"
 ALLOW_WARNING = ALLOW_VAR + "=true: the sidecar has no authentication (PPE and test mode only)"
 ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode; keys are enforced (PPE and test mode only)"
 FIXTURE_NEEDS_ALLOW = f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
+PROBE_FIXTURE_VAR = "SERIATIM_NODE_PROBE_FIXTURE"
+PROBE_FIXTURE_NEEDS_ALLOW = f"{PROBE_FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
+VISIBLE_VAR = "SERIATIM_NODE_CUDA_VISIBLE_DEVICES"
+SERVICE_VAR = "SERIATIM_NODE_OLLAMA_SERVICE"
 NO_KEYS = (
     f"{KEYS_VAR}: no keys are configured; add [[keys]] to the {CONFIG_VAR} file"
     f" (seriatim-node keygen), or set {ALLOW_VAR}=true in the PPE and tests only"
@@ -72,6 +81,11 @@ def default_lock_dir() -> Path:
     if sys.platform == "darwin":
         return Path("/Library/Application Support/seriatim/run")
     return Path("/run/seriatim")
+
+
+def default_service() -> str:
+    """The Ollama service the install script creates on this OS (TD-slice-4b §2.6, Q8)."""
+    return probe_raw.default_service(sys.platform)
 
 
 class KeyConfig(BaseModel):
@@ -116,6 +130,16 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     keys: tuple[KeyConfig, ...] = ()  # from the TOML file only (S2-R4)
     num_ctx_limits: tuple[NumCtxLimit, ...] = ()  # from the TOML file only (TD-slice-3 Q10)
+    # TD-slice-4b §2.6, §6: capacity. The service's settings are the sidecar's copies (REQ-53).
+    capacity_probe: Literal["auto", "nvidia-smi", "apple-metal", "none"] = "auto"  # Q2
+    capacity_probe_timeout_s: float = Field(10, gt=0, le=30)  # the whole measurement (Q3)
+    ollama_service: str = Field(default_factory=default_service)  # Q8; checked in step 6a
+    cuda_visible_devices: str | None = None  # Q10; parsed in step 6a
+    cuda_device_order: Literal["PCI_BUS_ID", "FASTEST_FIRST"] | None = None  # Q11
+    ollama_context_length: int | None = Field(None, ge=1)
+    ollama_kv_cache_type: str | None = Field(None, pattern=r"^[a-z0-9_]{1,32}$")
+    ollama_flash_attention: bool | None = None
+    probe_fixture: Path | None = None  # test mode only (TD-slice-4b Q1)
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
@@ -127,6 +151,11 @@ class Settings(BaseSettings):
         if not self.num_ctx_limits:
             return None
         return Limits([Pattern(limit.pattern, limit.max) for limit in self.num_ctx_limits])
+
+    def visible(self) -> probe_raw.Visible:
+        """`cuda_visible_devices`, parsed (TD-slice-4b §2.6). Raises `ValueError` for a value
+        `load_settings` would refuse."""
+        return probe_raw.parse_visible(self.cuda_visible_devices, self.cuda_device_order)
 
     @classmethod
     def settings_customise_sources(
@@ -250,6 +279,11 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         )
     if not settings.allow_unauthenticated and settings.exposure_fixture is not None:
         raise ConfigError(FIXTURE_NEEDS_ALLOW)
+    if not settings.allow_unauthenticated and settings.probe_fixture is not None:
+        raise ConfigError(PROBE_FIXTURE_NEEDS_ALLOW)
+
+    # 6a. The capacity settings (TD-slice-4b §2.6): the service's name and the visible devices.
+    check_capacity(settings)
 
     # 7. The keys (TD-slice-2 §2.2). Ids may be named here; hashes never are.
     _check_keys(settings)
@@ -344,6 +378,20 @@ def _check_listen(settings: Settings) -> None:
         raise ConfigError(
             f"{PORT_VAR}: {settings.listen_port} is the port of {URL_VAR}; listen on another"
         )
+
+
+def check_capacity(settings: Settings) -> None:
+    """`ollama_service` is passed to `systemctl`, so it can't look like an option; and
+    `cuda_visible_devices` must be a form `probe_raw.parse_visible` accepts (Q10, Q11).
+    `create_app` runs it too, for `Settings` built directly."""
+    try:
+        probe_raw.check_service(settings.ollama_service)
+    except ValueError as e:
+        raise ConfigError(f"{SERVICE_VAR}: {e}") from None
+    try:
+        settings.visible()
+    except ValueError as e:
+        raise ConfigError(f"{VISIBLE_VAR}: {e}") from None
 
 
 def _check_keys(settings: Settings) -> None:
