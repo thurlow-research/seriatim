@@ -211,6 +211,8 @@ def test_windows_move_other_error_is_not_retried(sdir):
     ("platform", "step"), [("linux", "fsync_dir"), ("win32", "move_after")], ids=["posix", "win"]
 )
 def test_fault_after_the_rename(sdir, first, platform, step):
+    if platform == "linux" and not POSIX:
+        pytest.skip("a directory fsync is POSIX's; Windows refuses to open a directory")
     if not first:
         assert isinstance(state.write_atomic(sdir, ONLINE), Written)
     result = state.write_atomic(sdir, OFFLINE, fs=FaultyFs(step), platform=platform)
@@ -294,6 +296,7 @@ UNREADABLE_CASES = {
     "bool-revision": json.dumps(_doc(revision=True)).encode(),
     "float-revision": json.dumps(_doc(revision=1.0)).encode(),
     "online-with-reason": json.dumps(_doc(offline=False)).encode(),
+    "duplicate-key": json.dumps(_doc()).encode()[:-1] + b', "offline": false}',
 }
 
 
@@ -348,7 +351,7 @@ def test_state_survives_an_emptied_lock_directory(tmp_path, sdir):
 @pytest.mark.td("AS13")
 def test_init_state_creates_an_online_state(tmp_path):
     d = tmp_path / "new"
-    result = state.init_state(d)
+    result = state.init_state(d, test_mode=True)
     assert result.outcome == "created"
     got = read(d)
     assert isinstance(got, AdminState)
@@ -363,7 +366,7 @@ def test_init_state_creates_an_online_state(tmp_path):
     if POSIX:
         assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
         assert stat.S_IMODE(os.stat(d / state.FILE_NAME).st_mode) == 0o600
-    other = state.init_state(tmp_path / "other")
+    other = state.init_state(tmp_path / "other", test_mode=True)
     assert read(tmp_path / "other").epoch != got.epoch  # type: ignore[union-attr]
     assert other.outcome == "created"
 
@@ -372,14 +375,14 @@ def test_init_state_creates_an_online_state(tmp_path):
 def test_init_state_leaves_a_valid_file(sdir):
     assert isinstance(state.write_atomic(sdir, OFFLINE), Written)
     before = (sdir / state.FILE_NAME).read_bytes()
-    assert state.init_state(sdir).outcome == "already"
+    assert state.init_state(sdir, test_mode=True).outcome == "already"
     assert (sdir / state.FILE_NAME).read_bytes() == before
 
 
 @pytest.mark.td("AS13")
 def test_init_state_never_overwrites_an_unreadable_file(sdir):
     (sdir / state.FILE_NAME).write_bytes(b"{broken")
-    result = state.init_state(sdir)
+    result = state.init_state(sdir, test_mode=True)
     assert result.outcome == "unreadable"
     assert (sdir / state.FILE_NAME).read_bytes() == b"{broken"
 
@@ -389,13 +392,13 @@ def test_init_state_tightens_an_existing_directory(tmp_path):
     d = tmp_path / "vol"
     d.mkdir()
     os.chmod(d, 0o755)  # as a container volume or an install step makes it
-    assert state.init_state(d).outcome == "created"
+    assert state.init_state(d, test_mode=True).outcome == "created"
     assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
     assert isinstance(read(d), AdminState)
 
 
 def test_init_state_reports_a_failed_write(tmp_path):
-    result = state.init_state(tmp_path / "d", fs=FaultyFs("mkdir"))
+    result = state.init_state(tmp_path / "d", fs=FaultyFs("mkdir"), test_mode=True)
     assert result.outcome == "failed"
     assert "injected mkdir failure" in result.detail
 
@@ -488,8 +491,30 @@ GOOD = {
 }
 
 
-def own(table: dict[Path, tuple[int, int]], test_mode: bool = False) -> str | None:
-    return state.check_ownership(STATE, test_mode, lstat=Stat(table), euid=1000)
+def own(
+    table: dict[Path, tuple[int, int]],
+    test_mode: bool = False,
+    links: dict[str, str] | None = None,
+) -> str | None:
+    def realpath(p: str) -> str:
+        return (links or {}).get(p, p)
+
+    return state.check_ownership(STATE, test_mode, lstat=Stat(table), euid=1000, realpath=realpath)
+
+
+def test_parents_are_judged_along_their_real_path():
+    """A root-owned symlink parent (`/var/lib` -> `/data/lib`) is followed: its target's
+    chain is checked, never the link's own mode (self-review finding 6)."""
+    real = {
+        STATE: (1000, D | 0o700),
+        Path("/data/lib"): (0, D | 0o755),
+        Path("/data"): (0, D | 0o755),
+        Path("/"): (0, D | 0o755),
+    }
+    links = {str(STATE.parent): str(Path("/data/lib"))}
+    assert own(real, links=links) is None
+    loose = real | {Path("/data"): (0, D | 0o777)}
+    assert f"{Path('/data')} is group or other writable" in (own(loose, links=links) or "")
 
 
 def test_ownership_accepts_the_install_layout():
@@ -502,19 +527,21 @@ def test_ownership_accepts_the_install_layout():
 @pytest.mark.parametrize(
     ("change", "needle"),
     [
-        ({Path("/var/lib"): (0, D | 0o775)}, "/var/lib is group or other writable"),
-        ({Path("/var"): (0, D | 0o757)}, "/var is group or other writable"),
-        ({Path("/var/lib"): (1000, D | 0o755)}, "/var/lib is owned by uid 1000, not root"),
-        ({STATE: (1000, D | 0o750)}, "has group or other permission bits"),
-        ({STATE: (1000, D | 0o701)}, "has group or other permission bits"),
-        ({STATE: (0, D | 0o700)}, "owned by uid 0, not the sidecar's uid 1000"),
-        ({STATE: (1000, stat.S_IFLNK | 0o777)}, "is not a directory"),
+        ({Path("/var/lib"): (0, D | 0o775)}, f"{Path('/var/lib')} is group or other writable"),
+        ({Path("/var"): (0, D | 0o757)}, f"{Path('/var')} is group or other writable"),
+        (
+            {Path("/var/lib"): (1000, D | 0o755)},
+            f"{Path('/var/lib')} is owned by uid 1000, not root",
+        ),
+        ({STATE: (1000, D | 0o750)}, f"{STATE} has group or other permission bits"),
+        ({STATE: (1000, D | 0o701)}, f"{STATE} has group or other permission bits"),
+        ({STATE: (0, D | 0o700)}, f"{STATE} is owned by uid 0, not the sidecar's uid 1000"),
+        ({STATE: (1000, stat.S_IFLNK | 0o777)}, f"{STATE} is not a directory"),
     ],
 )
 def test_ownership_refuses(change, needle):
     problem = own(GOOD | change)
-    assert problem is not None and needle in problem
-    assert str(STATE) in problem or needle.split()[0] in problem
+    assert problem is not None and needle in problem  # each needle names its path
 
 
 @pytest.mark.td("AS34")
@@ -539,8 +566,21 @@ def test_ownership_check_error_is_unreadable(sdir):
     def boom(path: Path) -> os.stat_result:
         raise PermissionError(13, "denied")
 
-    result = state.load(sdir, test_mode=True, platform="linux", lstat=boom)
+    result = state.load(sdir, test_mode=True, platform="linux", lstat=boom, euid=1000)
     assert isinstance(result, Lost) and result.reason == "state file unreadable"
+
+
+def test_init_state_fails_on_a_directory_the_sidecar_would_refuse(sdir, monkeypatch):
+    """Self-review finding 5: never a false success for an install step."""
+    if not POSIX:
+        pytest.skip("POSIX ownership")
+    monkeypatch.setattr(state, "check_ownership", lambda d, t: f"{d} is owned by uid 0")
+    result = state.init_state(sdir, test_mode=True)
+    assert result.outcome == "failed"
+    assert "the sidecar would refuse it" in result.detail
+    assert state.init_state(sdir, test_mode=True).outcome == "failed"  # the "already" path too
+    monkeypatch.setattr(state, "check_ownership", lambda d, t: (_ for _ in ()).throw(OSError(1)))
+    assert "cannot check" in state.init_state(sdir, test_mode=True).detail
 
 
 def test_windows_skips_the_posix_ownership_check(sdir):

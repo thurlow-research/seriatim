@@ -1037,7 +1037,7 @@ def init_state_command() -> int:
     except ConfigError as e:
         print(f"seriatim-node: {e}", file=sys.stderr)
         return 2
-    result = state.init_state(settings.state_dir)
+    result = state.init_state(settings.state_dir, test_mode=settings.allow_unauthenticated)
     if result.outcome == "created":
         print(f"seriatim-node: init-state: created {result.detail}")
         return 0

@@ -116,11 +116,18 @@ def encode(state: AdminState) -> bytes:
     return (json.dumps({"format": FORMAT, **asdict(state)}, indent=2) + "\n").encode()
 
 
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("a key appears twice")
+    return doc
+
+
 def decode(data: bytes) -> AdminState:
     """The state in `data`, or `ValueError` naming what is wrong. Strict (TD §2.1): exactly
     the six fields and `format: 1`, each of its type."""
     try:
-        doc = json.loads(data.decode("utf-8"))
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ValueError(f"not JSON: {e}") from None
     if not isinstance(doc, dict):
@@ -166,11 +173,17 @@ class Fs(Protocol):
 def _full_fsync(fd: int) -> None:
     """fsync, or on macOS `F_FULLFSYNC`, since macOS's fsync doesn't flush the drive's cache."""
     if sys.platform == "darwin":  # pragma: no cover - macOS only
+        import errno
         import fcntl
 
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)  # type: ignore[attr-defined,unused-ignore]
-    else:
-        os.fsync(fd)
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)  # type: ignore[attr-defined,unused-ignore]
+            return
+        except OSError as e:
+            # A file system without F_FULLFSYNC (not APFS or HFS+) refuses it: plain fsync.
+            if e.errno not in (errno.ENOTSUP, errno.EINVAL):
+                raise
+    os.fsync(fd)
 
 
 class RealFs:
@@ -183,6 +196,7 @@ class RealFs:
         os.mkdir(path, mode)
         if sys.platform != "win32":
             os.chmod(path, mode)  # the umask may have taken bits off; never adds any
+            self.fsync_dir(path.parent)  # the new entry survives a power loss
 
     def open_excl(self, path: Path, mode: int) -> int:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
@@ -336,10 +350,15 @@ def check_ownership(
     *,
     lstat: Callable[[Path], os.stat_result] = os.lstat,
     euid: int | None = None,
+    realpath: Callable[[str], str] = os.path.realpath,
 ) -> str | None:
     """None if `directory` and its parents are as REQ-19a requires on POSIX, else what is
     wrong, naming the path and the bit (TD §2.1). In test mode only the directory itself is
-    checked, since CI's temporary directories sit under parents that are not root's."""
+    checked, since CI's temporary directories sit under parents that are not root's.
+
+    The directory itself must not be a symlink. Its parents are checked along their real
+    path, so a root-owned symlink such as `/var` -> `/private/var` is followed and its
+    target's chain is what is judged, never the link's own mode."""
     me = os.geteuid() if euid is None else euid  # type: ignore[attr-defined,unused-ignore]
     st = lstat(directory)
     if not stat.S_ISDIR(st.st_mode):
@@ -350,7 +369,8 @@ def check_ownership(
         return f"{directory} has group or other permission bits ({stat.filemode(st.st_mode)})"
     if test_mode:
         return None
-    for parent in directory.parents:
+    real = Path(realpath(str(directory.parent)))
+    for parent in (real, *real.parents):
         st = lstat(parent)
         if st.st_uid != 0:
             return f"{parent} is owned by uid {st.st_uid}, not root"
@@ -365,6 +385,7 @@ def load(
     test_mode: bool = False,
     platform: str = sys.platform,
     lstat: Callable[[Path], os.stat_result] = os.lstat,
+    euid: int | None = None,
 ) -> AdminState | Lost:
     """The persisted state, or `Lost` (REQ-19a: a missing directory or file, or a file that
     can't be read or parsed). A failed ownership check is `state file unreadable`, logged at
@@ -373,7 +394,7 @@ def load(
         return Lost(MISSING, f"{directory} does not exist")
     if platform != "win32":
         try:
-            problem = check_ownership(directory, test_mode, lstat=lstat)
+            problem = check_ownership(directory, test_mode, lstat=lstat, euid=euid)
         except OSError as e:
             problem = f"cannot check {directory}: {e}"
         if problem:
@@ -395,11 +416,32 @@ def load(
 # --- init-state ----------------------------------------------------------------------------
 
 
-def init_state(directory: Path, *, fs: Fs = REAL_FS, platform: str = sys.platform) -> InitResult:
+def init_state(
+    directory: Path,
+    *,
+    test_mode: bool = False,
+    fs: Fs = REAL_FS,
+    platform: str = sys.platform,
+) -> InitResult:
     """`seriatim-node init-state` (REQ-19a): an online state with a new epoch. A valid file
     is left unchanged; an unreadable one is never overwritten. Creates the directory (0700)
     if it is missing; an existing one owned by this account is set to 0700, since an install
-    step or a container volume makes it with the default umask (TD-slice-4c §2.1, S4c-1)."""
+    step or a container volume makes it with the default umask (TD-slice-4c §2.1, S4c-1).
+    On POSIX it then runs the startup's ownership check, so it never reports success on a
+    directory the sidecar would refuse. It is an install step: run it while the sidecar is
+    stopped, since a write the sidecar makes between its check and its write is replaced."""
+    result = _init_state(directory, fs=fs, platform=platform)
+    if result.outcome in ("created", "already") and platform != "win32":
+        try:
+            problem = check_ownership(directory, test_mode)
+        except OSError as e:
+            problem = f"cannot check {directory}: {e}"
+        if problem:
+            return InitResult("failed", f"the sidecar would refuse it: {problem}")
+    return result
+
+
+def _init_state(directory: Path, *, fs: Fs, platform: str) -> InitResult:
     if fs.exists(directory) and platform != "win32":
         try:
             st = os.lstat(directory)

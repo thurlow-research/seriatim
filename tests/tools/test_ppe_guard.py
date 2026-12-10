@@ -436,6 +436,7 @@ class FakeDocker:
         self.config, self.context, self.calls = config, context, []
         self.started: dict = {}
         self.volumes: set[str] = set()
+        self.fail_init = False
 
     def __call__(self, *cmd: str, capture: bool = False) -> str:
         self.calls.append(cmd)
@@ -446,6 +447,8 @@ class FakeDocker:
             return "".join(f"{v}\n" for v in sorted(self.volumes) if v == wanted)
         if "init-state" in cmd:
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+            if self.fail_init:
+                raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
             return "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
         if "config" in cmd:
             return json.dumps(self.config)
@@ -523,6 +526,19 @@ def test_up_leaves_an_existing_state_volume_alone(isolated, good, monkeypatch, c
     assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
     assert g.main(["purge", "--ci"]) == 0
     assert "--volumes" in docker.calls[-1]
+
+
+def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys):
+    """Self-review finding 4: a first `up` that fails after creating the volume removes it,
+    so the next `up` initialises it rather than leaving it empty for good."""
+    docker = FakeDocker(good)
+    docker.fail_init = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert docker.compose_verbs()[-1] == "down"
+    assert docker.calls[-1] == ("docker", "volume", "rm", "-f", "seriatim-ppe_state-a")
+    assert not any("pull" in c for c in docker.calls)
+    assert "exited 1" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

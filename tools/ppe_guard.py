@@ -486,13 +486,20 @@ def up(ci: bool) -> None:
         new_state = not state_volume_exists()
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
-        if new_state:
-            # A new state volume gets an online state, as an install step does (SPEC REQ-19a;
-            # TD-slice-4c §9); then node-a restarts, so its startup read finds it.
-            out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
-            print(f"ppe: {out.strip()}", flush=True)
-            compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
+        try:
+            compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+            if new_state:
+                # A new state volume gets an online state, as an install step does (SPEC
+                # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
+                out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
+                print(f"ppe: {out.strip()}", flush=True)
+                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
+        except GuardError:
+            if new_state:
+                # Not left half-made: the next `up` finds no volume and initialises it.
+                compose("down", "--remove-orphans", file=effective)
+                run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
+            raise
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
