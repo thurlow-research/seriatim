@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import http.cookiejar
 import json
 import logging
@@ -53,8 +54,10 @@ from seriatim_node.config import (
     KEYS_VAR,
     LIMITS_VAR,
     NO_KEYS,
+    PROBE_FIXTURE_NEEDS_ALLOW,
     ConfigError,
     Settings,
+    check_capacity,
     keyring,
     load_settings,
 )
@@ -62,6 +65,7 @@ from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw
 from seriatim_node.num_ctx import LimitsError
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
+    from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
 
 
@@ -463,6 +467,7 @@ class _Dispatcher:
         client: httpx.AsyncClient | None,
         warn_every_s: float,
         exposure: ExposureMonitor | None,
+        capacity: CapacitySampler | None,
     ) -> None:
         self.settings = settings
         self.warn_every_s = warn_every_s
@@ -479,6 +484,7 @@ class _Dispatcher:
         self.health_client: httpx.AsyncClient | None = None
         self.status_client: httpx.AsyncClient | None = None
         self.exposure = exposure  # the lifespan builds the real monitor if None
+        self.capacity = capacity  # the lifespan builds the real sampler if None
         self.errors = ErrorFactory(settings.id)
         self.log = RequestLog(settings.log_level, settings.id)
         self.proxy: Any = None  # set by the lifespan, which runs before any request
@@ -504,6 +510,8 @@ class _Dispatcher:
         self.client = client
         monitor = self.exposure if self.exposure is not None else self._new_monitor()
         self.exposure = monitor
+        if self.capacity is None:  # it measures on the first status request, not now (§2.5)
+            self.capacity = self._new_sampler()
         self.health_client = new_health_client(s)
         self.status_client = new_status_client(s)
         self.proxy = Proxy(s, self.gate, client, self.log, self.errors, self.limits, monitor)
@@ -543,6 +551,40 @@ class _Dispatcher:
             )
 
         return ex.ExposureMonitor(check, self.log, port=port, probe_timeout_s=timeout_s)
+
+    def _new_sampler(self) -> CapacitySampler:
+        """The real sampler (TD-slice-4b §2.5): over the one `RealHost`, or, when test mode's
+        probe fixture is set, over a new `ReplayHost` of it at each measurement, so the file is
+        read each time and a missing or malformed one is that report's `ReplayError` (CP3)."""
+        from seriatim_node import apple, nvidia  # they import capacity.py, as host.py does
+        from seriatim_node import capacity as cap
+        from seriatim_node.host import RealHost  # it imports status.py, which imports this
+
+        s = self.settings
+        fixture = s.probe_fixture
+        new_host: Callable[[], Host]
+        if fixture is not None:
+
+            def new_host() -> Host:
+                return cap.ReplayHost(cap.load_recording(fixture))
+
+        else:
+            real = RealHost(str(s.ollama_url))
+
+            def new_host() -> Host:
+                return real
+
+        probe_settings = nvidia.NvidiaSettings(s.ollama_service, s.visible())
+        measure = cap.measurement(
+            new_host,
+            s.capacity_probe,
+            nvidia=functools.partial(nvidia.probe, settings=probe_settings),
+            apple=apple.probe,
+        )
+        context = cap.Context(
+            s.ollama_context_length, s.ollama_kv_cache_type, s.ollama_flash_attention
+        )
+        return cap.CapacitySampler(measure, context, self.log, timeout_s=s.capacity_probe_timeout_s)
 
     async def _warn_allow_unauthenticated(self) -> None:
         """Test mode's `WARNING` line, at startup and then every `warn_every_s` until the
@@ -831,14 +873,30 @@ class _Dispatcher:
 
     async def _status(self, request: Request) -> Response:
         """`GET /seriatim/status` (TD-slice-4a §2.3; REQ-17): Ollama's `/api/version` and
-        `/api/ps`, read at once through `status_client` under one deadline, then the gate's
-        slots and the exposure state. Once authorised it answers 200 whatever Ollama does: a
-        failure is in the document. `full` follows the key the dispatcher left (REQ-5, Q11)."""
+        `/api/ps`, read at once through `status_client` under one deadline, and at the same
+        time the capacity report (TD-slice-4b §2.5), so status waits for the longer of the
+        two, never their sum; then the gate's slots and the exposure state. Once authorised it
+        answers 200 whatever Ollama or the probe does: a failure is in the document. `full`
+        follows the key the dispatcher left (REQ-5, Q11); capacity is never redacted."""
         from seriatim_node import status as st  # it imports this module, through exposure.py
 
         gate, exposure, client = self.gate, self.exposure, self.status_client
+        sampler = self.capacity
         assert gate is not None and exposure is not None and client is not None  # the lifespan
-        version_read, ps_read = await st.read_ollama(client, self.settings.health_probe_timeout_s)
+        assert sampler is not None  # likewise
+        reads: list[tuple[st.Read, st.Read]] = []
+        capacity: list[dict[str, object]] = []
+
+        async def read() -> None:
+            reads.append(await st.read_ollama(client, self.settings.health_probe_timeout_s))
+
+        async def measure() -> None:
+            capacity.append(await sampler.get())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(read)
+            tg.start_soon(measure)
+        (version_read, ps_read), report = reads[0], capacity[0]
         # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
         # has no keyring, gives None the full view.
         principal = request.scope.get(PRINCIPAL_KEY)
@@ -850,11 +908,11 @@ class _Dispatcher:
             starting=starting,
             slots=slots,
             now=gate.now(),  # after the slots, so `elapsed_s` is never negative
-            wall=time.time(),
             version_read=version_read,
             ps_read=ps_read,
             exposure=exposure.current(),
             full=full,
+            capacity=report,
         )
         response = JSONResponse(
             doc,
@@ -878,10 +936,12 @@ def create_app(
     gate: Gate | None = None,
     warn_every_s: float = WARN_EVERY_S,
     exposure: ExposureMonitor | None = None,
+    capacity: CapacitySampler | None = None,
 ) -> ASGIApp:
     """The sidecar's ASGI app (TD §2.4). Tests may inject the shared ungated `client`, the
-    `gate` and the `exposure` monitor (TD-slice-4a §2.3); otherwise the lifespan creates them
-    (a new gate starts in its startup quarantine, and the real monitor checks the node).
+    `gate`, the `exposure` monitor (TD-slice-4a §2.3) and the `capacity` sampler (TD-slice-4b
+    §2.5); otherwise the lifespan creates them (a new gate starts in its startup quarantine,
+    the real monitor checks the node, and the real sampler measures it).
     `warn_every_s` is how often test mode's `WARNING` line repeats: an argument for tests, not
     a setting, so a deployment can't change it (TD-slice-2 §2.4).
 
@@ -898,7 +958,10 @@ def create_app(
         raise ConfigError(NO_KEYS)
     if settings.exposure_fixture is not None and not settings.allow_unauthenticated:
         raise ConfigError(FIXTURE_NEEDS_ALLOW)
-    return _Dispatcher(settings, gate, client, warn_every_s, exposure)
+    if settings.probe_fixture is not None and not settings.allow_unauthenticated:
+        raise ConfigError(PROBE_FIXTURE_NEEDS_ALLOW)  # likewise (TD-slice-4b Q1)
+    check_capacity(settings)  # the service's name and the visible devices (TD-slice-4b §2.6)
+    return _Dispatcher(settings, gate, client, warn_every_s, exposure, capacity)
 
 
 # Libraries whose own log records can carry a secret (a query string, a `Set-Cookie`).

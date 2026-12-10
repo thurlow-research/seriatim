@@ -6,8 +6,9 @@
   fixed strings, never an empty list in place of an error;
 - `slot_doc`: one slot, every `Slot` property present, the holder's `path`, `model` and
   `request_id` null unless `full` (REQ-5);
-- `staged_capacity` and `STAGED_ADMIN_STATE`: the placeholders S4b and S4c replace;
-- `build_status`: the document, in the contract's order (`NodeStatus`).
+- `STAGED_ADMIN_STATE`: the placeholder S4c replaces;
+- `build_status`: the document, in the contract's order (`NodeStatus`), with the capacity
+  report the sampler gives (TD-slice-4b §2.5), never redacted (S4b-R16).
 
 Everything but the two reads is pure. S4a-2 adds the module; nothing calls it until S4a-3
 adds the route, its client and the wiring in `app.py`, which imports this module inside
@@ -49,7 +50,6 @@ STAGED_ADMIN_STATE: Mapping[str, object] = MappingProxyType(
         "revision": 0,
     }
 )
-CAPACITY_NOT_BUILT = "capacity probe not built"
 
 # `/api/ps`'s fixed error strings (§2.2). `read` builds the last two from the path it read.
 OLLAMA_UNREACHABLE = "ollama unreachable"
@@ -174,21 +174,6 @@ def full_view(principal: Principal | None) -> bool:
     return principal is None or principal.scope is Scope.ADMIN
 
 
-def staged_capacity(measured_at: str) -> dict[str, object]:
-    """`Capacity`'s `unavailable` branch, until S4b's probes (REQ-16)."""
-    return {
-        "source": "unavailable",
-        "usable_bytes": None,
-        "basis": None,
-        "devices": [],
-        "default_num_ctx": None,
-        "kv_cache_type": None,
-        "flash_attention": None,
-        "measured_at": measured_at,
-        "error": CAPACITY_NOT_BUILT,
-    }
-
-
 def _round_up(seconds: float) -> float:
     """Up to the next 0.1 s. The 1e-9 keeps a float such as 0.1 + 0.2 (0.30000000000000004)
     from rounding up a whole step."""
@@ -219,15 +204,16 @@ def build_status(
     starting: bool,
     slots: Sequence[SlotView],
     now: float,
-    wall: float,
     version_read: Read,
     ps_read: Read,
     exposure: Exposure,
     full: bool,
+    capacity: Mapping[str, object],
 ) -> dict[str, object]:
     """The `NodeStatus` document, in the contract's order. `slots` and `starting` come from the
-    gate, `now` from its monotonic clock after them, `wall` is the request's time, and the
-    reads from `read_ollama`."""
+    gate, `now` from its monotonic clock after them, the reads from `read_ollama`, and
+    `capacity` is the sampler's report as it is, with its own `measured_at` (TD-slice-4b
+    §2.5): nothing in it is redacted for any key (S4b-R16)."""
     models, error = loaded_models(*ps_read)
     version = ollama_version(version_read)
     doc: dict[str, object] = {
@@ -236,7 +222,7 @@ def build_status(
         "starting": starting,
         "admin_state": dict(STAGED_ADMIN_STATE),
         "slots": [slot_doc(v, now, full=full) for v in slots],
-        "capacity": staged_capacity(rfc3339(wall)),
+        "capacity": dict(capacity),
         "loaded_models": models,
     }
     if error is not None:

@@ -1,4 +1,5 @@
-"""`GET /seriatim/status` over real sockets (TD-slice-4a §2.3, ST5; REQ-17, REQ-5, REQ-22).
+"""`GET /seriatim/status` over real sockets (TD-slice-4a §2.3, ST5; REQ-17, REQ-5, REQ-22),
+and its capacity report from S4b-4 (TD-slice-4b §2.5, CP2, K-CAP1's status part; REQ-16).
 
 Auth and the route's rows (TD-slice-2 §4), the 200's headers and its document, the reads
 through status's own client (a stalled Ollama, a full ungated pool, health beside a stalled
@@ -12,13 +13,18 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import socket
+import threading
 import time
 from typing import Any
 
 import httpx
+import jsonschema
 import pytest
+import yaml
 from harness import (
+    CONTRACT_PATH,
     PASSING_ADDRESSES,
+    PROBES,
     PROCESS_S,
     TIMING_BOUND_S,
     WAIT_S,
@@ -27,12 +33,16 @@ from harness import (
     collect_status_bodies,
     drip_body,
     exchange_body,
+    kcap1,
     log_lines,
     monitor_for,
+    probe_case,
+    probe_fixture_file,
     raw_connect,
     read_response,
     ready_gate,
     replay,
+    sampler_for,
     stall_headers,
     status,
     timer_slack,
@@ -41,8 +51,9 @@ from harness import (
 )
 
 from seriatim_node import status as status_module
-from seriatim_node.app import _Dispatcher
+from seriatim_node.app import RequestLog, _Dispatcher
 from seriatim_node.auth import new_key
+from seriatim_node.capacity import GRACE_S, TIMED_OUT, CapacitySampler, Context, Measured
 from seriatim_node.exposure import Outcome
 from seriatim_node.gate import Gate
 
@@ -149,7 +160,7 @@ def test_status_needs_a_key_and_redacts_for_infer(fake_ollama, sidecar):
         assert doc["loaded_models"] == CAPTURED
         assert "loaded_models_error" not in doc
         assert doc["ollama"] == {"reachable": True, "version": "0.40.19", "exposure": "local_only"}
-        assert doc["capacity"]["source"] == "unavailable"
+        assert doc["capacity"]["source"] == "none"  # the harness's replayed case (Appendix B)
     reads = sorted(r.raw_path for r in fake_ollama.requests)
     assert reads == sorted([b"/api/ps", b"/api/version"] * 2)  # read on each request (Q13)
 
@@ -453,3 +464,196 @@ def test_the_status_client_has_two_connections_of_its_own(fake_ollama, sidecar):
     assert str(client.base_url) == fake_ollama.url + "/"
     car.server.stop()
     assert client.is_closed
+
+
+# --- CP2: the capacity report through the route (TD-slice-4b §2.5) -----------------------------
+
+
+@pytest.fixture(scope="module")
+def capacity_schema():
+    contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
+    components = contract["components"]
+    return jsonschema.Draft202012Validator(
+        {**components["schemas"]["Capacity"], "components": components},
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+
+
+# A GPU-shaped case of each kind, and `none`: each replayed through the real selection and probes.
+CP2_CASES = [
+    ("nvidia_a1.json", "two-devices-largest-24g"),
+    ("nvidia_a1.json", "idle-24g"),
+    ("apple.json", "metal-wired-unset-128g"),
+    ("none.json", "no-nvidia-smi-linux"),
+]
+
+
+@pytest.mark.td("CP2")
+@pytest.mark.td("K-CAP1")
+@pytest.mark.parametrize(("file", "name"), CP2_CASES, ids=[n for _, n in CP2_CASES])
+def test_status_serves_the_replayed_report_to_every_key(
+    file, name, fake_ollama, sidecar, capacity_schema
+):
+    """The fixture's report, the same for an `infer` and an `admin` key (S4b-R16: nothing is
+    redacted), with the settings' context, valid against `Capacity` and keeping its
+    arithmetic; and the two requests, within the cache's 5 s, show one `measured_at`."""
+    ollama_ok(fake_ollama)
+    recorded = probe_case(file, name)
+    service = recorded["settings"]["ollama_service"]
+    car = sidecar(
+        fake_ollama.url,
+        gate=ready_gate()[0],
+        keys=KEYS,
+        capacity=lambda s: sampler_for(s, recorded),
+        ollama_service=service,
+        ollama_context_length=8192,
+        ollama_kv_cache_type="q8_0",
+        ollama_flash_attention="true",
+    )
+    infer = get_status(car, bearer(INFER)).json()["capacity"]
+    admin = get_status(car, bearer(ADMIN)).json()["capacity"]
+    assert infer == admin
+    cases = json.loads((PROBES / file).read_text(encoding="utf-8"))["cases"]
+    expected = cases[name]["expected"]
+    assert {k: infer[k] for k in expected} == expected
+    assert (infer["default_num_ctx"], infer["kv_cache_type"], infer["flash_attention"]) == (
+        8192,
+        "q8_0",
+        True,
+    )
+    kcap1(infer, capacity_schema)
+
+
+class HeldMeasure:
+    """A measurement that blocks until released: the sampler gives up on it."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.entered = threading.Event()
+
+    def __call__(self, deadline: float) -> Measured:
+        self.entered.set()
+        self.release.wait(STALL_GUARD_S)
+        return Measured("none")
+
+
+STALL_GUARD_S = 30.0  # a held measurement gives up after this, so teardown can never hang
+
+
+def held_sampler(measure: HeldMeasure):
+    def build(settings) -> CapacitySampler:
+        log = RequestLog(settings.log_level, settings.id)
+        return CapacitySampler(measure, Context(), log, timeout_s=settings.capacity_probe_timeout_s)
+
+    return build
+
+
+@pytest.mark.td("CP2")
+def test_a_held_probe_times_out_while_health_and_the_gate_go_on(fake_ollama, sidecar):
+    """With the sampler held, status answers within `capacity_probe_timeout_s + GRACE_S` with
+    `capacity probe timed out`; health answers at once with its reasons unchanged, and a
+    gated request is admitted while the measurement runs (REQ-16: capacity is information)."""
+    ollama_ok(fake_ollama)
+    fake_ollama.script("POST", "/api/generate", status(200, b'{"done":true}'))
+    measure = HeldMeasure()
+    timeout_s = 0.5
+    car = sidecar(
+        fake_ollama.url,
+        gate=ready_gate()[0],
+        capacity=held_sampler(measure),
+        capacity_probe_timeout_s=timeout_s,
+    )
+    try:
+        with httpx.Client(timeout=WAIT_S) as reader, httpx.Client(timeout=WAIT_S) as other:
+            started = time.perf_counter()
+            pending = in_background(get_status, car, client=reader)
+            assert measure.entered.wait(WAIT_S)
+            asked = time.perf_counter()
+            health = other.get(car.url + "/seriatim/health")
+            assert time.perf_counter() - asked < TIMING_BOUND_S
+            assert health.status_code == 200 and health.json() == {"status": "ok"}
+            generated = other.post(car.url + "/api/generate", json={"model": "m", "prompt": "p"})
+            assert generated.status_code == 200
+            assert generated.headers["x-seriatim-gate"] == "acquired"
+            assert not pending.done()  # all of it while the measurement runs
+            resp = pending.result(WAIT_S)
+            elapsed = time.perf_counter() - started
+    finally:
+        measure.release.set()
+    assert resp.status_code == 200
+    assert elapsed < timeout_s + GRACE_S + TIMING_BOUND_S
+    capacity = resp.json()["capacity"]
+    assert (capacity["source"], capacity["error"]) == ("unavailable", TIMED_OUT)
+    assert httpx.get(car.url + "/seriatim/health", timeout=WAIT_S).json() == {"status": "ok"}
+
+
+@pytest.mark.td("CP2")
+def test_a_held_probe_and_a_stalled_ollama_take_the_larger_bound_not_the_sum(fake_ollama, sidecar):
+    """Ollama and the capacity are read at the same time (TD-slice-4b §2.5)."""
+    fake_ollama.script("GET", "/api/version", stall_headers())
+    fake_ollama.script("GET", "/api/ps", stall_headers())
+    measure = HeldMeasure()
+    timeout_s, probe_s = 0.5, 3.0  # the capacity's bound, 2.0 s with GRACE_S, and Ollama's
+    car = sidecar(
+        fake_ollama.url,
+        gate=ready_gate()[0],
+        capacity=held_sampler(measure),
+        capacity_probe_timeout_s=timeout_s,
+        health_probe_timeout_s=probe_s,
+    )
+    larger = max(probe_s, timeout_s + GRACE_S)
+    assert timeout_s + GRACE_S + probe_s > larger + TIMING_BOUND_S  # the sum is distinguishable
+    try:
+        with httpx.Client(timeout=WAIT_S) as client:
+            started = time.perf_counter()
+            resp = get_status(car, client=client)
+            elapsed = time.perf_counter() - started
+    finally:
+        measure.release.set()
+        fake_ollama.release.set()
+    assert resp.status_code == 200
+    assert larger - timer_slack() < elapsed < larger + TIMING_BOUND_S
+    doc = resp.json()
+    assert doc["capacity"]["error"] == TIMED_OUT  # the shorter bound's result, kept
+    assert doc["loaded_models_error"] == "ollama unreachable"
+
+
+@pytest.mark.td("CP2")
+@pytest.mark.parametrize(("choice", "source"), [("auto", "nvidia-smi"), ("none", "none")])
+def test_the_lifespans_own_sampler_follows_the_settings(
+    choice, source, fake_ollama, sidecar, tmp_path
+):
+    """No sampler given: the lifespan builds it (TD-slice-4b §2.5) from the settings, over a
+    `ReplayHost` of test mode's probe fixture, with the probe choice, the timeout and the
+    context the settings name."""
+    ollama_ok(fake_ollama)
+    recorded = probe_case("nvidia_a1.json", "idle-24g")
+    fixture = probe_fixture_file(tmp_path / "probe.json", recorded)
+    car = sidecar(
+        fake_ollama.url,
+        gate=ready_gate()[0],
+        capacity=lambda s: None,
+        probe_fixture=fixture,
+        capacity_probe=choice,
+        capacity_probe_timeout_s=7.5,
+        ollama_service=recorded["settings"]["ollama_service"],
+        ollama_context_length=4096,
+        ollama_kv_cache_type="f16",
+        ollama_flash_attention="false",
+    )
+    capacity = get_status(car).json()["capacity"]
+    assert capacity["source"] == source
+    assert (
+        capacity["default_num_ctx"],
+        capacity["kv_cache_type"],
+        capacity["flash_attention"],
+    ) == (
+        4096,
+        "f16",
+        False,
+    )
+    assert car.app.capacity._timeout_s == 7.5  # the setting, not another timeout
+    fixture.unlink()  # read at each measurement: once the cache ages out, a ReplayError
+    car.app.capacity._max_age_s = 0.0
+    capacity = get_status(car).json()["capacity"]
+    assert capacity["error"] == "capacity probe failed: ReplayError"

@@ -1,5 +1,7 @@
 """`status.py` (TD-slice-4a §2.2): `/api/ps` and its fixed errors (ST1), the slots and the
-document (ST2), redaction (ST3), and the staged placeholders and the contract (ST4).
+document (ST2), redaction (ST3), and the staged `admin_state` and the contract (ST4). From
+TD-slice-4b's S4b-4 the document carries the capacity report it is given, a fixed `none` one
+here (Appendix B); CP2 checks the sampler's through the route.
 
 Ollama is an `httpx.MockTransport`, so no socket is opened. The tests without a TD mark
 cover what S4a-3's ST5 tests again through the app: the two reads run at the same time under
@@ -26,11 +28,11 @@ from harness import CONTRACT_PATH, LOOPBACK, TIMING_BOUND_S, exchange_body, time
 
 import seriatim_node
 from seriatim_node.auth import Principal
+from seriatim_node.capacity import Context, Measured, report, unavailable
 from seriatim_node.exposure import Exposure
 from seriatim_node.gate import Gate, HolderInfo, Lease, Scope, SlotState, SlotView
 from seriatim_node.status import (
     BODY_LIMIT,
-    CAPACITY_NOT_BUILT,
     OLLAMA_UNREACHABLE,
     PS_PATH,
     PS_TOO_LARGE,
@@ -47,7 +49,6 @@ from seriatim_node.status import (
     read_ollama,
     rfc3339,
     slot_doc,
-    staged_capacity,
 )
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
@@ -58,6 +59,9 @@ CAPTURED = json.loads(exchange_body("ps"))["models"]
 VERSION_OK: Read = (httpx.Response(200, json={"version": "0.40.19"}), None)
 PS_OK: Read = (httpx.Response(200, content=exchange_body("ps")), None)
 DOWN: Read = (None, OLLAMA_UNREACHABLE)
+MEASURED_AT = "2026-12-05T10:00:09.001Z"  # the report's own time, not the request's
+NONE_REPORT = report(Measured("none"), Context(), MEASURED_AT)
+UNAVAILABLE_REPORT = report(unavailable("capacity probe timed out"), Context(), MEASURED_AT)
 
 
 def client_of(handler: Handler) -> httpx.AsyncClient:
@@ -355,6 +359,7 @@ def document(
     version_read: Read = VERSION_OK,
     ps: Read = PS_OK,
     exposure: Exposure = Exposure.LOCAL_ONLY,
+    capacity: dict[str, object] = NONE_REPORT,
 ) -> dict:
     starting = gate.starting()
     slots = gate.slots()
@@ -363,11 +368,11 @@ def document(
         starting=starting,
         slots=slots,
         now=clock(),
-        wall=WALL + 12.4,
         version_read=version_read,
         ps_read=ps,
         exposure=exposure,
         full=full,
+        capacity=capacity,
     )
 
 
@@ -452,7 +457,8 @@ def test_the_document_in_the_contracts_order():
     assert doc["starting"] is False
     assert doc["loaded_models"] == CAPTURED
     assert doc["ollama"] == {"reachable": True, "version": "0.40.19", "exposure": "local_only"}
-    assert doc["capacity"]["measured_at"] == "2026-12-05T10:00:12.523Z"  # the request's time
+    assert doc["capacity"] == NONE_REPORT  # as given: its own `measured_at` (TD-slice-4b §2.5)
+    assert doc["capacity"]["measured_at"] == MEASURED_AT
 
 
 @pytest.mark.td("ST2")
@@ -562,7 +568,7 @@ def test_admin_and_unauthenticated_test_mode_see_everything():
     )
 
 
-# --- ST4: the staged placeholders and the contract ---------------------------------------------
+# --- ST4: the staged `admin_state`, the capacity given, and the contract ------------------------
 
 
 @pytest.fixture(scope="module")
@@ -576,19 +582,25 @@ def node_status():
 
 
 @pytest.mark.td("ST4")
-def test_the_staged_capacity():
-    assert CAPACITY_NOT_BUILT == "capacity probe not built"
-    assert staged_capacity("2026-12-05T10:00:12.523Z") == {
-        "source": "unavailable",
-        "usable_bytes": None,
-        "basis": None,
-        "devices": [],
-        "default_num_ctx": None,
-        "kv_cache_type": None,
-        "flash_attention": None,
-        "measured_at": "2026-12-05T10:00:12.523Z",
-        "error": "capacity probe not built",
-    }
+@pytest.mark.parametrize(
+    "capacity",
+    [
+        NONE_REPORT,
+        UNAVAILABLE_REPORT,
+        report(Measured("none"), Context(2048, "q8_0", True), MEASURED_AT),
+    ],
+)
+def test_the_capacity_is_the_report_given_for_every_key(capacity):
+    """TD-slice-4b §2.5: the sampler's report, unchanged and unredacted for any key (S4b-R16),
+    and a copy at the top level, so replacing a field in a document never reaches the
+    sampler's cache (`devices` is shared; nothing changes it)."""
+    gate, clock = scenario()
+    kept = copy.deepcopy(capacity)
+    for full in (True, False):
+        doc = document(gate, clock, full=full, capacity=capacity)
+        assert doc["capacity"] == kept
+        doc["capacity"]["source"] = "changed"
+    assert capacity == kept
 
 
 @pytest.mark.td("ST4")
@@ -643,13 +655,14 @@ def every_document() -> list[dict]:
         clock = Clock()
         starting = Gate(slots=1, retry_after_s=1, drain_s=10, max_hold_s=60, clock=clock)
         docs.append(document(starting, clock, full=full, version_read=DOWN, ps=DOWN))
+        docs.append(document(starting, clock, full=full, capacity=UNAVAILABLE_REPORT))
     return docs
 
 
 @pytest.mark.td("ST4")
 def test_every_document_validates_against_node_status(node_status):
     docs = every_document()
-    assert len(docs) == 2 * (6 * 3 * 3 + 1)
+    assert len(docs) == 2 * (6 * 3 * 3 + 2)
     assert any(d["loaded_models"] is None and not d["ollama"]["reachable"] for d in docs)
     for doc in docs:
         node_status.validate(doc)
@@ -660,7 +673,7 @@ def test_the_validator_checks_capacitys_branches_and_formats(node_status):
     """The validation above is not vacuous: `Capacity`'s `unavailable` branch, the required
     properties and the date-time format are all enforced."""
     gate, clock = scenario()
-    good = document(gate, clock)
+    good = document(gate, clock, capacity=UNAVAILABLE_REPORT)  # a `none` report has no `error`
     node_status.validate(good)
     broken = []
     for change in (

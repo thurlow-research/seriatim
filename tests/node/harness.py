@@ -6,9 +6,11 @@
 - `RawUpstream`: a plain socket server for the faults an ASGI app can't produce.
 - `start_sidecar`: runs `create_app(settings)` under a real uvicorn server (h11) on
   127.0.0.1, with `ollama_url` pointing at the fake (or at a port nothing listens on), and a
-  passing exposure monitor unless the test gives its own (TD-slice-4a Appendix B).
+  passing exposure monitor and a capacity sampler replaying `none.json`'s case unless the test
+  gives its own (TD-slice-4a and TD-slice-4b Appendix B).
 - `start_process`: runs `python -m seriatim_node` as a subprocess (`test_process.py`), with an
-  exposure fixture whose addresses all refuse unless the test names another (Q14).
+  exposure fixture whose addresses all refuse unless the test names another (Q14), and a
+  probe fixture of `none.json`'s case (TD-slice-4b CP3), so no test runs a real probe.
 - `ContractBodies` and `check_contract_bodies`: every error body, in-stream record and health
   body the sidecar makes in a test, checked against the contract (K-OAS2; `conftest.py`), and
   every status document where a test module collects them (`collect_status_bodies`).
@@ -24,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -34,7 +37,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -45,7 +48,15 @@ import jsonschema
 import uvicorn
 import yaml
 
+from seriatim_node import apple, nvidia
 from seriatim_node.app import RequestLog, _Dispatcher, create_app
+from seriatim_node.capacity import (
+    CapacitySampler,
+    Context,
+    ReplayHost,
+    measurement,
+    parse_recording,
+)
 from seriatim_node.config import Settings, load_settings
 from seriatim_node.exposure import (
     Address,
@@ -69,6 +80,7 @@ TICK_S = time.get_clock_info("monotonic").resolution
 STALL_LIMIT_S = 30.0  # a stalled fake gives up after this, so teardown can never hang
 WAIT_S = 5.0  # TD §7: tests wait on events for at most this long, so a hang fails the test
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "ollama-0.40.21.json"
+PROBES = Path(__file__).resolve().parents[1] / "fixtures" / "probes"
 # Resolved from this file, so the same path works when mutmut copies tests/ and contract/ into
 # node/ (tools/ci/mutation.py).
 CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contract" / "openapi.yaml"
@@ -812,6 +824,66 @@ def fixture_file(path: Path, outcome: str) -> Path:
     return path
 
 
+# --- the capacity sampler (TD-slice-4b Appendix B) -------------------------------------------
+
+
+def probe_case(file: str, name: str) -> dict[str, Any]:
+    """A committed probe case's recording (TD-slice-4b §2.1), as a probe fixture holds it."""
+    cases = json.loads((PROBES / file).read_text(encoding="utf-8"))["cases"]
+    recorded: dict[str, Any] = cases[name]["recorded"]
+    return recorded
+
+
+# `nvidia-smi` not on PATH, recorded on Linux: `auto` reports `none` on every OS, and no call.
+NONE_CASE = ("none.json", "no-nvidia-smi-linux")
+
+
+def sampler_for(
+    settings: Settings, recorded: Mapping[str, Any] | None = None, **kw: Any
+) -> CapacitySampler:
+    """A real `CapacitySampler` replaying `recorded` (by default `NONE_CASE`) from the start
+    at each measurement, with the settings' probe choice, timeout and context, as the lifespan
+    builds it; `kw` goes to the sampler (`clock`, `wall`, `max_age_s`)."""
+    recording = parse_recording(recorded if recorded is not None else probe_case(*NONE_CASE))
+    probe_settings = nvidia.NvidiaSettings(settings.ollama_service, settings.visible())
+    measure = measurement(
+        lambda: ReplayHost(recording),
+        settings.capacity_probe,
+        nvidia=functools.partial(nvidia.probe, settings=probe_settings),
+        apple=apple.probe,
+    )
+    context = Context(
+        settings.ollama_context_length,
+        settings.ollama_kv_cache_type,
+        settings.ollama_flash_attention,
+    )
+    log = RequestLog(settings.log_level, settings.id)
+    return CapacitySampler(measure, context, log, timeout_s=settings.capacity_probe_timeout_s, **kw)
+
+
+def kcap1(doc: dict[str, Any], schema: jsonschema.Draft202012Validator) -> None:
+    """The contract's arithmetic (K-CAP): each device's free and usable at most its total; on
+    NVIDIA the node's figure and basis the largest device's, the lowest index on a tie; on
+    Apple the budget at most the total. And the document valid against `Capacity`, its
+    `allOf` branches included."""
+    schema.validate(doc)
+    for d in doc["devices"]:
+        assert d["free_bytes"] <= d["total_bytes"] and d["usable_bytes"] <= d["total_bytes"]
+    if doc["source"] == "apple-metal":
+        assert doc["usable_bytes"] <= doc["total_bytes"]
+    if doc["source"] == "nvidia-smi":
+        best = max(doc["devices"], key=lambda d: (d["usable_bytes"], -d["index"]))
+        assert (doc["usable_bytes"], doc["basis"]) == (best["usable_bytes"], best["basis"])
+        assert [d["index"] for d in doc["devices"]] == sorted(d["index"] for d in doc["devices"])
+
+
+def probe_fixture_file(path: Path, recorded: Mapping[str, Any] | None = None) -> Path:
+    """A probe fixture (TD-slice-4b §2.6): `recorded`, by default `NONE_CASE`'s."""
+    doc = recorded if recorded is not None else probe_case(*NONE_CASE)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
 @dataclass
 class Sidecar:
     settings: Settings
@@ -836,13 +908,16 @@ def start_sidecar(
     *,
     gate: Any = None,
     exposure: Callable[[Settings], ExposureMonitor] = passing_monitor,
+    capacity: Callable[[Settings], CapacitySampler] = sampler_for,
     wrap: Callable[[Any], Any] | None = None,
     **overrides: object,
 ) -> Sidecar:
     """`wrap(app)`, if given, is the ASGI app the server runs (E14 wraps `receive`).
-    `exposure(settings)` builds the monitor: by default one that passes (Appendix B)."""
+    `exposure(settings)` builds the monitor: by default one that passes (TD-slice-4a
+    Appendix B); `capacity(settings)` the sampler: by default `NONE_CASE` replayed
+    (TD-slice-4b Appendix B)."""
     settings = make_settings(ollama_url, **overrides)
-    app = create_app(settings, gate=gate, exposure=exposure(settings))
+    app = create_app(settings, gate=gate, exposure=exposure(settings), capacity=capacity(settings))
     server = ThreadServer(wrap(app) if wrap else app, reserve_socket(), lifespan="on").start()
     return Sidecar(settings, app, server)
 
@@ -935,11 +1010,17 @@ sys.exit(run())
 
 
 def process_env(
-    ollama_url: str, lock_dir: Path, port: int, fixture: Path, **overrides: object
+    ollama_url: str,
+    lock_dir: Path,
+    port: int,
+    fixture: Path,
+    probes: Path,
+    **overrides: object,
 ) -> dict[str, str]:
     """The child's environment: this one without any `SERIATIM_NODE_*`, plus test mode (which
-    allows the temporary lock directory and the exposure fixture), the listen port, the
-    upstream, the exposure `fixture` and `overrides` (TD-slice-4a Appendix B)."""
+    allows the temporary lock directory and both fixtures), the listen port, the upstream, the
+    exposure `fixture` (TD-slice-4a Appendix B), the probe fixture `probes` (TD-slice-4b
+    Appendix B) and `overrides`, which may name others."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(NODE_PREFIX)}
     settings = {
         "listen_port": port,
@@ -948,6 +1029,7 @@ def process_env(
         "allow_unauthenticated": "true",
         "id": "node-a",
         "exposure_fixture": fixture,
+        "probe_fixture": probes,
     } | overrides
     env |= {NODE_PREFIX + k.upper(): str(v) for k, v in settings.items()}
     env["PYTHONUNBUFFERED"] = "1"
@@ -1025,13 +1107,15 @@ def start_process(
 ) -> SidecarProcess:
     """Spawn a sidecar on `port` (a fresh one by default). Its stdout and stderr go to files
     in `log_dir`, so a full pipe can never block it. Its exposure fixture, its own file in
-    `log_dir` too, has every address refuse, unless `overrides` names another (Q14)."""
+    `log_dir` too, has every address refuse, unless `overrides` names another (Q14); its probe
+    fixture, likewise its own file, replays `NONE_CASE` (TD-slice-4b CP3)."""
     port = port or closed_port()
     log_dir.mkdir(parents=True, exist_ok=True)
     stem = f"sidecar-{port}-{time.monotonic_ns()}"
     # One fixture per process, written before its spawn and never again, so no child reads a
     # file that a later spawn is rewriting (or, on Windows, holds it open against the write).
     fixture = fixture_file(log_dir / f"{stem}-exposure.json", "refused")
+    probes = probe_fixture_file(log_dir / f"{stem}-probe.json")
     out = open(log_dir / f"{stem}.out", "wb")  # closed by close_files
     err_path = log_dir / f"{stem}.err"
     err = open(err_path, "wb")  # closed by close_files
@@ -1039,7 +1123,7 @@ def start_process(
     spawned_at = time.perf_counter()
     proc = subprocess.Popen(  # nosec B603 # a fixed argv: this Python and the package
         argv,
-        env=process_env(ollama_url, lock_dir, port, fixture, **overrides),
+        env=process_env(ollama_url, lock_dir, port, fixture, probes, **overrides),
         stdin=subprocess.PIPE if gc_hook else subprocess.DEVNULL,
         stdout=out,
         stderr=err,

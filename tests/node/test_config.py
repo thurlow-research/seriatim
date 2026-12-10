@@ -25,6 +25,7 @@ from harness import key_tables
 from seriatim_node import app, config
 from seriatim_node.auth import new_key
 from seriatim_node.config import ConfigError, Settings, default_lock_dir, load_settings
+from seriatim_node.probe_raw import default_service
 
 P = "SERIATIM_NODE_"
 # A listen-address input: refused with the flag or with no keys, accepted with keys and no
@@ -89,6 +90,16 @@ def test_defaults():
         "log_level": "INFO",
         "keys": (),
         "num_ctx_limits": (),
+        # TD-slice-4b §2.6, §6 (CP1)
+        "capacity_probe": "auto",
+        "capacity_probe_timeout_s": 10,
+        "ollama_service": default_service(sys.platform),
+        "cuda_visible_devices": None,
+        "cuda_device_order": None,
+        "ollama_context_length": None,
+        "ollama_kv_cache_type": None,
+        "ollama_flash_attention": None,
+        "probe_fixture": None,
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"
@@ -367,7 +378,7 @@ def test_floats_must_be_finite(field, value):
     refused({P + field.upper(): value}, P + field.upper())
 
 
-def test_float_fields_are_the_eight_in_the_tds():
+def test_float_fields_are_the_nine_in_the_tds():
     assert sorted(FLOAT_FIELDS) == sorted(
         [
             "drain_s",
@@ -378,6 +389,7 @@ def test_float_fields_are_the_eight_in_the_tds():
             "body_timeout_s",
             "health_probe_timeout_s",
             "exposure_probe_timeout_s",  # TD-slice-4a §2.6
+            "capacity_probe_timeout_s",  # TD-slice-4b §2.6
         ]
     )
 
@@ -729,3 +741,178 @@ def test_main_exits_3_when_it_cannot_lock(node_env, monkeypatch, tmp_path, capsy
     err = capsys.readouterr().err
     assert err.startswith("seriatim-node: cannot lock ") and str(parent) in err
     assert node_env == []
+
+
+# --- CP1: the capacity settings (TD-slice-4b §2.6, §6) ------------------------------------------
+
+UUID = "GPU-1a2b3c4d-0000-1111-2222-333344445555"
+UUID2 = "GPU-9f8e7d6c-0000-1111-2222-333344445555"
+MIG = "MIG-1a2b3c4d-0000-1111-2222-333344445555"
+UPPER = UUID.upper()  # the prefix is upper case already: only the hex digits change
+
+
+@pytest.mark.td("CP1")
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("win32", "seriatim-ollama"), ("linux", "ollama.service"), ("darwin", "org.seriatim.ollama")],
+)
+def test_the_ollama_service_default_per_os(monkeypatch, platform, expected):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert config.default_service() == expected
+    assert load(env()).ollama_service == expected
+
+
+@pytest.mark.td("CP1")
+@pytest.mark.parametrize(
+    ("visible", "order"),
+    [
+        ("", None),
+        ("-1", None),
+        (UUID, None),
+        (UPPER, None),  # hex digits in either case
+        (UUID, "FASTEST_FIRST"),  # the order matters only for indices
+        (f"{UUID},{UUID2}", None),
+        (MIG, None),
+        ("0", "PCI_BUS_ID"),
+        ("1,0,10", "PCI_BUS_ID"),
+    ],
+)
+def test_cuda_visible_devices_forms_accepted(visible, order):
+    extra = {"cuda_device_order": order} if order else {}
+    s = load(env(cuda_visible_devices=visible, **extra))
+    assert s.cuda_visible_devices == visible
+    assert s.cuda_device_order == order
+
+
+@pytest.mark.td("CP1")
+def test_cuda_visible_devices_unset_is_every_device():
+    s = load(env())
+    assert s.cuda_visible_devices is None and s.visible().kind == "all"
+
+
+@pytest.mark.td("CP1")
+@pytest.mark.parametrize(
+    ("visible", "order"),
+    [
+        ("GPU-1a2b3c4d", None),  # a UUID prefix: CUDA takes it, Seriatim doesn't (REQ-16)
+        ("MIG-GPU-1a2b3c4d-0000-1111-2222-333344445555/0/0", None),  # the older MIG form
+        ("0,-1", "PCI_BUS_ID"),
+        ("+1", "PCI_BUS_ID"),
+        ("0,+1", "PCI_BUS_ID"),
+        ("00", "PCI_BUS_ID"),
+        ("01", "PCI_BUS_ID"),
+        ("gpu0", None),
+        (f"0,{UUID}", "PCI_BUS_ID"),  # indices and UUIDs mixed
+        ("0,0", "PCI_BUS_ID"),
+        ("0,00", "PCI_BUS_ID"),
+        (f"{UUID},{UPPER}", None),  # one UUID in two cases
+        ("gpu-1a2b3c4d-0000-1111-2222-333344445555", None),  # the prefix is case-sensitive
+        ("0,", "PCI_BUS_ID"),  # an empty entry
+        ("0", None),  # indices without PCI_BUS_ID
+        ("0", "FASTEST_FIRST"),
+    ],
+)
+def test_cuda_visible_devices_forms_refused(visible, order):
+    extra = {"cuda_device_order": order} if order else {}
+    err = refused(env(cuda_visible_devices=visible, **extra), P + "CUDA_VISIBLE_DEVICES")
+    assert str(err).startswith(P + "CUDA_VISIBLE_DEVICES: ")
+    assert config.VISIBLE_VAR == P + "CUDA_VISIBLE_DEVICES"
+
+
+@pytest.mark.td("CP1")
+@pytest.mark.parametrize(
+    ("key", "value", "attr", "expected"),
+    [
+        ("CAPACITY_PROBE", "auto", "capacity_probe", "auto"),
+        ("CAPACITY_PROBE", "nvidia-smi", "capacity_probe", "nvidia-smi"),
+        ("CAPACITY_PROBE", "apple-metal", "capacity_probe", "apple-metal"),
+        ("CAPACITY_PROBE", "none", "capacity_probe", "none"),
+        ("CAPACITY_PROBE_TIMEOUT_S", "30", "capacity_probe_timeout_s", 30),
+        ("CAPACITY_PROBE_TIMEOUT_S", "0.001", "capacity_probe_timeout_s", 0.001),
+        ("CUDA_DEVICE_ORDER", "PCI_BUS_ID", "cuda_device_order", "PCI_BUS_ID"),
+        ("CUDA_DEVICE_ORDER", "FASTEST_FIRST", "cuda_device_order", "FASTEST_FIRST"),
+        ("OLLAMA_CONTEXT_LENGTH", "1", "ollama_context_length", 1),
+        ("OLLAMA_CONTEXT_LENGTH", "131072", "ollama_context_length", 131072),
+        ("OLLAMA_KV_CACHE_TYPE", "q8_0", "ollama_kv_cache_type", "q8_0"),
+        ("OLLAMA_KV_CACHE_TYPE", "a" * 32, "ollama_kv_cache_type", "a" * 32),
+        ("OLLAMA_FLASH_ATTENTION", "true", "ollama_flash_attention", True),
+        ("OLLAMA_FLASH_ATTENTION", "0", "ollama_flash_attention", False),
+        ("OLLAMA_SERVICE", "ollama", "ollama_service", "ollama"),
+        ("OLLAMA_SERVICE", "s" * 256, "ollama_service", "s" * 256),
+        ("OLLAMA_SERVICE", "my-ollama", "ollama_service", "my-ollama"),
+    ],
+)
+def test_the_capacity_settings_accepted(key, value, attr, expected):
+    assert getattr(load({P + key: value}), attr) == expected
+
+
+@pytest.mark.td("CP1")
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("CAPACITY_PROBE", "nvidia"),
+        ("CAPACITY_PROBE", "AUTO"),
+        ("CAPACITY_PROBE_TIMEOUT_S", "0"),
+        ("CAPACITY_PROBE_TIMEOUT_S", "30.001"),
+        ("CAPACITY_PROBE_TIMEOUT_S", "nan"),
+        ("CUDA_DEVICE_ORDER", "pci_bus_id"),
+        ("CUDA_DEVICE_ORDER", ""),
+        ("OLLAMA_CONTEXT_LENGTH", "0"),
+        ("OLLAMA_CONTEXT_LENGTH", "2k"),
+        ("OLLAMA_KV_CACHE_TYPE", ""),
+        ("OLLAMA_KV_CACHE_TYPE", "a" * 33),
+        ("OLLAMA_KV_CACHE_TYPE", "Q8_0"),
+        ("OLLAMA_KV_CACHE_TYPE", "q8-0"),
+        ("OLLAMA_FLASH_ATTENTION", "maybe"),
+        ("OLLAMA_SERVICE", ""),
+        ("OLLAMA_SERVICE", "s" * 257),
+        ("OLLAMA_SERVICE", "-ollama"),  # it is passed to systemctl (§2.4)
+        ("OLLAMA_SERVICE", "--version"),
+        ("OLLAMA_SERVICE", "olla\nma"),
+    ],
+)
+def test_the_capacity_settings_refused(key, value):
+    err = refused({P + key: value}, P + key)
+    assert str(err).startswith(P + key)
+
+
+@pytest.mark.td("CP1")
+def test_the_probe_fixture_needs_allow_unauthenticated(tmp_path):
+    """TD-slice-4b Q1: the fixture replaces the probes, so it is test mode's only."""
+    fixture = str(tmp_path / "probe.json")
+    err = refused(env(probe_fixture=fixture), P + "PROBE_FIXTURE")
+    assert str(err) == (
+        "SERIATIM_NODE_PROBE_FIXTURE: allowed only with SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true"
+    )
+    assert config.PROBE_FIXTURE_VAR == P + "PROBE_FIXTURE"
+    # Keys don't stand in for the flag, and the file need not exist: it is read at each measurement.
+    s = load(env(probe_fixture=fixture, allow_unauthenticated="true"))
+    assert (s.probe_fixture, len(s.keys)) == (Path(fixture), 1)
+
+
+@pytest.mark.td("CP1")
+def test_create_app_refuses_what_load_settings_refuses(tmp_path):
+    """`Settings` built directly never reaches a served app with a setting `load_settings`
+    refuses (TD-slice-4b §2.5): the probe fixture outside test mode, a service name that looks
+    like an option, and visible devices in a refused form."""
+    key = config.KeyConfig(id="a", scope="admin", sha256="0" * 64)
+    with pytest.raises(ConfigError) as e:
+        app.create_app(Settings(keys=(key,), probe_fixture=tmp_path / "probe.json"))
+    assert str(e.value) == config.PROBE_FIXTURE_NEEDS_ALLOW
+    with pytest.raises(ConfigError) as e:
+        app.create_app(Settings(keys=(key,), ollama_service="-x"))
+    assert str(e.value).startswith(P + "OLLAMA_SERVICE: ")
+    with pytest.raises(ConfigError) as e:
+        app.create_app(Settings(keys=(key,), cuda_visible_devices="0"))
+    assert str(e.value).startswith(P + "CUDA_VISIBLE_DEVICES: ")
+    served = Settings(keys=(key,), probe_fixture=tmp_path / "p.json", allow_unauthenticated=True)
+    assert app.create_app(served) is not None
+
+
+@pytest.mark.td("CP1")
+def test_main_exits_2_on_a_probe_fixture_outside_test_mode(node_env, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(P + "CONFIG", BASELINE[P + "CONFIG"])
+    monkeypatch.setenv(P + "PROBE_FIXTURE", str(tmp_path / "probe.json"))
+    assert app.main([]) == 2
+    assert capsys.readouterr().err.startswith("seriatim-node: SERIATIM_NODE_PROBE_FIXTURE: ")
+    assert node_env == [] and app._SINGLETON_FD is None
