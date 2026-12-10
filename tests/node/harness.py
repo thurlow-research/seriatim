@@ -16,9 +16,10 @@
   every status document where a test module collects them (`collect_status_bodies`).
 
 Servers run in their own thread and event loop, so tests stay synchronous and work the same
-on Linux, macOS and Windows. Every socket is bound by the harness to an ephemeral port before
-the server starts, so a test always knows the port, and a port can be held closed ("Ollama is
-down") and started later on the same socket.
+on Linux, macOS and Windows. Every in-process server's socket is bound by the harness to an
+ephemeral port before the server starts, so a test always knows the port, and a port can be
+held closed ("Ollama is down") and started later on the same socket. A subprocess sidecar
+binds its own listen port, which the harness picks with `closed_port()`.
 """
 
 from __future__ import annotations
@@ -118,22 +119,57 @@ def wait_for(predicate: Callable[[], object], timeout: float = WAIT_S) -> None:
         time.sleep(0.002)
 
 
+# Every port `closed_port` has handed out in this process. The OS may hand a just-freed port
+# to the next bind of port 0, so a server reserved after a `closed_port()` could land on the
+# "dead" upstream's port and answer for it (#160). `reserve_socket` and `closed_port` never
+# take one of these. The suite runs in one process (no xdist), so a process-wide set is enough.
+_HANDED_OUT: set[int] = set()
+_HANDED_OUT_LOCK = threading.Lock()
+# How many ephemeral ports one call may skip before it gives up.
+_PORT_TRIES = 64
+
+
+def _bind_fresh() -> socket.socket:
+    """A TCP socket bound to an ephemeral loopback port that `closed_port` never handed out.
+    The caller holds `_HANDED_OUT_LOCK`. A skipped socket is closed at once, not held: held
+    bound but not listening, a dead upstream's port would drop a SYN on macOS instead of
+    refusing it, for as long as the search took. A bind that fails closes its socket before
+    the error propagates, so no socket is left to the garbage collector."""
+    for _ in range(_PORT_TRIES):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((LOOPBACK, 0))
+            port = sock.getsockname()[1]
+        except BaseException:
+            sock.close()
+            raise
+        if port not in _HANDED_OUT:
+            return sock
+        sock.close()
+    raise RuntimeError(f"no fresh loopback port in {_PORT_TRIES} tries")
+
+
 def reserve_socket() -> socket.socket:
     """A TCP socket bound to an ephemeral loopback port, not yet listening, so a server can be
     started on it later. Until then nothing answers: Linux and Windows refuse a connection,
     but macOS drops the SYN, so a connection hangs until its connect timeout. A test that
-    needs the refusal itself uses `closed_port`."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind((LOOPBACK, 0))
-    return sock
+    needs the refusal itself uses `closed_port`. The port is never one `closed_port` handed
+    out (#160)."""
+    with _HANDED_OUT_LOCK:
+        return _bind_fresh()
 
 
 def closed_port() -> int:
     """An ephemeral loopback port with no socket bound to it, so every OS refuses a connection
-    at once. The port was free a moment ago; nothing in the suite binds a fixed port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((LOOPBACK, 0))
-        return sock.getsockname()[1]
+    at once. The port was free a moment ago. No later call returns it again, and
+    `reserve_socket` (which in-process servers bind through) never takes it, so neither a
+    subprocess sidecar, whose listen port comes from this function, nor an in-process server
+    lands on a dead upstream's port (#160)."""
+    with _HANDED_OUT_LOCK:
+        with _bind_fresh() as sock:
+            port: int = sock.getsockname()[1]
+        _HANDED_OUT.add(port)
+        return port
 
 
 # How long `ThreadServer.start` waits for uvicorn's startup. The lifespan runs a first exposure
@@ -655,8 +691,7 @@ class RawUpstream:
         self.requests: list[bytes] = []
         self.accepted = 0
         self._stop = threading.Event()
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._sock.bind((LOOPBACK, 0))
+        self._sock = reserve_socket()
         self._sock.listen(16)
         self._sock.settimeout(0.05)
         self._thread = threading.Thread(target=self._serve, daemon=True)

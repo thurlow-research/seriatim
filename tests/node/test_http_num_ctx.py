@@ -53,12 +53,14 @@ def _post(car, path: str, body: bytes, rid: str, headers: dict | None = None) ->
     )
 
 
-def _raw(path: str, rid: str, head: bytes, body: bytes) -> bytes:
-    """A whole `POST`, as bytes, that asks the sidecar to close the connection after it."""
-    return (
-        b"POST %s HTTP/1.1\r\nHost: x\r\nX-Request-Id: %s\r\nConnection: close\r\n"
-        b"%sContent-Length: %d\r\n\r\n%s" % (path.encode(), rid.encode(), head, len(body), body)
-    )
+def _refused_with_body(car, path: str, body: bytes, rid: str, headers: dict | None = None) -> int:
+    """The status of a `POST` with a body that the sidecar refuses before reading it. The whole
+    request goes out in one write, so its bytes are in before the refusal's close: httpx would
+    write the body after the headers, and on Windows the close's reset can then drop the
+    refusal before the client reads it (#122, `refused_post`'s docstring)."""
+    head = {"host": "sidecar", "x-request-id": rid, "content-length": str(len(body))}
+    lines = [f"POST {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in (head | (headers or {})).items()]
+    return raw_exchange(car.port, ("\r\n".join(lines) + "\r\n\r\n").encode() + body).status
 
 
 def _in_background(fn, *args, **kwargs) -> concurrent.futures.Future:
@@ -432,11 +434,8 @@ def test_n9_lines_without_a_body_read_carry_model_null(fake_ollama, sidecar, cap
     log = Log(capsys)
     bearer = {"authorization": f"Bearer {key}"}
     body = b'{"model":"m"}'
-    # The two auth refusals are sent before the body is read: written whole on a raw socket,
-    # so no body bytes arrive after uvicorn's last read and Windows sends no reset (#122).
-    assert raw_exchange(car.port, _raw("/api/chat", "n9-401", b"", body)).status == 401
-    auth = f"Authorization: Bearer {key}\r\n".encode()
-    assert raw_exchange(car.port, _raw("/seriatim/nope", "n9-403", auth, body)).status == 403
+    assert _refused_with_body(car, "/api/chat", body, "n9-401") == 401
+    assert _refused_with_body(car, "/seriatim/nope", body, "n9-403", headers=bearer) == 403
     assert _post(car, "/api/show", body, "n9-show", headers=bearer).status_code == 200
     held = _in_background(_post, car, "/api/chat", body, "n9-held", headers=bearer)
     hold.wait_entered()

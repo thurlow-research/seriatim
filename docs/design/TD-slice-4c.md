@@ -1,0 +1,496 @@
+# TD — Slice 4c: durable admin state, and handing the GPU over
+
+**Status:** draft; Revision 4. **Date:** 2026-12-10. The design for ADR-001 §10's S4c row
+(issue #39, part of #30), with the three GPU-sharing rulings that target this slice folded
+in: #131 (a `control` key scope, option a), #133 (always unload on offline; the traffic
+light) and #134 (report other programs' GPU memory on online, option b). #132 (offline
+holds) was closed with no change.
+
+Enforced: no
+
+(The `td-test-ids` check, SPEC REQ-63, reads this line. S4c's code ships as the PRs in §9.
+Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
+**last** one, S4c-4, sets this line to `yes`, so from then on every ID of §8 must have a
+passing test.)
+
+**How to read this draft.** SPEC REQ-19a already fixes the switch, its persistence and its
+tests (AS1–AS20) in detail, so this TD does not restate it: it says where each part lives,
+how the parts meet the code S1–S4b built, and what the three rulings add. Every choice the
+rulings and the SPEC left open is recorded as "Decided: X, because Y" in place; the
+maintainer can overrule any of them by replying on the PR. §10 lists only what is a genuine
+tie or a risk he must accept.
+
+**Revision 2** applies the self-review of revision 1 (listed in PR #220's body): the PPE's
+state volume moves to S4c-1, so no PR starts the PPE's node offline (§9); the sidecar never
+creates the state directory in production, since its root-owned parent refuses it (§2.1, a
+SPEC change); the ownership check reads modes as well as owners and skips the parents in
+test mode (§2.1); a write that failed after its rename is not persisted, so a re-sent call
+writes again (§2.2); a stuck slot no longer blocks the unload (§2.3); an unloaded model
+still listed is waited for before it counts as a failure, and failures log on change only
+(§2.3); a new offline forgets the last offline's result (§2.3); `online` takes a fresh
+capacity sample (§2.5); the switch routes' body rules and log line (§2.6); and the tests
+that could not fail or could not be written (AS3, AS14, AS24), with new ones for health,
+redaction, logging and the settings (AS31–AS34).
+
+**Revision 3** applies the overseer's review of revision 2: `online`'s fresh sample comes
+from a new `CapacitySampler.fresh()`, since `get()` may return a cached or in-flight
+measurement from before the commit. It numbers measurements rather than comparing clock
+readings, joins one started after the call, and a no-op `online` reports a fresh sample
+too (§1, §2.5, §9, AS29). And AS32 no longer gives an
+`infer` key the switch's 200, which AS20 refuses with 403.
+
+**Revision 4** applies the overseer's F3 on revision 3: it limits sharing a new probe to `online` calls that read the same measurement number; a call
+made after another's new probe started waits for it and then gets its own (§2.5, AS29).
+
+## 0. Scope
+
+**In S4c** (ADR-001 §10's row, then the rulings):
+
+1. **The switch** (REQ-19a): `POST /seriatim/admin/offline` and `/online`, the reason rule,
+   idempotence, the one commit point (persist in a worker thread under an admin lock of its
+   own, publish on the event loop, shielded from cancellation), epoch and revision.
+2. **Durable state** (REQ-19a): `node-state.json` in the persistent state directory per
+   OS, atomic and durable writes (POSIX and Windows), fail-closed start on a missing or
+   unreadable file or directory, recovery by an explicit call, `seriatim-node init-state`.
+3. **Refusals** (REQ-19a, REQ-37): `NODE_OFFLINE` for new gated work, first in the
+   precedence (`NODE_OFFLINE`, exposure, `NODE_STARTING`, busy), answered before the body,
+   with `X-Seriatim-Gate: refused`.
+4. **Visible** (REQ-17, REQ-18): `/seriatim/status` reports the real `admin_state` in place
+   of S4a's staged one; health reports `offline`.
+5. **#131, the `control` scope:** a third key scope that allows only the switch, plus the
+   read-only `/seriatim/status` and `/seriatim/health`. No Ollama route.
+6. **#133, handing the GPU over:** going offline always unloads Ollama's models once
+   admitted work has finished, and the state shows a traffic light: green (online), yellow
+   (offline, but jobs still finishing or models still unloading, or an unload failed, with
+   its reason) and red (offline, no jobs left, models unloaded, the GPU free).
+7. **#134, handing it back:** the `online` response and status report, per device, the GPU
+   memory held by processes outside Ollama's tree (S4b's measurement); `online` logs a
+   `WARNING` when that is above a configured share. No release hook: the sidecar never
+   calls another program.
+
+**Not in S4c:** the gateway's side of the switch and its ordering of observations
+(REQ-42a, S8, #44), including the gateway's per-node switch under the `control` scope; node
+metrics (S4d, #40); the install scripts' `init-state` step beyond what the PPE needs (S5,
+S6); a `?wait_s=` long-poll (Decided: not built, because a caller polling status every few
+seconds is enough for a hand-over script and a long-poll adds a held connection per waiter;
+reply to overrule).
+
+## 1. Files
+
+| # | file | what |
+|---|---|---|
+| 1 | `node/seriatim_node/state.py` (new) | `AdminState`, the file format, `load`, `write_atomic` (POSIX and Windows), `init_state`, the state directory per OS |
+| 2 | `node/seriatim_node/admin.py` (new) | `AdminSwitch`: the admin lock, the commit point, the routes' handlers, the traffic light, the unload worker |
+| 3 | `node/seriatim_node/auth.py` | `Scope.CONTROL` and the internal `Scope.ANY_KEY`; `allows` gains their rules (§2.4); `Keyring.__init__`'s scope check and `SCOPES` accept `control` |
+| 4 | `node/seriatim_node/gate.py` | the two switch routes in the `control` scope; `/seriatim/status` needs `ANY_KEY` (§2.4); `Gate.quiet()` (§2.3) |
+| 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
+| 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed; `other_used_bytes` per device |
+| 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
+| 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
+| 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
+| 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one (S4c-1); P13 (S4c-4) |
+| 11 | `node/seriatim_node/capacity.py` | `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py` and the config tests |
+
+## 2. Modules and functions
+
+### 2.1 `state.py`: the file and its writes (REQ-19a, "It survives a restart")
+
+```python
+@dataclass(frozen=True)
+class AdminState:
+    offline: bool
+    reason: str | None
+    since: str | None        # RFC 3339 UTC
+    changed_by: str | None   # the key id; None in test mode and after init-state
+    epoch: str               # 32 lowercase hex characters
+    revision: int            # >= 0
+
+def state_dir(platform: str, env: Mapping[str, str], test_mode: bool) -> Path
+def load(directory: Path) -> AdminState | Lost      # Lost(reason="state file missing" | "state file unreadable")
+def write_atomic(directory: Path, state: AdminState) -> Written | FailedBefore | FailedAfter
+def init_state(directory: Path) -> InitResult       # created | already | unreadable
+def new_epoch() -> str                              # secrets.token_hex(16), never the zero epoch
+```
+
+- **The file** is one JSON object with exactly the six fields and a `format: 1` key.
+  Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
+  characters or is the zero epoch, a negative revision, an `offline: false` with a reason)
+  is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
+  for; reply to overrule.
+- **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
+  `O_CREAT | O_EXCL`, mode 0600, written and fsynced; then `os.replace` and an fsync of the
+  directory (POSIX; on macOS each fsync is `fcntl(F_FULLFSYNC)`, since macOS's `fsync`
+  does not flush the drive's cache), or a close, then `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING |
+  MOVEFILE_WRITE_THROUGH)` through `ctypes`, retried up to 5 times 100 ms apart on
+  `ERROR_SHARING_VIOLATION` or `ERROR_ACCESS_DENIED` (Windows). Its three results map to
+  REQ-19a's outcomes: `Written`; `FailedBefore` (the temporary file is removed, nothing
+  changes); `FailedAfter` (the directory fsync failed, or on Windows the move failed and
+  the temporary file is gone, so the rename happened).
+- **A missing directory is not recreated in production.** REQ-19a says every write
+  recreates it, but it also says every parent is owned by an administrator, so the
+  service account cannot create it there (`/var/lib` is root's, and so are its macOS and
+  Windows counterparts; a directory Windows let it create would inherit its parent's ACL,
+  not REQ-57's). Decided: in production a write to a missing directory is `FailedBefore`
+  (500 `INTERNAL`, "state directory missing: re-run the install step"), and the node stays
+  offline as it started; the install scripts' step (create the directory as an
+  administrator, then `init-state` as the service account, REQ-57, REQ-58) is the
+  recovery. In test mode (`SERIATIM_NODE_STATE_DIR` under a temporary directory) the write
+  recreates it with mode 0700, so AS16 tests REQ-19a's recovery there. The SPEC's sentence
+  changes with S4c-1 (§7). Reply to overrule.
+- **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
+  removed at startup, after the file is read.
+- **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,
+  fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
+  inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
+- **Ownership** on POSIX is checked at startup, not set. The directory is owned by the
+  process's effective uid with no group or other permission bits. Every parent up to `/`
+  is owned by uid 0 and has no group or other write bit, unless it has the sticky bit. The
+  group is not checked: macOS's parents are `root:admin` as often as `root:wheel`, and the
+  write bits are what decide whether another account can rename or replace the directory.
+  A failed check is logged at `ERROR` naming the path and the bit, and the state is
+  treated as unreadable, so the node starts offline. **In test mode** only the directory
+  itself is checked, since CI's temporary directories sit under parents that are not
+  root's. Decided: check and fail closed, because a directory another account can replace
+  defeats the durable state; the install scripts (S5, S6) set the ownership.
+  Windows' ACL is set by the installer (REQ-57) and not checked by the sidecar in S4c.
+  Decided, because reading and judging a DACL is a slice of its own; reply to overrule.
+
+### 2.2 `admin.py`: the switch and its commit point (REQ-19a, "One commit point")
+
+```python
+class AdminSwitch:
+    def __init__(self, directory: Path, gate: Gate, ollama: httpx.AsyncClient,
+                 capacity: CapacitySampler | None, settings: AdminSettings,
+                 fs: Fs = REAL_FS, clock=time.monotonic, wall=time.time) -> None
+    def start(self) -> None                      # reads the file; before the first admission
+    @property
+    def offline(self) -> bool                    # read by the proxy's synchronous step
+    def view(self) -> dict[str, object]          # contract AdminState, with the light
+    async def set_offline(self, reason: str | None, key_id: str | None) -> Result
+    async def set_online(self, key_id: str | None) -> Result
+    async def run_unloader(self) -> None         # in the app's task group (§2.3)
+```
+
+- **The admin lock** is an `anyio.Lock` owned by the switch, never the gate's lock.
+- **A change** is: take the admin lock; compute the new state (or return the no-op);
+  inside `anyio.CancelScope(shield=True)`, run `write_atomic` with `anyio.to_thread.run_sync`,
+  then publish (assign `self._state`) in one synchronous step on the event loop; release.
+  Admission (§3) reads `self._state.offline` synchronously, so publish and admission never
+  interleave.
+- **The no-op rule**, as REQ-19a words it: `online` on an online node is a no-op whatever
+  the key (so the first `online` after `init-state` writes nothing either); `offline` on
+  an offline node is a no-op only when its reason and key match the published ones, and
+  otherwise replaces `reason` and `changed_by`, keeps `since` and increments `revision`.
+  The rule applies only while the published state is `persisted`. A fail-closed start's
+  in-memory state, and a state published after `FailedAfter`, are `persisted: False`, so
+  the next call writes. That is what makes REQ-19a's "re-sending the same call is safe"
+  true after a failed directory fsync: the re-send fsyncs again, rather than answering 200
+  from memory.
+- **Cancellation.** Starlette does not cancel a handler when its client disconnects, so the
+  shield matters for the cancellations that do happen (shutdown, the server's own
+  timeouts); AS14 cancels the calling task directly.
+- **Logging:** each committed change at `WARNING` with the key id, the reason and the
+  previous state; a fail-closed start at `ERROR`; `FailedAfter` at `ERROR` saying the change
+  may not survive a power loss.
+
+### 2.3 The traffic light and the unload (#133)
+
+**The light** is derived, never stored in the file:
+
+| light | when | `light_reason` |
+|---|---|---|
+| `green` | `offline` is false | null |
+| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` |
+| `red` | `offline` is true, every slot is free, and a `/api/ps` read made during this offline period, after its unloads, listed nothing | null |
+
+`cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
+
+- **A stuck slot keeps the light yellow** with `slot stuck`, though the models are still
+  unloaded (it does not block the unload). Decided, because a stuck slot means closing
+  upstream was not proven (S1), so the GPU may still be in use, and red is a promise that
+  it is free; a restart clears a stuck slot (REQ-12a). Reply to overrule.
+- **Each offline period starts afresh.** `set_offline`, on a change from online, bumps a
+  period counter and clears the unloader's last result, so a red from an earlier period
+  is never shown; the unloader drops a result whose period is not the current one.
+- **The startup quarantine** counts as draining, so a node that starts offline is yellow
+  (`jobs finishing`) until its quarantine ends, then unloads, then turns red. It never
+  reports red before `/api/ps` has been read.
+- **Health** does not change with the light: `offline` is health's one reason for an
+  offline node (REQ-18), whatever its colour. Decided: a failed unload is not a health
+  reason, because the node is already out of routing as offline and a second reason
+  would add nothing for the gateway; the light and its reason carry the failure. Reply to
+  overrule.
+
+**The unload worker** (`run_unloader`) runs for the process's life:
+
+1. While online, it waits on an `anyio.Event` that `set_offline` sets.
+2. While offline and not red: every `QUIET_POLL_S` (1 s) it asks `Gate.quiet()` (no slot
+   held or draining, so a stuck slot does not block it; a new read-only method that
+   expires drains as `slots()` does). Once quiet, it reads `/api/ps` and sends one unload
+   for each listed model, then reads `/api/ps` once a second. Ollama expires a runner
+   after the unload answers, so a model still listed is `unloading models` for up to
+   `UNLOAD_CONFIRM_S` (15 s); empty within it: red. A model still listed after it, or any
+   call failing, is yellow with `unload failed: <error>`, retried every `QUIET_POLL_S`
+   with the delay doubling to at most `UNLOAD_RECHECK_S`. The `WARNING` is logged when the
+   error first appears or changes, and an `INFO` when it clears, never once per retry.
+3. While red: every `UNLOAD_RECHECK_S` (30 s) it reads `/api/ps`; anything loaded since (a
+   local client on Ollama's loopback port) turns the light yellow (`unloading models`) and
+   it unloads again.
+4. `set_online` cancels the pass in progress (its cancel scope). An unload request already
+   sent may still complete, and can evict a model that a request admitted just after
+   `online` has loaded; that request then waits for a reload, and its answer is unchanged.
+
+**The unload request** is the sidecar's own call to Ollama on the proxy's upstream client:
+`POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt, 10 s timeout.
+An embedding-only model that Ollama refuses on `/api/generate` with a 400 is retried once
+on `POST /api/embed` with `{"model": <name>, "input": [], "keep_alive": 0}`. It is not a
+client request: it never passes the gate, never takes a slot and is not logged as an access
+line (it is logged at `INFO` as `unload model=<name> result=<…>`). Whether both forms
+unload every model type on the supported Ollama build is checked in the PPE (P13) and by a
+capture before S4c-3 relies on it (#133's recommendation, point 4). The capture also checks
+the two ways the `/api/embed` form could mislead: an empty input that returns before it
+reaches Ollama's scheduler (so unloads nothing), and a model already gone that is loaded
+just to be unloaded. A model type neither form unloads is a finding for this TD, not a
+silent gap.
+
+### 2.4 The `control` scope (#131)
+
+- **`Scope.CONTROL`**, written `control` in `[[keys]]`, the contract's enum and `seriatim-node
+  keygen --scope control`.
+- **What each scope may use:**
+
+| route | needs | `infer` | `control` | `admin` |
+|---|---|---|---|---|
+| `GET /seriatim/health` | none | yes | yes | yes |
+| `GET /seriatim/status` | any key | yes (redacted) | yes (redacted) | yes |
+| `POST /seriatim/admin/offline`, `/online` | `control` | no | yes | yes |
+| gated and ungated `infer` routes | `infer` | yes | **no** | yes |
+| `admin` routes, unknown endpoints | `admin` | no | no | yes |
+
+- `allows(have, need)` gains two rules: `need` `control` → `have` is `control` or `admin`;
+  `need` `ANY_KEY` → any scope. `need` `infer` stays `have` is `infer` or `admin`, so
+  `control` never reaches Ollama. `ANY_KEY` is internal: no key has it, `[[keys]]` and
+  `keygen` refuse it, and the contract writes it as `x-seriatim-scope: any`. The 403's
+  message names the scope the route needs.
+- **Redaction:** a `control` key gets status's `infer` view (REQ-5): `admin_state`'s
+  `reason` and `changed_by` are null. `status.py` has never had to do this, because the
+  staged state is all nulls, so S4c-2 builds it. The switch's own 200 is redacted by the
+  same rule. Decided, because it is the same `AdminState` document and one rule is
+  simpler; a `control` caller knows the reason it sent. Reply to overrule.
+
+### 2.5 Reporting other programs' memory (#134)
+
+- **Per device**, S4b's report gains `other_used_bytes = used_bytes - ollama_used_bytes`
+  (floored at 0), null where `ollama_used_bytes` is null (attribution unavailable) and on
+  Apple, where other programs' memory can't be attributed (REQ-16).
+- **The `online` response** (`OnlineResult`) is the `AdminState` plus `gpu`: per device
+  `{index, other_used_bytes, total_bytes}` and the sample's `measured_at`. After the commit
+  point (or, for a no-op `online`, once the no-op is decided), `online` awaits
+  `CapacitySampler.fresh()` and reports that sample. A probe that fails, or a node with no
+  capacity probe, gives `gpu: null` with `gpu_error`. On Apple the report has no device
+  rows (REQ-16), so `gpu.devices` is empty. Decided: a fresh sample, because the sampler
+  measures only when asked, so its last sample can be hours old and taken before the
+  other program started, which is the case #134 exists for. The commit is not delayed;
+  only the 200 waits for the probe. Reply to overrule.
+- **`CapacitySampler.fresh()`** (new in `capacity.py`, S4c-3) returns the document of a
+  measurement that started after the call. `get()` can't do this: it returns the cached
+  document for up to 5 s and joins a measurement already running, either of which may
+  have started before the commit.
+  - **The measurement number.** The sampler numbers its measurements 1, 2, 3, … as
+    `_start` begins them. `_Run` and the cache carry the number of the measurement behind
+    them. A document no measurement produced (the held thread's `TIMED_OUT`, a thread
+    that could not start) carries 0. `fresh()` reads the last number `n` when it is
+    called. Everything runs on the one event loop, and `online` calls it after
+    publishing, so a measurement numbered above `n` started after the commit. A counter
+    rather than a clock reading, because instants from two injected clocks, or two
+    readings in one coarse tick of Windows' `monotonic`, can't order the start against
+    the commit.
+  - **Then, repeatedly, the first rule that applies:**
+    - a cached document numbered above `n` is returned;
+    - a running measurement numbered above `n` is joined, as `get()` joins one. So
+      `online` calls share one new probe only when they read the same `n`, which happens
+      only when both were called while an earlier measurement ran and both awaited it
+      (a call that finds nothing running starts its probe before any other call runs). A call that
+      reads `n` after another call's new measurement has started finds that measurement
+      numbered `n` or below, since it began before this call's commit: the next rule
+      awaits it, and the call then starts its own. Sharing never weakens the
+      after-the-call rule;
+    - a running measurement numbered `n` or below is awaited within its `give_up`,
+      because the sampler runs one probe thread at a time, and then the rules are tried
+      again. If it passes its `give_up`, it is given up on as `get()` does (`_give_up`),
+      so the thread is held;
+    - a held thread gives the `TIMED_OUT` document, as `get()` does, and `online` answers
+      `gpu: null` with `gpu_error`;
+    - otherwise a new measurement starts, as in `get()`. A thread that can't start gives
+      its failure document.
+  - **The bound:** the wait is at most two of the probe's `timeout_s + GRACE_S`, one for
+    the earlier measurement and one for the new one.
+  - **Unchanged:** `fresh()`'s result is cached by `_store`, so a `get()` within 5 s
+    returns it. `get()` keeps its cache age, its sharing of a running measurement and
+    its held-thread rule (REQ-16, TD-slice-4b).
+
+  Decided: wait for the earlier measurement rather than start a second thread beside it,
+  because S4b allows one probe thread at a time and a second would double the load on a
+  probe that may already be slow. Reply to overrule.
+- **The warning:** `online` logs a `WARNING` naming each device whose `other_used_bytes` is
+  above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1). Health is
+  unchanged (REQ-16's Phase 1 rule).
+
+### 2.6 The switch routes' bodies and log lines
+
+- **The body is read before the admin lock is taken,** so a slow client never holds the
+  lock. It is capped at 4 KiB (413 `BODY_TOO_LARGE`) and read within the timeout the
+  Seriatim routes already use for a body (408), both as the contract lists for these
+  routes. Invalid JSON, a non-object, an unknown key, or a non-string, non-null `reason`
+  → 400 `BAD_REQUEST_BODY`.
+- **The access line.** `_seriatim_route` (`app.py`) writes `method="GET"` and maps any
+  status but 200 and 503 to `internal_error` at `ERROR`. S4c-2 passes the request's method
+  through and maps 400, 403, 408 and 413 to `rejected` at `INFO`, and 500 to
+  `internal_error` at `ERROR`, as the proxy's refusals are logged.
+
+## 3. Request flow
+
+The proxy's synchronous refusal step (TD-slice-4a §2.4, `proxy.py` "the exposure refusal,
+then admission") gains one check in front, with no `await` between them. A declared body
+over the limit is still refused with 413 `BODY_TOO_LARGE` before this step (`proxy.py`, as
+S1 built it), so it comes before `NODE_OFFLINE` too.
+
+1. `switch.offline` → 503 `NODE_OFFLINE`, `X-Seriatim-Gate: refused`, before the body;
+2. the exposure refusal (S4a);
+3. `Starting` → `NODE_STARTING`;
+4. `Busy` → `GPU_BUSY`.
+
+Gated admin requests (`/api/create`, unknown endpoints) pass the same step, so they get
+`NODE_OFFLINE` too. Ungated requests never reach it, so pulls and the `infer` reads are
+served while offline.
+
+At startup, `AdminSwitch.start()` runs before the server accepts a connection (in the
+lifespan, before the gate is published to the proxy), so no request is admitted on a state
+not yet read.
+
+## 4. Error mapping
+
+| case | answer |
+|---|---|
+| new gated request while offline | 503 `NODE_OFFLINE`, `retryable: false`, `replay_safe: true`, `X-Seriatim-Gate: refused` |
+| reason too long, empty, non-printable; a body on `online` | 400 `BAD_REQUEST_BODY` |
+| an `infer` key on the switch | 403 `FORBIDDEN_SCOPE` |
+| a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
+| a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
+| `FailedBefore` (including a missing state directory in production) | 500 `INTERNAL`; file and memory unchanged |
+| `FailedAfter` | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` |
+| unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
+
+## 5. Behaviour fixed in this TD
+
+- The light is derived on every read from the published state, the gate's slots and the
+  unloader's last result; it is never persisted, so a restart recomputes it.
+- `online` never loads anything and never waits for the unloader.
+- `offline` returns at once (the 200 carries a yellow light); it never waits for the drain
+  or the unload.
+
+## 6. Configuration
+
+| setting | default | rule |
+|---|---|---|
+| `SERIATIM_NODE_STATE_DIR` | the OS's directory (REQ-19a) | test mode only; set outside test mode, startup exits 2 |
+| `SERIATIM_NODE_UNLOAD_RECHECK_S` | 30 | 5 to 3600; outside it, startup exits 2 |
+| `SERIATIM_NODE_OTHER_USE_WARN_SHARE` | 0.10 | 0 to 1; outside it, startup exits 2 |
+
+These are node settings, so they are REQ-23's rows. `QUIET_POLL_S` (1 s),
+`UNLOAD_CONFIRM_S` (15 s), the unload timeout (10 s) and the switch body cap (4 KiB) are
+constants, not settings.
+
+## 7. SPEC and ADR changes (with the code)
+
+Each lands in the PR whose code it describes (docs with code):
+
+- **REQ-19a:** a missing state directory is recovered by the install step, not by a write,
+  in production (S4c-1, §2.1); the ownership check's rule (S4c-1); the no-op rule after
+  `FailedAfter` (S4c-2); the traffic light, the unload on offline and its re-check,
+  `cleared_at` (S4c-3); the `control` scope on the switch (S4c-2).
+- **REQ-12b, REQ-57, REQ-58 (the PPE's part):** the PPE's state volume and its
+  `init-state` (S4c-1).
+- **REQ-5, REQ-14, §6.1a:** the `control` scope and its column (S4c-2).
+- **REQ-7:** the sidecar's own unload requests to Ollama are named, and are not client
+  bodies (S4c-3).
+- **REQ-16, REQ-17:** `other_used_bytes`; the `online` response's `gpu` (S4c-3).
+- **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
+  §7.9 (repository settings) needs no change.
+- **ADR-001 §10's S4c row:** the added test IDs (AS21–AS34, P13), in S4c-4.
+- **The contract:** `AdminState.light`, `light_reason`, `cleared_at`; `OnlineResult`; the
+  `control` scope; `other_used_bytes`.
+
+## 8. Tests to write (exact)
+
+| id | test | REQ |
+|---|---|---|
+| AS1 | offline: a new gated request gets 503 `NODE_OFFLINE` with `X-Seriatim-Gate: refused`, before its body is read (a body that never arrives); a request admitted before the switch finishes with 200; after `online`, a gated request is admitted again (online restores) | 19a |
+| AS2 | ungated `infer` routes, ungated `admin` routes (an admin pull through the fake) and `/seriatim/*` are served while offline | 19a |
+| AS3 | barrier: a stub gate records `switch.offline` and the published revision at each `try_acquire`; gated requests and `offline` calls are interleaved at every `await` of the commit path (each `Fs` step paused in turn). Every request admitted carries a revision before the commit, and every request after the commit point gets `NODE_OFFLINE`; none is admitted with `offline` true | 19a |
+| AS4 | concurrent `offline` and `online` (50 interleavings): memory, file and `revision` agree when all have finished | 19a |
+| AS5 | precedence: offline beats exposure, `NODE_STARTING` and busy, including during the startup quarantine; `online` during the quarantine or a drain shortens neither | 19a, 12a |
+| AS6 | persists across restart: offline, restart, still offline with the same epoch and revision | 19a |
+| AS7 | first write and replacement, each with a fault injected before the rename (open, write, fsync, replace) → 500 `INTERNAL`, file and memory unchanged, no temporary file left | 19a |
+| AS8 | a fault after the rename (directory fsync; Windows: the move fails with the temporary file gone), for a first write and for a replacement separately → 500 `INTERNAL`, memory takes the new state, `ERROR` logged; the same call re-sent writes again (fsyncs) and answers 200 | 19a |
+| AS9 | a kill during the write (a child process killed after the temporary file's fsync and before the rename) → restart reads the old state | 19a |
+| AS10 | unreadable file (bad JSON, a wrong type, the zero epoch, an extra key) → offline, `state file unreadable`, new epoch, revision 0, `ERROR` | 19a |
+| AS11 | missing file → offline, `state file missing`, new epoch; missing directory → the same | 19a |
+| AS12 | Linux: the state survives an emptied tmpfs lock directory between runs | 19a, 12b |
+| AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
+| AS14 | cancellation: the calling task is cancelled while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free | 19a |
+| AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
+| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline | 19a |
+| AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
+| AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
+| AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |
+| AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413 | 19a |
+| AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
+| AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |
+| AS24 | unload requests: one `keep_alive: 0` per model listed, no prompt; they never call `try_acquire` and never take a slot; no access line; an embedding model's 400 on `/api/generate` → retried on `/api/embed` | 19a, 7, #133 |
+| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged | 19a, 18, #133 |
+| AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
+| AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
+| AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
+| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
+| AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
+| AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
+| AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's 400 and 403 lines are `rejected` at `INFO` with the request's method | 19a, 22 |
+| AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
+| P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
+
+### 8.1 Quality gates
+
+As every slice: combined and branch coverage at 80% or more, mutation at 75% or more on the
+changed node modules, `td-test-ids` green, `pr-size` under its limit. Each PR quotes the CI
+output in its body.
+
+## 9. Delivery: the S4c PR series
+
+Each PR branches from `main`; none is stacked.
+
+| PR | what | IDs |
+|---|---|---|
+| S4c-0 | this TD (docs only) | none |
+| S4c-1 | `state.py`, `init-state`, the state directory setting and ownership check; the PPE's state volume per node, with `ppe up` running `init-state` when it creates one, so that S4c-2's startup read finds an online state and P1–P12 keep passing | AS7–AS13, AS34 (its state-directory part) |
+| S4c-2 | `admin.py`'s switch (no unloader yet), the startup read, the routes and their bodies, the refusal step, status and health, redaction, the `control` scope, REQ-19a's SPEC text for these | AS1–AS6, AS14–AS22, AS31–AS33 |
+| S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
+| S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
+
+An ID split between two PRs (AS34) is marked by the first and completed by the second. In
+S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
+adds their startup half (the node starts offline, the `ERROR`) to the same tests.
+
+## 10. Questions for the maintainer
+
+None in this revision. Every open point is recorded in place as "Decided"; reply on the PR
+to overrule any of them. The ones most worth a look:
+
+- §2.1: in production a missing state directory is recovered by the install step, not by
+  a write (a SPEC change: the sidecar cannot create it under a root-owned parent);
+- §2.3: a stuck slot keeps the light yellow (never red), though the models are unloaded;
+- §2.5: the 200 to `online` waits for a fresh capacity probe (the commit does not);
+- §0: no `?wait_s=` long-poll; a hand-over script polls status.
