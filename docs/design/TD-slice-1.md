@@ -767,14 +767,21 @@ Every client is built with these settings:
 - `base_url=ollama_url`, `http1=True`, `http2=False`;
 - `trust_env=False`, `follow_redirects=False`, `headers={}`;
 - `cookies=NoCookies()`: an `http.cookiejar.CookieJar` whose policy refuses every cookie
-  (`DefaultCookiePolicy(allowed_domains=[])`).
+  (`DefaultCookiePolicy(allowed_domains=[])`);
+- `verify=UPSTREAM_TLS`: one `ssl.SSLContext(PROTOCOL_TLS_CLIENT)` built once at import and
+  shared by every client (#183).
 
-Two of those settings deserve a note:
+Three of those settings deserve a note:
 - **`trust_env=False`.** An `HTTP(S)_PROXY` in the service's environment must not send
   loopback traffic through a proxy.
 - **`NoCookies`.** A `Set-Cookie` from Ollama could otherwise be stored by httpx and sent on
   another client's request. `prune_httpx_defaults` also removes any `cookie` header from the
   built request.
+- **`verify=UPSTREAM_TLS`.** Without it, httpx builds a default TLS context for every
+  client, parsing the CA bundle synchronously on the event loop, and every gated request has
+  its own client. The upstream is always `http://`, so the context is never used. It loads no
+  CA bundle and keeps the defaults (certificate and host name checked), so a TLS upstream
+  would fail closed, never go unverified.
 
 Gated requests have `read=None` and `write=None`. Their only bound is the hold limit.
 
