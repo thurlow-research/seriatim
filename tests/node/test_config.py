@@ -329,6 +329,12 @@ def test_config_file_not_utf8(tmp_path):
 
 
 @pytest.mark.td("C7")
+def test_config_file_nested_too_deep(tmp_path):
+    path = toml_file(tmp_path, "slots = " + "[" * 100_000 + "]" * 100_000 + "\n")  # #209
+    assert "not valid TOML" in str(refused({P + "CONFIG": path}, P + "CONFIG"))
+
+
+@pytest.mark.td("C7")
 def test_config_path_is_a_directory(tmp_path):
     refused({P + "CONFIG": str(tmp_path)}, P + "CONFIG")
 
