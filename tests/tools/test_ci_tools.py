@@ -203,6 +203,21 @@ def test_changed_files_needs_a_sha():
         # A fingerprint or hex dump: single colons only, so no labels are peeled (#212).
         b"MD5 " + b":".join([b"4a", b"51"] * 8) + b" and SHA256: " + b":".join([b"ab"] * 32),
         b"xs [1::2] and m[0] [3::]",
+        # A parenthesis in a quoted string is no bracket (#213 review F4).
+        *(
+            b"a[" + q + b", " + b"::".join([b"0", b"2"]) + b"]"
+            for q in (b'"("', b'")"', b"'('", b'"\\"("')
+        ),
+        # An apostrophe left open on the line: quotes are ignored (#213 review F4).
+        b"don't: a[:, 0::2]",
+        # Nine or more hex groups with single colons, the first one a label (#213 review F3).
+        b":".join([b"fe80", *b"1 2 3 4 5 6 7 8".split()]),
+        b":".join([b"fe80", *b"1 2 3 4 5 6 7 8 9".split()]),
+        b"IP:" + b":".join([b"fe80", *b"1 2 3 4 5 6 7 8".split()]),
+        # Labels past the shared budget of 32 leave no address (#213 review F5).
+        b"b:" * 33 + b":".join([*b"1 2 3 4 5 6".split(), b"", b"7"]),
+        b"w:" * 32 + b"12:" * 32 + b":".join([b"fe80", b"", b"1"]),
+        b"w:" * 33 + b":".join([b"fe80", b"", b"1"]),
         # The unspecified addresses, like 0.0.0.0.
         b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
         b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
@@ -298,6 +313,25 @@ def v6(*groups: str) -> str:
         (f"Note [{v6('', '', 'a')}, x]", v6("", "", "a")),
         (f"[ref] [{v6('100', '', '1')}]", v6("100", "", "1")),
         (f"addresses [{v6('100', '', '1')}, x]", v6("100", "", "1")),
+        # A final "::" keeps its run peelable; the longest address wins (#213 review F1).
+        ("12:" * 8 + v6("fe80", "", ""), v6(*["12"] * 6, "fe80", "", "")),
+        ("12:" * 32 + v6("fe80", "", ""), v6(*["12"] * 6, "fe80", "", "")),
+        ("ns:12:" * 4 + v6("fe80", "", "") + ".", v6("12", "fe80", "", "")),
+        ("x:" * 8 + v6("fe80", "", "") + ":", v6("fe80", "", "")),
+        # Numeric and word labels in any order (#213 review F2).
+        ("12:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("ns:12:ns:12:" + v6("fe80", "", "1"), v6("12", "fe80", "", "1")),
+        ("1.2-x:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # Eight groups after a hex label are an address, not a fingerprint (#213 review F3).
+        (v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("IP:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        # One budget of 32 across both stages, at the boundary (#213 review F5).
+        ("b:" * 32 + v6(*"123456", "", "7"), v6(*"123456", "", "7")),
+        ("w:" * 16 + "12:" * 16 + v6("fe80", "", "1"), v6(*["12"] * 5, "fe80", "", "1")),
+        ("w:" * 32 + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # A real address inside a nested or quoted expression is still found (#213 review F4).
+        (f'a[f("("), {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
+        (f'a[")", {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -326,6 +360,13 @@ def test_ip_disallowed(text, literal):
 def test_ip_parse_v6_peels_labels(text, expected):
     got = ip_literals.parse_v6(text)
     assert (got and got[:2]) == expected
+
+
+def test_ip_parse_v6_peels_only_its_share_of_labels():
+    # find() passes what V6_LABELLED_RE left of the budget (#213 review F5).
+    text = "b:" * 3 + v6(*"123456", "", "7")
+    assert ip_literals.parse_v6(text, 3)[:2] == (6, v6(*"123456", "", "7"))
+    assert ip_literals.parse_v6(text, 2) is None
 
 
 def test_ip_reports_line_numbers():

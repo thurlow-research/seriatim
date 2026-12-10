@@ -1786,17 +1786,20 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       included.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
       straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
-      `_`, dots allowed, or runs of hex digits such as `a:` and `12:`; up to 32 of them,
-      counted from the start of the run) hides an address written with `::`. A run of hex
-      labels and an address is reported as the longest address at its end. Nor does a
-      dot or a name before a dotted quad, or zero-padded octets. `Ruby::Cafe`-style names,
+      `_`, dots allowed, or words of digits or hex digits such as `a:` and `12:`, in any
+      order; up to 32 of them in all, counted from the start of the run) hides an address
+      written with `::`, a final `::` included. A run of hex labels and an address is
+      reported as the longest address at its end, tried at every start before a final `:`
+      or `.` is taken for punctuation. Nor does a dot or a name before a dotted quad, or
+      zero-padded octets. `Ruby::Cafe`-style names,
       `std::vector`, hash prefixes such as `sha256:`, fingerprints and hex dumps (nine or
       more hex groups joined by single colons) and versions after a `v` word (`v1.2.3.4`)
       are not addresses.
     - Nor is a slice: a start of at most three hex digits, `::` and a step, straight after
       an index bracket (`xs[0::2]`, `xs[a::b, :]`), or decimal after a comma inside one
       (`a[:, 0::2]`, `a[b[0], 0::2]`), followed by `]` or `,`. An index bracket follows a
-      name or a closing bracket, and is the innermost bracket still open. With a space
+      name or a closing bracket, and is the innermost bracket still open (one in a quoted
+      string, such as `a["(", 0::2]`, doesn't count). With a space
       before the bracket (`xs [0::2]`), which prose has too, the start is one decimal
       digit. Slices are recognised within one line (the 200 characters before them). A
       start of four hex digits is always an address's first group.
