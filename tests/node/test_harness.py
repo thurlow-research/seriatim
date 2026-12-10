@@ -112,6 +112,23 @@ def test_reserve_socket_gives_up_after_its_tries(ports):
     assert all(s.closed for s in FakeSocket.made)
 
 
+@pytest.mark.parametrize("helper", ["reserve_socket", "closed_port"])
+def test_a_failed_bind_closes_its_socket(ports, monkeypatch, helper):
+    """A bind error propagates, and the socket it was made on is closed at once rather than
+    left for the garbage collector (a retained traceback keeps it alive)."""
+    ports()
+
+    def bind(self, addr):
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(FakeSocket, "bind", bind)
+    with pytest.raises(OSError, match="bind failed"):
+        getattr(harness, helper)()
+    assert len(FakeSocket.made) == 1
+    assert FakeSocket.made[0].closed
+    assert harness._HANDED_OUT == set()
+
+
 def test_the_real_helpers_never_collide():
     """A smoke test of the real sockets: many `closed_port()` calls, then as many
     reservations, and no reserved port is one that was handed out. Without the fix it fails

@@ -1451,9 +1451,11 @@ also run on `windows-latest` and `macos-latest`.
 - **Dead-upstream ports (#160).** `closed_port()` returns a loopback port nothing is bound
   to, so a connection to it is refused on every OS. The OS may hand that just-freed port to
   the next bind of port 0, so the harness records every port `closed_port()` hands out, and
-  `reserve_socket()` (every server the harness starts: sidecars, fake Ollamas and raw
-  upstreams) and later `closed_port()` calls skip them. A skipped port is closed at once, not
-  held: bound but not listening, it would drop a SYN on macOS instead of refusing it. Without
+  both helpers skip them: `reserve_socket()` (the in-process servers: in-process sidecars,
+  fake Ollamas and raw upstreams) and later `closed_port()` calls (which is how a subprocess
+  sidecar picks its listen port). A skipped port is closed at once, not held: bound but not
+  listening, it would drop a SYN on macOS instead of refusing it. A bind that fails closes
+  its socket before the error propagates. Without
   this, a sidecar started after `closed_port()` could land on the "dead" Ollama's port and
   answer its own health probe (A8, E1 and the R series all depend on it). Tests that need a
   dead port use `closed_port()`, never a bind of their own.
