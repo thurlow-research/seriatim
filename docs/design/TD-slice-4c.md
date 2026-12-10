@@ -1,6 +1,6 @@
 # TD — Slice 4c: durable admin state, and handing the GPU over
 
-**Status:** draft; Revision 3. **Date:** 2026-12-10. The design for ADR-001 §10's S4c row
+**Status:** draft; Revision 4. **Date:** 2026-12-10. The design for ADR-001 §10's S4c row
 (issue #39, part of #30), with the three GPU-sharing rulings that target this slice folded
 in: #131 (a `control` key scope, option a), #133 (always unload on offline; the traffic
 light) and #134 (report other programs' GPU memory on online, option b). #132 (offline
@@ -37,8 +37,9 @@ from a new `CapacitySampler.fresh()`, since `get()` may return a cached or in-fl
 measurement from before the commit. It numbers measurements rather than comparing clock
 readings, joins one started after the call, and a no-op `online` reports a fresh sample
 too (§1, §2.5, §9, AS29). And AS32 no longer gives an
-`infer` key the switch's 200, which AS20 refuses with 403. A further round (overseer F3)
-limits sharing a new probe to `online` calls that read the same measurement number; a call
+`infer` key the switch's 200, which AS20 refuses with 403.
+
+**Revision 4** applies the overseer's F3 on revision 3: it limits sharing a new probe to `online` calls that read the same measurement number; a call
 made after another's new probe started waits for it and then gets its own (§2.5, AS29).
 
 ## 0. Scope
@@ -308,8 +309,9 @@ silent gap.
   - **Then, repeatedly, the first rule that applies:**
     - a cached document numbered above `n` is returned;
     - a running measurement numbered above `n` is joined, as `get()` joins one. So
-      `online` calls share one new probe only when they read the same `n`: for example,
-      both called while an earlier measurement ran, and both awaited it. A call that
+      `online` calls share one new probe only when they read the same `n`, which happens
+      only when both were called while an earlier measurement ran and both awaited it
+      (a call that finds nothing running starts its probe before any other call runs). A call that
       reads `n` after another call's new measurement has started finds that measurement
       numbered `n` or below, since it began before this call's commit: the next rule
       awaits it, and the call then starts its own. Sharing never weakens the
