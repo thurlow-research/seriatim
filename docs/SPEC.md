@@ -1787,7 +1787,8 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
       straight before one (`IP:`, `host.ip:`, `ns:host:`, `a:`, `12:`: words of letters,
       digits and `_` that may hold dots and hyphens, in any order; up to 32 of them in
-      all, counted from the start of the run) hides an address
+      all, counted from the start of the run; a hex run that a hyphen or dot ends, such as
+      `1:2:3-x:`, is part of the labels) hides an address
       written with `::`, a final `::` included. A run of hex labels and an address is
       reported as the longest address at its end, tried at every start before a final `:`
       or `.` is taken for punctuation. Nor does a dot or a name before a dotted quad, or
@@ -1799,7 +1800,8 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       an index bracket (`xs[0::2]`, `xs[a::b, :]`), or decimal after a comma inside one
       (`a[:, 0::2]`, `a[b[0], 0::2]`), followed by `]` or `,`. An index bracket follows a
       name or a closing bracket, and is the innermost bracket still open (one in a quoted
-      string, such as `a["(", 0::2]`, doesn't count). With a space
+      string, single, double or triple-quoted, such as `a["(", 0::2]`, doesn't count; a
+      string may have opened before the 200 characters looked at). With a space
       before the bracket (`xs [0::2]`), which prose has too, the start is one decimal
       digit. Slices are recognised within one line (the 200 characters before them). A
       start of four hex digits is always an address's first group.

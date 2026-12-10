@@ -210,6 +210,12 @@ def test_changed_files_needs_a_sha():
         ),
         # An apostrophe left open on the line: quotes are ignored (#213 review F4).
         b"don't: a[:, 0::2]",
+        # A string opened before the look-back window, and a triple-quoted one (#213 F7).
+        b'f("' + b"x" * 250 + b'", a["(", ' + b"::".join([b"0", b"2"]) + b"])",
+        b"f('" + b"x" * 250 + b'\', a["(", ' + b"::".join([b"0", b"2"]) + b"])",
+        b'a["""x"(""", ' + b"::".join([b"0", b"2"]) + b"]",
+        b"a['''x'(''', " + b"::".join([b"0", b"2"]) + b"]",
+        b'f("' + b"x" * 250 + b'""", a["(", ' + b"::".join([b"0", b"2"]) + b"])",
         # Nine or more hex groups with single colons, the first one a label (#213 review F3).
         b":".join([b"fe80", *b"1 2 3 4 5 6 7 8".split()]),
         b":".join([b"fe80", *b"1 2 3 4 5 6 7 8 9".split()]),
@@ -344,6 +350,18 @@ def v6(*groups: str) -> str:
         # A real address inside a nested or quoted expression is still found (#213 review F4).
         (f'a[f("("), {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
         (f'a[")", {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
+        # Quote handling never exempts a four-digit start (#213 review F7).
+        (f'f("{"x" * 250}", a["(", {v6("fe80", "", "2")}])', v6("fe80", "", "2")),
+        (f'a["""x"(""", {v6("fe80", "", "2")}]', v6("fe80", "", "2")),
+        # A run a hyphen or dot ends was part of a label: the chain goes on (#213 review F6).
+        ("_:1:2:3-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("12:a:a:1.2-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:1:2:3.x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("see " + v6("", "", "1-x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("see " + v6("", "", ".x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:" + v6("", "", "1-x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("a:b:c-d:e:f.g:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("1:2-x:3:4-y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -393,6 +411,14 @@ def test_ip_reports_line_numbers():
         b"1:" * 5000 + b"g",
         # A hyphen-joined run of numbers is no run of label starts (#213 self-review).
         b"-".join([b"12"] * 30000) + b":",
+        # Retrying a chain a hyphen breaks stays bounded (#213 review F6).
+        b"_:" + b"1:2:3-" * 10000 + b"::1",
+        (b" _:" + b"1:2-x:" * 40 + b"::1") * 500,
+        (b" _:" + b"1:" * 31 + b"1-") * 10000,
+        # A chain starts only where a run of words, dots and hyphens does (#213 self-review).
+        b"a--" * 30000 + b"b",
+        b"a.-" * 30000 + b"b:",
+        b"12--" * 20000 + b":",
         # Peeling labels must not re-strip a long tail of punctuation each time (#212).
         b"1:" * 32 + b"::1" + b"." * 50000,
         (b" " + b"1:" * 33 + b"::" + b"." * 500) * 1000,

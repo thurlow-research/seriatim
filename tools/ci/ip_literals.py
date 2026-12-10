@@ -9,9 +9,10 @@ IPv6 address fails, the IPv6 documentation prefix (RFC 3849) included. A slice s
 xs[0::2] is not an address; slices are recognised within one line. Sentence punctuation
 after an address, a name or dot before a dotted quad, a chain of up to 32 "label:"s in all
 before an IPv6 address written with "::" ("IP:", "host.ip:", "ns:host:", "12:ns:" or hex
-ones such as "a:b:", in any order), and zero-padded octets don't hide it. Nine or more hex
-groups joined by single colons (a fingerprint, a hex dump) are not an address. A version
-such as v1.2.3.4 is not an address.
+ones such as "a:b:", in any order; "1:2:3-x:" is labels too), and zero-padded octets don't
+hide it. Brackets in a quoted string, triple quotes included, are not index brackets.
+Nine or more hex groups joined by single colons (a fingerprint, a hex dump) are not an
+address. A version such as v1.2.3.4 is not an address.
 """
 
 from __future__ import annotations
@@ -43,10 +44,15 @@ MAX_LABELS = 32
 # "12:ns:", which V6_RE's lookbehind skips. A label is a word that may hold dots and
 # hyphens, in any order with hex ones. The bound keeps a long run of labels ("a:a:a:...")
 # from taking quadratic time. Hex labels left at the front of the address are peeled off
-# by parse_v6, from what is left of the same budget. A label chain starts at a word's
-# start, never after "a-" inside one: "1-2-3-..." is scanned once, not from every digit.
-LABELS = rb"(?:\w[\w.-]*:){1,%d}?" % MAX_LABELS  # noqa: UP031
-V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?<!\w-)(" + LABELS + rb")" + V6)
+# by parse_v6, from what is left of the same budget. A label chain starts only where a run
+# of word characters, dots and hyphens starts ("--ns:" is a label), never inside one:
+# "1-2-3-..." and "a--a--..." are scanned once, not from every word.
+LABELS = rb"(?:[.-]*\w[\w.-]*:){1,%d}?" % MAX_LABELS  # noqa: UP031
+V6_LABELLED_RE = re.compile(rb"(?<![\w:.-])(" + LABELS + rb")" + V6)
+# A run that a hyphen or dot ends ("1:2:3" in "_:1:2:3-x:", "::1" in "::1-x:") ends inside
+# a label: the label starts at the run's last group, and a chain starts again there. This
+# is matched at that one place, so it adds one try per such run.
+V6_RESTART_RE = re.compile(rb"(" + LABELS + rb")" + V6)
 # A last label of hex digits alone ("fe80:", but not "eth0:" or "source:").
 HEX_LABEL_RE = re.compile(rb"(?:^|:)[0-9A-Fa-f]+:$")
 # The longest IPv6 literal ipaddress accepts: six groups of four hex digits and a dotted
@@ -70,30 +76,46 @@ def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return any(addr in n for n in ALLOWED_V4)
 
 
-def open_bracket(line: bytes) -> int | None:
+QUOTES = (b'"""', b"'''", b'"', b"'")
+
+
+def scan_brackets(line: bytes, quote: bytes | None) -> tuple[list[int], bytes]:
+    """The brackets still open at the end of line, and the quote still open there.
+
+    `quote` is the quote open at the line's start (b"" for none), or None to ignore quotes.
+    """
+    opened: list[int] = []
+    i = 0
+    while i < len(line):
+        c = line[i : i + 1]
+        if quote:
+            if c == b"\\":
+                i += 1  # an escaped character, the quote included
+            elif line.startswith(quote, i):
+                i += len(quote) - 1
+                quote = b""
+        elif quote is not None and c in (b'"', b"'"):
+            quote = c * 3 if line.startswith(c * 3, i) else c
+            i += len(quote) - 1
+        elif c in (b"(", b"["):
+            opened.append(i)
+        elif c in (b")", b"]") and opened:
+            opened.pop()
+        i += 1
+    return opened, quote or b""
+
+
+def open_bracket(line: bytes, partial: bool = False) -> int | None:
     """The position of the innermost bracket still open at the end of line, if it is a "[".
 
-    Brackets in a quoted string ('(' or "]") don't count. If a quote is still open at the
-    end of the line (an apostrophe in prose: "don't"), quotes are ignored instead.
+    Brackets in a quoted string ('(', "]" or '''(''') don't count. A `partial` line (one
+    whose start lies before the look-back window) may start inside a string, so each quote
+    is also tried as already open. If a quote is still open at the end of the line however
+    it starts (an apostrophe in prose: "don't"), quotes are ignored instead.
     """
-    for quotes in (True, False):
-        opened: list[int] = []
-        quote = b""
-        i = 0
-        while i < len(line):
-            c = line[i : i + 1]
-            if quote:
-                if c == b"\\":
-                    i += 1  # an escaped character, the quote included
-                elif c == quote:
-                    quote = b""
-            elif quotes and c in (b'"', b"'"):
-                quote = c
-            elif c in (b"(", b"["):
-                opened.append(i)
-            elif c in (b")", b"]") and opened:
-                opened.pop()
-            i += 1
+    starts: list[bytes | None] = [b"", *(QUOTES if partial else ()), None]
+    for start in starts:
+        opened, quote = scan_brackets(line, start)
         if not quote:
             break
     if not opened or line[opened[-1] : opened[-1] + 1] != b"[":
@@ -109,7 +131,10 @@ def is_slice(data: bytes, start: int, end: int) -> bool:
     text = data[start:end]
     # A window of the same line: no copy of the whole file per candidate.
     window = data[max(0, start - 200) : start]
-    before = window[window.rfind(b"\n") + 1 :].rstrip(b" \t")
+    newline = window.rfind(b"\n")
+    # The line starts before the window: the window may start inside a string.
+    partial = newline < 0 and start > 200 and data[start - 201] != 0x0A
+    before = window[newline + 1 :].rstrip(b" \t")
     after = data[end : end + 80].lstrip(b" \t")
     if after[:1] not in (b"]", b","):
         return False
@@ -123,7 +148,7 @@ def is_slice(data: bytes, start: int, end: int) -> bool:
         return False
     # The bracket it sits in is an index bracket, unlike one around an address in a URL or
     # a list.
-    i = open_bracket(before)
+    i = open_bracket(before, partial)
     indexed = None if i is None else INDEXED_RE.search(before[:i])
     if indexed is None:
         return False
@@ -176,6 +201,18 @@ def parse_v4(text: str) -> ipaddress.IPv4Address | None:
     return None
 
 
+def restart(data: bytes, m: re.Match[bytes]) -> re.Match[bytes] | None:
+    """The label chain starting in m's run, if a hyphen or dot ends the run (V6_RESTART_RE).
+
+    finditer moves past m, and no chain starts inside a hyphenated word, so without this
+    "_:1:2:3-x:" or "::1-x:" before an address would hide it.
+    """
+    g = m.lastindex or 1
+    if data[m.end(g) : m.end(g) + 1] not in (b"-", b"."):
+        return None
+    return V6_RESTART_RE.match(data, m.start(g) + m.group(g).rfind(b":") + 1)
+
+
 def find(data: bytes) -> list[tuple[int, str]]:
     """Return (line number, literal) for every disallowed address literal in data.
 
@@ -198,8 +235,11 @@ def find(data: bytes) -> list[tuple[int, str]]:
         return bisect.bisect_left(newlines, pos) + 1
 
     candidates = list(V6_RE.finditer(data)) + list(V6_LABELLED_RE.finditer(data))
-    for m in candidates:
-        # The run's address, after any labels V6_LABELLED_RE matched.
+    for m in candidates:  # restarts are appended as the loop goes
+        again = restart(data, m)
+        if again is not None:
+            candidates.append(again)
+        # The run's address, after any labels the labelled patterns matched.
         g = m.lastindex or 1
         if judged(m.start(g), m.end(g)):
             continue  # already judged as part of a longer literal
