@@ -304,6 +304,11 @@ def test_inspect_limit() -> None:
         ("\u00e9" * 256, "\u00e9" * 256),  # 512 bytes in UTF-8, but 256 characters
         ("\u00e9" * 257, "\u00e9" * 256 + "\u2026"),
         ("\U0001f600" * 300, "\U0001f600" * 256 + "\u2026"),  # four bytes each
+        # #209: a lone surrogate escape becomes U+FFFD, as Go reads it; one character for one
+        ("m\ud800", "m\ufffd"),
+        ("\udfff" + "m" * 255, "\ufffd" + "m" * 255),
+        ("\ud83d" * 257, "\ufffd" * 256 + "\u2026"),
+        ("\U0001f600", "\U0001f600"),  # a pair `json.loads` joined is a character, kept
     ],
 )
 def test_shown_model_keeps_256_characters(model: str, shown: str) -> None:
