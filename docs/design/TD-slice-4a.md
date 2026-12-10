@@ -265,7 +265,7 @@ address, IPv4 link-local included, still counts.
 
 **Extended by #199** (option a, ruled by the maintainer on 2026-12-10): an `ERROR` of
 `ENETDOWN` (or Windows' `WSAENETDOWN`) on an IPv6 link-local address is discounted the same
-way, and stays in `failed`. The interface is down (a Mac's `nan0`, which keeps its `fe80::`
+way, and stays in `failed`. The interface is down (a Mac's `nan0`, which keeps its link-local
 address while inactive), so nothing can reach that address; when it comes back up, the next
 check probes it for real. Any other `ERROR` anywhere, and `ENETDOWN` on any other address,
 still counts.
@@ -1022,7 +1022,7 @@ issuecomment-7444376370):
   `utun0` to `utun3` time out, and every other address refuses. Q18 was ruled (a), as
   S4a-R18 (§2.1).
   **Found by #199** (a real macOS node, not CI's runners): `nan0` is down but keeps its
-  `fe80::` address, and its probe fails at once with `ENETDOWN`, so X8 was `unverified`
+  link-local address, and its probe fails at once with `ENETDOWN`, so X8 was `unverified`
   (`probe_error`) there. Ruled (a) on #199: S4a-R18 extended to `ENETDOWN` on an IPv6
   link-local address (§2.1).
 

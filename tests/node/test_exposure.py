@@ -602,7 +602,7 @@ def named_probe(table: dict[Address, tuple[Outcome, str]]):
 @pytest.mark.td("X3")
 @pytest.mark.parametrize("name", sorted(exposure.NET_DOWN))
 def test_a_link_local_address_on_a_down_interface_is_discounted_like_a_timeout(name):
-    # #199 (S4a-R18 extended): a Mac's `nan0` is down but keeps its `fe80::` address, and a
+    # #199 (S4a-R18 extended): a Mac's `nan0` is down but keeps its link-local address, and a
     # probe of it fails at once with ENETDOWN.
     l1 = Address(IPv6Address(LINK_LOCAL | 0x10), 4)
     l2 = Address(IPv6Address(LINK_LOCAL | 0x11), 5)
