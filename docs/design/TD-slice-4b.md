@@ -908,8 +908,9 @@ is listed in §8.1's survivors.
     assignment escapes the job; `nvidia-smi` starts none. `stderr` goes to `DEVNULL`: it never
     reaches a log or the report.
 - **`api_ps`:** a synchronous `httpx.Client` of the probe's own, so the probe never borrows
-  the status, health or ungated client (Q6). It is built with `app.new_client`'s settings
-  (app.py:301), restated here since `host.py` doesn't import `app`: `http1` only,
+  the status, health or ungated client (Q6). It is built with `app.new_client`'s settings,
+  restated here since `host.py` doesn't import `app`, except the shared `verify=UPSTREAM_TLS`
+  (#183): this read runs on a helper thread, off the event loop. The settings: `http1` only,
   `trust_env=False` (an environment proxy never carries a loopback read),
   `follow_redirects=False`, no default headers, a cookie jar that stores nothing, the base
   URL `ollama_url`, one connection, and every phase's timeout the time left. The client is

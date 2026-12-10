@@ -271,8 +271,9 @@ class RealHost:
 
     def _read_ps(self, deadline: float) -> status.Read:
         """One `GET /api/ps` through a client made for it and closed with it: `app.new_client`'s
-        settings, restated, one connection, every phase's timeout the time left. The body is
-        read as `status.read` reads it, and the deadline is checked between chunks."""
+        settings, restated except `verify` (#183: this runs off the event loop, so its default
+        TLS context costs no request), one connection, every phase's timeout the time left. The
+        body is read as `status.read` reads it, and the deadline is checked between chunks."""
         left = deadline - time.monotonic()
         if left <= 0:
             return None, status.OLLAMA_UNREACHABLE
