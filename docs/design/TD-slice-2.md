@@ -419,8 +419,8 @@ the test harness use.
 
 - **The message says which mode it is.** With no keys it is S1's `ALLOW_WARNING` ("…: the
   sidecar has no authentication (test mode only)"). With keys it is
-  `ALLOW_WITH_KEYS_WARNING`: `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: test mode; keys are
-  enforced (test mode only)`, because saying "no authentication" would be false.
+  `ALLOW_WITH_KEYS_WARNING`: `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: test mode only; keys
+  are enforced`, because saying "no authentication" would be false.
   `load_settings`'s startup line on stderr, now written by its step 8 (§2.2), picks the same
   message by the same rule.
 - The first line is written when the lifespan starts, then one every hour (Q14), beside the
