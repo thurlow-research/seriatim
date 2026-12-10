@@ -43,10 +43,12 @@ MAX_LABELS = 32
 # "12:ns:", which V6_RE's lookbehind skips. A label is a word that may hold dots and
 # hyphens, in any order with hex ones. The bound keeps a long run of labels ("a:a:a:...")
 # from taking quadratic time. Hex labels left at the front of the address are peeled off
-# by parse_v6, from what is left of the same budget.
+# by parse_v6, from what is left of the same budget. A label chain starts at a word's
+# start, never after "a-" inside one: "1-2-3-..." is scanned once, not from every digit.
 LABELS = rb"(?:\w[\w.-]*:){1,%d}?" % MAX_LABELS  # noqa: UP031
-V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(" + LABELS + rb")" + V6)
-HEX_LABEL_RE = re.compile(rb"[0-9A-Fa-f]+:$")
+V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?<!\w-)(" + LABELS + rb")" + V6)
+# A last label of hex digits alone ("fe80:", but not "eth0:" or "source:").
+HEX_LABEL_RE = re.compile(rb"(?:^|:)[0-9A-Fa-f]+:$")
 # The longest IPv6 literal ipaddress accepts: six groups of four hex digits and a dotted
 # quad of three-digit octets (6 * 5 + 15 characters).
 MAX_V6 = 45

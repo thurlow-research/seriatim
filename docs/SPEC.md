@@ -1785,9 +1785,9 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
     - Every other IPv6 address is refused, the IPv6 documentation prefix (RFC 3849)
       included.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
-      straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
-      `_`, dots allowed, or words of digits or hex digits such as `a:` and `12:`, in any
-      order; up to 32 of them in all, counted from the start of the run) hides an address
+      straight before one (`IP:`, `host.ip:`, `ns:host:`, `a:`, `12:`: words of letters,
+      digits and `_` that may hold dots and hyphens, in any order; up to 32 of them in
+      all, counted from the start of the run) hides an address
       written with `::`, a final `::` included. A run of hex labels and an address is
       reported as the longest address at its end, tried at every start before a final `:`
       or `.` is taken for punctuation. Nor does a dot or a name before a dotted quad, or

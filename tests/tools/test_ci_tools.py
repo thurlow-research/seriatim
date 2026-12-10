@@ -325,6 +325,18 @@ def v6(*groups: str) -> str:
         # Eight groups after a hex label are an address, not a fingerprint (#213 review F3).
         (v6("fe80", *"1234567"), v6("fe80", *"1234567")),
         ("IP:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        # Only a whole hex label counts, not a label's hex tail (#213 self-review).
+        ("source:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("eth0:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("x.cafe:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        # A label after a hyphen that starts a word still counts (#213 self-review).
+        ("--ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("x-12:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # The longest literal, MAX_V6 long, is reported once (#213 self-review).
+        (
+            v6(*["0000"] * 5, "ffff", v4(172, 100, 100, 100)),
+            v6(*["0000"] * 5, "ffff", v4(172, 100, 100, 100)),
+        ),
         # One budget of 32 across both stages, at the boundary (#213 review F5).
         ("b:" * 32 + v6(*"123456", "", "7"), v6(*"123456", "", "7")),
         ("w:" * 16 + "12:" * 16 + v6("fe80", "", "1"), v6(*["12"] * 5, "fe80", "", "1")),
@@ -379,6 +391,8 @@ def test_ip_reports_line_numbers():
         b"ab:" * 5000 + b"zz",
         b"a:" * 5000 + b"g",
         b"1:" * 5000 + b"g",
+        # A hyphen-joined run of numbers is no run of label starts (#213 self-review).
+        b"-".join([b"12"] * 30000) + b":",
         # Peeling labels must not re-strip a long tail of punctuation each time (#212).
         b"1:" * 32 + b"::1" + b"." * 50000,
         (b" " + b"1:" * 33 + b"::" + b"." * 500) * 1000,
