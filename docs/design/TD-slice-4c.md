@@ -115,7 +115,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 
 - **The file** is one JSON object with exactly the six fields and a `format: 1` key.
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
-  characters or is the zero epoch, a negative revision, an `offline: false` with a reason)
+  characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
+  a reason the switch's route would refuse, or a string field holding a lone surrogate,
+  which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
 - **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
@@ -147,7 +149,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   as Windows has no ownership check here (the installer's ACL is REQ-57's); a junction
   there is the installer's to prevent.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
-  removed at startup, after the file is read.
+  removed at startup, after the file is read, and only when it was read: a directory that
+  failed the ownership check is not the sidecar's to change, and a lost state's directory
+  is left for the operator to inspect. Decided (S4c-2b); reply to overrule.
 - **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,
   fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
   inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
@@ -180,10 +184,19 @@ class AdminSwitch:
     async def run_unloader(self) -> None         # in the app's task group (§2.3)
 ```
 
+S4c-2b builds the switch with only what it uses so far: the directory, test mode, the
+`Fs`, the platform, a wall clock and the loader. Its calls return a `Result` (the state,
+whether it changed, and the write's error for a 500), and `persisted` says whether the
+published state is known to be on disk. The gate, the Ollama client, the sampler and the
+settings join in S4c-2c and S4c-3. `set_offline` refuses a reason that fails REQ-19a's
+rule with `ValueError`, so a state it writes is always one the next start can read.
+
 - **The admin lock** is an `anyio.Lock` owned by the switch, never the gate's lock.
 - **A change** is: take the admin lock; compute the new state (or return the no-op);
-  inside `anyio.CancelScope(shield=True)`, run `write_atomic` with `anyio.to_thread.run_sync`,
-  then publish (assign `self._state`) in one synchronous step on the event loop; release.
+  inside `anyio.CancelScope(shield=True)`, and in a task of its own awaited through
+  `asyncio.shield` (as TD-slice-1's S12 does for the proxy's `finally`), run `write_atomic`
+  with `anyio.to_thread.run_sync`, then publish (assign `self._state`) in one synchronous
+  step on the event loop; release.
   Admission (§3) reads `self._state.offline` synchronously, so publish and admission never
   interleave.
 - **The no-op rule**, as REQ-19a words it: `online` on an online node is a no-op whatever
@@ -197,7 +210,12 @@ class AdminSwitch:
   from memory.
 - **Cancellation.** Starlette does not cancel a handler when its client disconnects, so the
   shield matters for the cancellations that do happen (shutdown, the server's own
-  timeouts); AS14 cancels the calling task directly.
+  timeouts). anyio's shield holds off a cancel scope's cancellation only; a server shutting
+  down cancels the request's task with asyncio's `Task.cancel()`, possibly more than once.
+  Each such cancellation lands on `asyncio.shield`: the write and the publish go on, the
+  admin lock stays held, and the cancellation is raised once the write and any publish are
+  done. AS14 covers both: a cancel scope, and repeated `Task.cancel()` on a real asyncio
+  task.
 - **Logging:** each committed change at `WARNING` with the key id, the reason and the
   previous state; a fail-closed start at `ERROR`; `FailedAfter` at `ERROR` saying the change
   may not survive a power loss.
@@ -447,7 +465,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS11 | missing file → offline, `state file missing`, new epoch; missing directory → the same | 19a |
 | AS12 | Linux: the state survives an emptied tmpfs lock directory between runs | 19a, 12b |
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
-| AS14 | cancellation: the calling task is cancelled while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free | 19a |
+| AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
 | AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
@@ -491,6 +509,14 @@ Each PR branches from `main`; none is stacked.
 An ID split between two PRs (AS34) is marked by the first and completed by the second. In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
+
+**S4c-2b is split again** (Decided in PR #232, reply to overrule): S4c-2b is
+`AdminSwitch` alone (§2.2), and S4c-2c wires it in: the routes and their bodies (§2.6),
+the refusal step (§3), the startup read in the lifespan, status, health and redaction.
+S4c-2b marks AS4, AS6, AS14, AS15 and AS17, and the switch's half of AS7, AS8, AS10, AS11,
+AS16 and AS33. S4c-2c marks AS1–AS3, AS5, AS18–AS21, AS31 and AS32, and completes AS7,
+AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory) and
+AS33 (the route's `rejected` lines). The row above is rewritten when S4c-2c lands.
 
 ## 10. Questions for the maintainer
 

@@ -786,7 +786,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Idempotent.** A call that would change no field is a **no-op**: nothing is
       written, `revision` doesn't change, and the 200 carries the current state. That holds
       only while the state is persisted: after a fail-closed start (below), whose state is
-      in memory only, every `offline` or `online` call writes a fresh file. So a
+      in memory only, and after a write that failed after its rename (below), whose state
+      may not be durable, every `offline` or `online` call writes a fresh file. So a
       repeated `online` on an online node does nothing. A repeated `offline` with a
       different reason or key replaces `reason` and `changed_by`, keeps `since`, and
       increments `revision`.

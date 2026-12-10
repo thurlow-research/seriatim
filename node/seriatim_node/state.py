@@ -123,6 +123,24 @@ def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return doc
 
 
+REASON_MAX = 200
+
+
+def reason_problem(reason: object) -> str | None:
+    """Why `reason` is not an acceptable offline reason, or None (REQ-19a): null, or a
+    string of 1 to 200 characters each in a general category L, M, N, P or S, or U+0020,
+    which is `str.isprintable()`. A lone surrogate is category Cs, so it is refused too."""
+    if reason is None:
+        return None
+    if not isinstance(reason, str):
+        return "reason is not a string or null"
+    if not 1 <= len(reason) <= REASON_MAX:
+        return f"reason is not 1 to {REASON_MAX} characters"
+    if not reason.isprintable():
+        return "reason has a character that is not printable"
+    return None
+
+
 def decode(data: bytes) -> AdminState:
     """The state in `data`, or `ValueError` naming what is wrong. Strict (TD §2.1): exactly
     the six fields and `format: 1`, each of its type."""
@@ -146,6 +164,15 @@ def decode(data: bytes) -> AdminState:
     for name in ("reason", "since", "changed_by"):
         if doc[name] is not None and not isinstance(doc[name], str):
             raise ValueError(f"{name} is not a string or null")
+        # JSON's `\ud800` escape decodes to a lone surrogate, which status's UTF-8 answer
+        # could not encode (#209, #231): such a file is unreadable.
+        if isinstance(doc[name], str) and not doc[name].isascii():
+            try:
+                doc[name].encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(f"{name} has a lone surrogate") from None
+    if (problem := reason_problem(doc["reason"])) is not None:
+        raise ValueError(problem)
     epoch = doc["epoch"]
     if not isinstance(epoch, str) or not _EPOCH.fullmatch(epoch) or epoch == ZERO_EPOCH:
         raise ValueError("epoch is not 32 lowercase hex characters, or is the zero epoch")
