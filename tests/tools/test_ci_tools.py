@@ -200,6 +200,9 @@ def test_changed_files_needs_a_sha():
         b"a[b[0], 0::2] and xs [0::2] and a[a::b, :] and a[f(x), 0::2] and m[0] [1::2]",
         # Two "::"s are no address, and no label is peeled off one (#212).
         b"ab::cd::ef and 12:30:45",
+        # A fingerprint or hex dump: single colons only, so no labels are peeled (#212).
+        b"MD5 " + b":".join([b"4a", b"51"] * 8) + b" and SHA256: " + b":".join([b"ab"] * 32),
+        b"xs [1::2] and m[0] [3::]",
         # The unspecified addresses, like 0.0.0.0.
         b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
         b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
@@ -280,10 +283,21 @@ def v6(*groups: str) -> str:
         # Hex-only labels don't hide an address either (#212). The literal reported is the
         # longest valid address at the run's end.
         ("a:" * 7 + v6("fe80", "", "1"), v6(*"aaaaa", "fe80", "", "1")),
-        ("a:" * 32 + v6("fe80", "", "1"), v6(*"aaaaa", "fe80", "", "1")),
-        ("1:" * 32 + v6("fe80", "", "1"), v6(*"11111", "fe80", "", "1")),
+        ("1:" * 20 + v6("fe80", "", "1"), v6(*"11111", "fe80", "", "1")),
         ("ab:cd:" * 16 + v6("fe80", "", "1."), v6(*["cd", "ab"] * 2, "cd", "fe80", "", "1")),
         ("zz:a:" * 16 + v6("fe80", "", "1"), v6("a", "fe80", "", "1")),
+        # The 32 boundary: the address is found only after exactly 32 labels are peeled.
+        ("a:" * 32 + v6(*"123456", "", "7"), v6(*"123456", "", "7")),
+        # A hex label before an address starting "::" (#212 review).
+        (v6("1", "", "", "2"), v6("", "", "2")),
+        (v6("ns", "12", "", "", "2"), v6("", "", "2")),
+        # Reported once, though both patterns find it (#212 review).
+        (" " + v6("a", "fe80", "", "1."), v6("a", "fe80", "", "1")),
+        # A space before "[" is prose as often as an index: one decimal digit only.
+        (f"see [{v6('', '', '5')}]", v6("", "", "5")),
+        (f"Note [{v6('', '', 'a')}, x]", v6("", "", "a")),
+        (f"[ref] [{v6('100', '', '1')}]", v6("100", "", "1")),
+        (f"addresses [{v6('100', '', '1')}, x]", v6("100", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -297,11 +311,14 @@ def test_ip_disallowed(text, literal):
     "text, expected",
     [
         # Up to 32 labels are peeled off; the 33rd leaves no address (an over-long run).
-        ("b:" * 32 + v6(*"12345678"), (64, v6(*"12345678"))),
-        ("b:" * 33 + v6(*"12345678"), None),
+        ("b:" * 32 + v6(*"123456", "", "7"), (64, v6(*"123456", "", "7"))),
+        ("b:" * 33 + v6(*"123456", "", "7"), None),
+        # With no "::", nothing is peeled: a fingerprint or hex dump, not labels.
+        ("b:" + v6(*"12345678"), None),
+        (v6("1", "", "", "2"), (2, v6("", "", "2"))),
         (v6("fe80", "", "1") + ":.", (0, v6("fe80", "", "1"))),
-        # No label before "::", and none that is empty.
-        (v6("a", "", "", "b"), None),
+        # No label before an address's own "::", and none that is empty.
+        (v6("g", "", "b", "", "c"), None),
         (":" + v6("fe80", "", "1") + "g", None),
         ("a:", None),
     ],
@@ -315,7 +332,17 @@ def test_ip_reports_line_numbers():
     assert ip_literals.find(f"a\nb\n{v4(10, 0, 0, 1)}\n".encode()) == [(3, v4(10, 0, 0, 1))]
 
 
-@pytest.mark.parametrize("text", [b"ab:" * 5000 + b"zz", b"a:" * 5000 + b"g", b"1:" * 5000 + b"g"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"ab:" * 5000 + b"zz",
+        b"a:" * 5000 + b"g",
+        b"1:" * 5000 + b"g",
+        # Peeling labels must not re-strip a long tail of punctuation each time (#212).
+        b"1:" * 32 + b"::1" + b"." * 50000,
+        (b" " + b"1:" * 33 + b"::" + b"." * 500) * 1000,
+    ],
+)
 def test_ip_long_colon_runs_take_linear_time(text):
     # A quadratic or worse match takes minutes on these; linear takes milliseconds.
     start = time.monotonic()

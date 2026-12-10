@@ -8,8 +8,9 @@ address (in ::ffff:0:0/96, dotted or hex) is judged by the IPv4 address it maps 
 IPv6 address fails, the IPv6 documentation prefix (RFC 3849) included. A slice such as
 xs[0::2] is not an address; slices are recognised within one line. Sentence punctuation
 after an address, a name or dot before a dotted quad, a chain of up to 32 "label:"s before
-an IPv6 address ("IP:", "host.ip:", "ns:host:" or hex-only ones such as "a:b:"), and
-zero-padded octets don't hide it. A version such as v1.2.3.4 is not an address.
+an IPv6 address written with "::" ("IP:", "host.ip:", "ns:host:" or hex-only ones such as
+"a:b:"), and zero-padded octets don't hide it. Nine or more hex groups joined by single
+colons (a fingerprint, a hex dump) are not an address. A version such as v1.2.3.4 is not an address.
 """
 
 from __future__ import annotations
@@ -33,19 +34,23 @@ V4_RE = re.compile(rb"(?<!\d)(?<!\d\.)(?<!\b[vV])(\d{1,3}(?:\.\d{1,3}){3})(?!\d|
 # run's length.
 V6 = rb"([0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)(?![\w:])"
 V6_RE = re.compile(rb"(?<![\w:.])" + V6)
+# The most "label:"s before an address that can't hide it (REQ-51's bound).
+MAX_LABELS = 32
 # The same, straight after one to 32 "label:"s such as "IP:", "host.ip:" or "ns:host:",
 # which V6_RE's lookbehind skips. A label starts with a letter or "_" and may hold dots.
-# The bound keeps a long run of labels ("a:a:a:...") from taking quadratic time.
-V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,32}?" + V6)
-# The most "label:"s peeled off the front of a hex-and-colon run (REQ-51's bound).
-MAX_LABELS = 32
+# The bound keeps a long run of labels ("a:a:a:...") from taking quadratic time. Labels of
+# hex digits alone are peeled off by parse_v6.
+V6_LABELLED_RE = re.compile(
+    rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,%d}?" % MAX_LABELS + V6  # noqa: UP031
+)
 # A slice's start, "::" and step ("xs[0::2]", "xs[a::b]", "a[:, ::2]"). A start of four hex
 # digits is an address's first group, never a slice: every global, unique-local or
 # link-local IPv6 prefix starts with a four-digit group.
 SLICE_RE = re.compile(rb"[0-9A-Fa-f]{0,3}::[0-9A-Fa-f]*")
 DECIMAL_SLICE_RE = re.compile(rb"\d{0,3}::\d*")
+SPACED_SLICE_RE = re.compile(rb"[0-9]::[0-9]*")
 # A name or a closing bracket before an index bracket (xs[, xs [, f(x)[, m[0][).
-INDEXED_RE = re.compile(rb"[\w\])][ \t]*$")
+INDEXED_RE = re.compile(rb"[\w\])]([ \t]*)$")
 
 
 def allowed(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -93,28 +98,39 @@ def is_slice(data: bytes, start: int, end: int) -> bool:
     # The bracket it sits in is an index bracket, unlike one around an address in a URL or
     # a list.
     i = open_bracket(before)
-    return i is not None and INDEXED_RE.search(before[:i]) is not None
+    indexed = None if i is None else INDEXED_RE.search(before[:i])
+    if indexed is None:
+        return False
+    # A space before the bracket is also prose ("see [" and an address): there, a slice
+    # needs a start of one decimal digit.
+    return indexed.group(1) == b"" or SPACED_SLICE_RE.fullmatch(text) is not None
 
 
 def parse_v6(text: str) -> tuple[int, str, ipaddress.IPv6Address] | None:
     """Find the address in a hex-and-colon run: (offset in text, literal, address).
 
-    Up to MAX_LABELS "label:"s of any kind ("a:", "ns:") are peeled off the front, longest
-    address first, and sentence punctuation after it is dropped.
+    Sentence punctuation after the address is dropped. In a run holding "::", up to
+    MAX_LABELS "label:"s of any kind ("a:", "12:"), counted from the run's start, are
+    peeled off the front, longest address first. A run with no "::" is never peeled: nine
+    or more hex groups with single colons are a fingerprint or a hex dump, not labels.
     """
+    core = text.rstrip(".:")
+    # An address can end in "::" but never in "." or a single ":", so only these ends.
+    tail = text[len(core) : len(core) + 2]
+    ends = [core + tail[:k] for k in range(len(tail), -1, -1)]
+    labels = MAX_LABELS if "::" in core else 0
     offset = 0
-    for _ in range(MAX_LABELS + 1):
-        rest = text[offset:]
-        while rest:
+    for _ in range(labels + 1):
+        for end in ends:
             try:
-                return offset, rest, ipaddress.IPv6Address(rest)
+                return offset, end[offset:], ipaddress.IPv6Address(end[offset:])
             except ValueError:
-                if rest[-1] not in ".:":
-                    break
-                rest = rest[:-1]  # sentence punctuation after an address
-        colon = text.find(":", offset)
-        # A label is one or more characters, then a single colon: "::" never ends one.
-        if colon <= offset or text[colon + 1 : colon + 2] in (":", ""):
+                continue
+        colon = core.find(":", offset)
+        # A label is one or more characters, then a colon that doesn't start the address's
+        # "::" (in "12:::x", "12" is a label).
+        after = core[colon + 1 : colon + 3]
+        if colon <= offset or (after.startswith(":") and after != "::"):
             return None
         offset = colon + 1
     return None
@@ -151,10 +167,10 @@ def find(data: bytes) -> list[tuple[int, str]]:
         if parsed is None:
             continue
         offset, text, addr = parsed
-        span = (m.start(1) + offset, m.start(1) + offset + len(text))
-        if span in v6_spans:
-            continue  # the same address, found by the other pattern
-        v6_spans.append(span)
+        s, e = m.start(1) + offset, m.start(1) + offset + len(text)
+        if any(a <= s and e <= b for a, b in v6_spans):
+            continue  # inside an address already judged, found by the other pattern
+        v6_spans.append((s, e))
         if not allowed(addr):
             found.append((data.count(b"\n", 0, m.start()) + 1, text))
     for m in V4_RE.finditer(data):
