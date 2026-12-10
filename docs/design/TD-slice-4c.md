@@ -184,6 +184,13 @@ class AdminSwitch:
     async def run_unloader(self) -> None         # in the app's task group (§2.3)
 ```
 
+S4c-2b builds the switch with only what it uses so far: the directory, test mode, the
+`Fs`, the platform, a wall clock and the loader. Its calls return a `Result` (the state,
+whether it changed, and the write's error for a 500), and `persisted` says whether the
+published state is known to be on disk. The gate, the Ollama client, the sampler and the
+settings join in S4c-2c and S4c-3. `set_offline` refuses a reason that fails REQ-19a's
+rule with `ValueError`, so a state it writes is always one the next start can read.
+
 - **The admin lock** is an `anyio.Lock` owned by the switch, never the gate's lock.
 - **A change** is: take the admin lock; compute the new state (or return the no-op);
   inside `anyio.CancelScope(shield=True)`, run `write_atomic` with `anyio.to_thread.run_sync`,
@@ -495,6 +502,14 @@ Each PR branches from `main`; none is stacked.
 An ID split between two PRs (AS34) is marked by the first and completed by the second. In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
+
+**S4c-2b is split again** (Decided in PR #232, reply to overrule): S4c-2b is
+`AdminSwitch` alone (§2.2), and S4c-2c wires it in: the routes and their bodies (§2.6),
+the refusal step (§3), the startup read in the lifespan, status, health and redaction.
+S4c-2b marks AS4, AS6, AS14, AS15 and AS17, and the switch's half of AS7, AS8, AS10, AS11,
+AS16 and AS33. S4c-2c marks AS1–AS3, AS5, AS18–AS21, AS31 and AS32, and completes AS7,
+AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory) and
+AS33 (the route's `rejected` lines). The row above is rewritten when S4c-2c lands.
 
 ## 10. Questions for the maintainer
 

@@ -16,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from fakefs import FaultyFs
 
 from seriatim_node import app, state
 from seriatim_node.config import ConfigError, load_settings
@@ -24,7 +25,6 @@ from seriatim_node.state import (
     FailedAfter,
     FailedBefore,
     Lost,
-    RealFs,
     Written,
 )
 
@@ -59,57 +59,6 @@ def read(d: Path) -> AdminState | Lost:
 
 def tmp_files(d: Path) -> list[str]:
     return sorted(n for n in os.listdir(d) if n.endswith(".tmp"))
-
-
-class FaultyFs(RealFs):
-    """The real calls, with an `OSError` injected at one named step."""
-
-    def __init__(self, fail: str, winerror: int | None = None, times: int = 1_000) -> None:
-        self.fail = fail
-        self.winerror = winerror
-        self.times = times
-        self.calls: list[str] = []
-        self.moved = False
-
-    def _maybe(self, step: str) -> None:
-        self.calls.append(step)
-        if step == self.fail and self.times > 0:
-            self.times -= 1
-            e = OSError(5, f"injected {step} failure")
-            if self.winerror is not None:
-                e.winerror = self.winerror  # type: ignore[attr-defined]
-            raise e
-
-    def open_excl(self, path, mode):
-        self._maybe("open")
-        return super().open_excl(path, mode)
-
-    def write(self, fd, data):
-        self._maybe("write")
-        super().write(fd, data)
-
-    def fsync(self, fd):
-        self._maybe("fsync")
-        super().fsync(fd)
-
-    def replace(self, src, dst):
-        self._maybe("replace")
-        super().replace(src, dst)
-
-    def fsync_dir(self, path):
-        self._maybe("fsync_dir")
-        super().fsync_dir(path)
-
-    def move_file_ex(self, src, dst):
-        if self.fail == "move_after":  # the rename happened, then the call failed
-            os.replace(src, dst)
-            self._maybe("move_after")
-        self._maybe("move")
-        os.replace(src, dst)
-
-    def mkdir(self, path, mode):
-        self._maybe("mkdir")
-        super().mkdir(path, mode)
 
 
 # --- the format ----------------------------------------------------------------------------

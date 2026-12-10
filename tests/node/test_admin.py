@@ -14,7 +14,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from test_state import FaultyFs
+from fakefs import FaultyFs
 
 from seriatim_node import state
 from seriatim_node.admin import AdminSwitch
@@ -172,7 +172,8 @@ def test_offline_survives_a_restart(sdir):
 
 
 @pytest.mark.td("AS7")
-@pytest.mark.parametrize("step", ["open", "write", "fsync", "replace"])
+# Windows renames with MoveFileExW: a failed move with the temporary file still there.
+@pytest.mark.parametrize("step", ["open", "write", "fsync", "replace" if POSIX else "move"])
 def test_a_fault_before_the_rename_changes_nothing(sdir, step, caplog):
     initialised(sdir)
     sw = switch(sdir, FaultyFs(step))
@@ -196,6 +197,12 @@ def test_a_fault_after_the_rename_publishes_and_a_resend_writes(sdir, caplog):
     assert any(
         rec.levelno == logging.ERROR and "power loss" in rec.getMessage() for rec in caplog.records
     )
+    # The audit line names who changed it, though the write may not be durable (REQ-19a).
+    assert any(
+        rec.levelno == logging.WARNING
+        and "offline=True reason='maintenance' by key ops" in rec.getMessage()
+        for rec in caplog.records
+    )
 
     fs.calls.clear()
     again = anyio.run(sw.set_offline, "maintenance", "ops")  # the same call, re-sent
@@ -217,6 +224,29 @@ def test_an_online_after_a_fault_after_the_rename_writes_again(sdir):
     again = anyio.run(sw.set_online, "ops")  # not a no-op: memory is not persisted
     assert again.changed and again.error is None and "fsync_dir" in fs.calls
     assert sw.persisted and on_disk(sdir) == again.state
+
+
+@pytest.mark.td("AS8")
+def test_windows_move_failing_after_the_rename_publishes_and_a_resend_writes(sdir):
+    initialised(sdir)
+    fs = FaultyFs("move_after", times=1)
+    # win32 skips the POSIX ownership check, so this runs on every OS.
+    sw = AdminSwitch(sdir, test_mode=True, fs=fs, platform="win32", wall=Clock())
+    sw.start()
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error and r.changed and sw.offline and not sw.persisted
+    again = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert again.error is None and again.changed and sw.persisted
+    assert on_disk(sdir) == again.state
+
+
+def test_a_bad_reason_is_refused_before_anything_is_written(sdir):
+    initialised(sdir)
+    fs = CountingFs()
+    sw = switch(sdir, fs)
+    with pytest.raises(ValueError, match="printable"):
+        anyio.run(sw.set_offline, "a\nb", "ops")
+    assert fs.opens == 0 and not sw.offline
 
 
 # --- a fail-closed start (AS10, AS11: the startup half), and recovery (AS16) ------------------
@@ -438,7 +468,7 @@ def test_acceptable_reasons(reason):
 
 @pytest.mark.parametrize(
     "reason",
-    ["", "r" * 201, "a\x07b", "a\nb", "a b", "a​b", "a\ud800", 3, [], {}],
+    ["", "r" * 201, "a\x07b", "a\nb", "a\u00a0b", "a\u200bb", "a\ud800", 3, [], {}],
 )
 def test_unacceptable_reasons(reason):
     assert state.reason_problem(reason)

@@ -117,7 +117,10 @@ class AdminSwitch:
     # --- changes --------------------------------------------------------------------------------
 
     async def set_offline(self, reason: str | None, key_id: str | None) -> Result:
-        """`reason` has passed `state.reason_problem` (the route checks it)."""
+        """`ValueError` for a reason REQ-19a's rule refuses (the route answers 400 before
+        calling), so a state this writes is always one the next start can read."""
+        if (problem := st.reason_problem(reason)) is not None:
+            raise ValueError(problem)
         async with self._lock:
             cur = self.state
             if cur.offline:
@@ -163,13 +166,7 @@ class AdminSwitch:
             # The commit point: one synchronous step, no await between it and the return.
             self._state = new
             self._persisted = isinstance(written, st.Written)
-        if isinstance(written, st.FailedAfter):
-            log.error(
-                "admin state changed to offline=%s but may not survive a power loss: %s",
-                new.offline,
-                written.error,
-            )
-            return Result(new, changed=True, error=written.error)
+        # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
             "epoch %s revision %d)",
@@ -182,6 +179,13 @@ class AdminSwitch:
             new.epoch,
             new.revision,
         )
+        if isinstance(written, st.FailedAfter):
+            log.error(
+                "admin state changed to offline=%s but may not survive a power loss: %s",
+                new.offline,
+                written.error,
+            )
+            return Result(new, changed=True, error=written.error)
         return Result(new, changed=True)
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
