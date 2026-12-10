@@ -37,7 +37,9 @@ from a new `CapacitySampler.fresh()`, since `get()` may return a cached or in-fl
 measurement from before the commit. It numbers measurements rather than comparing clock
 readings, joins one started after the call, and a no-op `online` reports a fresh sample
 too (§1, §2.5, §9, AS29). And AS32 no longer gives an
-`infer` key the switch's 200, which AS20 refuses with 403.
+`infer` key the switch's 200, which AS20 refuses with 403. A further round (overseer F3)
+limits sharing a new probe to `online` calls that read the same measurement number; a call
+made after another's new probe started waits for it and then gets its own (§2.5, AS29).
 
 ## 0. Scope
 
@@ -305,8 +307,13 @@ silent gap.
     the commit.
   - **Then, repeatedly, the first rule that applies:**
     - a cached document numbered above `n` is returned;
-    - a running measurement numbered above `n` is joined, as `get()` joins one, so two
-      `online` calls share one new probe;
+    - a running measurement numbered above `n` is joined, as `get()` joins one. So
+      `online` calls share one new probe only when they read the same `n`: for example,
+      both called while an earlier measurement ran, and both awaited it. A call that
+      reads `n` after another call's new measurement has started finds that measurement
+      numbered `n` or below, since it began before this call's commit: the next rule
+      awaits it, and the call then starts its own. Sharing never weakens the
+      after-the-call rule;
     - a running measurement numbered `n` or below is awaited within its `give_up`,
       because the sampler runs one probe thread at a time, and then the rules are tried
       again. If it passes its `give_up`, it is given up on as `get()` does (`_give_up`),
@@ -445,7 +452,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
-| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two concurrent `online` calls after the commit share one new probe; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
+| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
