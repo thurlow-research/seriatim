@@ -682,7 +682,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
   *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
   `infer` keys, the contract, and the route); P10 (S4a: status in the PPE, for both keys,
-  against Ollama's own answers).
+  against Ollama's own answers); P12 (S4b: capacity in the PPE's status, and its cache).
 - **REQ-18. Health (slice S1, extended in S4a and S4c).** `GET /seriatim/health` requires no
   authentication.
   - It returns 200 `{"status":"ok"}` only when all of these hold:
@@ -2681,9 +2681,9 @@ command output, and never just says "tests pass".
   runs in (S4a-R16), so the PPE never shows a GPU's figures; those stay with the recorded
   fixtures of the component tests (M1–M13) and CP2. `node-a` sets
   `SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH` to `ollama-a`'s `OLLAMA_CONTEXT_LENGTH`, so the
-  report carries a configured `default_num_ctx`. The PPE does not use `ollama cp` aliases, which keep the source model's
-  metadata. `size_overrides` is tested separately. The models are cached
-  between CI runs.
+  report carries a configured `default_num_ctx`. The PPE does not use `ollama cp` aliases,
+  which keep the source model's metadata. `size_overrides` is tested separately. The models
+  are cached between CI runs.
 - **Topology.**
   - Each node is an Ollama container with the sidecar in its network namespace. Ollama binds
     `127.0.0.1:11435` inside that namespace, as in production.
@@ -3100,16 +3100,16 @@ rules Qn; S4b-R1 rules this SPEC's open question S4b-Q1. They are applied as fol
 | S4b-R6 | Q6: A. Synchronous probes in a daemon thread per measurement, with a bounded `Popen` and an `httpx.Client` of their own for `/api/ps` | REQ-16; TD-slice-4b §2.1, §2.4, M14, CP4, CP8 |
 | S4b-R7 | Q7: A. The NVIDIA probe reads `/api/ps` itself, at step 3 of each attempt | REQ-16; TD-slice-4b §2.2, M3, M7 |
 | S4b-R8 | Q8: A. The tree lookup supports the Service Control Manager and systemd; launchd is not built, and `SERIATIM_NODE_OLLAMA_SERVICE` keeps its macOS default for REQ-53 | REQ-16, REQ-53; TD-slice-4b §2.4, CP7 |
-| S4b-R9 | Q9: A. Five modules: `capacity.py`, `probe_raw.py`, `nvidia.py`, `apple.py`, `host.py` | ADR-001 §10 (S4b); TD-slice-4b §1, §2 |
+| S4b-R9 | Q9: A. Five modules: `capacity.py`, `probe_raw.py`, `nvidia.py`, `apple.py`, `host.py` | TD-slice-4b §1, §2 |
 | S4b-R10 | Q10: A. `SERIATIM_NODE_CUDA_VISIBLE_DEVICES`' form is checked at load (exit 2); an unmatched or `MIG-` entry is found by the probe (`unavailable`) | REQ-16, REQ-23; TD-slice-4b §2.6, M8, CP1 |
 | S4b-R11 | Q11: A. The sidecar keeps a copy, `SERIATIM_NODE_CUDA_DEVICE_ORDER`, checked against the service by REQ-53; indices without `PCI_BUS_ID` exit 2 | REQ-16, REQ-23, REQ-53; TD-slice-4b §2.6, M8, CP1 |
 | S4b-R12 | Q12: A. `pci.bus_id` is appended to both inventory queries; any bracketed `used_memory` is unknown, and any bracketed inventory memory field is malformed | REQ-16; TD-slice-4b §2.2, M3, M17 |
-| S4b-R13 | Q13: A, on the condition its recommendation set on the recordings. Fixtures are recorded with `seriatim-capture` on real nodes for every shape the fleet has, the others derived by a stated edit; second part: A, only shapes whose expected report carries a memory figure are recorded at more than one size | §8.1; TD-slice-4b §2.7, M15 |
+| S4b-R13 | Q13: A, on the condition its recommendation set on the recordings. Fixtures are recorded with `seriatim-capture` on real nodes for every shape the fleet has, the others derived by a stated edit; second part: A, only shapes whose expected report carries a memory figure appear at more than one memory size | §8.1; TD-slice-4b §2.7, M15 |
 | S4b-R14 | Q14: A. One fixture file per group, each a map of named cases | §8.1; TD-slice-4b §9, App. A, M15 |
 | S4b-R15 | Q15: A. `psutil` pinned and hash-locked everywhere; `pyobjc-framework-Metal` a dependency on `sys_platform == 'darwin'`; `types-psutil` a dev dependency | REQ-16, §7.4, ADR-001 D7, T14; TD-slice-4b §7 |
 | S4b-R16 | Q16: A. Capacity is shown whole to every key; a risk the maintainer accepted | REQ-5, ADR-001 T12; TD-slice-4b §2.5, CP2 |
 | S4b-R17 | Q17: A, A. An `event: capacity` line on change only (`WARNING` for `unavailable` or a transition) and a once-per-PID line for an unexpected name; `sysctl` read through `sysctlbyname` | REQ-22; TD-slice-4b §2.3, §2.8, M14, CP4 |
-| S4b-R18 | Q18: A. A cross-check that fails on every attempt while the inventories agree reports the last attempt's fallback with `attribution cross-check failed`, `transition` unset | REQ-16; TD-slice-4b §2.2, M7 |
+| S4b-R18 | Q18: A. A cross-check that fails on every attempt while the inventories agree reports the last attempt's fallback with `attribution cross-check failed`, `transition` unset | REQ-16; TD-slice-4b §2.2, M6, M7 |
 | S4b-R19 | Q19: A. When no attempt agreed and the outcomes are mixed, the last complete attempt decides | REQ-16; TD-slice-4b §2.2, M7 |
 | S4b-R20 | Q20: A. The name cross-check compares the process rows' `process_name` of tree PIDs | REQ-16, REQ-22; TD-slice-4b §2.2, M2 |
 | S4b-R21 | Q21: A. `pip-audit` runs on `ubuntu`, `macos` and `windows`, each auditing its own platform's export | §7.9; TD-slice-4b §7 |

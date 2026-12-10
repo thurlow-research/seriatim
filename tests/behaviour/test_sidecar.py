@@ -1008,7 +1008,7 @@ def test_p12_status_reports_the_real_probe_s_none_on_the_cpu_only_node():
     first, sent, answered = timed_status(infer())  # validated against NodeStatus
     capacity = first["capacity"]
     assert capacity["source"] == "none", capacity
-    assert capacity["usable_bytes"] is None and capacity.get("basis") is None, capacity
+    assert capacity["usable_bytes"] is None and capacity["basis"] is None, capacity
     assert capacity["devices"] == [], capacity
     assert capacity["default_num_ctx"] == CONTEXT_LENGTH, capacity
     assert capacity["kv_cache_type"] is None and capacity["flash_attention"] is None, capacity
