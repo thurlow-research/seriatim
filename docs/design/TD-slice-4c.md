@@ -121,7 +121,11 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
   `O_CREAT | O_EXCL`, mode 0600, written and fsynced; then `os.replace` and an fsync of the
   directory (POSIX; on macOS each fsync is `fcntl(F_FULLFSYNC)`, since macOS's `fsync`
-  does not flush the drive's cache), or a close, then `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING |
+  does not flush the drive's cache; a file system that refuses it with `ENOTSUP` or
+  `EINVAL` gets a plain `fsync`, which survives a crash of the OS but may not a power
+  loss. Decided: fall back rather than fail, because the state directory's default is on
+  the boot volume (APFS, which supports it) and a failing write would keep a node on an
+  odd volume offline for good; reply to overrule), or a close, then `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING |
   MOVEFILE_WRITE_THROUGH)` through `ctypes`, retried up to 5 times 100 ms apart on
   `ERROR_SHARING_VIOLATION` or `ERROR_ACCESS_DENIED` (Windows). Its three results map to
   REQ-19a's outcomes: `Written`; `FailedBefore` (the temporary file is removed, nothing
@@ -138,6 +142,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   recovery. In test mode (`SERIATIM_NODE_STATE_DIR` under a temporary directory) the write
   recreates it with mode 0700, so AS16 tests REQ-19a's recovery there. The SPEC's sentence
   changes with S4c-1 (§7). Reply to overrule.
+- **`init-state` refuses a path that is a symlink or not a directory** (POSIX), before it
+  changes a mode or writes, and leaves it untouched. On Windows it does not check this,
+  as Windows has no ownership check here (the installer's ACL is REQ-57's); a junction
+  there is the installer's to prevent.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
   removed at startup, after the file is read.
 - **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,

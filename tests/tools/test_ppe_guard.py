@@ -435,11 +435,21 @@ class FakeDocker:
     def __init__(self, config: dict, context: str = "unix:///var/run/docker.sock"):
         self.config, self.context, self.calls = config, context, []
         self.started: dict = {}
+        self.volumes: set[str] = set()
+        self.fail_init = False
 
     def __call__(self, *cmd: str, capture: bool = False) -> str:
         self.calls.append(cmd)
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
+        if cmd[:3] == ("docker", "volume", "ls"):
+            wanted = cmd[cmd.index("--filter") + 1].removeprefix("name=^").removesuffix("$")
+            return "".join(f"{v}\n" for v in sorted(self.volumes) if v == wanted)
+        if "init-state" in cmd:
+            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+            if self.fail_init:
+                raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
+            return "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
         if "config" in cmd:
             return json.dumps(self.config)
         if "up" in cmd:
@@ -484,7 +494,12 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
-    assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
+    # A first up: the new state volume gets init-state, then node-a restarts to read it.
+    assert docker.compose_verbs() == ["config", "up", "exec", "up"] + ["exec"] * len(g.MODELS)
+    init = next(c for c in docker.calls if "init-state" in c)
+    assert init[6:] == ("exec", "-T", *g.INIT_STATE)
+    restart = [c for c in docker.calls if c[6:7] == ("up",)][1]
+    assert restart[7:] == ("-d", "--wait", "--force-recreate", "node-a")
     up = next(c for c in docker.calls if c[6:7] == ("up",))
     # node-a reads the new keys; an older PPE's fwd-a is removed.
     assert up[7:] == ("-d", "--wait", "--force-recreate", "--remove-orphans")
@@ -496,6 +511,34 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     assert pulled == ["qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m"]
     assert (isolated / "data" / "capture").is_dir()
     assert not started["path"].parent.exists()  # the private directory is removed afterwards
+
+
+def test_up_leaves_an_existing_state_volume_alone(isolated, good, monkeypatch, capsys):
+    """TD-slice-4c §9: init-state runs only when `up` creates the state volume, so an
+    ordinary start never re-initialises lost state (SPEC REQ-19a)."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    assert "init-state: created" in capsys.readouterr().out
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert not any("init-state" in c for c in docker.calls)
+    assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
+    assert g.main(["purge", "--ci"]) == 0
+    assert "--volumes" in docker.calls[-1]
+
+
+def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys):
+    """Self-review finding 4: a first `up` that fails after creating the volume removes it,
+    so the next `up` initialises it rather than leaving it empty for good."""
+    docker = FakeDocker(good)
+    docker.fail_init = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert docker.compose_verbs()[-1] == "down"
+    assert docker.calls[-1] == ("docker", "volume", "rm", "-f", "seriatim-ppe_state-a")
+    assert not any("pull" in c for c in docker.calls)
+    assert "exited 1" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
@@ -856,7 +899,8 @@ def test_up_refuses_a_key_file_path_that_is_a_directory(isolated, good, monkeypa
 def test_the_committed_compose_file_uses_only_allowed_keys():
     """Without Docker: every service key in the real compose.yaml is on the allowlist."""
     compose = yaml.safe_load((ROOT / "ppe/compose.yaml").read_text(encoding="utf-8"))
-    assert set(compose) <= {"name", "services"}
+    assert set(compose) <= {"name", "services", "volumes"}
+    assert compose["volumes"] == {g.STATE_VOLUME: {}}  # local, not external (TD-slice-4c §9)
     for name, service in compose["services"].items():
         assert set(service) <= g.SERVICE_KEYS, name
         assert set(service["deploy"]) <= g.DEPLOY_KEYS, name
@@ -903,6 +947,11 @@ def test_the_committed_compose_file_passes_the_guard():
     assert node_env["SERIATIM_NODE_DRAIN_S"] == "10"
     mounts = {m["target"]: m for m in node["volumes"]}
     assert mounts["/run/seriatim"]["type"] == "tmpfs"
+    # The state directory (TD-slice-4c §9): Linux's default, on the named volume, apart from
+    # the tmpfs lock directory; no SERIATIM_NODE_STATE_DIR, which is test mode only.
+    assert mounts["/var/lib/seriatim"]["type"] == "volume"
+    assert mounts["/var/lib/seriatim"]["source"] == g.STATE_VOLUME
+    assert "SERIATIM_NODE_STATE_DIR" not in node_env
     assert mounts["/opt/seriatim"]["read_only"] is True
     assert mounts["/opt/seriatim"]["source"] == os.path.realpath(ROOT / "ppe/data/node")
     # Its keys and num_ctx limits (TD-slice-3 §6, Q13; TD-slice-4a §6): the copy of

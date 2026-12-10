@@ -40,6 +40,12 @@ refuses to start if any of these holds:
 `compose up`, and starts the PPE from that file. Docker therefore gets the real paths the guard
 checked, not paths a symlink could redirect after the check.
 
+**The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
+the named volume `state-a`. When `up` finds no such volume, it creates it with the rest and
+then runs `seriatim-node init-state` in node-a, as a node's install step does, and restarts
+node-a so its startup read finds an online state. An existing volume is left as it is: an
+ordinary start never re-initialises lost state. `purge` deletes the volume.
+
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
 format:
@@ -93,6 +99,8 @@ KEY_PREFIX = "seriatim_"  # seriatim-node keygen's format (TD-slice-2 §7, Q2)
 KEY_IDS = {"infer": "ppe-infer", "admin": "ppe-admin"}  # scope: key id
 PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
+STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
+INIT_STATE = ("node-a", "python", "-m", "seriatim_node", "init-state")
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
 MAX_MEMORY = 6 * 1024**3
@@ -420,6 +428,13 @@ def compose(*args: str, file: Path = COMPOSE_FILE, capture: bool = False) -> str
     return run("docker", "compose", "-p", PROJECT, "-f", str(file), *args, capture=capture)
 
 
+def state_volume_exists() -> bool:
+    """Whether node-a's state volume exists already (compose names it `<project>_state-a`)."""
+    name = f"{PROJECT}_{STATE_VOLUME}"
+    out = run("docker", "volume", "ls", "-q", "--filter", f"name=^{name}$", capture=True)
+    return name in out.split()
+
+
 def endpoint_ok() -> None:
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
@@ -468,9 +483,23 @@ def up(ci: bool) -> None:
         # Last before `compose up`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
         write_keys(PPE_DIR, DATA_DIR)
+        new_state = not state_volume_exists()
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+        try:
+            compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+            if new_state:
+                # A new state volume gets an online state, as an install step does (SPEC
+                # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
+                out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
+                print(f"ppe: {out.strip()}", flush=True)
+                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
+        except GuardError:
+            if new_state:
+                # Not left half-made: the next `up` finds no volume and initialises it.
+                compose("down", "--remove-orphans", file=effective)
+                run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
+            raise
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.

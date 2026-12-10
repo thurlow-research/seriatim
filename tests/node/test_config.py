@@ -26,6 +26,7 @@ from seriatim_node import app, config
 from seriatim_node.auth import new_key
 from seriatim_node.config import ConfigError, Settings, default_lock_dir, load_settings
 from seriatim_node.probe_raw import default_service
+from seriatim_node.state import default_state_dir
 
 P = "SERIATIM_NODE_"
 # A listen-address input: refused with the flag or with no keys, accepted with keys and no
@@ -87,6 +88,7 @@ def test_defaults():
         "exposure_fixture": None,  # TD-slice-4a Q14
         "allow_unauthenticated": True,
         "lock_dir": default_lock_dir(),
+        "state_dir": default_state_dir(),  # TD-slice-4c §6
         "log_level": "INFO",
         "keys": (),
         "num_ctx_limits": (),
