@@ -139,7 +139,7 @@ def classify(method: str, raw_path: bytes) -> Route:
     """
     if raw_path == b"/seriatim" or raw_path.startswith(b"/seriatim/"):
         # An unlisted `/seriatim/*` pair takes the contract's unknown-endpoint scope, `admin`
-        # (TD-slice-2 §2.3, S2-R3); a listed one, its own: none for health, `infer` for status.
+        # (TD-slice-2 §2.3, S2-R3); a listed one, its own: none for health, any key for status.
         known = SERIATIM_ROUTES.get(raw_path)
         if known is None:
             return Route(Kind.SERIATIM, Scope.ADMIN, False, 404)

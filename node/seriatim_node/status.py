@@ -170,7 +170,7 @@ def loaded_models(
 
 def full_view(principal: Principal | None) -> bool:
     """True for an `admin` key, and in unauthenticated test mode, where the dispatcher leaves
-    no principal (Q11). False for an `infer` key (REQ-5)."""
+    no principal (Q11). False for an `infer` or a `control` key (REQ-5, TD-slice-4c §2.4)."""
     return principal is None or principal.scope is Scope.ADMIN
 
 

@@ -176,10 +176,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Redaction.** With an `infer` or a `control` key, the operator's offline `reason`, `changed_by`, and
       every slot's holder details (`path`, `model` and `request_id`) are returned as
       `null`. A key can't be matched to a slot across the gateway, so no slot is shown in
-      full to an `infer` key. On `/seriatim/nodes` the gateway redacts its cached copies,
+      full to an `infer` or a `control` key. On `/seriatim/nodes` the gateway redacts its cached copies,
       fetched with the node's admin key: each `admin_state`, and the embedded status's
       `admin_state` and slots. An `admin` key sees everything. The fields stay present, so the
-      schema is the same for both. In unauthenticated test mode, where no key is presented
+      schema is the same for every scope. In unauthenticated test mode, where no key is presented
       and every route passes, status is shown in full (TD-slice-4a Q11).
     - **Capacity is not redacted** (TD-slice-4b Q16, S4b-R16). Status's `capacity` is the
       same for every key, each device's `uuid`, `name` and figures included: it is
@@ -684,7 +684,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Each slot's `state` (`free`, `held`, `draining` or `stuck`), and for each holder its
     `path`, its `model` (when known), its `request_id`, `started_at`, `elapsed_s` and
     `drain_remaining_s` (contract `Slot`). `path`, `model` and `request_id` are `null` for
-    `infer` keys (REQ-5).
+    `infer` and `control` keys (REQ-5).
 
   *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
   `infer` keys, the contract, and the route); P10 (S4a: status in the PPE, for both keys,
@@ -770,7 +770,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   `exposed` while a listener holds Ollama's port on the namespace's own address).
 - **REQ-19a. Admin offline/online switch (slice S4c).** The operator can take a node out of
   service on purpose, and the sidecar owns that state.
-  - **Routes**, both in the `admin` scope:
+  - **Routes**, both in the `control` scope (an `admin` key has it too; #131, TD-slice-4c §2.4):
     - `POST /seriatim/admin/offline`, with an optional JSON body `{"reason": "…"}`. The
       reason is at most 200 printable characters; anything else gets 400
       `BAD_REQUEST_BODY`.
@@ -983,7 +983,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     ungated admin requests are served;
   - state I/O never runs under the gate's lock: with an injected slow fsync during an
     `offline` call, ungated requests and the admission check keep answering;
-  - a non-admin key gets 403; a reason that is too long, empty or has a control character
+  - an `infer` key gets 403; a reason that is too long, empty or has a control character
     gets 400.
 
 ### 4.4 Sidecar: limits, process, errors and logging

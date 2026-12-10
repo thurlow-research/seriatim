@@ -286,8 +286,9 @@ def test_match_refuses_near_misses() -> None:
 
 @pytest.mark.td("A2")
 def test_allows_every_pair() -> None:
-    """A2 (REQ-14): only an `infer` key needing `admin` is refused; an `admin` key may use
-    `infer` routes. (A `NONE` "have" is not a key scope; it is checked for completeness.)"""
+    """A2 (REQ-14): each key scope passes its own routes and any-key ones; an `admin` key may
+    use `infer` and `control` routes. (A `NONE` "have" is not a key scope; it is checked for
+    completeness.)"""
     keys = {Scope.INFER, Scope.CONTROL, Scope.ADMIN}
     for have in Scope:
         for need in Scope:

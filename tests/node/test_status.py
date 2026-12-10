@@ -543,6 +543,18 @@ def test_an_infer_key_sees_the_holders_redacted():
     }
 
 
+@pytest.mark.td("AS22")
+def test_a_control_key_sees_the_infer_view():
+    """TD-slice-4c §2.4 (#131): a `control` key gets status's redacted view, holders' `path`,
+    `model` and `request_id` null, exactly as an `infer` key does."""
+    gate, clock = scenario()
+    assert full_view(Principal("hand", Scope.CONTROL)) is False
+    redacted = document(gate, clock, full=full_view(INFER))
+    control = document(gate, clock, full=full_view(Principal("hand", Scope.CONTROL)))
+    assert control == redacted
+    assert [s["path"] for s in control["slots"]] == [None, None, None, None]
+
+
 @pytest.mark.td("ST3")
 def test_both_views_have_the_same_keys():
     gate, clock = scenario()
