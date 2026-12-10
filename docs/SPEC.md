@@ -725,8 +725,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       probe timed out or failed otherwise → unverified (Q5); every probe refused → a pass.
       One exception (ruling S4a-R18, Q18): a timeout on an IPv6 link-local address doesn't
       count once another address was definitely refused or connected, as a macOS node's own
-      tunnel addresses never answer. The same holds for an `ENETDOWN` error on an IPv6
-      link-local address (#199): its interface is down (a Mac's `nan0`), so nothing can reach
+      tunnel addresses never answer. The same holds for an `ENETDOWN` error (Windows:
+      `WSAENETDOWN`) on an IPv6 link-local address (#199): its interface is down (a Mac's `nan0`), so nothing can reach
       it. Every other error, and `ENETDOWN` on any other address, still counts. An address
       whose probe never started always counts.
     - **The probe timeout** is `SERIATIM_NODE_EXPOSURE_PROBE_TIMEOUT_S`, 5 s by default,

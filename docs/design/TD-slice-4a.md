@@ -1021,6 +1021,10 @@ issuecomment-7444376370):
   **Found by S4a-1** (#156, `macos-latest`): the node's own IPv6 link-local addresses on
   `utun0` to `utun3` time out, and every other address refuses. Q18 was ruled (a), as
   S4a-R18 (§2.1).
+  **Found by #199** (a real macOS node, not CI's runners): `nan0` is down but keeps its
+  `fe80::` address, and its probe fails at once with `ENETDOWN`, so X8 was `unverified`
+  (`probe_error`) there. Ruled (a) on #199: S4a-R18 extended to `ENETDOWN` on an IPv6
+  link-local address (§2.1).
 
 ## 9. Delivery: the S4a PR series
 
