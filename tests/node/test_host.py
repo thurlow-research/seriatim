@@ -1,13 +1,16 @@
 """`host.py` (TD-slice-4b §2.4), no probe involved: the real host on each OS (CP4), the
 service lookups over a fake `psutil`, fake `/proc` and `/sys/fs/cgroup` roots and a recording
 `run`, for every platform on any OS (CP7), and `api_ps` against a socket server on loopback
-(CP8)."""
+(CP8); and, with the probes, `auto` measuring the runner itself (CP6)."""
 
 from __future__ import annotations
 
 import ctypes
 import errno
+import functools
+import json
 import os
+import platform
 import signal
 import socket
 import stat
@@ -21,12 +24,26 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import httpx
+import jsonschema
 import psutil
 import pytest
-from harness import LOOPBACK, TIMING_BOUND_S, WAIT_S, RawUpstream
+import yaml
+from harness import CONTRACT_PATH, LOOPBACK, TIMING_BOUND_S, WAIT_S, RawUpstream
 
+from seriatim_node import apple, nvidia
 from seriatim_node import host as host_module
-from seriatim_node.capacity import KILL_WAIT_S, Found, Ran, SysctlFailed, SysctlMissing, Tree
+from seriatim_node.capacity import (
+    KILL_WAIT_S,
+    Context,
+    Found,
+    Ran,
+    SysctlFailed,
+    SysctlMissing,
+    Tree,
+    measurement,
+    report,
+    rfc3339,
+)
 from seriatim_node.host import (
     CGROUP_V1,
     CHUNK,
@@ -39,6 +56,7 @@ from seriatim_node.host import (
     UNREADABLE,
     RealHost,
 )
+from seriatim_node.probe_raw import default_service
 from seriatim_node.status import OLLAMA_UNREACHABLE, PS_TOO_LARGE, PS_UNREADABLE
 
 PY = sys.executable
@@ -1418,3 +1436,38 @@ def test_a_reader_that_cannot_start_kills_and_closes_the_child(monkeypatch):
     assert gone(proc.pid)
     assert proc.stdout is not None and proc.stdout.closed
     assert not host._busy and host._abandoned is None
+
+
+# --- CP6: the real probes on this runner ----------------------------------------------------------
+
+
+@pytest.mark.td("CP6")
+def test_auto_measures_this_runner_through_the_real_host(request):
+    # Its `/api/ps` is a loopback port where nothing listens: no test reads a real Ollama.
+    host = real()
+    settings = nvidia.NvidiaSettings(default_service(sys.platform))
+    measure = measurement(
+        lambda: host,
+        "auto",
+        nvidia=functools.partial(nvidia.probe, settings=settings),
+        apple=apple.probe,
+    )
+    m = measure(time.monotonic() + 10.0)
+    doc = report(m, Context(), rfc3339(time.time()))
+    # On record, error and all, in the JUnit file CI uploads: pytest keeps no output of a pass.
+    # A user property, as conftest writes `td` (`record_property` warns under xunit2).
+    request.node.user_properties.append(("capacity", json.dumps({"platform": sys.platform, **doc})))
+    contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
+    components = contract["components"]
+    jsonschema.Draft202012Validator(
+        {**components["schemas"]["Capacity"], "components": components},
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    ).validate(doc)
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        assert doc["source"] in ("apple-metal", "unavailable")
+    elif sys.platform == "darwin":  # an Intel Mac: `none` too (`apple-metal` under Rosetta)
+        assert doc["source"] in ("apple-metal", "unavailable", "none")
+    elif host.which("nvidia-smi") is None:  # every CI runner: no GPU
+        assert (doc["source"], doc["usable_bytes"], doc["devices"]) == ("none", None, [])
+    else:  # a development host with a GPU
+        assert doc["source"] in ("nvidia-smi", "unavailable")
