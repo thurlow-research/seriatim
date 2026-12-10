@@ -328,7 +328,8 @@ only `aaaaabbbbb` and longer names, are in N6's fixed table.
 ### 2.3 `gate.py`
 
 - `HolderInfo` gains `model: str | None = None`: the request's `model` as sent, not
-  normalised, but cut to 256 characters (§2.4, "Fixed by S3-3").
+  normalised, but cut to 256 characters, with lone surrogates as U+FFFD (§2.4, "Fixed by
+  S3-3"; #209).
 - `Lease.set_model(model: str | None)` replaces the holder's info with
   `dataclasses.replace(info, model=model)`. It is called once, after the parse (§3). It is
   synchronous and runs on the event loop, like every other gate method, so no lock is needed.
