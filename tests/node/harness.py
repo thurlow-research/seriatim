@@ -112,26 +112,22 @@ def wait_for(predicate: Callable[[], object], timeout: float = WAIT_S) -> None:
 # take one of these. The suite runs in one process (no xdist), so a process-wide set is enough.
 _HANDED_OUT: set[int] = set()
 _HANDED_OUT_LOCK = threading.Lock()
-# How many ephemeral ports one call may skip before it gives up. Each skipped port stays bound
-# until the call returns, so the OS can't offer it again within the call.
+# How many ephemeral ports one call may skip before it gives up.
 _PORT_TRIES = 64
 
 
 def _bind_fresh() -> socket.socket:
     """A TCP socket bound to an ephemeral loopback port that `closed_port` never handed out.
-    The caller holds `_HANDED_OUT_LOCK`."""
-    skipped: list[socket.socket] = []
-    try:
-        for _ in range(_PORT_TRIES):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.bind((LOOPBACK, 0))
-            if sock.getsockname()[1] not in _HANDED_OUT:
-                return sock
-            skipped.append(sock)
-        raise RuntimeError(f"no fresh loopback port in {_PORT_TRIES} tries")
-    finally:
-        for sock in skipped:
-            sock.close()
+    The caller holds `_HANDED_OUT_LOCK`. A skipped socket is closed at once, not held: held
+    bound but not listening, a dead upstream's port would drop a SYN on macOS instead of
+    refusing it, for as long as the search took."""
+    for _ in range(_PORT_TRIES):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind((LOOPBACK, 0))
+        if sock.getsockname()[1] not in _HANDED_OUT:
+            return sock
+        sock.close()
+    raise RuntimeError(f"no fresh loopback port in {_PORT_TRIES} tries")
 
 
 def reserve_socket() -> socket.socket:
@@ -146,9 +142,9 @@ def reserve_socket() -> socket.socket:
 
 def closed_port() -> int:
     """An ephemeral loopback port with no socket bound to it, so every OS refuses a connection
-    at once. The port was free a moment ago; nothing in the suite binds a fixed port, and
-    `reserve_socket` never takes a port this has handed out, nor does a later call return
-    it again (#160)."""
+    at once. The port was free a moment ago. `reserve_socket`, which every server the
+    harness starts binds through, never takes a port this has handed out, nor does a later
+    call return it again (#160)."""
     with _HANDED_OUT_LOCK:
         with _bind_fresh() as sock:
             port: int = sock.getsockname()[1]

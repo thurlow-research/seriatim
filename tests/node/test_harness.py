@@ -8,6 +8,9 @@ and that every port it skipped was closed again.
 
 from __future__ import annotations
 
+import socket
+import types
+
 import harness
 import pytest
 
@@ -43,10 +46,14 @@ class FakeSocket:
 
 @pytest.fixture
 def ports(monkeypatch):
-    """Script the ports the OS hands out, with an empty handed-out set."""
+    """Script the ports the OS hands out, with an empty handed-out set. Only the harness's own
+    `socket` name is replaced, so no other thread's sockets are touched."""
     FakeSocket.made = []
     monkeypatch.setattr(harness, "_HANDED_OUT", set())
-    monkeypatch.setattr(harness.socket, "socket", FakeSocket)
+    fake = types.SimpleNamespace(
+        socket=FakeSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
+    )
+    monkeypatch.setattr(harness, "socket", fake)
 
     def script(*seq: int) -> None:
         FakeSocket.script = list(seq)
@@ -77,24 +84,22 @@ def test_closed_port_never_returns_a_port_twice(ports):
     assert all(s.closed for s in FakeSocket.made)
 
 
-def test_skipped_ports_stay_bound_until_a_fresh_one_is_found(ports):
-    """A skipped socket is held while the search goes on, so the OS can't offer its port again
-    within the call; it is closed only once the call returns."""
+def test_a_skipped_port_is_closed_before_the_next_bind(ports, monkeypatch):
+    """A skipped socket is never held: bound but not listening, a dead upstream's port would
+    drop a SYN on macOS instead of refusing it."""
     ports(5000, 5000, 5000, 5003)
     harness._HANDED_OUT.add(5000)
-    seen_open: list[bool] = []
+    open_before_bind: list[int] = []
     real_bind = FakeSocket.bind
 
     def bind(self, addr):
-        seen_open.append(all(not s.closed for s in FakeSocket.made))
+        open_before_bind.append(sum(not s.closed for s in FakeSocket.made))
         real_bind(self, addr)
 
-    FakeSocket.bind = bind  # type: ignore[method-assign]
-    try:
-        assert harness.reserve_socket().getsockname()[1] == 5003
-    finally:
-        FakeSocket.bind = real_bind  # type: ignore[method-assign]
-    assert seen_open == [True, True, True, True]
+    monkeypatch.setattr(FakeSocket, "bind", bind)
+    assert harness.reserve_socket().getsockname()[1] == 5003
+    # Only the socket being bound is open at each bind.
+    assert open_before_bind == [1, 1, 1, 1]
     assert [s.closed for s in FakeSocket.made] == [True, True, True, False]
 
 
@@ -108,8 +113,9 @@ def test_reserve_socket_gives_up_after_its_tries(ports):
 
 
 def test_the_real_helpers_never_collide():
-    """Unscripted: many `closed_port()` calls, then as many reservations; no reserved port is
-    one that was handed out."""
+    """A smoke test of the real sockets: many `closed_port()` calls, then as many
+    reservations, and no reserved port is one that was handed out. Without the fix it fails
+    only by chance; the scripted tests above are the guard."""
     handed = {harness.closed_port() for _ in range(32)}
     socks = [harness.reserve_socket() for _ in range(32)]
     try:
