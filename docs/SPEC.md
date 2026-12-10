@@ -1765,7 +1765,7 @@ Appendix A, §5.4). Until then no code may claim REQ-71.
       included.
     - Neither sentence punctuation after an address (`.`, `,`, `)`, `:`) nor labels
       straight before one (`IP:`, `host.ip:`, `ns:host:`: words starting with a letter or
-      `_`, dots allowed) hides it. Nor does a dot or a name before a dotted quad, or
+      `_`, dots allowed; up to 32 of them) hides it. Nor does a dot or a name before a dotted quad, or
       zero-padded octets. `Ruby::Cafe`-style names, `std::vector`, hash prefixes such as
       `sha256:` and versions after a `v` word (`v1.2.3.4`) are not addresses.
     - Nor is a slice: a start of at most three hex digits, `::` and a step, inside an index

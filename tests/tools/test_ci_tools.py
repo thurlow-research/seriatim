@@ -247,6 +247,7 @@ def v6(*groups: str) -> str:
         (f"host.ip:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
         (f"ns:host:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
         (f"a.b-c.d:host:{v6('fe80', '', '1')}", v6("fe80", "", "1")),
+        ("g:h:i:j:k:l:m:n:o:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
         # Zero-padded octets, and a dot or name before a dotted quad.
         (v4("010", "001", "002", "003"), v4("010", "001", "002", "003")),
         (f".{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),

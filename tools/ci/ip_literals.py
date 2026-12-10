@@ -5,8 +5,8 @@ Scans every tracked file for IPv4 and IPv6 address literals. The only addresses 
 loopback (127.0.0.0/8 and ::1), the unspecified addresses (0.0.0.0 and ::), and the RFC 5737
 documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24). An IPv4-mapped IPv6
 address (in ::ffff:0:0/96, dotted or hex) is judged by the IPv4 address it maps to. Every other
-IPv6 address fails, the IPv6 documentation prefix (RFC 3849) included. A bare "::" is not an
-address, and neither is a slice such as xs[0::2]. Sentence punctuation after an address, a
+IPv6 address fails, the IPv6 documentation prefix (RFC 3849) included. A slice such as
+xs[0::2] is not an address. Sentence punctuation after an address, a
 name or dot before a dotted quad, a chain of "label:"s before an IPv6 address ("IP:",
 "host.ip:" or "ns:host:"), and zero-padded octets don't hide it. A version such as v1.2.3.4
 is not an address.
@@ -33,10 +33,10 @@ V4_RE = re.compile(rb"(?<!\d)(?<!\d\.)(?<!\b[vV])(\d{1,3}(?:\.\d{1,3}){3})(?!\d|
 # run's length.
 V6 = rb"([0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)(?![\w:])"
 V6_RE = re.compile(rb"(?<![\w:.])" + V6)
-# The same, straight after one to eight "label:"s such as "IP:", "host.ip:" or "ns:host:",
+# The same, straight after one to 32 "label:"s such as "IP:", "host.ip:" or "ns:host:",
 # which V6_RE's lookbehind skips. A label starts with a letter or "_" and may hold dots.
 # The bound keeps a long run of labels ("a:a:a:...") from taking quadratic time.
-V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,8}?" + V6)
+V6_LABELLED_RE = re.compile(rb"(?<![\w:.])(?:[A-Za-z_][\w.-]*:){1,32}?" + V6)
 # A slice's start, "::" and step ("xs[0::2]", "xs[a::b]", "a[:, ::2]"). A start of four hex
 # digits is an address's first group, never a slice: every global, unique-local or
 # link-local IPv6 prefix starts with a four-digit group.
