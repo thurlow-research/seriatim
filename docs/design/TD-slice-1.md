@@ -1448,6 +1448,17 @@ also run on `windows-latest` and `macos-latest`.
   the same on Windows. The harness starts that sidecar through a small wrapper (`GC_HOOK` in
   `harness.py`) that watches stdin in a thread, collects, writes an acknowledgement to stderr
   and then calls the package's normal entry point. The sidecar's own code has no hook.
+- **Dead-upstream ports (#160).** `closed_port()` returns a loopback port nothing is bound
+  to, so a connection to it is refused on every OS. The OS may hand that just-freed port to
+  the next bind of port 0, so the harness records every port `closed_port()` hands out, and
+  both helpers skip them: `reserve_socket()` (the in-process servers: in-process sidecars,
+  fake Ollamas and raw upstreams) and later `closed_port()` calls (which is how a subprocess
+  sidecar picks its listen port). A skipped port is closed at once, not held: bound but not
+  listening, it would drop a SYN on macOS instead of refusing it. A bind that fails closes
+  its socket before the error propagates. Without
+  this, a sidecar started after `closed_port()` could land on the "dead" Ollama's port and
+  answer its own health probe (A8, E1 and the R series all depend on it). Tests that need a
+  dead port use `closed_port()`, never a bind of their own.
 - **`sidecar_process`** picks a free listen port (`closed_port()`), removes every
   `SERIATIM_NODE_*` from the inherited environment, sets test mode
   (`ALLOW_UNAUTHENTICATED=true`, so the temporary `LOCK_DIR` is accepted) and writes stdout and

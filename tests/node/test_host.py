@@ -28,7 +28,7 @@ import jsonschema
 import psutil
 import pytest
 import yaml
-from harness import CONTRACT_PATH, LOOPBACK, TIMING_BOUND_S, WAIT_S, RawUpstream
+from harness import CONTRACT_PATH, LOOPBACK, TIMING_BOUND_S, WAIT_S, RawUpstream, closed_port
 
 from seriatim_node import apple, nvidia
 from seriatim_node import host as host_module
@@ -1181,10 +1181,7 @@ def test_a_200_gives_its_models(upstream):
 
 @pytest.mark.td("CP8")
 def test_nothing_listening_is_unreachable():
-    with socket.socket() as s:
-        s.bind((LOOPBACK, 0))
-        port = s.getsockname()[1]
-    assert RealHost(f"http://{LOOPBACK}:{port}").api_ps(2) == (None, OLLAMA_UNREACHABLE)
+    assert RealHost(f"http://{LOOPBACK}:{closed_port()}").api_ps(2) == (None, OLLAMA_UNREACHABLE)
 
 
 @pytest.mark.td("CP8")
@@ -1294,9 +1291,7 @@ def test_while_a_helper_held_by_dripping_headers_lives_no_other_starts(upstream)
 
 @pytest.mark.td("CP8")
 def test_an_environment_proxy_is_never_used(upstream, monkeypatch):
-    with socket.socket() as s:
-        s.bind((LOOPBACK, 0))
-        dead = f"http://{LOOPBACK}:{s.getsockname()[1]}"
+    dead = f"http://{LOOPBACK}:{closed_port()}"  # never the upstream's port (#160)
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"):
         monkeypatch.setenv(var, dead)
     monkeypatch.delenv("NO_PROXY", raising=False)
