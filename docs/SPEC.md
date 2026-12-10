@@ -2620,6 +2620,9 @@ command output, and never just says "tests pass".
 - **Where it runs.**
   - The PPE is Docker Compose with CPU-only micro-models. **The `ppe` CI job on
     `ubuntu-latest` is a required check** (ruling Q9).
+  - When the job fails or is cancelled (a timeout included), it uploads every container's
+    whole timestamped log as the artifact `ppe-logs`, kept 30 days, before it stops the
+    PPE (#163). It is for diagnosis only: no test or gate reads it.
   - Local runs are pre-checks on a designated CPU-only development host. A local run refuses to
     start unless the hostname matches the gitignored `ppe/.allowed-host`.
   - CI declares itself explicitly with `--ci` (`ppe/ppe up --ci`, `down --ci`,
