@@ -248,7 +248,7 @@ steps 7 and 8:
     `ConfigError` naming both ids;
   - **no keys and `allow_unauthenticated` false** → `ConfigError("SERIATIM_NODE_KEYS: no keys
     are configured; add [[keys]] to the SERIATIM_NODE_CONFIG file (seriatim-node keygen), or
-    set SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true in the PPE and tests only")` (REQ-15; Q13).
+    set SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true in tests only")` (REQ-15; Q13).
 
   `main()` already turns a `ConfigError` into exit code 2 with the message on stderr
   (REQ-23), so each of these refuses to start.
@@ -418,9 +418,9 @@ async def _warn_allow_unauthenticated(self) -> None:
 the test harness use.
 
 - **The message says which mode it is.** With no keys it is S1's `ALLOW_WARNING` ("…: the
-  sidecar has no authentication (PPE and test mode only)"). With keys it is
+  sidecar has no authentication (test mode only)"). With keys it is
   `ALLOW_WITH_KEYS_WARNING`: `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: test mode; keys are
-  enforced (PPE and test mode only)`, because saying "no authentication" would be false.
+  enforced (test mode only)`, because saying "no authentication" would be false.
   `load_settings`'s startup line on stderr, now written by its step 8 (§2.2), picks the same
   message by the same rule.
 - The first line is written when the lifespan starts, then one every hour (Q14), beside the
@@ -1070,7 +1070,7 @@ message is §2.4's "keys are enforced" one):
 
 ```json
 {"ts":"2026-11-23T11:00:00.004Z","level":"WARNING","event":"allow_unauthenticated",
- "message":"SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: the sidecar has no authentication (PPE and test mode only)",
+ "message":"SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: the sidecar has no authentication (test mode only)",
  "node":"node-a"}
 ```
 

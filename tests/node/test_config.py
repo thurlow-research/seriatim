@@ -238,7 +238,7 @@ def test_allow_unauthenticated_logs_a_warning(caplog):
     assert s.allow_unauthenticated is True
     assert warnings_in(caplog) == [
         "SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true: the sidecar has no authentication"
-        " (PPE and test mode only)"
+        " (test mode only)"
     ]
 
 
