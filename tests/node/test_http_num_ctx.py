@@ -20,6 +20,7 @@ from harness import (
     Hold,
     all_free,
     log_lines,
+    raw_exchange,
     ready_gate,
     status,
     wait_for,
@@ -49,6 +50,14 @@ def _post(car, path: str, body: bytes, rid: str, headers: dict | None = None) ->
         content=body,
         headers={"x-request-id": rid} | (headers or {}),
         timeout=WAIT_S,
+    )
+
+
+def _raw(path: str, rid: str, head: bytes, body: bytes) -> bytes:
+    """A whole `POST`, as bytes, that asks the sidecar to close the connection after it."""
+    return (
+        b"POST %s HTTP/1.1\r\nHost: x\r\nX-Request-Id: %s\r\nConnection: close\r\n"
+        b"%sContent-Length: %d\r\n\r\n%s" % (path.encode(), rid.encode(), head, len(body), body)
     )
 
 
@@ -423,8 +432,11 @@ def test_n9_lines_without_a_body_read_carry_model_null(fake_ollama, sidecar, cap
     log = Log(capsys)
     bearer = {"authorization": f"Bearer {key}"}
     body = b'{"model":"m"}'
-    assert _post(car, "/api/chat", body, "n9-401").status_code == 401
-    assert _post(car, "/seriatim/nope", body, "n9-403", headers=bearer).status_code == 403
+    # The two auth refusals are sent before the body is read: written whole on a raw socket,
+    # so no body bytes arrive after uvicorn's last read and Windows sends no reset (#122).
+    assert raw_exchange(car.port, _raw("/api/chat", "n9-401", b"", body)).status == 401
+    auth = f"Authorization: Bearer {key}\r\n".encode()
+    assert raw_exchange(car.port, _raw("/seriatim/nope", "n9-403", auth, body)).status == 403
     assert _post(car, "/api/show", body, "n9-show", headers=bearer).status_code == 200
     held = _in_background(_post, car, "/api/chat", body, "n9-held", headers=bearer)
     hold.wait_entered()
