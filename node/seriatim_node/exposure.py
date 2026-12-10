@@ -527,7 +527,8 @@ def read_fixture(path: Path) -> dict[Address, Outcome]:
         if not isinstance(data["addresses"], list):
             raise ValueError
         return dict(_fixture_entry(e) for e in data["addresses"])
-    except (OSError, ValueError) as e:  # json.JSONDecodeError and UnicodeError are ValueErrors
+    # json.JSONDecodeError and UnicodeError are ValueErrors; RecursionError: nested too deep (#209)
+    except (OSError, ValueError, RecursionError) as e:
         raise ListingError("the exposure fixture could not be read") from e
 
 

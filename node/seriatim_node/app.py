@@ -826,7 +826,7 @@ class _Dispatcher:
             return "ollama_bad_response"
         try:
             doc = json.loads(resp.content)
-        except ValueError:  # includes a body that isn't UTF-8
+        except (ValueError, RecursionError):  # a body that isn't UTF-8; nested too deep (#209)
             return "ollama_bad_response"
         if not isinstance(doc, dict):
             return "ollama_bad_response"
