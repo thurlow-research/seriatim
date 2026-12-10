@@ -51,7 +51,8 @@ LABELS = rb"(?:[.-]*\w[\w.-]*:){1,%d}?" % MAX_LABELS  # noqa: UP031
 V6_LABELLED_RE = re.compile(rb"(?<![\w:.-])(" + LABELS + rb")" + V6)
 # A run that a hyphen or dot ends ("1:2:3" in "_:1:2:3-x:", "::1" in "::1-x:") ends inside
 # a label: the label starts at the run's last group, and a chain starts again there. This
-# is matched at that one place, so it adds one try per such run.
+# is matched at that one place, keeping the labels the chain used before it (one budget
+# of MAX_LABELS for the whole chain), and only again if a chain reaches it with fewer used.
 V6_RESTART_RE = re.compile(rb"(" + LABELS + rb")" + V6)
 # A last label of hex digits alone ("fe80:", but not "eth0:" or "source:").
 HEX_LABEL_RE = re.compile(rb"(?:^|:)[0-9A-Fa-f]+:$")
@@ -201,16 +202,17 @@ def parse_v4(text: str) -> ipaddress.IPv4Address | None:
     return None
 
 
-def restart(data: bytes, m: re.Match[bytes]) -> re.Match[bytes] | None:
-    """The label chain starting in m's run, if a hyphen or dot ends the run (V6_RESTART_RE).
+def restart(data: bytes, m: re.Match[bytes]) -> int | None:
+    """Where the label chain in m's run starts again, if a hyphen or dot ends the run.
 
     finditer moves past m, and no chain starts inside a hyphenated word, so without this
-    "_:1:2:3-x:" or "::1-x:" before an address would hide it.
+    "_:1:2:3-x:" or "::1-x:" before an address would hide it. Every group of the run before
+    that place is a label of the same chain.
     """
     g = m.lastindex or 1
     if data[m.end(g) : m.end(g) + 1] not in (b"-", b"."):
         return None
-    return V6_RESTART_RE.match(data, m.start(g) + m.group(g).rfind(b":") + 1)
+    return m.start(g) + m.group(g).rfind(b":") + 1
 
 
 def find(data: bytes) -> list[tuple[int, str]]:
@@ -234,26 +236,41 @@ def find(data: bytes) -> list[tuple[int, str]]:
             newlines.append(len(data))
         return bisect.bisect_left(newlines, pos) + 1
 
-    candidates = list(V6_RE.finditer(data)) + list(V6_LABELLED_RE.finditer(data))
-    for m in candidates:  # restarts are appended as the loop goes
-        again = restart(data, m)
-        if again is not None:
-            candidates.append(again)
+    # Each match, with the labels its chain used before it (a restart's share).
+    candidates = [(m, 0) for m in V6_RE.finditer(data)]
+    candidates += [(m, 0) for m in V6_LABELLED_RE.finditer(data)]
+    # The fewest labels used before each place a chain started again. A chain reaching a
+    # place with no fewer labels left finds nothing new there, so each place is matched a
+    # bounded number of times: overlapping chains don't make the scan quadratic.
+    restarted: dict[int, int] = {}
+    for m, used in candidates:  # restarts are appended as the loop goes
         # The run's address, after any labels the labelled patterns matched.
         g = m.lastindex or 1
+        if g == 2:
+            used += m.group(1).count(b":")
+            if used > MAX_LABELS:
+                continue  # past the chain's budget of labels, counted from its start
+        at = restart(data, m)
+        if at is not None:
+            # The run's groups before the restart are labels of the same chain; the empty
+            # ones of a "::" are not.
+            groups = data[m.start(g) : at].split(b":")[:-1]
+            then = used + sum(1 for group in groups if group)
+            if then < MAX_LABELS and then < restarted.get(at, MAX_LABELS):
+                restarted[at] = then
+                again = V6_RESTART_RE.match(data, at)
+                if again is not None:
+                    candidates.append((again, then))
         if judged(m.start(g), m.end(g)):
             continue  # already judged as part of a longer literal
         text = m.group(g).decode("ascii")
         if not re.search(r"[0-9A-Fa-f]", text):
             continue  # a bare "::" is punctuation, not an address
-        labels = MAX_LABELS
-        if g == 2:
-            prefix = m.group(1)
-            # With no "::", a hex label straight before makes it one run of single-colon
-            # hex groups: a fingerprint or a hex dump.
-            if "::" not in text and HEX_LABEL_RE.search(prefix):
-                continue
-            labels -= prefix.count(b":")  # one budget for both stages
+        # With no "::", a hex label straight before makes it one run of single-colon hex
+        # groups: a fingerprint or a hex dump.
+        if g == 2 and "::" not in text and HEX_LABEL_RE.search(m.group(1)):
+            continue
+        labels = MAX_LABELS - used  # one budget for the chain and parse_v6
         if is_slice(data, m.start(g), m.end(g)):
             continue
         parsed = parse_v6(text, labels)

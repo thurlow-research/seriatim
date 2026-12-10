@@ -224,6 +224,12 @@ def test_changed_files_needs_a_sha():
         b"b:" * 33 + b":".join([*b"1 2 3 4 5 6".split(), b"", b"7"]),
         b"w:" * 32 + b"12:" * 32 + b":".join([b"fe80", b"", b"1"]),
         b"w:" * 33 + b":".join([b"fe80", b"", b"1"]),
+        # A chain that a hyphen restarts keeps the budget counted from its start (#213 F8).
+        b"b:" * 31 + b"1:2-x:" + b":".join([b"fe80", b"", b"1"]),
+        b"b:" * 30 + b"1:2-x:y:" + b":".join([b"fe80", b"", b"1"]),
+        b"b:" * 29 + b"1:2-x:3:4-y:" + b":".join([b"fe80", b"", b"1"]),
+        b"_ ::1-x:" + b"w:" * 32 + b":".join([b"fe80", b"", b"1"]),
+        b"_:" + b"::1-x:" + b"w:" * 31 + b":".join([b"fe80", b"", b"1"]),
         # The unspecified addresses, like 0.0.0.0.
         b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
         b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
@@ -362,6 +368,13 @@ def v6(*groups: str) -> str:
         ("_:" + v6("", "", "1-x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
         ("a:b:c-d:e:f.g:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
         ("1:2-x:3:4-y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # A restarted chain at the budget of 32, counted from its start (#213 review F8).
+        ("b:" * 30 + "1:2-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("b:" * 29 + "1:2-x:y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("b:" * 28 + "1:2-x:3:4-y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # The empty groups of a "::" in a restarted run are no labels (#213 self-review).
+        ("_ ::1-x:" + "w:" * 31 + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:" + "::1-x:" + "w:" * 30 + v6("fe80", "", "1"), v6("fe80", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -415,6 +428,9 @@ def test_ip_reports_line_numbers():
         b"_:" + b"1:2:3-" * 10000 + b"::1",
         (b" _:" + b"1:2-x:" * 40 + b"::1") * 500,
         (b" _:" + b"1:" * 31 + b"1-") * 10000,
+        # Overlapping restarted chains visit each restart once (#213 review F9).
+        b"1-2:3:4:5-x:" * 2000 + b"::1",
+        b"1-2:3:4:5.x:" * 2000 + b"::1",
         # A chain starts only where a run of words, dots and hyphens does (#213 self-review).
         b"a--" * 30000 + b"b",
         b"a.-" * 30000 + b"b:",
