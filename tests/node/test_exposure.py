@@ -1128,6 +1128,7 @@ def test_the_fixture_replaces_the_listing_and_the_probes(tmp_path):
             '{"addresses": [{"address": "192.0.2.10", "outcome": "refused", "scope_id": true}]}',
             id="scope-bool",
         ),
+        pytest.param("[" * 100_000 + "]" * 100_000, id="too-deep"),  # #209
     ],
 )
 def test_a_bad_fixture_fails_the_listing(tmp_path, content):

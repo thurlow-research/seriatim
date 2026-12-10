@@ -785,6 +785,7 @@ def test_hl2_upstream_down(sidecar, health_validator):
         status(200, b'{"version":""}'),
         status(200, b'{"version":7}'),
         status(200, b'{"version":null}'),
+        status(200, b"[" * 100_000 + b"]" * 100_000),  # nested too deep to parse (#209)
     ],
 )
 def test_hl3_bad_response(behaviour, fake_ollama, sidecar, health_validator):
