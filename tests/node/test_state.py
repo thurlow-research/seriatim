@@ -391,7 +391,7 @@ def test_init_state_never_overwrites_an_unreadable_file(sdir):
 def test_init_state_tightens_an_existing_directory(tmp_path):
     d = tmp_path / "vol"
     d.mkdir()
-    os.chmod(d, 0o755)  # as a container volume or an install step makes it
+    os.chmod(d, 0o755)  # nosec B103 # the loose mode a volume gets, which init-state must tighten
     assert state.init_state(d, test_mode=True).outcome == "created"
     assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
     assert isinstance(read(d), AdminState)
@@ -555,7 +555,7 @@ def test_test_mode_checks_only_the_directory():
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
 def test_a_refused_directory_is_unreadable_and_logged(sdir, caplog):
     assert isinstance(state.write_atomic(sdir, ONLINE), Written)
-    os.chmod(sdir, 0o750)
+    os.chmod(sdir, 0o750)  # nosec B103 # a too-open directory, which read() must refuse
     with caplog.at_level("ERROR", logger="seriatim_node.state"):
         result = read(sdir)
     assert isinstance(result, Lost) and result.reason == "state file unreadable"
