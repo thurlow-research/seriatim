@@ -193,8 +193,10 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 
 - **The admin lock** is an `anyio.Lock` owned by the switch, never the gate's lock.
 - **A change** is: take the admin lock; compute the new state (or return the no-op);
-  inside `anyio.CancelScope(shield=True)`, run `write_atomic` with `anyio.to_thread.run_sync`,
-  then publish (assign `self._state`) in one synchronous step on the event loop; release.
+  inside `anyio.CancelScope(shield=True)`, and in a task of its own awaited through
+  `asyncio.shield` (as TD-slice-1's S12 does for the proxy's `finally`), run `write_atomic`
+  with `anyio.to_thread.run_sync`, then publish (assign `self._state`) in one synchronous
+  step on the event loop; release.
   Admission (§3) reads `self._state.offline` synchronously, so publish and admission never
   interleave.
 - **The no-op rule**, as REQ-19a words it: `online` on an online node is a no-op whatever
@@ -208,7 +210,12 @@ rule with `ValueError`, so a state it writes is always one the next start can re
   from memory.
 - **Cancellation.** Starlette does not cancel a handler when its client disconnects, so the
   shield matters for the cancellations that do happen (shutdown, the server's own
-  timeouts); AS14 cancels the calling task directly.
+  timeouts). anyio's shield holds off a cancel scope's cancellation only; a server shutting
+  down cancels the request's task with asyncio's `Task.cancel()`, possibly more than once.
+  Each such cancellation lands on `asyncio.shield`: the write and the publish go on, the
+  admin lock stays held, and the cancellation is raised once the write and any publish are
+  done. AS14 covers both: a cancel scope, and repeated `Task.cancel()` on a real asyncio
+  task.
 - **Logging:** each committed change at `WARNING` with the key id, the reason and the
   previous state; a fail-closed start at `ERROR`; `FailedAfter` at `ERROR` saying the change
   may not survive a power loss.
@@ -458,7 +465,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS11 | missing file → offline, `state file missing`, new epoch; missing directory → the same | 19a |
 | AS12 | Linux: the state survives an emptied tmpfs lock directory between runs | 19a, 12b |
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
-| AS14 | cancellation: the calling task is cancelled while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free | 19a |
+| AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
 | AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |

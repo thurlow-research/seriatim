@@ -4,6 +4,7 @@ step, status and health that use it are S4c-2c's (TD §9)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import random
@@ -16,7 +17,7 @@ import anyio
 import pytest
 from fakefs import FaultyFs
 
-from seriatim_node import state
+from seriatim_node import admin, state
 from seriatim_node.admin import AdminSwitch
 from seriatim_node.state import AdminState, Lost, RealFs
 
@@ -406,9 +407,64 @@ def test_a_cancelled_call_still_commits(sdir):
 
     anyio.run(main)
     # The shield delivers the cancellation only after the publish; with no checkpoint after
-    # it, the call returns. Without the shield, `to_thread` raises on its return and the
-    # state is never published, so `sw.offline` above would be false.
+    # it, the call returns. Without the anyio shield, the scope's cancellation reaches the
+    # task as a plain `CancelledError` that `_to_completion` raises again after the publish;
+    # the scope can't tell it is its own, so it escapes `call` and neither outcome is recorded.
     assert outcome in (["returned"], ["cancelled"])
+
+
+@pytest.mark.td("AS14")
+def test_a_task_cancelled_directly_still_commits_under_the_lock(sdir):
+    """A server shutting down cancels the request's task with asyncio's `Task.cancel()`,
+    which anyio's shield does not stop (#232 F1), and may do it more than once."""
+    initialised(sdir)
+    fs = BlockingFs()
+    sw = switch(sdir, fs)
+
+    async def main() -> None:
+        task = asyncio.create_task(sw.set_offline("maintenance", "ops"))
+        while not fs.entered.is_set():
+            await asyncio.sleep(0.01)
+        for i in range(3):
+            task.cancel(f"shutdown {i}")
+            await asyncio.sleep(0.02)
+        # Still inside the write: not yet published, and the lock is still held.
+        assert not task.done()
+        assert not sw.offline and sw._lock.locked()
+        fs.release.set()
+        with pytest.raises(asyncio.CancelledError, match="^shutdown 0$"):
+            await task
+        # The cancellation is raised only after the publish, then the lock unwinds.
+        assert sw.offline and sw.persisted and sw.state == on_disk(sdir)
+        assert sw.state.reason == "maintenance" and sw.state.changed_by == "ops"
+        assert not sw._lock.locked()
+        assert (await sw.set_online("ops")).changed  # the lock is free
+
+    asyncio.run(main())
+
+
+def test_a_failed_write_after_a_direct_cancel_raises_its_own_error():
+    """`_to_completion` raises the work's own exception, not a pending cancellation."""
+
+    async def main() -> None:
+        started = asyncio.Event()
+        go = asyncio.Event()
+
+        async def boom() -> None:
+            started.set()
+            await go.wait()
+            raise OSError("disk")
+
+        task = asyncio.create_task(admin._to_completion(boom()))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done() and task.cancelling() == 1  # the cancel reached the wait
+        go.set()
+        with pytest.raises(OSError, match="disk"):
+            await task
+
+    asyncio.run(main())
 
 
 # --- concurrent calls (AS4) ------------------------------------------------------------------

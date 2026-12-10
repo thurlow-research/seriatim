@@ -7,7 +7,9 @@ whether it is persisted, and the order in which changes reach the file and then 
 - **One commit point.** A change takes the switch's own admin lock (never the gate's),
   writes the new state in a worker thread, then publishes it in one synchronous step on the
   event loop. Admission reads `offline` synchronously, so a publish and an admission never
-  interleave. From the write to the publish the work is shielded from cancellation.
+  interleave. From the write to the publish the work is shielded from cancellation: from
+  anyio's cancel scopes, and from asyncio's `Task.cancel()`, which a server shutting down
+  uses and anyio's shield does not stop (#232). The admin lock is held until the publish.
 - **Fail closed.** A lost or unreadable file starts the node offline in a new epoch, in
   memory only (`persisted` false), so the next call writes whatever it is.
 
@@ -17,13 +19,15 @@ from S4c-2c, and the traffic light and the unloader join it in S4c-3 (TD §9).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import anyio
 import anyio.to_thread
@@ -31,6 +35,29 @@ import anyio.to_thread
 from seriatim_node import state as st
 
 log = logging.getLogger(__name__)
+
+
+async def _to_completion[T](work: Coroutine[Any, Any, T]) -> T:
+    """Run `work` to its end in a task of its own, whatever cancels this task meanwhile.
+
+    anyio's shield holds off anyio's own cancellations only. A server shutting down cancels
+    the request's task with asyncio's `Task.cancel()`, once or more. Here each lands on
+    `asyncio.shield`, the work goes on, and the cancellation is raised again once the work
+    has ended (the first one, with its message), so the caller's `async with` releases the
+    admin lock only after the write and any publish. If the work itself raised, its error
+    wins over a pending cancellation. The same pattern as `proxy._uninterrupted`, returning
+    the work's value."""
+    task = asyncio.ensure_future(work)
+    pending: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as e:
+            pending = pending or e
+    result = task.result()
+    if pending is not None:
+        raise pending
+    return result
 
 
 @dataclass(frozen=True)
@@ -157,15 +184,21 @@ class AdminSwitch:
 
     async def _commit(self, cur: st.AdminState, new: st.AdminState) -> Result:
         """Persist in a worker thread, then publish, shielded from cancellation (REQ-19a,
-        "One commit point"). Called with the admin lock held."""
+        "One commit point"). Called with the admin lock held, which stays held until the
+        publish: the anyio shield keeps a cancel scope's cancellation off this task, and
+        `_to_completion` keeps a direct `Task.cancel()` from unwinding the lock early."""
         with anyio.CancelScope(shield=True):
-            written = await anyio.to_thread.run_sync(self._write, new)
-            if isinstance(written, st.FailedBefore):
-                log.error("admin state not changed: %s", written.error)
-                return Result(cur, changed=False, error=written.error)
-            # The commit point: one synchronous step, no await between it and the return.
-            self._state = new
-            self._persisted = isinstance(written, st.Written)
+            result = await _to_completion(self._persist_and_publish(cur, new))
+        return result
+
+    async def _persist_and_publish(self, cur: st.AdminState, new: st.AdminState) -> Result:
+        written = await anyio.to_thread.run_sync(self._write, new)
+        if isinstance(written, st.FailedBefore):
+            log.error("admin state not changed: %s", written.error)
+            return Result(cur, changed=False, error=written.error)
+        # The commit point: one synchronous step, no await between it and the return.
+        self._state = new
+        self._persisted = isinstance(written, st.Written)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
