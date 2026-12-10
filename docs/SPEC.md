@@ -1028,9 +1028,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     it classifies a request (a 505, a framing 400, a missing raw path's 500, `BAD_PATH`) have
     neither field.
     - The value is cut to its first 256 characters, counted as characters, not bytes, with
-      `…` (U+2026) added when it is longer, so a large body can't make a large line. The
+      `…` (U+2026) added when it is longer, so a large body can't make a large line. A lone
+      surrogate escape in it (`"\ud800"`) is shown as U+FFFD, as Ollama reads it. The
       holder's `model` in status (REQ-17) and the model the 422's `error` names (REQ-8) are
-      cut the same way. The limit is matched on the whole value, and the body is forwarded
+      cut and shown the same way. The limit is matched on the whole value, and the body is forwarded
       unchanged (REQ-7).
   - Never a request or response body, beyond that `model` value, never a credential, and
     never query values: the `path` field is the path without its query string, so a key put

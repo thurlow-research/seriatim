@@ -47,16 +47,20 @@ def fold(key: str) -> str:
 
 MODEL_SHOWN_MAX = 256  # the most characters of a request's `model` stored, logged or echoed
 CUT = "\u2026"  # …: marks a `model` cut to `MODEL_SHOWN_MAX`
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")  # what `json.loads` keeps of a lone `\ud800`
+REPLACEMENT = "\ufffd"  # what Go's decoder, and so Ollama, reads a lone surrogate as
 
 
 def shown_model(model: str) -> str:
     """`model` as the holder stores it, the log line writes it and the 422 echoes it (TD-slice-3
     §2.3, §2.4, §4): its first `MODEL_SHOWN_MAX` characters (code points, not bytes), then `…`
-    when it is longer. Only these copies are cut: matching reads the whole value, and the body
-    is sent unchanged (REQ-7)."""
-    if len(model) <= MODEL_SHOWN_MAX:
-        return model
-    return model[:MODEL_SHOWN_MAX] + CUT
+    when it is longer, with each lone surrogate (a `"\\ud800"` escape, which `json.loads`
+    keeps but UTF-8 can't encode) replaced by U+FFFD, as Go's decoder does, so status's UTF-8
+    `JSONResponse` can serialize the holder (#209). Only these copies change: matching reads
+    the whole value, and the body is sent unchanged (REQ-7)."""
+    if len(model) > MODEL_SHOWN_MAX:
+        model = model[:MODEL_SHOWN_MAX] + CUT
+    return _LONE_SURROGATE.sub(REPLACEMENT, model)
 
 
 class BadBody(ValueError):
