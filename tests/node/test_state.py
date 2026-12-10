@@ -296,6 +296,14 @@ UNREADABLE_CASES = {
     "bool-revision": json.dumps(_doc(revision=True)).encode(),
     "float-revision": json.dumps(_doc(revision=1.0)).encode(),
     "online-with-reason": json.dumps(_doc(offline=False)).encode(),
+    # A lone surrogate status could not encode as UTF-8 (#209, #231), in each string field.
+    "reason-lone-surrogate": json.dumps(_doc(reason="a\ud800")).encode(),
+    "since-lone-surrogate": json.dumps(_doc(since="\udfff")).encode(),
+    "changed-by-lone-surrogate": json.dumps(_doc(changed_by="k\ud800")).encode(),
+    # A reason the switch's route would have refused (REQ-19a's reason rule).
+    "reason-empty": json.dumps(_doc(reason="")).encode(),
+    "reason-too-long": json.dumps(_doc(reason="r" * 201)).encode(),
+    "reason-line-break": json.dumps(_doc(reason="a\nb")).encode(),
     "newline-epoch": json.dumps(_doc(epoch="a" * 32 + "\n")).encode(),
     "zero-newline-epoch": json.dumps(_doc(epoch="0" * 32 + "\n")).encode(),
     # Valid whichever copy wins, so only the duplicate check refuses it.

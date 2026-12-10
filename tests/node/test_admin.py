@@ -1,0 +1,457 @@
+"""The admin switch: its commit point, no-op rule, fail-closed start and recovery (SPEC
+REQ-19a; TD-slice-4c §2.2). S4c-2b tests `AdminSwitch` directly; the routes, the refusal
+step, status and health that use it are S4c-2c's (TD §9)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+
+import anyio
+import pytest
+from test_state import FaultyFs
+
+from seriatim_node import state
+from seriatim_node.admin import AdminSwitch
+from seriatim_node.state import AdminState, Lost, RealFs
+
+POSIX = sys.platform != "win32"
+T0 = 1_765_368_000.0  # 2025-12-10T12:00:00Z
+T0_TEXT = "2025-12-10T12:00:00Z"
+
+
+@pytest.fixture
+def sdir(tmp_path) -> Path:
+    d = tmp_path / "state"
+    d.mkdir(mode=0o700)
+    if POSIX:
+        os.chmod(d, 0o700)
+    return d
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = T0
+
+    def __call__(self) -> float:
+        self.t += 60
+        return self.t
+
+
+class CountingFs(RealFs):
+    def __init__(self) -> None:
+        self.opens = 0
+
+    def open_excl(self, path, mode):
+        self.opens += 1
+        return super().open_excl(path, mode)
+
+
+def initialised(sdir: Path) -> AdminState:
+    assert state.init_state(sdir, test_mode=True).outcome == "created"
+    loaded = state.load(sdir, test_mode=True)
+    assert isinstance(loaded, AdminState)
+    return loaded
+
+
+def switch(sdir: Path, fs: state.Fs = state.REAL_FS, **kw: object) -> AdminSwitch:
+    sw = AdminSwitch(sdir, test_mode=True, fs=fs, wall=Clock(), **kw)  # type: ignore[arg-type]
+    sw.start()
+    return sw
+
+
+def on_disk(sdir: Path) -> AdminState:
+    loaded = state.load(sdir, test_mode=True)
+    assert isinstance(loaded, AdminState)
+    return loaded
+
+
+# --- reads before start --------------------------------------------------------------------
+
+
+def test_reads_before_start_refuse(sdir):
+    sw = AdminSwitch(sdir, test_mode=True)
+    with pytest.raises(RuntimeError, match="start"):
+        _ = sw.offline
+
+
+# --- a change, and the no-op rule (AS17) -----------------------------------------------------
+
+
+@pytest.mark.td("AS17")
+def test_offline_then_online_commit_and_persist(sdir):
+    first = initialised(sdir)
+    sw = switch(sdir)
+    assert sw.persisted and not sw.offline
+
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.changed and r.error is None
+    assert r.state == AdminState(True, "maintenance", r.state.since, "ops", first.epoch, 1)
+    assert r.state.since is not None and r.state.since.endswith("Z")
+    assert sw.offline and sw.state == r.state == on_disk(sdir)
+
+    r = anyio.run(sw.set_online, "ops2")
+    assert r.changed
+    assert r.state == AdminState(False, None, r.state.since, "ops2", first.epoch, 2)
+    assert not sw.offline and sw.state == on_disk(sdir)
+
+
+@pytest.mark.td("AS17")
+def test_a_repeated_online_writes_nothing(sdir):
+    initialised(sdir)
+    fs = CountingFs()
+    sw = switch(sdir, fs)
+    before = sw.state
+    for key in ("ops", None, "other"):  # whatever the key
+        r = anyio.run(sw.set_online, key)
+        assert not r.changed and r.error is None and r.state == before
+    assert fs.opens == 0 and on_disk(sdir) == before
+
+
+@pytest.mark.td("AS17")
+def test_a_repeated_offline(sdir):
+    initialised(sdir)
+    fs = CountingFs()
+    sw = switch(sdir, fs)
+    first = anyio.run(sw.set_offline, "job A", "ops").state
+
+    same = anyio.run(sw.set_offline, "job A", "ops")  # nothing would change: a no-op
+    assert not same.changed and same.state == first and fs.opens == 1
+
+    other = anyio.run(sw.set_offline, "job B", "ops").state  # another reason
+    assert (other.reason, other.changed_by, other.since) == ("job B", "ops", first.since)
+    assert other.revision == first.revision + 1
+
+    by = anyio.run(sw.set_offline, "job B", "runner").state  # another key
+    assert (by.reason, by.changed_by, by.since) == ("job B", "runner", first.since)
+    assert by.revision == other.revision + 1
+
+    none = anyio.run(sw.set_offline, None, "runner").state  # no reason is a change too
+    assert none.reason is None and none.revision == by.revision + 1
+    assert fs.opens == 4 and on_disk(sdir) == none
+
+
+# --- the commit point's logging (AS33's switch half) ---------------------------------------
+
+
+@pytest.mark.td("AS33")
+def test_each_committed_change_logs_one_warning(sdir, caplog):
+    initialised(sdir)
+    sw = switch(sdir)
+    caplog.set_level(logging.DEBUG, logger="seriatim_node.admin")
+    anyio.run(sw.set_offline, "job A", "ops")
+    anyio.run(sw.set_offline, "job A", "ops")  # a no-op logs nothing
+    anyio.run(sw.set_online, "ops")
+    anyio.run(sw.set_online, "ops")
+    lines = [r for r in caplog.records if r.name == "seriatim_node.admin"]
+    assert [r.levelno for r in lines] == [logging.WARNING, logging.WARNING]
+    went, came = (r.getMessage() for r in lines)
+    assert "offline=True" in went and "'job A'" in went and "by key ops" in went
+    assert "was offline=False reason=None" in went
+    assert "offline=False" in came and "was offline=True reason='job A' by key ops" in came
+
+
+# --- persists across a restart (AS6) ---------------------------------------------------------
+
+
+@pytest.mark.td("AS6")
+def test_offline_survives_a_restart(sdir):
+    initialised(sdir)
+    sw = switch(sdir)
+    went = anyio.run(sw.set_offline, "maintenance", "ops").state
+    again = switch(sdir)
+    assert again.offline and again.persisted and again.state == went
+
+
+# --- a failed write (AS7, AS8: the switch's half) -------------------------------------------
+
+
+@pytest.mark.td("AS7")
+@pytest.mark.parametrize("step", ["open", "write", "fsync", "replace"])
+def test_a_fault_before_the_rename_changes_nothing(sdir, step, caplog):
+    initialised(sdir)
+    sw = switch(sdir, FaultyFs(step))
+    before = sw.state
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error and not r.changed and r.state == before
+    assert sw.state == before and sw.persisted and on_disk(sdir) == before
+    assert any(rec.levelno == logging.ERROR for rec in caplog.records)
+
+
+@pytest.mark.td("AS8")
+@pytest.mark.skipif(not POSIX, reason="the directory fsync is POSIX's")
+def test_a_fault_after_the_rename_publishes_and_a_resend_writes(sdir, caplog):
+    initialised(sdir)
+    fs = FaultyFs("fsync_dir", times=1)
+    sw = switch(sdir, fs)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error and r.changed and r.state.offline
+    assert sw.state == r.state and not sw.persisted  # memory takes the new state
+    assert on_disk(sdir) == r.state
+    assert any(
+        rec.levelno == logging.ERROR and "power loss" in rec.getMessage() for rec in caplog.records
+    )
+
+    fs.calls.clear()
+    again = anyio.run(sw.set_offline, "maintenance", "ops")  # the same call, re-sent
+    assert again.error is None and again.changed and "fsync_dir" in fs.calls
+    assert again.state.revision == r.state.revision + 1 and again.state.since == r.state.since
+    assert sw.persisted and on_disk(sdir) == again.state
+
+
+@pytest.mark.td("AS8")
+@pytest.mark.skipif(not POSIX, reason="the directory fsync is POSIX's")
+def test_an_online_after_a_fault_after_the_rename_writes_again(sdir):
+    initialised(sdir)
+    fs = FaultyFs("fsync_dir", times=2)
+    sw = switch(sdir, fs)
+    anyio.run(sw.set_offline, "maintenance", "ops")
+    came = anyio.run(sw.set_online, "ops")
+    assert came.error and not sw.offline and not sw.persisted
+    fs.calls.clear()
+    again = anyio.run(sw.set_online, "ops")  # not a no-op: memory is not persisted
+    assert again.changed and again.error is None and "fsync_dir" in fs.calls
+    assert sw.persisted and on_disk(sdir) == again.state
+
+
+# --- a fail-closed start (AS10, AS11: the startup half), and recovery (AS16) ------------------
+
+
+@pytest.mark.td("AS10")
+def test_an_unreadable_file_starts_offline(sdir, caplog):
+    (sdir / state.FILE_NAME).write_bytes(b"{not json")
+    sw = switch(sdir)
+    s = sw.state
+    assert sw.offline and not sw.persisted
+    assert (s.reason, s.changed_by, s.revision) == ("state file unreadable", None, 0)
+    assert s.since == "2025-12-10T12:01:00Z"  # the startup time
+    assert len(s.epoch) == 32 and s.epoch != state.ZERO_EPOCH
+    assert any(
+        rec.levelno == logging.ERROR and "state file unreadable" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.td("AS11")
+@pytest.mark.parametrize("what", ["file", "directory"])
+def test_a_missing_file_or_directory_starts_offline(sdir, what, caplog):
+    if what == "directory":
+        os.rmdir(sdir)
+    sw = switch(sdir)
+    assert sw.offline and sw.state.reason == "state file missing" and not sw.persisted
+    assert any(rec.levelno == logging.ERROR for rec in caplog.records)
+
+
+def test_each_fail_closed_start_is_a_new_epoch(sdir):
+    assert switch(sdir).state.epoch != switch(sdir).state.epoch
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.parametrize("call", ["online", "offline"])
+def test_recovery_writes_revision_1_in_the_new_epoch(sdir, call):
+    (sdir / state.FILE_NAME).write_bytes(b"[]")
+    sw = switch(sdir)
+    epoch = sw.state.epoch
+    if call == "online":
+        r = anyio.run(sw.set_online, "ops")
+        assert not r.state.offline and r.state.reason is None
+    else:
+        # Even with the same reason and key as the in-memory state: it is not persisted.
+        r = anyio.run(sw.set_offline, "state file unreadable", None)
+        assert r.state.offline and r.state.since == sw.state.since
+    assert r.changed and r.error is None
+    assert (r.state.epoch, r.state.revision) == (epoch, 1)
+    assert sw.persisted and on_disk(sdir) == r.state
+
+
+@pytest.mark.td("AS16")
+def test_test_mode_recreates_a_missing_directory(tmp_path):
+    sdir = tmp_path / "state"
+    sw = switch(sdir)
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is None and on_disk(sdir) == r.state
+    if POSIX:
+        assert os.stat(sdir).st_mode & 0o777 == 0o700
+
+
+@pytest.mark.td("AS16")
+def test_production_never_recreates_a_missing_directory(tmp_path):
+    sdir = tmp_path / "state"
+    sw = AdminSwitch(sdir, test_mode=False, wall=Clock())
+    sw.start()
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error == state.NO_DIRECTORY and not r.changed
+    assert sw.offline and not sdir.exists()
+
+
+def test_stale_temporary_files_are_removed_after_a_good_read(sdir):
+    initialised(sdir)
+    stale = sdir / f"{state.FILE_NAME}.1.deadbeef.tmp"
+    stale.write_bytes(b"x")
+    switch(sdir)
+    assert not stale.exists()
+
+
+def test_stale_temporary_files_are_left_when_the_read_fails(sdir):
+    (sdir / state.FILE_NAME).write_bytes(b"[]")
+    stale = sdir / f"{state.FILE_NAME}.1.deadbeef.tmp"
+    stale.write_bytes(b"x")
+    switch(sdir)
+    assert stale.exists()
+
+
+# --- a crash between persisting and publishing (AS15) ----------------------------------------
+
+
+class Crash(BaseException):
+    pass
+
+
+class CrashAfterPersist(AdminSwitch):
+    def _write(self, new):
+        result = super()._write(new)
+        raise Crash(result)
+
+
+@pytest.mark.td("AS15")
+def test_a_crash_between_persisting_and_publishing(sdir):
+    initialised(sdir)
+    sw = CrashAfterPersist(sdir, test_mode=True, wall=Clock())
+    sw.start()
+    with pytest.raises(Crash):
+        anyio.run(sw.set_offline, "maintenance", "ops")
+    assert not sw.offline  # never published
+    nxt = switch(sdir)  # the next process
+    assert nxt.offline and nxt.state.reason == "maintenance" and nxt.state.revision == 1
+
+
+# --- cancellation (AS14) ---------------------------------------------------------------------
+
+
+class BlockingFs(RealFs):
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def fsync(self, fd):
+        self.entered.set()
+        assert self.release.wait(10)
+        super().fsync(fd)
+
+
+@pytest.mark.td("AS14")
+def test_a_cancelled_call_still_commits(sdir):
+    initialised(sdir)
+    fs = BlockingFs()
+    sw = switch(sdir, fs)
+    outcome: list[str] = []
+
+    async def main() -> None:
+        scope = anyio.CancelScope()
+
+        async def call() -> None:
+            with scope:
+                await sw.set_offline("maintenance", "ops")
+                outcome.append("returned")
+            if scope.cancelled_caught:
+                outcome.append("cancelled")
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call)
+            while not fs.entered.is_set():
+                await anyio.sleep(0.01)
+            scope.cancel()
+            await anyio.sleep(0.05)
+            assert not sw.offline  # still inside the write: not yet published
+            fs.release.set()
+        # Before any restart, the live process's published state equals the file.
+        assert sw.offline and sw.state == on_disk(sdir)
+        assert not sw._lock.locked()
+        assert (await sw.set_online("ops")).changed  # the lock is free
+
+    anyio.run(main)
+    # The shield delivers the cancellation only after the publish; with no checkpoint after
+    # it, the call returns. Without the shield, `to_thread` raises on its return and the
+    # state is never published, so `sw.offline` above would be false.
+    assert outcome in (["returned"], ["cancelled"])
+
+
+# --- concurrent calls (AS4) ------------------------------------------------------------------
+
+
+class JitterFs(RealFs):
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+
+    def fsync(self, fd):
+        time.sleep(self.rng.random() * 0.002)
+        super().fsync(fd)
+
+
+@pytest.mark.td("AS4")
+@pytest.mark.parametrize("seed", range(50))
+def test_concurrent_offline_and_online_agree(sdir, seed):
+    initialised(sdir)
+    rng = random.Random(seed)
+    sw = switch(sdir, JitterFs(rng))
+    calls = [rng.choice(["offline", "online"]) for _ in range(8)]
+    committed: list[AdminState] = []
+
+    async def one(i: int, what: str) -> None:
+        await anyio.sleep(rng.random() * 0.002)
+        if what == "offline":
+            r = await sw.set_offline(f"job {i % 3}", "ops")
+        else:
+            r = await sw.set_online("ops")
+        assert r.error is None
+        if r.changed:
+            committed.append(r.state)
+
+    async def main() -> None:
+        async with anyio.create_task_group() as tg:
+            for i, what in enumerate(calls):
+                tg.start_soon(one, i, what)
+
+    anyio.run(main)
+    assert sw.state == on_disk(sdir)
+    assert sw.state.revision == len(committed)
+    if committed:
+        assert committed[-1] == sw.state  # the last to commit is what both hold
+        assert [s.revision for s in committed] == list(range(1, len(committed) + 1))
+
+
+# --- the reason rule (REQ-19a; the route's 400s are AS20, S4c-2c) ---------------------------
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [None, "r" * 200, "a", "café", "naïve ✓ €", "job-42: render (video)"],
+)
+def test_acceptable_reasons(reason):
+    assert state.reason_problem(reason) is None
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["", "r" * 201, "a\x07b", "a\nb", "a b", "a​b", "a\ud800", 3, [], {}],
+)
+def test_unacceptable_reasons(reason):
+    assert state.reason_problem(reason)
+
+
+def test_an_accepted_non_ascii_reason_round_trips(sdir):
+    initialised(sdir)
+    sw = switch(sdir)
+    r = anyio.run(sw.set_offline, "naïve ✓ €", "ops")
+    assert on_disk(sdir) == r.state and switch(sdir).state.reason == "naïve ✓ €"
+
+
+def test_lost_is_never_published_as_persisted(sdir):
+    sw = AdminSwitch(sdir, test_mode=True, load=lambda *a, **k: Lost("state file missing", "x"))
+    sw.start()
+    assert sw.offline and not sw.persisted

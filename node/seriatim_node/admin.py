@@ -1,0 +1,190 @@
+"""The admin offline/online switch: its lock and its one commit point (SPEC REQ-19a;
+TD-slice-4c §2.2).
+
+`state.py` owns the file. This module owns what the process believes: the published state,
+whether it is persisted, and the order in which changes reach the file and then memory.
+
+- **One commit point.** A change takes the switch's own admin lock (never the gate's),
+  writes the new state in a worker thread, then publishes it in one synchronous step on the
+  event loop. Admission reads `offline` synchronously, so a publish and an admission never
+  interleave. From the write to the publish the work is shielded from cancellation.
+- **Fail closed.** A lost or unreadable file starts the node offline in a new epoch, in
+  memory only (`persisted` false), so the next call writes whatever it is.
+
+S4c-2b builds the switch itself. The routes, the refusal step, status and health use it
+from S4c-2c, and the traffic light and the unloader join it in S4c-3 (TD §9).
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import anyio
+import anyio.to_thread
+
+from seriatim_node import state as st
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Result:
+    """A call's outcome. `error` is set for a failed write (500 `INTERNAL`); `state` is then
+    what memory holds afterwards: unchanged before the rename, the new state after it."""
+
+    state: st.AdminState
+    changed: bool
+    error: str | None = None
+
+
+def _rfc3339(t: float) -> str:
+    return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class AdminSwitch:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        test_mode: bool = False,
+        fs: st.Fs = st.REAL_FS,
+        platform: str = sys.platform,
+        wall: Callable[[], float] = time.time,
+        load: Callable[..., st.AdminState | st.Lost] = st.load,
+    ) -> None:
+        self._dir = directory
+        self._test_mode = test_mode
+        self._fs = fs
+        self._platform = platform
+        self._wall = wall
+        self._load = load
+        self._lock = anyio.Lock()
+        self._state: st.AdminState | None = None
+        self._persisted = False
+
+    # --- reads (synchronous, on the event loop) ----------------------------------------------
+
+    @property
+    def state(self) -> st.AdminState:
+        if self._state is None:
+            raise RuntimeError("AdminSwitch.start() has not run")
+        return self._state
+
+    @property
+    def offline(self) -> bool:
+        """Read by the proxy's synchronous refusal step (TD §3)."""
+        return self.state.offline
+
+    @property
+    def persisted(self) -> bool:
+        return self._persisted
+
+    # --- startup --------------------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Read the file, before the first admission (TD §3). Lost or unreadable state fails
+        closed: offline, a new epoch, revision 0, in memory only (REQ-19a)."""
+        loaded = self._load(self._dir, test_mode=self._test_mode, platform=self._platform)
+        if isinstance(loaded, st.Lost):
+            self._state = st.AdminState(
+                offline=True,
+                reason=loaded.reason,
+                since=_rfc3339(self._wall()),
+                changed_by=None,
+                epoch=st.new_epoch(),
+                revision=0,
+            )
+            self._persisted = False
+            log.error(
+                "admin state lost (%s: %s); the node starts offline in a new epoch until an "
+                "explicit offline or online call",
+                loaded.reason,
+                loaded.detail,
+            )
+            return
+        self._state = loaded
+        self._persisted = True
+        # Decided: only after a good read, because a directory that failed the ownership
+        # check is not ours to change.
+        st.remove_stale(self._dir, self._fs)
+
+    # --- changes --------------------------------------------------------------------------------
+
+    async def set_offline(self, reason: str | None, key_id: str | None) -> Result:
+        """`reason` has passed `state.reason_problem` (the route checks it)."""
+        async with self._lock:
+            cur = self.state
+            if cur.offline:
+                if self._persisted and cur.reason == reason and cur.changed_by == key_id:
+                    return Result(cur, changed=False)
+                # Keeps `since` (REQ-19a), after a fail-closed start too: the node has been
+                # offline since it started.
+                new = replace(cur, reason=reason, changed_by=key_id, revision=cur.revision + 1)
+            else:
+                new = st.AdminState(
+                    offline=True,
+                    reason=reason,
+                    since=_rfc3339(self._wall()),
+                    changed_by=key_id,
+                    epoch=cur.epoch,
+                    revision=cur.revision + 1,
+                )
+            return await self._commit(cur, new)
+
+    async def set_online(self, key_id: str | None) -> Result:
+        async with self._lock:
+            cur = self.state
+            if not cur.offline and self._persisted:
+                return Result(cur, changed=False)
+            new = st.AdminState(
+                offline=False,
+                reason=None,
+                since=_rfc3339(self._wall()),
+                changed_by=key_id,
+                epoch=cur.epoch,
+                revision=cur.revision + 1,  # 1 after a fail-closed start (REQ-19a)
+            )
+            return await self._commit(cur, new)
+
+    async def _commit(self, cur: st.AdminState, new: st.AdminState) -> Result:
+        """Persist in a worker thread, then publish, shielded from cancellation (REQ-19a,
+        "One commit point"). Called with the admin lock held."""
+        with anyio.CancelScope(shield=True):
+            written = await anyio.to_thread.run_sync(self._write, new)
+            if isinstance(written, st.FailedBefore):
+                log.error("admin state not changed: %s", written.error)
+                return Result(cur, changed=False, error=written.error)
+            # The commit point: one synchronous step, no await between it and the return.
+            self._state = new
+            self._persisted = isinstance(written, st.Written)
+        if isinstance(written, st.FailedAfter):
+            log.error(
+                "admin state changed to offline=%s but may not survive a power loss: %s",
+                new.offline,
+                written.error,
+            )
+            return Result(new, changed=True, error=written.error)
+        log.warning(
+            "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
+            "epoch %s revision %d)",
+            new.offline,
+            new.reason,
+            new.changed_by,
+            cur.offline,
+            cur.reason,
+            cur.changed_by,
+            new.epoch,
+            new.revision,
+        )
+        return Result(new, changed=True)
+
+    def _write(self, new: st.AdminState) -> st.WriteResult:
+        return st.write_atomic(
+            self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
+        )

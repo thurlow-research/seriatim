@@ -115,7 +115,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 
 - **The file** is one JSON object with exactly the six fields and a `format: 1` key.
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
-  characters or is the zero epoch, a negative revision, an `offline: false` with a reason)
+  characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
+  a reason the switch's route would refuse, or a string field holding a lone surrogate,
+  which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
 - **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
@@ -147,7 +149,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   as Windows has no ownership check here (the installer's ACL is REQ-57's); a junction
   there is the installer's to prevent.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
-  removed at startup, after the file is read.
+  removed at startup, after the file is read, and only when it was read: a directory that
+  failed the ownership check is not the sidecar's to change, and a lost state's directory
+  is left for the operator to inspect. Decided (S4c-2b); reply to overrule.
 - **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,
   fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
   inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
