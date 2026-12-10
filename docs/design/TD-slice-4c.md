@@ -1,6 +1,6 @@
 # TD — Slice 4c: durable admin state, and handing the GPU over
 
-**Status:** draft; Revision 2. **Date:** 2026-12-10. The design for ADR-001 §10's S4c row
+**Status:** draft; Revision 3. **Date:** 2026-12-10. The design for ADR-001 §10's S4c row
 (issue #39, part of #30), with the three GPU-sharing rulings that target this slice folded
 in: #131 (a `control` key scope, option a), #133 (always unload on offline; the traffic
 light) and #134 (report other programs' GPU memory on online, option b). #132 (offline
@@ -31,6 +31,13 @@ still listed is waited for before it counts as a failure, and failures log on ch
 capacity sample (§2.5); the switch routes' body rules and log line (§2.6); and the tests
 that could not fail or could not be written (AS3, AS14, AS24), with new ones for health,
 redaction, logging and the settings (AS31–AS34).
+
+**Revision 3** applies the overseer's review of revision 2: `online`'s fresh sample comes
+from a new `CapacitySampler.fresh()`, since `get()` may return a cached or in-flight
+measurement from before the commit. It numbers measurements rather than comparing clock
+readings, joins one started after the call, and a no-op `online` reports a fresh sample
+too (§1, §2.5, §9, AS29). And AS32 no longer gives an
+`infer` key the switch's 200, which AS20 refuses with 403.
 
 ## 0. Scope
 
@@ -79,7 +86,8 @@ reply to overrule).
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one (S4c-1); P13 (S4c-4) |
-| 11 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py` and the config tests |
+| 11 | `node/seriatim_node/capacity.py` | `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py` and the config tests |
 
 ## 2. Modules and functions
 
@@ -275,13 +283,47 @@ silent gap.
   Apple, where other programs' memory can't be attributed (REQ-16).
 - **The `online` response** (`OnlineResult`) is the `AdminState` plus `gpu`: per device
   `{index, other_used_bytes, total_bytes}` and the sample's `measured_at`. After the commit
-  point, `online` awaits `CapacitySampler.get()`, which runs a fresh probe within the
-  probe's own deadline (S4b), and reports that sample. A probe that fails, or a node with
-  no capacity probe, gives `gpu: null` with `gpu_error`. On Apple the report has no device
+  point (or, for a no-op `online`, once the no-op is decided), `online` awaits
+  `CapacitySampler.fresh()` and reports that sample. A probe that fails, or a node with no
+  capacity probe, gives `gpu: null` with `gpu_error`. On Apple the report has no device
   rows (REQ-16), so `gpu.devices` is empty. Decided: a fresh sample, because the sampler
   measures only when asked, so its last sample can be hours old and taken before the
   other program started, which is the case #134 exists for. The commit is not delayed;
   only the 200 waits for the probe. Reply to overrule.
+- **`CapacitySampler.fresh()`** (new in `capacity.py`, S4c-3) returns the document of a
+  measurement that started after the call. `get()` can't do this: it returns the cached
+  document for up to 5 s and joins a measurement already running, either of which may
+  have started before the commit.
+  - **The measurement number.** The sampler numbers its measurements 1, 2, 3, … as
+    `_start` begins them. `_Run` and the cache carry the number of the measurement behind
+    them. A document no measurement produced (the held thread's `TIMED_OUT`, a thread
+    that could not start) carries 0. `fresh()` reads the last number `n` when it is
+    called. Everything runs on the one event loop, and `online` calls it after
+    publishing, so a measurement numbered above `n` started after the commit. A counter
+    rather than a clock reading, because instants from two injected clocks, or two
+    readings in one coarse tick of Windows' `monotonic`, can't order the start against
+    the commit.
+  - **Then, repeatedly, the first rule that applies:**
+    - a cached document numbered above `n` is returned;
+    - a running measurement numbered above `n` is joined, as `get()` joins one, so two
+      `online` calls share one new probe;
+    - a running measurement numbered `n` or below is awaited within its `give_up`,
+      because the sampler runs one probe thread at a time, and then the rules are tried
+      again. If it passes its `give_up`, it is given up on as `get()` does (`_give_up`),
+      so the thread is held;
+    - a held thread gives the `TIMED_OUT` document, as `get()` does, and `online` answers
+      `gpu: null` with `gpu_error`;
+    - otherwise a new measurement starts, as in `get()`. A thread that can't start gives
+      its failure document.
+  - **The bound:** the wait is at most two of the probe's `timeout_s + GRACE_S`, one for
+    the earlier measurement and one for the new one.
+  - **Unchanged:** `fresh()`'s result is cached by `_store`, so a `get()` within 5 s
+    returns it. `get()` keeps its cache age, its sharing of a running measurement and
+    its held-thread rule (REQ-16, TD-slice-4b).
+
+  Decided: wait for the earlier measurement rather than start a second thread beside it,
+  because S4b allows one probe thread at a time and a second would double the load on a
+  probe that may already be slow. Reply to overrule.
 - **The warning:** `online` logs a `WARNING` naming each device whose `other_used_bytes` is
   above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1). Health is
   unchanged (REQ-16's Phase 1 rule).
@@ -403,10 +445,10 @@ Each lands in the PR whose code it describes (docs with code):
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
-| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs), per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
+| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two concurrent `online` calls after the commit share one new probe; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
-| AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` and the switch's 200 carry `reason` and `changed_by` as null; with an `admin` key, both are shown | 5, 17, 19a, #131 |
+| AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's 400 and 403 lines are `rejected` at `INFO` with the request's method | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
@@ -426,7 +468,7 @@ Each PR branches from `main`; none is stacked.
 | S4c-0 | this TD (docs only) | none |
 | S4c-1 | `state.py`, `init-state`, the state directory setting and ownership check; the PPE's state volume per node, with `ppe up` running `init-state` when it creates one, so that S4c-2's startup read finds an online state and P1–P12 keep passing | AS7–AS13, AS34 (its state-directory part) |
 | S4c-2 | `admin.py`'s switch (no unloader yet), the startup read, the routes and their bodies, the refusal step, status and health, redaction, the `control` scope, REQ-19a's SPEC text for these | AS1–AS6, AS14–AS22, AS31–AS33 |
-| S4c-3 | the light, the unloader, `other_used_bytes`, the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
+| S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
 An ID split between two PRs (AS34) is marked by the first and completed by the second. In
