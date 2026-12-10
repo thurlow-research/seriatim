@@ -409,7 +409,10 @@ def test_k_oas1_seriatim_paths_declare_a_scope(contract):
         if not _is_seriatims(path):
             continue
         assert "x-seriatim-gate" not in op, (method, path)
-        assert op["x-seriatim-scope"] in {"none", "infer", "admin"}, (method, path)
+        assert op["x-seriatim-scope"] in {"none", "any", "infer", "control", "admin"}, (
+            method,
+            path,
+        )
         if path in S1_SERIATIM_PATHS:
             route = classify(method, _raw(path))
             assert route == Route(Kind.SERIATIM, Scope(op["x-seriatim-scope"]), True, 200)

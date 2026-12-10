@@ -194,7 +194,7 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
 **Decision.**
 - **Keys.** 256-bit random keys. Nodes store SHA-256 hashes, compared in constant time against
   every configured hash.
-- **Scopes.** `infer` or `admin` (ruling Q5). The scope a route needs comes from the same
+- **Scopes.** `infer` or `admin` (ruling Q5), and `control` for the sidecar's offline/online switch only (#131, TD-slice-4c §2.4). The scope a route needs comes from the same
   `classify()` that decides admission, so authorisation and the gate can't disagree. Unknown
   endpoints need `admin`.
 - **Ambiguous credentials are rejected.** That covers more than one `Authorization` header,

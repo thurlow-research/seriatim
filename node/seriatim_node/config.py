@@ -93,7 +93,7 @@ class KeyConfig(BaseModel):
     """One `[[keys]]` table in the TOML file (TD-slice-2 §2.2, §6)."""
 
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,31}$")  # Q3
-    scope: Literal["infer", "admin"]
+    scope: Literal["infer", "control", "admin"]
     sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
 
     model_config = ConfigDict(extra="forbid")

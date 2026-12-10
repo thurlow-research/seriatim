@@ -420,7 +420,7 @@ Each lands in the PR whose code it describes (docs with code):
   `cleared_at` (S4c-3); the `control` scope on the switch (S4c-2).
 - **REQ-12b, REQ-57, REQ-58 (the PPE's part):** the PPE's state volume and its
   `init-state` (S4c-1).
-- **REQ-5, REQ-14, §6.1a:** the `control` scope and its column (S4c-2).
+- **REQ-5, REQ-14, §6.1a:** the `control` scope and its column (S4c-2a).
 - **REQ-7:** the sidecar's own unload requests to Ollama are named, and are not client
   bodies (S4c-3).
 - **REQ-16, REQ-17:** `other_used_bytes`; the `online` response's `gpu` (S4c-3).
@@ -484,7 +484,8 @@ Each PR branches from `main`; none is stacked.
 |---|---|---|
 | S4c-0 | this TD (docs only) | none |
 | S4c-1 | `state.py`, `init-state`, the state directory setting and ownership check; the PPE's state volume per node, with `ppe up` running `init-state` when it creates one, so that S4c-2's startup read finds an online state and P1–P12 keep passing | AS7–AS13, AS34 (its state-directory part) |
-| S4c-2 | `admin.py`'s switch (no unloader yet), the startup read, the routes and their bodies, the refusal step, status and health, redaction, the `control` scope, REQ-19a's SPEC text for these | AS1–AS6, AS14–AS22, AS31–AS33 |
+| S4c-2a | the `control` scope (§2.4): `Scope.CONTROL` and `ANY_KEY`, `allows`, the keyring, `[[keys]]` and `keygen --scope control`, status needing any key, the 403 naming the scope a route needs, the contract's scope values, REQ-5, REQ-14 and §6.1a, §6.2's text | AS22 |
+| S4c-2b | `admin.py`'s switch (no unloader yet), the startup read, the routes and their bodies, the refusal step, status and health, redaction, REQ-19a's SPEC text for these | AS1–AS6, AS14–AS21, AS31–AS33 |
 | S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 

@@ -63,6 +63,8 @@ class Scope(StrEnum):
     NONE = "none"
     INFER = "infer"
     ADMIN = "admin"
+    CONTROL = "control"  # the offline/online switch only (TD-slice-4c §2.4, #131)
+    ANY_KEY = "any"  # internal: any configured key; no key has it (TD-slice-4c §2.4)
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class SeriatimPath:
 SERIATIM_ROUTES: Mapping[bytes, SeriatimPath] = MappingProxyType(
     {
         b"/seriatim/health": SeriatimPath(frozenset({"GET"}), Scope.NONE),
-        b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.INFER),
+        b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.ANY_KEY),
     }
 )
 UNGATED_INFER: frozenset[tuple[str, bytes]] = frozenset(

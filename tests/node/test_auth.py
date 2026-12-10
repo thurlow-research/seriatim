@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -287,9 +288,15 @@ def test_match_refuses_near_misses() -> None:
 def test_allows_every_pair() -> None:
     """A2 (REQ-14): only an `infer` key needing `admin` is refused; an `admin` key may use
     `infer` routes. (A `NONE` "have" is not a key scope; it is checked for completeness.)"""
+    keys = {Scope.INFER, Scope.CONTROL, Scope.ADMIN}
     for have in Scope:
         for need in Scope:
-            want = need is Scope.NONE or have is Scope.ADMIN or need is have
+            want = (
+                need is Scope.NONE
+                or (need is Scope.ANY_KEY and have in keys)
+                or (have is Scope.ADMIN and need is not Scope.ANY_KEY)
+                or (need is have and need in keys)
+            )
             assert allows(have, need) is want, (have, need)
     assert allows(Scope.INFER, Scope.NONE) is True
     assert allows(Scope.INFER, Scope.INFER) is True
@@ -299,6 +306,57 @@ def test_allows_every_pair() -> None:
     assert allows(Scope.ADMIN, Scope.ADMIN) is True
     assert allows(Scope.NONE, Scope.INFER) is False
     assert allows(Scope.NONE, Scope.ADMIN) is False
+
+
+@pytest.mark.td("AS22")
+def test_allows_the_control_scope() -> None:
+    """AS22 (TD-slice-4c §2.4, #131): a `control` key passes `control` routes and the
+    any-key ones, and nothing that needs `infer` or `admin`, so it never reaches Ollama; an
+    `admin` key passes `control` routes; an `infer` key passes any-key routes but not
+    `control` ones. No scope that is not a key's (`none`, `any`) passes an any-key route."""
+    assert allows(Scope.CONTROL, Scope.CONTROL) is True
+    assert allows(Scope.CONTROL, Scope.ANY_KEY) is True
+    assert allows(Scope.CONTROL, Scope.NONE) is True
+    assert allows(Scope.CONTROL, Scope.INFER) is False
+    assert allows(Scope.CONTROL, Scope.ADMIN) is False
+    assert allows(Scope.ADMIN, Scope.CONTROL) is True
+    assert allows(Scope.ADMIN, Scope.ANY_KEY) is True
+    assert allows(Scope.INFER, Scope.CONTROL) is False
+    assert allows(Scope.INFER, Scope.ANY_KEY) is True
+    assert allows(Scope.NONE, Scope.ANY_KEY) is False
+    assert allows(Scope.ANY_KEY, Scope.ANY_KEY) is False
+    assert allows(Scope.NONE, Scope.CONTROL) is False
+
+
+@pytest.mark.td("AS22")
+def test_authorise_a_control_key() -> None:
+    """AS22: through `authorise`, a `control` key is FORBIDDEN on every Ollama route class
+    (gated and ungated `infer`, ungated `admin`, unknown pairs) and allowed on status, whose
+    route needs any key; an `infer` key is allowed on status too."""
+    infer_key, admin_key, control_key = new_key(), new_key(), new_key()
+    ring = Keyring(
+        [
+            KeyEntry("client-a", Scope.INFER, hashlib.sha256(infer_key.encode()).digest()),
+            KeyEntry("ops", Scope.ADMIN, hashlib.sha256(admin_key.encode()).digest()),
+            KeyEntry("hand", Scope.CONTROL, hashlib.sha256(control_key.encode()).digest()),
+        ]
+    )
+    for method, path in [
+        ("GET", b"/api/tags"),
+        ("POST", b"/api/chat"),
+        ("POST", b"/api/pull"),
+        ("POST", b"/api/create"),
+        ("OPTIONS", b"/api/tags"),
+    ]:
+        decision = authorise(classify(method, path), bearer(control_key), ring)
+        assert decision == Decision(
+            Verdict.FORBIDDEN, Principal("hand", Scope.CONTROL), None, False
+        ), (method, path)
+    status = classify("GET", b"/seriatim/status")
+    assert status.scope is Scope.ANY_KEY
+    for key in (infer_key, admin_key, control_key):
+        assert authorise(status, bearer(key), ring).verdict is Verdict.ALLOW
+    assert authorise(status, [], ring).verdict is Verdict.MISSING
 
 
 @pytest.mark.td("A2")
@@ -322,9 +380,13 @@ def test_keyring_refuses_bad_entries() -> None:
 
 @pytest.mark.td("A2")
 def test_keyring_refuses_a_bad_scope_or_digest() -> None:
-    """A2 (S2-1 detail): an entry's scope is `infer` or `admin`, and its digest is 32 bytes."""
-    with pytest.raises(ValueError, match=r"^key 'k': the scope must be infer or admin$"):
-        Keyring([KeyEntry("k", Scope.NONE, digest(0))])
+    """A2 (S2-1 detail): an entry's scope is `infer`, `control` or `admin` (TD-slice-4c
+    §2.4: never `none` or the internal `any`), and its digest is 32 bytes."""
+    for scope in (Scope.NONE, Scope.ANY_KEY):
+        with pytest.raises(
+            ValueError, match=r"^key 'k': the scope must be infer, control or admin$"
+        ):
+            Keyring([KeyEntry("k", scope, digest(0))])
     for size in (0, 31, 33, 64):
         with pytest.raises(ValueError, match=r"^key 'k': the digest must be 32 bytes$"):
             Keyring([KeyEntry("k", Scope.INFER, b"\x01" * size)])
@@ -379,7 +441,7 @@ def test_authorise_reads_every_other_seriatim_route() -> None:
     """§2.1 step 2 covers health only: a `/seriatim/*` 404 or 405, and a known `/seriatim/*`
     route with another scope, `GET /seriatim/status` (TD-slice-4a §2.5), need a key."""
     ring = ring_of(new_key(), new_key())
-    assert classify("GET", b"/seriatim/status") == Route(Kind.SERIATIM, Scope.INFER, True, 200)
+    assert classify("GET", b"/seriatim/status") == Route(Kind.SERIATIM, Scope.ANY_KEY, True, 200)
     for route in (
         classify("GET", b"/seriatim/status"),
         classify("POST", b"/seriatim/status"),
@@ -526,6 +588,21 @@ def test_an_upper_case_sha256_is_the_same_key(tmp_path) -> None:
     assert upper.keys[0].sha256 == sha(key).upper()
     assert bytes.fromhex(upper.keys[0].sha256) == bytes.fromhex(lower.keys[0].sha256)
     assert keyring(upper).match(key.encode("ascii")) == Principal("a", Scope.INFER)
+
+
+@pytest.mark.td("AS22")
+def test_a_control_table_loads_and_an_unknown_scope_is_refused(tmp_path) -> None:
+    """AS22 (TD-slice-4c §2.4, #131): `scope = "control"` in `[[keys]]` loads as a `control`
+    key; `any`, the internal any-key scope, and `none` are still refused as unknown."""
+    key = new_key()
+    settings = load_settings(
+        config_file(tmp_path, table(id="hand", scope="control", sha256=sha(key)))
+    )
+    assert settings.keys[0].scope == "control"
+    assert keyring(settings).match(key.encode("ascii")) == Principal("hand", Scope.CONTROL)
+    for scope in ("any", "none", "Control"):
+        message = refused(config_file(tmp_path, table(id="a", scope=scope, sha256=sha(key))))
+        assert message.startswith(f"{KEYS}[0].scope: "), (scope, message)
 
 
 MISSING = object()  # a field left out of the table
@@ -923,6 +1000,20 @@ def test_keygen_prints_a_key_and_its_table(keygen_only, capsys) -> None:
     keygen_only.untouched()
 
 
+@pytest.mark.td("AS22")
+def test_keygen_prints_a_control_key_the_keyring_accepts(keygen_only, capsys) -> None:
+    """AS22 (TD-slice-4c §2.4, #131): `keygen --scope control` prints a key whose table, read
+    back, gives a keyring entry of scope `control` that matches the key."""
+    assert app.main(["keygen", "--id", "hand", "--scope", "control"]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    key = printed_key(out, "hand", "control")
+    table = tomllib.loads(out.split("\n\n", 1)[1])["keys"][0]
+    ring = Keyring([KeyEntry(table["id"], Scope(table["scope"]), bytes.fromhex(table["sha256"]))])
+    assert ring.match(key.encode("ascii")) == Principal("hand", Scope.CONTROL)
+    keygen_only.untouched()
+
+
 @pytest.mark.td("A5")
 def test_keygen_writes_to_the_stream_it_is_given(keygen_only, capsys) -> None:
     out = io.StringIO()
@@ -995,7 +1086,9 @@ def test_keygen_refuses_bad_arguments(keygen_only, capsys, argv, error) -> None:
     assert app.main(["keygen", *argv]) == 2
     out, err = capsys.readouterr()
     assert out == ""  # no key
-    assert err.startswith("usage: seriatim-node keygen --id ID --scope {infer,admin}\n"), err
+    assert err.startswith("usage: seriatim-node keygen --id ID --scope {infer,control,admin}\n"), (
+        err
+    )
     assert "seriatim-node keygen: error: " in err and error in err, err
     if error.endswith("\n"):  # the messages keygen writes itself are checked whole
         assert err.endswith(f"seriatim-node keygen: error: {error}"), err
@@ -1006,7 +1099,7 @@ def test_keygen_refuses_bad_arguments(keygen_only, capsys, argv, error) -> None:
 @pytest.mark.td("A5")
 @pytest.mark.parametrize("argv", [["nope"], ["serve"], ["--id", "a"], ["", "keygen"]])
 def test_main_refuses_any_other_command(keygen_only, capsys, argv) -> None:
-    usage = "usage: seriatim-node [keygen --id <id> --scope infer|admin | init-state]\n"
+    usage = "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state]\n"
     assert app.USAGE + "\n" == usage
     assert capsys.readouterr() == ("", "")
     assert app.main(argv) == 2
@@ -1017,4 +1110,4 @@ def test_main_refuses_any_other_command(keygen_only, capsys, argv) -> None:
 def test_keygen_ids_follow_the_key_id_rule() -> None:
     """auth.py's copy of the key-id pattern is `KeyConfig.id`'s (Q3)."""
     assert auth.KEY_ID_PATTERN == KeyConfig.model_json_schema()["properties"]["id"]["pattern"]
-    assert auth.SCOPES == ("infer", "admin")
+    assert auth.SCOPES == ("infer", "control", "admin")

@@ -393,7 +393,7 @@ def status_line(rid: str, body: bytes, *, client: str | None, status_: int, outc
         "method": "GET",
         "path": "/seriatim/status",
         "kind": "seriatim",
-        "scope": "infer",
+        "scope": "any",  # TD-slice-4c §2.4: status needs any key
         "known": True,
         "client": client,
         "model": None,

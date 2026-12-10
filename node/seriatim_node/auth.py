@@ -26,6 +26,8 @@ from typing import Any, TextIO
 from .gate import Kind, Route, Scope
 
 MAX_KEYS = 256  # TD-slice-2 Q3; config.py's MAX_KEYS is this one
+# The scopes a key may have. NONE and ANY_KEY are what a route needs, never a key's scope.
+KEY_SCOPES = frozenset({Scope.INFER, Scope.CONTROL, Scope.ADMIN})
 DIGEST_SIZE = 32  # bytes in a SHA-256 digest
 KEY_PREFIX = "seriatim_"  # Q2: lets a secret scanner recognise a leaked key (§7)
 
@@ -46,7 +48,7 @@ class Principal:
     """The key a request was authenticated with."""
 
     id: str  # the key id: logged, never the key
-    scope: Scope  # Scope.INFER or Scope.ADMIN
+    scope: Scope  # Scope.INFER, Scope.CONTROL or Scope.ADMIN
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +71,8 @@ class Keyring:
         ids: set[str] = set()
         digests: set[bytes] = set()
         for entry in entries:
-            if entry.scope is not Scope.INFER and entry.scope is not Scope.ADMIN:
-                raise ValueError(f"key {entry.id!r}: the scope must be infer or admin")
+            if entry.scope not in KEY_SCOPES:
+                raise ValueError(f"key {entry.id!r}: the scope must be infer, control or admin")
             if len(entry.digest) != DIGEST_SIZE:
                 raise ValueError(f"key {entry.id!r}: the digest must be {DIGEST_SIZE} bytes")
             if entry.id in ids:
@@ -159,12 +161,18 @@ def read_credentials(headers: list[tuple[bytes, bytes]]) -> Missing | Ambiguous 
 def allows(have: Scope, need: Scope) -> bool:
     """True when a key of scope `have` may use a route that needs `need` (REQ-14).
 
-    An `admin` key may use `infer` routes; an `infer` key never uses `admin` ones.
+    An `admin` key may use `infer` and `control` routes; an `infer` key never uses `admin` or
+    `control` ones, and a `control` key uses only `control` routes and those any key may use,
+    so it never reaches Ollama (TD-slice-4c §2.4, #131).
     """
     if need is Scope.NONE:
         return True
+    if need is Scope.ANY_KEY:
+        return have in KEY_SCOPES
     if need is Scope.INFER:
         return have is Scope.INFER or have is Scope.ADMIN
+    if need is Scope.CONTROL:
+        return have is Scope.CONTROL or have is Scope.ADMIN
     return have is Scope.ADMIN
 
 
@@ -221,7 +229,7 @@ def new_key() -> str:
 # `config.KeyConfig.id`'s pattern (Q3), copied because this module cannot import config.py;
 # test_auth.py checks that the two are the same.
 KEY_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
-SCOPES = ("infer", "admin")
+SCOPES = ("infer", "control", "admin")
 
 
 class Once(argparse.Action):
@@ -257,7 +265,7 @@ def _keygen_parser() -> argparse.ArgumentParser:
 
 
 def keygen(argv: Sequence[str], out: TextIO) -> int:
-    """`seriatim-node keygen --id <id> --scope infer|admin` (TD-slice-2 §7).
+    """`seriatim-node keygen --id <id> --scope infer|control|admin` (TD-slice-2 §7).
 
     Writes the new key, a blank line and its `[[keys]]` table to `out`, once, and returns 0.
     A bad, missing, repeated or extra argument prints argparse's usage on stderr and returns 2,
