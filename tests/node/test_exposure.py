@@ -590,6 +590,50 @@ def test_a_link_local_timeout_is_discounted_once_another_address_answers():
     assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_error")
 
 
+def named_probe(table: dict[Address, tuple[Outcome, str]]):
+    """A probe that answers from `table`, with the errno name, `REFUSED` for the rest."""
+
+    def fake(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
+        return table.get(address, (Outcome.REFUSED, ""))
+
+    return fake
+
+
+@pytest.mark.td("X3")
+@pytest.mark.parametrize("name", sorted(exposure.NET_DOWN))
+def test_a_link_local_address_on_a_down_interface_is_discounted_like_a_timeout(name):
+    # #199 (S4a-R18 extended): a Mac's `nan0` is down but keeps its `fe80::` address, and a
+    # probe of it fails at once with ENETDOWN.
+    l1 = Address(IPv6Address(LINK_LOCAL | 0x10), 4)
+    l2 = Address(IPv6Address(LINK_LOCAL | 0x11), 5)
+    doc = Address(IPv6Address((0x20010DB8 << 96) | 1))
+    down = (Outcome.ERROR, name)
+
+    # Another address refused: a pass, with the error still listed.
+    r = check(listed(A, l1, l2), named_probe({l1: down, l2: (Outcome.TIMEOUT, "")}))
+    assert (r.state, r.reason, r.probed, r.exposed, r.failed) == (
+        Exposure.LOCAL_ONLY,
+        "refused",
+        3,
+        (),
+        ((l1, Outcome.ERROR, name), (l2, Outcome.TIMEOUT, "")),
+    )
+    # Another address accepted: still exposed.
+    r = check(listed(A, l1), named_probe({A: (Outcome.CONNECTED, ""), l1: down}))
+    assert (r.state, r.reason, r.exposed) == (Exposure.EXPOSED, "connected", (A,))
+    # Nothing answered definitely: unverified.
+    r = check(listed(l1, l2), named_probe({l1: down, l2: down}))
+    assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_error")
+    # The interface-down error on an address that isn't IPv6 link-local still counts.
+    for other in (doc, Address(IPV4_LINK_LOCAL), B):
+        r = check(listed(A, l1, other), named_probe({l1: down, other: down}))
+        assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_error"), other
+    # Any other error on a link-local address still counts.
+    for other_name in ("EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL", "OSError", ""):
+        r = check(listed(A, l1), named_probe({l1: (Outcome.ERROR, other_name)}))
+        assert (r.state, r.reason) == (Exposure.UNVERIFIED, "probe_error"), other_name
+
+
 def blocking_probe(blocked: Address, release: threading.Event):
     def fake(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
         if address == blocked:
@@ -1216,12 +1260,15 @@ def test_the_real_check_tells_loopback_from_a_wildcard_bind():
             )
         )
         elapsed = time.perf_counter() - t0
-        # S4a-R18: only IPv6 link-local timeouts may be left over (a macOS runner's `utun`s).
+        # S4a-R18: only IPv6 link-local timeouts (a macOS runner's `utun`s) and, from #199,
+        # their ENETDOWN errors (a Mac's down `nan0`) may be left over.
         note = f"X8 {sys.platform}: interfaces of the failed addresses: {interfaces_of(r.failed)}"
         assert (r.state, r.reason) == (Exposure.LOCAL_ONLY, "refused"), note
         assert all(
-            o is Outcome.TIMEOUT and a.ip.version == 6 and a.ip.is_link_local
-            for a, o, _ in r.failed
+            (o is Outcome.TIMEOUT or (o is Outcome.ERROR and n in exposure.NET_DOWN))
+            and a.ip.version == 6
+            and a.ip.is_link_local
+            for a, o, n in r.failed
         ), note
         if r.failed:
             print(note)
