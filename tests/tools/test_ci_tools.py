@@ -196,6 +196,40 @@ def test_changed_files_needs_a_sha():
         b"2026-11-16T10:00:00.123Z",
         # Slices are not addresses (#207).
         b"xs[0::2] and xs[::2] and a[:, 0::2] and a[1::3, ::2] and xs[a::b] and f(x)[::2]",
+        # A nested index, a space before the bracket, a hex slice then a comma (#212).
+        b"a[b[0], 0::2] and xs [0::2] and a[a::b, :] and a[f(x), 0::2] and m[0] [1::2]",
+        # Two "::"s are no address, and no label is peeled off one (#212).
+        b"ab::cd::ef and 12:30:45",
+        # A fingerprint or hex dump: single colons only, so no labels are peeled (#212).
+        b"MD5 " + b":".join([b"4a", b"51"] * 8) + b" and SHA256: " + b":".join([b"ab"] * 32),
+        b"xs [1::2] and m[0] [3::]",
+        # A parenthesis in a quoted string is no bracket (#213 review F4).
+        *(
+            b"a[" + q + b", " + b"::".join([b"0", b"2"]) + b"]"
+            for q in (b'"("', b'")"', b"'('", b'"\\"("')
+        ),
+        # An apostrophe left open on the line: quotes are ignored (#213 review F4).
+        b"don't: a[:, 0::2]",
+        # A string opened before the look-back window, and a triple-quoted one (#213 F7).
+        b'f("' + b"x" * 250 + b'", a["(", ' + b"::".join([b"0", b"2"]) + b"])",
+        b"f('" + b"x" * 250 + b'\', a["(", ' + b"::".join([b"0", b"2"]) + b"])",
+        b'a["""x"(""", ' + b"::".join([b"0", b"2"]) + b"]",
+        b"a['''x'(''', " + b"::".join([b"0", b"2"]) + b"]",
+        b'f("' + b"x" * 250 + b'""", a["(", ' + b"::".join([b"0", b"2"]) + b"])",
+        # Nine or more hex groups with single colons, the first one a label (#213 review F3).
+        b":".join([b"fe80", *b"1 2 3 4 5 6 7 8".split()]),
+        b":".join([b"fe80", *b"1 2 3 4 5 6 7 8 9".split()]),
+        b"IP:" + b":".join([b"fe80", *b"1 2 3 4 5 6 7 8".split()]),
+        # Labels past the shared budget of 32 leave no address (#213 review F5).
+        b"b:" * 33 + b":".join([*b"1 2 3 4 5 6".split(), b"", b"7"]),
+        b"w:" * 32 + b"12:" * 32 + b":".join([b"fe80", b"", b"1"]),
+        b"w:" * 33 + b":".join([b"fe80", b"", b"1"]),
+        # A chain that a hyphen restarts keeps the budget counted from its start (#213 F8).
+        b"b:" * 31 + b"1:2-x:" + b":".join([b"fe80", b"", b"1"]),
+        b"b:" * 30 + b"1:2-x:y:" + b":".join([b"fe80", b"", b"1"]),
+        b"b:" * 29 + b"1:2-x:3:4-y:" + b":".join([b"fe80", b"", b"1"]),
+        b"_ ::1-x:" + b"w:" * 32 + b":".join([b"fe80", b"", b"1"]),
+        b"_:" + b"::1-x:" + b"w:" * 31 + b":".join([b"fe80", b"", b"1"]),
         # The unspecified addresses, like 0.0.0.0.
         b"::0 and 0:: and 0:0:0:0:0:0:0:0 and [::]:80",
         b"127.000.000.001 and host.ip:" + b":".join([b"", b"", b"1"]),
@@ -205,6 +239,14 @@ def test_changed_files_needs_a_sha():
 )
 def test_ip_allowed_or_not_an_address(text):
     assert ip_literals.find(text) == []
+
+
+@pytest.mark.parametrize("spaces, reported", [(79, False), (80, True)])
+def test_ip_slice_closing_bracket_within_80(spaces, reported):
+    # REQ-51: a slice's "]" must come within the 80 characters after it (#213 review F10).
+    literal = "::".join(("1", "2"))
+    found = ip_literals.find(("xs[" + literal + " " * spaces + "]").encode())
+    assert bool(found) is reported
 
 
 def v4(*octets: int) -> str:
@@ -269,6 +311,78 @@ def v6(*groups: str) -> str:
         (f"[ref][{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
         (f"xs[{v6('fe80', '', '1')}]", v6("fe80", "", "1")),
         (f"a[:, {v6('fe80', '', '1')}]", v6("fe80", "", "1")),
+        # A comma or bracket outside an open index bracket is no slice (#212).
+        (f"f(a, {v6('', '', '2')}]", v6("", "", "2")),
+        (f"a[b], {v6('', '', '2')}]", v6("", "", "2")),
+        (f"a[b, {v6('a', '', '2')}]", v6("a", "", "2")),
+        # Hex-only labels don't hide an address either (#212). The literal reported is the
+        # longest valid address at the run's end.
+        ("a:" * 7 + v6("fe80", "", "1"), v6(*"aaaaa", "fe80", "", "1")),
+        ("1:" * 20 + v6("fe80", "", "1"), v6(*"11111", "fe80", "", "1")),
+        ("ab:cd:" * 16 + v6("fe80", "", "1."), v6(*["cd", "ab"] * 2, "cd", "fe80", "", "1")),
+        ("zz:a:" * 16 + v6("fe80", "", "1"), v6("a", "fe80", "", "1")),
+        # The 32 boundary: the address is found only after exactly 32 labels are peeled.
+        ("a:" * 32 + v6(*"123456", "", "7"), v6(*"123456", "", "7")),
+        # A hex label before an address starting "::" (#212 review).
+        (v6("1", "", "", "2"), v6("", "", "2")),
+        (v6("ns", "12", "", "", "2"), v6("", "", "2")),
+        # Reported once, though both patterns find it (#212 review).
+        (" " + v6("a", "fe80", "", "1."), v6("a", "fe80", "", "1")),
+        # A space before "[" is prose as often as an index: one decimal digit only.
+        (f"see [{v6('', '', '5')}]", v6("", "", "5")),
+        (f"Note [{v6('', '', 'a')}, x]", v6("", "", "a")),
+        (f"[ref] [{v6('100', '', '1')}]", v6("100", "", "1")),
+        (f"addresses [{v6('100', '', '1')}, x]", v6("100", "", "1")),
+        # A final "::" keeps its run peelable; the longest address wins (#213 review F1).
+        ("12:" * 8 + v6("fe80", "", ""), v6(*["12"] * 6, "fe80", "", "")),
+        ("12:" * 32 + v6("fe80", "", ""), v6(*["12"] * 6, "fe80", "", "")),
+        ("ns:12:" * 4 + v6("fe80", "", "") + ".", v6("12", "fe80", "", "")),
+        ("x:" * 8 + v6("fe80", "", "") + ":", v6("fe80", "", "")),
+        # Numeric and word labels in any order (#213 review F2).
+        ("12:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("ns:12:ns:12:" + v6("fe80", "", "1"), v6("12", "fe80", "", "1")),
+        ("1.2-x:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # Eight groups after a hex label are an address, not a fingerprint (#213 review F3).
+        (v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("IP:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        # Only a whole hex label counts, not a label's hex tail (#213 self-review).
+        ("source:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("eth0:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        ("x.cafe:" + v6("fe80", *"1234567"), v6("fe80", *"1234567")),
+        # A label after a hyphen that starts a word still counts (#213 self-review).
+        ("--ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("x-12:ns:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # The longest literal, MAX_V6 long, is reported once (#213 self-review).
+        (
+            v6(*["0000"] * 5, "ffff", v4(172, 100, 100, 100)),
+            v6(*["0000"] * 5, "ffff", v4(172, 100, 100, 100)),
+        ),
+        # One budget of 32 across both stages, at the boundary (#213 review F5).
+        ("b:" * 32 + v6(*"123456", "", "7"), v6(*"123456", "", "7")),
+        ("w:" * 16 + "12:" * 16 + v6("fe80", "", "1"), v6(*["12"] * 5, "fe80", "", "1")),
+        ("w:" * 32 + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # A real address inside a nested or quoted expression is still found (#213 review F4).
+        (f'a[f("("), {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
+        (f'a[")", {v6("fe80", "", "1")}]', v6("fe80", "", "1")),
+        # Quote handling never exempts a four-digit start (#213 review F7).
+        (f'f("{"x" * 250}", a["(", {v6("fe80", "", "2")}])', v6("fe80", "", "2")),
+        (f'a["""x"(""", {v6("fe80", "", "2")}]', v6("fe80", "", "2")),
+        # A run a hyphen or dot ends was part of a label: the chain goes on (#213 review F6).
+        ("_:1:2:3-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("12:a:a:1.2-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:1:2:3.x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("see " + v6("", "", "1-x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("see " + v6("", "", ".x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:" + v6("", "", "1-x") + ":" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("a:b:c-d:e:f.g:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("1:2-x:3:4-y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # A restarted chain at the budget of 32, counted from its start (#213 review F8).
+        ("b:" * 30 + "1:2-x:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("b:" * 29 + "1:2-x:y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("b:" * 28 + "1:2-x:3:4-y:" + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        # The empty groups of a "::" in a restarted run are no labels (#213 self-review).
+        ("_ ::1-x:" + "w:" * 31 + v6("fe80", "", "1"), v6("fe80", "", "1")),
+        ("_:" + "::1-x:" + "w:" * 30 + v6("fe80", "", "1"), v6("fe80", "", "1")),
         # Only a "v" word marks a version.
         (f"dev{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
         (f"_v{v4(10, 1, 2, 3)}", v4(10, 1, 2, 3)),
@@ -278,11 +392,62 @@ def test_ip_disallowed(text, literal):
     assert ip_literals.find(text.encode()) == [(1, literal)]
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Up to 32 labels are peeled off; the 33rd leaves no address (an over-long run).
+        ("b:" * 32 + v6(*"123456", "", "7"), (64, v6(*"123456", "", "7"))),
+        ("b:" * 33 + v6(*"123456", "", "7"), None),
+        # With no "::", nothing is peeled: a fingerprint or hex dump, not labels.
+        ("b:" + v6(*"12345678"), None),
+        (v6("1", "", "", "2"), (2, v6("", "", "2"))),
+        (v6("fe80", "", "1") + ":.", (0, v6("fe80", "", "1"))),
+        # No label before an address's own "::", and none that is empty.
+        (v6("g", "", "b", "", "c"), None),
+        (":" + v6("fe80", "", "1") + "g", None),
+        ("a:", None),
+    ],
+)
+def test_ip_parse_v6_peels_labels(text, expected):
+    got = ip_literals.parse_v6(text)
+    assert (got and got[:2]) == expected
+
+
+def test_ip_parse_v6_peels_only_its_share_of_labels():
+    # find() passes what V6_LABELLED_RE left of the budget (#213 review F5).
+    text = "b:" * 3 + v6(*"123456", "", "7")
+    assert ip_literals.parse_v6(text, 3)[:2] == (6, v6(*"123456", "", "7"))
+    assert ip_literals.parse_v6(text, 2) is None
+
+
 def test_ip_reports_line_numbers():
     assert ip_literals.find(f"a\nb\n{v4(10, 0, 0, 1)}\n".encode()) == [(3, v4(10, 0, 0, 1))]
 
 
-@pytest.mark.parametrize("text", [b"ab:" * 5000 + b"zz", b"a:" * 5000 + b"g", b"1:" * 5000 + b"g"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"ab:" * 5000 + b"zz",
+        b"a:" * 5000 + b"g",
+        b"1:" * 5000 + b"g",
+        # A hyphen-joined run of numbers is no run of label starts (#213 self-review).
+        b"-".join([b"12"] * 30000) + b":",
+        # Retrying a chain a hyphen breaks stays bounded (#213 review F6).
+        b"_:" + b"1:2:3-" * 10000 + b"::1",
+        (b" _:" + b"1:2-x:" * 40 + b"::1") * 500,
+        (b" _:" + b"1:" * 31 + b"1-") * 10000,
+        # Overlapping restarted chains visit each restart once (#213 review F9).
+        b"1-2:3:4:5-x:" * 2000 + b"::1",
+        b"1-2:3:4:5.x:" * 2000 + b"::1",
+        # A chain starts only where a run of words, dots and hyphens does (#213 self-review).
+        b"a--" * 30000 + b"b",
+        b"a.-" * 30000 + b"b:",
+        b"12--" * 20000 + b":",
+        # Peeling labels must not re-strip a long tail of punctuation each time (#212).
+        b"1:" * 32 + b"::1" + b"." * 50000,
+        (b" " + b"1:" * 33 + b"::" + b"." * 500) * 1000,
+    ],
+)
 def test_ip_long_colon_runs_take_linear_time(text):
     # A quadratic or worse match takes minutes on these; linear takes milliseconds.
     start = time.monotonic()
