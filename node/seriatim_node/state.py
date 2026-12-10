@@ -130,6 +130,8 @@ def decode(data: bytes) -> AdminState:
         doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ValueError(f"not JSON: {e}") from None
+    except RecursionError:  # nesting deeper than the decoder can follow
+        raise ValueError("not JSON: nested too deeply") from None
     if not isinstance(doc, dict):
         raise ValueError("not a JSON object")
     keys = set(doc)

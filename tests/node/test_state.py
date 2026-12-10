@@ -300,6 +300,10 @@ UNREADABLE_CASES = {
     "zero-newline-epoch": json.dumps(_doc(epoch="0" * 32 + "\n")).encode(),
     # Valid whichever copy wins, so only the duplicate check refuses it.
     "duplicate-key": json.dumps(_doc()).encode()[:-1] + b', "revision": 7}',
+    # Deeper than the decoder can follow: RecursionError, not ValueError, unless caught.
+    "too-deep": b"[" * 100_000 + b"0" + b"]" * 100_000,
+    # Past the int-conversion limit: a plain ValueError, not a JSONDecodeError.
+    "huge-int": json.dumps(_doc()).encode()[:-1] + b', "x": ' + b"9" * 5000 + b"}",
 }
 
 
@@ -388,6 +392,15 @@ def test_init_state_never_overwrites_an_unreadable_file(sdir):
     result = state.init_state(sdir, test_mode=True)
     assert result.outcome == "unreadable"
     assert (sdir / state.FILE_NAME).read_bytes() == b"{broken"
+
+
+@pytest.mark.td("AS13")
+def test_init_state_never_overwrites_a_too_deep_file(sdir):
+    deep = UNREADABLE_CASES["too-deep"]
+    (sdir / state.FILE_NAME).write_bytes(deep)
+    result = state.init_state(sdir, test_mode=True)
+    assert result.outcome == "unreadable"
+    assert (sdir / state.FILE_NAME).read_bytes() == deep
 
 
 @pytest.mark.skipif(not POSIX, reason="POSIX modes")

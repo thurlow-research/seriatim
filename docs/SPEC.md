@@ -888,7 +888,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         state is never re-initialised automatically.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
-      - **POSIX:** `os.replace`, then an fsync of the directory.
+      - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
+        `fcntl(F_FULLFSYNC)`, because a plain `fsync` there does not flush the drive's
+        cache. A file system that refuses it (`ENOTSUP` or `EINVAL`) gets a plain `fsync`
+        instead: the write then survives a crash of the OS, but **may not survive a power
+        loss** (TD-slice-4c §2.1). The default state directory is on the boot volume,
+        which supports it.
       - **Windows:** the temporary file is closed after its fsync, then moved with
         `MoveFileExW` and `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, which returns
         only when the move is on disk. A sharing or access-denied error (a scanner holding
@@ -923,15 +928,21 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `init-state` as the service account (REQ-57, REQ-58). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
       a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
-      install step or a container volume makes it with the default umask. A path that is a
-      symlink or not a directory is refused, and left untouched.
+      install step or a container volume makes it with the default umask. On POSIX, a path
+      that is a symlink or not a directory is refused, and left untouched. Windows does not
+      check this: there the install step creates the directory and its ACL (REQ-57), and
+      preventing a junction is its job.
     - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
       default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
       node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
-      where the lock directory is on a tmpfs.
+      where the lock directory is on a tmpfs. There are two exceptions, both on a power
+      loss: after a write that failed after the rename (above: the call got 500 and an
+      `ERROR` was logged), and on a macOS file system that refuses `F_FULLFSYNC` (above). In
+      both the last change may be lost, so the node may come back in the state before it
+      (online, if that was it).
 
   *Tests:* AS1–AS20:
   - offline refuses new gated work with `NODE_OFFLINE`, while a request already admitted
