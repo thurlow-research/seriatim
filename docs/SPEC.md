@@ -2638,8 +2638,8 @@ command output, and never just says "tests pass".
     - on a PR, its changed files generate mutants but none is in scope (the diff touches no
       function or method, such as a constant only).
 
-    In sharded CI the plan decides all three from its own generation of the mutants, and no
-    shard runs. In the one-machine run, mutmut exits non-zero and writes no export when it
+    In sharded CI the plan decides the first from the changed-file list and the other two
+    from its own generation of the mutants, and no shard runs. In the one-machine run, mutmut exits non-zero and writes no export when it
     generates no mutants, so the gate decides from mutmut's own per-file records. A failed
     run that did generate mutants, or a missing export after a successful run, still fails.
   - **How it runs** (TD-slice-1 Appendix B): from each package directory, with `only_mutate`

@@ -175,23 +175,33 @@ def _git(*args: str) -> bytes:
     return r.stdout
 
 
-def base_source(base: str, path: str) -> bytes:
-    """path as it was at the merge base, the old side of `git diff base...HEAD`."""
+def merge_base(base: str) -> str:
+    """The merge base of base and HEAD, the old side of `git diff base...HEAD`. The scope
+    filter resolves it once, so its hunks and the old file it reads come from one commit."""
     if not SHA_RE.fullmatch(base):
         raise GateError("--base must be a 40-character commit SHA")
     mb = _git("merge-base", base, "HEAD").decode().strip()
+    if not SHA_RE.fullmatch(mb):
+        raise GateError(f"git merge-base gave no single commit for {base}")
+    return mb
+
+
+def base_source(mb: str, path: str) -> bytes:
+    """path as it was at the merge base mb."""
+    if not SHA_RE.fullmatch(mb):
+        raise GateError("the merge base must be a 40-character commit SHA")
     return _git("show", f"{mb}:{path}")
 
 
-def touched_lines(base: str, path: str) -> tuple[set[int], set[int]]:
-    """(old, new): the lines of path at the merge base that the diff removes or changes,
+def touched_lines(mb: str, path: str) -> tuple[set[int], set[int]]:
+    """(old, new): the lines of path at the merge base mb that the diff removes or changes,
     and the lines in HEAD that it adds or changes. A pure deletion also touches the new
     lines on both sides of it; the old side is what maps a deletion to its own function."""
-    if not SHA_RE.fullmatch(base):
-        raise GateError("--base must be a 40-character commit SHA")
+    if not SHA_RE.fullmatch(mb):
+        raise GateError("the merge base must be a 40-character commit SHA")
     r = subprocess.run(
         ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
-         "--no-renames", "-U0", f"{base}...HEAD", "--", f":(literal){path}"],
+         "--no-renames", "-U0", mb, "HEAD", "--", f":(literal){path}"],
         capture_output=True,
         check=False,
     )  # fmt: skip
@@ -398,14 +408,16 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
     A function is changed when its new span holds an added or changed line, or its old span
     held a removed or changed line (so deleting a function's last statement keeps it)."""
     out: list[str] = []
+    mb = ""
     for f, names in by_file.items():
         path = f"{pkg}/{f}"
         if path in added:
             out += names
             continue
         raw = Path(pkg, f).read_bytes()
-        old_raw = base_source(base, path)
-        old, new = touched_lines(base, path)
+        mb = mb or merge_base(base)
+        old_raw = base_source(mb, path)
+        old, new = touched_lines(mb, path)
         lone_cr = any(b"\r" in s.replace(b"\r\n", b"") for s in (raw, old_raw))
         try:
             old_spans = None if lone_cr else function_spans(old_raw, f"{path} (merge base)")

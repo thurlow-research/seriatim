@@ -824,17 +824,37 @@ def test_touched_lines(repo):
     text = BEFORE.replace("return x + 1", "return x + 2").replace("LIMIT = 3\n", "")
     commit(root, {"node/seriatim_node/m.py": text})
     # LIMIT's line was deleted (old 3; new: the lines either side); plain's return changed.
-    assert mutation.touched_lines(base, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6})
+    mb = mutation.merge_base(base)
+    assert mb == base
+    assert mutation.touched_lines(mb, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6})
+    assert mutation.base_source(mb, "node/seriatim_node/m.py") == BEFORE.encode()
+    for call in (mutation.touched_lines, mutation.base_source):
+        with pytest.raises(mutation.GateError, match="40-character"):
+            call("HEAD", "node/seriatim_node/m.py")
     with pytest.raises(mutation.GateError, match="40-character"):
-        mutation.touched_lines("HEAD", "node/seriatim_node/m.py")
+        mutation.merge_base("HEAD")
     with pytest.raises(mutation.GateError, match="git diff failed"):
         mutation.touched_lines("b" * 40, "node/seriatim_node/m.py")
+    with pytest.raises(mutation.GateError, match="git show failed"):
+        mutation.base_source("b" * 40, "node/seriatim_node/m.py")
+    with pytest.raises(mutation.GateError, match="git merge-base failed"):
+        mutation.merge_base("b" * 40)
     with pytest.raises(mutation.GateError, match="git diff failed"):
         mutation.added_files("b" * 40)
-    with pytest.raises(mutation.GateError, match="40-character"):
-        mutation.base_source("HEAD", "node/seriatim_node/m.py")
-    with pytest.raises(mutation.GateError, match="git merge-base failed"):
-        mutation.base_source("b" * 40, "node/seriatim_node/m.py")
+
+
+def test_the_merge_base_not_base_is_the_old_side(repo, monkeypatch):
+    """The old side is the merge base: main moving on after the branch point (here,
+    rewriting plain) leaves the PR's scope as its own diff makes it."""
+    root, base = repo
+    git(root, "checkout", "-q", "-b", "pr")
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("return x - 1", "return x - 2")})
+    git(root, "checkout", "-q", "main")
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("return x + 1", "return x + 9")})
+    main_head = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "pr")
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(main_head, RUN, "functions")) == {"x_doomed"}
 
 
 def test_deleting_a_functions_last_statement_keeps_it(repo, monkeypatch):
@@ -910,6 +930,20 @@ def test_a_file_with_a_lone_cr_counts_whole(repo, monkeypatch):
     root, base = repo
     text = BEFORE.replace("return x + 1", '"""a\rb"""\n    return x + 2')
     commit(root, {"node/seriatim_node/m.py": text})
+    fake_mutmut(monkeypatch)
+    info = mutation.make_plan(base, RUN, "functions")["packages"]["node"]
+    assert info["mutants"] == len(info["generated"]) > 0
+
+
+def test_a_lone_cr_at_the_merge_base_counts_whole(repo, monkeypatch):
+    """A PR that removes a lone CR: the old side's lines would be miscounted, so whole."""
+    root, base = repo
+    commit(
+        root,
+        {"node/seriatim_node/m.py": BEFORE.replace("return x + 1", '"""a\rb"""\n    return x + 1')},
+    )
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("return x - 1", "return x - 2")})
     fake_mutmut(monkeypatch)
     info = mutation.make_plan(base, RUN, "functions")["packages"]["node"]
     assert info["mutants"] == len(info["generated"]) > 0

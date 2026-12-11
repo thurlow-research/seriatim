@@ -1839,8 +1839,9 @@ A log line, one per request:
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
           deleted last statement; a new function; a new and a moved file (whole); an
-          unattributable mutant (kept); a `-diff` attribute, a lone carriage return and an
-          unparseable merge base (whole); an edit to a file with a BOM; a function name
+          unattributable mutant (kept); a `-diff` attribute, a lone carriage return on
+          either side and an unparseable merge base (whole); the merge base, not `--base`,
+          as the old side; an edit to a file with a BOM; a function name
           holding `__mutmut_`; a plan of either wrong scope (refused); and that the `ast`
           keys cover every mutant mutmut names in `gate.py` and `proxy.py`.
       - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
