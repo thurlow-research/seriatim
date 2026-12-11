@@ -84,9 +84,12 @@ class FailedBefore:
 
 @dataclass(frozen=True)
 class FailedAfter:
-    """Failed after the rename: the file may hold the new state, which may not survive a
-    power loss. `written` is False when nothing reached disk at all: the switch's `offline`
-    into a directory the ownership check refuses (TD §2.1), published in memory only."""
+    """Failed after the rename, or (`written=False`) published in memory only. After the
+    rename the file may hold the new state, which may not survive a power loss. `written`
+    is False when the change is in memory only: the switch's `offline`
+    into a directory the ownership check refuses (TD §2.1). The file there is then no record
+    to rely on: refused before the rename it is unchanged, refused after it (#243 F3) it may
+    already hold the new state."""
 
     error: str
     written: bool = True
@@ -455,13 +458,29 @@ def directory_problem(
         return f"cannot check {directory}: {e}"
 
 
+def _read_upto(fd: int, limit: int, read: Callable[[int, int], bytes] | None = None) -> bytes:
+    """Up to `limit` bytes from `fd`, reading until EOF or the limit: one `os.read` may
+    return fewer bytes than asked for without being at the end (#243 F5)."""
+    read = os.read if read is None else read
+    chunks: list[bytes] = []
+    got = 0
+    while got < limit:
+        chunk = read(fd, limit - got)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
 def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
     """After a write, on POSIX: None if the directory the path names passes the ownership
     check and its state file holds exactly `data`, else what is wrong (#243 F1).
 
     The directory is opened once, without following a symlink, and everything is judged
     through that handle: its owner and mode come from `fstat`, the file is read relative to
-    it, and the path is then looked up again to confirm it still names the same directory.
+    it (on to EOF, #243 F5), and the path is then looked up again to confirm it still names
+    the same directory, which must still pass the ownership check as it is then (#243 F1).
     So a directory replaced while the write was under way (the write landing in the old
     one, or in the new one and the old one put back) is caught, not just a mode change: what
     is reported as written is what the next start would read."""
@@ -486,15 +505,20 @@ def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
         try:
             if not stat.S_ISREG(os.fstat(ffd).st_mode):
                 return f"{directory / FILE_NAME} is not a regular file"
-            got = os.read(ffd, len(data) + 1)
+            got = _read_upto(ffd, len(data) + 1)
         finally:
             os.close(ffd)
         if got != data:
             return f"{directory / FILE_NAME} does not hold what was written"
+        # The final check (#243 F1, second round): the path must still name the directory
+        # read through, and that directory must still pass the ownership check as it is
+        # now, so an owner or mode changed while the file was read is refused too.
         now = os.lstat(directory)
         if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
             return f"{directory} was replaced during the write"
-        return None
+        return check_ownership(
+            directory, test_mode, lstat=lambda p: now if p == directory else os.lstat(p)
+        )
     except OSError as e:
         return f"cannot check {directory}: {e}"
     finally:

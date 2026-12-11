@@ -932,7 +932,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `ERROR` says the change may not survive a power loss. Re-sending the same call is
       safe, because it is idempotent. An `offline` the ownership check refuses (above) is
       answered the same way, and its `ERROR` says the change is in memory only: refused
-      before the write, nothing was written; refused by the check after the rename, the
+      before the write, or after a write that failed before the rename, nothing was
+      written; refused by the check after the rename, the
       file may hold the offline, but a refused directory is no record to rely on, so it
       counts as not persisted and the next call writes again. An `online` refused after
       the rename leaves memory as it was, though the file may now say online.

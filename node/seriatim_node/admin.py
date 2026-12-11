@@ -268,10 +268,28 @@ class AdminSwitch:
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
         )
         if isinstance(result, st.FailedBefore):
-            return result
+            # A write that failed before the rename, into a directory refused since the
+            # first check, is the refusal (#243 F4): an emergency `offline` is still
+            # published in memory. A missing directory keeps the write's own error, as at
+            # the first check, and so does an ordinary failure in a directory that passes.
+            if st.directory_missing(self._dir) is True:
+                return result
+            return self._refused(new, written=False, cause=result.error) or result
         return self._refused(new, written=True) or result
 
-    def _refused(self, new: st.AdminState, *, written: bool) -> st.WriteResult | None:
+    def _refused(
+        self, new: st.AdminState, *, written: bool, cause: str | None = None
+    ) -> st.FailedBefore | st.FailedAfter | None:
+        """The refusal if the directory is refused now, else None. `cause` is a failed
+        write's own error, kept in the refusal so it isn't lost (#243 F4)."""
+        refused = self._refused_now(new, written=written)
+        if refused is None or cause is None:
+            return refused
+        return replace(refused, error=f"{refused.error} (the write also failed: {cause})")
+
+    def _refused_now(
+        self, new: st.AdminState, *, written: bool
+    ) -> st.FailedBefore | st.FailedAfter | None:
         missing = st.directory_missing(self._dir)
         if isinstance(missing, str):
             return self._refusal(new, missing, written=written)
@@ -285,7 +303,9 @@ class AdminSwitch:
             problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
         return None if problem is None else self._refusal(new, problem, written=written)
 
-    def _refusal(self, new: st.AdminState, problem: str, *, written: bool) -> st.WriteResult:
+    def _refusal(
+        self, new: st.AdminState, problem: str, *, written: bool
+    ) -> st.FailedBefore | st.FailedAfter:
         error = f"state directory refused: {problem}"
         if not new.offline:
             if written:

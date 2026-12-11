@@ -600,6 +600,112 @@ def test_online_is_refused_when_the_directory_is_replaced_during_the_write(sdir,
     assert on_disk(sdir).offline  # what the next start reads
 
 
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_online_is_refused_when_the_mode_changes_during_the_final_check(sdir, monkeypatch):
+    """#243 F1 (round 4): the directory gets group bits while the written file is read back.
+    The final check judges the directory as it is then, so `online` is refused, as the next
+    start would refuse it."""
+    initialised(sdir)
+    sw = switch(sdir)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted
+    before = sw.state
+    real = state._read_upto
+
+    def chmod_then_read(fd, limit):
+        os.chmod(sdir, 0o750)  # nosec B103 # the mode change the final check must catch
+        return real(fd, limit)
+
+    monkeypatch.setattr(state, "_read_upto", chmod_then_read)
+    r = anyio.run(sw.set_online, "ops")
+    monkeypatch.undo()
+    assert r.error is not None and "group or other permission bits" in r.error
+    assert not r.changed and sw.state == before and sw.offline and not sw.persisted
+    assert isinstance(state.load(sdir, test_mode=True), Lost)  # the next start: offline too
+
+
+class RefuseThenFailOpen(RealFs):
+    """The directory gets group bits after the first check, and the temporary file can't be
+    opened: a write that fails before the rename, into a directory now refused (#243 F4)."""
+
+    def __init__(self, sdir: Path, refuse: bool) -> None:
+        self.sdir, self.refuse, self.armed = sdir, refuse, False
+
+    def open_excl(self, path, mode):
+        if not self.armed:
+            return super().open_excl(path, mode)
+        if self.refuse:
+            os.chmod(self.sdir, 0o770)  # nosec B103 # refused after the first check
+        raise OSError(5, "injected open failure")
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("refuse", [True, False])
+def test_offline_after_a_failed_write_into_a_newly_refused_directory(sdir, refuse):
+    """#243 F4: a write that fails before the rename is checked against the directory
+    again. Refused by then, an emergency `offline` still takes effect in memory; in a
+    directory that still passes, the ordinary failure leaves the node as it was."""
+    initialised(sdir)
+    fs = RefuseThenFailOpen(sdir, refuse)
+    sw = switch(sdir, fs=fs)
+    anyio.run(sw.set_online, "ops")
+    assert not sw.offline
+    fs.armed = True
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None
+    if refuse:
+        assert r.error.startswith("state directory refused: ")
+        assert "offline is in memory only" in r.error
+        assert "the write also failed: " in r.error and "injected open failure" in r.error
+        assert r.changed and sw.offline and not sw.persisted
+    else:
+        assert "injected open failure" in r.error
+        assert not r.changed and not sw.offline
+    os.chmod(sdir, 0o700)
+    assert not on_disk(sdir).offline  # nothing was written either way
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_a_short_read_of_the_written_file_is_not_a_refusal(sdir, monkeypatch):
+    """#243 F5: one `os.read` may return fewer bytes than asked for. The final check reads
+    on to EOF (or its bound), so an intact file is never taken for a wrong one."""
+    initialised(sdir)
+    sw = switch(sdir)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None
+    real_read = os.read
+    sizes: list[int] = []
+
+    def short_read(fd, n):
+        sizes.append(n)
+        return real_read(fd, min(n, 15))
+
+    monkeypatch.setattr(os, "read", short_read)
+    r = anyio.run(sw.set_online, "ops")
+    monkeypatch.undo()
+    assert r.error is None and r.changed and not sw.offline and sw.persisted
+    assert len(sizes) > 1 and on_disk(sdir) == sw.state
+
+
+def test_read_upto_reads_on_to_eof_or_the_limit():
+    parts = [b"abc", b"de", b"", b"never"]
+    asked: list[int] = []
+
+    def read(fd, n):
+        asked.append(n)
+        return parts.pop(0)
+
+    assert state._read_upto(0, 10, read) == b"abcde"
+    assert asked == [10, 7, 5]
+    assert state._read_upto(0, 4, lambda fd, n: b"x" * n) == b"xxxx"
+    assert state._read_upto(0, 4, lambda fd, n: b"xy") == b"xyxy"
+
+
 @pytest.mark.skipif(not POSIX, reason="POSIX only")
 def test_landed_problem_judges_the_file_through_the_directory(sdir, monkeypatch):
     initialised(sdir)
