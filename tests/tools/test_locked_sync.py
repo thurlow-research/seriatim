@@ -91,16 +91,68 @@ def test_locked_sync_accepts_a_current_lock(stale: Path) -> None:
 
 _SUBCOMMANDS = {"sync", "run", "export", "lock", "pip", "build", "tool", "venv", "tree"}
 _SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
-# A shell comment starts at a `#` that begins a word; `a#b` and `${#x}` are not comments.
-# Quoted strings are not tracked (the scan's stated limit, SPEC REQ-63).
-_COMMENT = re.compile(r"(^|\s)#.*$")
+# A shell comment starts at an unquoted `#` that begins a word; `a#b` and `${#x}` don't.
+_WORD_START = " \t\n;&|()"
+# Options and environment that point uv away from the checked root project, or skip the check.
+_NOT_A_CHECK = {"--no-sync", "--no-project", "--script", "--project", "--directory"}
+_SKIPS_CHECK_ENV = (
+    "UV_FROZEN",
+    "UV_NO_SYNC",
+    "UV_NO_PROJECT",
+    "UV_PROJECT",
+    "UV_WORKING_DIRECTORY",
+)
+# Shells whose `&&` list stops at the first failure and returns its status.
+_SHELLS = {None, "bash", "sh", "pwsh"}
+# Grouping, subshells, command substitution and quotes, read through to find a `uv` inside.
+_GROUPING = re.compile(r"[$(){}`\"']")
+# A word with nothing the shell would expand, redirect or treat as an operator.
+_PLAIN = re.compile(r"[\w./=:,@%+-]+")
 # Step conditions that run a step even after an earlier step failed.
 _AFTER_FAILURE = re.compile(r"\b(always|failure|cancelled)\s*\(", re.IGNORECASE)
 
 
+def _strip_comments(script: str) -> str:
+    """The script without its comments, reading single and double quotes and backslashes."""
+    out: list[str] = []
+    quote: str | None = None
+    comment = False
+    prev = "\n"
+    i = 0
+    while i < len(script):
+        c = script[i]
+        if comment:
+            if c == "\n":
+                comment = False
+                out.append(c)
+        elif quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(script):
+                i += 1
+                out.append(script[i])
+            elif c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < len(script):
+            i += 1
+            out += [c, script[i]]
+            prev = "\\"  # an escaped character is part of the word, never its start
+            i += 1
+            continue
+        elif c in "'\"":
+            quote = c
+            out.append(c)
+        elif c == "#" and prev in _WORD_START:
+            comment = True
+        else:
+            out.append(c)
+        prev = script[i]
+        i += 1
+    return "".join(out)
+
+
 def _code(script: str) -> str:
     """The script with comments dropped and backslash continuations joined."""
-    lines = [_COMMENT.sub("", line).rstrip() for line in script.splitlines()]
+    lines = [line.rstrip() for line in _strip_comments(script).splitlines()]
     return "\n".join(lines).replace("\\\n", " ")
 
 
@@ -108,80 +160,135 @@ def uv_commands(script: str) -> list[list[str]]:
     """Each `uv` command in a step's script, as its words from the subcommand on.
 
     Comments are dropped, backslash continuations joined, and global options before the
-    subcommand (`uv --project x sync`) skipped. Only `uv` invoked by that bare name is seen.
+    subcommand (`uv --project x sync`) moved after it. Grouping, subshells, command substitution and
+    quotes are read through (`$(uv run --frozen x)` is seen), so a `uv` in a quoted string
+    counts as a command too. Only `uv` invoked by that bare name is seen.
     """
     found = []
     for segment in _SEPARATORS.split(_code(script)):
-        words = segment.split()
+        words = _GROUPING.sub(" ", segment).split()
         for i, word in enumerate(words):
             if word != "uv":
                 continue
             sub = next((j for j in range(i + 1, len(words)) if words[j] in _SUBCOMMANDS), None)
-            if sub is not None:
-                found.append(words[sub:])
+            if sub is not None:  # global options move after the subcommand, as uv allows
+                found.append([words[sub], *words[i + 1 : sub], *words[sub + 1 :]])
     return found
 
 
+def _uv_options(cmd: list[str]) -> list[str]:
+    """uv's own words in a command: for `uv run`, those before the program it launches.
+
+    The program starts at the first word that isn't an option (or after `--`). An option's
+    value (`--with x`) also ends the scan, so a check written after one isn't credited.
+    """
+    if cmd[0] != "run":
+        return cmd[1:]
+    opts = []
+    for word in cmd[1:]:
+        if word == "--" or not word.startswith("-"):
+            break
+        opts.append(word)
+    return opts
+
+
 def _is_check(cmd: list[str]) -> bool:
-    sub, opts = cmd[0], cmd[1:]
+    """uv itself is told to check the root project's lock (not a program `uv run` launches).
+
+    `--no-sync` and `--no-project` make uv skip the check; `--project`, `--directory` and
+    `--script` aim it at another project, which the scan doesn't resolve.
+    """
+    sub, opts = cmd[0], _uv_options(cmd)
+    if sub not in {"sync", "run", "export", "lock"} or _NOT_A_CHECK.intersection(
+        o.split("=")[0] for o in opts
+    ):
+        return False
     return "--locked" in opts or (sub == "lock" and "--check" in opts)
 
 
-def _fails_on_check(step: dict) -> bool:
-    """A failed check in this step stops the rest of it and fails it.
+def _completes(step: dict, defaults: dict) -> bool:
+    """The step's script is one `&&` list of plain `uv` commands, on one line, in a known shell.
 
-    `|| true` or a pipe (`uv sync --locked | tee log`; the default bash has no pipefail)
-    can hide the check's exit status, as can `continue-on-error`.
+    Then every command in it runs only if the ones before it succeeded, and the step fails
+    if any of them fails, whatever the shell's `-e` or `pipefail` settings: so a check in
+    it is reached before the commands after it and its failure stops them and fails the
+    step. Any other form (a newline, `;`, `||`, a pipe, `&`, `!`, a redirect, quotes, `$`,
+    grouping, or a non-`uv` command) gets no credit, because the scan can't establish that,
+    nor does a step with a custom `shell:` or its own `working-directory`.
     """
-    return "|" not in _code(str(step.get("run") or "")) and not step.get("continue-on-error")
+    shell = step.get("shell", defaults.get("shell"))
+    if shell not in _SHELLS or "working-directory" in step or "working-directory" in defaults:
+        return False
+    code = _code(str(step.get("run") or "")).strip()
+    if not code or "\n" in code:
+        return False
+    for part in code.split("&&"):
+        words = part.split()
+        if not words or words[0] != "uv" or not all(_PLAIN.fullmatch(w) for w in words):
+            return False
+    return True
 
 
-def _always_reached(step: dict) -> bool:
-    """A step that runs whenever the job gets to it and whose failed check fails the job.
+def _always_reached(step: dict, defaults: dict) -> bool:
+    """A step that runs whenever the job gets to it, and whose failed check fails the job.
 
     A step with any `if:` may be skipped, so it completes no lock check for the steps after it.
     """
-    return "if" not in step and _fails_on_check(step)
+    return "if" not in step and not step.get("continue-on-error") and _completes(step, defaults)
+
+
+def _run_defaults(workflow: dict, job: dict) -> dict:
+    """The `defaults.run` settings a job's steps inherit, the job's over the workflow's."""
+    return {
+        **((workflow.get("defaults") or {}).get("run") or {}),
+        **((job.get("defaults") or {}).get("run") or {}),
+    }
+
+
+def _env_problems(env: dict | None, where: str) -> list[str]:
+    return [f"{where}: env sets {k}" for k in _SKIPS_CHECK_ENV if k in (env or {})]
 
 
 def lock_problems(workflow: dict, name: str) -> list[str]:
-    """Each place a job uses uv.lock without a completed check before it, or skips the check.
+    """Each place a job uses uv.lock without a completed check before it.
 
     A check completes for later steps only in a step that always runs and fails the job
-    (`_always_reached`), in a job without `continue-on-error`. Within one step, a check that
-    fails the step (`_fails_on_check`) covers the commands after it. A step that runs even
-    after a failure (`always()`, `failure()`, `cancelled()`) must check the lock itself.
+    (`_always_reached`), in a job without `continue-on-error`. Within one step, a check in a
+    `_completes` script covers the commands after it. A step that runs even after a failure
+    (`always()`, `failure()`, `cancelled()`) must check the lock itself. A `uv run --locked`
+    or `uv export --locked` checks the lock itself before it uses it.
     """
-    bad = []
-    if "UV_FROZEN" in (workflow.get("env") or {}):
-        bad.append(f"{name}: workflow env sets UV_FROZEN")
+    bad = _env_problems(workflow.get("env"), f"{name}: workflow")
     for job_id, job in (workflow.get("jobs") or {}).items():
-        if "UV_FROZEN" in (job.get("env") or {}):
-            bad.append(f"{name}:{job_id}: job env sets UV_FROZEN")
+        bad += _env_problems(job.get("env"), f"{name}:{job_id}: job")
+        defaults = _run_defaults(workflow, job)
         steps = job.get("steps") or []
         if job.get("continue-on-error") and any(
             uv_commands(str(s.get("run") or "")) for s in steps
         ):
             bad.append(f"{name}:{job_id}: a job that uses uv sets continue-on-error")
         checked = False
+        uncredited = False  # an earlier check the scan can't establish
         for n, step in enumerate(steps, 1):
-            if "UV_FROZEN" in (step.get("env") or {}):
-                bad.append(f"{name}:{job_id} step {n}: env sets UV_FROZEN")
+            bad += _env_problems(step.get("env"), f"{name}:{job_id} step {n}:")
             after_failure = bool(_AFTER_FAILURE.search(str(step.get("if") or "")))
-            here = False  # a check earlier in this step that fails it
+            here = False  # an established check earlier in this step
             for cmd in uv_commands(str(step.get("run") or "")):
                 sub, opts = cmd[0], cmd[1:]
                 where = f"{name}:{job_id} step {n}: uv {' '.join(cmd)}"
                 if sub == "sync" and ("--locked" not in opts or "--frozen" in opts):
                     bad.append(f"{where}: a sync without --locked")
                 elif _is_check(cmd):
-                    if not _fails_on_check(step):
-                        bad.append(f"{where}: a lock check whose failure can be ignored")
-                    here = here or _fails_on_check(step)
-                    checked = checked or _always_reached(step)
+                    here = here or _completes(step, defaults)
+                    checked = checked or _always_reached(step, defaults)
+                    uncredited = uncredited or not _always_reached(step, defaults)
                 elif (sub in {"run", "export"} or "--frozen" in opts) and not here:
                     if not checked:
-                        bad.append(f"{where}: uses uv.lock before the job checks it")
+                        why = " (an earlier check can be skipped or its failure ignored)"
+                        bad.append(
+                            f"{where}: uses uv.lock before a completed lock check"
+                            + (why if uncredited else "")
+                        )
                     elif after_failure:
                         bad.append(f"{where}: uses uv.lock even after the lock check failed")
     return bad
@@ -206,6 +313,22 @@ def test_every_workflow_job_checks_the_lock_before_it_uses_it() -> None:
     assert bad == []
 
 
+@pytest.mark.parametrize(
+    ("script", "code"),
+    [
+        ("uv sync --locked  # note", "uv sync --locked"),
+        ('echo "a #b" # c', 'echo "a #b"'),
+        ("echo 'a #b' # c", "echo 'a #b'"),
+        ('echo "q\\" #b" # c', 'echo "q\\" #b"'),
+        ("echo a\\ #b # c", "echo a\\ #b"),
+        ("echo a#b ${#x}", "echo a#b ${#x}"),
+        ("# all\nuv run x", "\nuv run x"),
+    ],
+)
+def test_comments_are_dropped_outside_quotes_only(script: str, code: str) -> None:
+    assert _code(script) == code
+
+
 def _steps(*steps: dict) -> dict:
     return {"jobs": {"j": {"steps": list(steps)}}}
 
@@ -222,12 +345,12 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
     [
         (_job("uv sync --frozen", "uv run --frozen pytest"), "a sync without --locked"),
         (_job("uv sync"), "a sync without --locked"),
-        (_job("uv run --frozen pytest"), "before the job checks it"),
-        (_job("uv export --no-emit-workspace > r.txt"), "before the job checks it"),
+        (_job("uv run --frozen pytest"), "before a completed lock check"),
+        (_job("uv export --no-emit-workspace > r.txt"), "before a completed lock check"),
         (_job("uv --project node sync --frozen"), "a sync without --locked"),
         (_job("echo hi && uv sync --frozen"), "a sync without --locked"),
         (_job("uv sync \\\n  --frozen"), "a sync without --locked"),
-        (_job("uv run --frozen x", "uv sync --locked"), "before the job checks it"),
+        (_job("uv run --frozen x", "uv sync --locked"), "before a completed lock check"),
         (_job("uv sync --locked", env={"UV_FROZEN": "1"}), "UV_FROZEN"),
         ({"env": {"UV_FROZEN": "1"}, "jobs": {}}, "UV_FROZEN"),
         (
@@ -241,26 +364,26 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
                 {"run": "uv sync --locked", "if": "github.event_name == 'push'"},
                 {"run": "uv run --frozen pytest"},
             ),
-            "before the job checks it",
+            "before a completed lock check",
         ),
         (
             _steps({"run": "uv lock --check", "if": "success()"}, {"run": "uv export --frozen"}),
-            "before the job checks it",
+            "before a completed lock check",
         ),
         (
             _steps(
                 {"run": "uv sync --locked", "continue-on-error": True},
                 {"run": "uv run --frozen pytest"},
             ),
-            "whose failure can be ignored",
+            "can be skipped or its failure ignored",
         ),
         (
             _job("uv sync --locked || true", "uv run --frozen pytest"),
-            "whose failure can be ignored",
+            "can be skipped or its failure ignored",
         ),
         (
             _job("uv sync --locked | tee sync.log", "uv run --frozen pytest"),
-            "whose failure can be ignored",
+            "can be skipped or its failure ignored",
         ),
         (
             _steps({"run": "uv sync --locked"}, {"run": "uv run --frozen x", "if": "Always()"}),
@@ -283,6 +406,84 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
             _steps({"run": "uv sync --locked"}, {"run": "uv run --frozen x", "if": "!cancelled()"}),
             "after the lock check failed",
         ),
+        # Overseer F1 (#274): a check bash can skip, or continue past after it fails.
+        (
+            _job("set +e\nuv sync --locked\necho done", "uv run --frozen pytest"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _job("test -f ci.flag && uv sync --locked\necho done", "uv run --frozen pytest"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _job("test -f ci.flag && uv sync --locked", "uv run --frozen pytest"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _job("set +e\nuv sync --locked\nuv run --frozen pytest"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _steps({"run": "uv sync --locked\nuv run --frozen x", "if": "always()"}),
+            "can be skipped or its failure ignored",
+        ),
+        (_job("! uv sync --locked", "uv run --frozen x"), "can be skipped or its failure ignored"),
+        (_job("uv sync --locked &", "uv run --frozen x"), "can be skipped or its failure ignored"),
+        (
+            _job("uv sync --locked; true", "uv run --frozen x"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _job("uv sync --locked > s.log", "uv run --frozen x"),
+            "can be skipped or its failure ignored",
+        ),
+        (
+            _job("{ uv sync --locked || true; }", "uv run --frozen x"),
+            "can be skipped or its failure ignored",
+        ),
+        # Overseer F2 (#274): `--locked` for the launched program, not for uv.
+        (_job("uv run --frozen pytest --locked"), "before a completed lock check"),
+        (_job("uv run --frozen -- tool --locked"), "before a completed lock check"),
+        (_job("uv tool run x --locked", "uv run --frozen x"), "before a completed lock check"),
+        (_job("uv run --with x --locked pytest"), "before a completed lock check"),
+        # Self-review (#274): a check uv skips, or aims at another project.
+        (_job("uv run --locked --no-sync pytest", "uv run --frozen x"), "before a completed"),
+        (_job("uv run --locked --no-project x", "uv run --frozen x"), "before a completed"),
+        (_job("uv sync --locked --project other", "uv run --frozen x"), "before a completed"),
+        (_job("uv --directory other sync --locked", "uv run --frozen x"), "before a completed"),
+        (_job("uv lock --check --script s.py", "uv run --frozen x"), "before a completed"),
+        (_job("uv sync --locked", env={"UV_NO_SYNC": "1"}), "UV_NO_SYNC"),
+        (_job("uv sync --locked", env={"UV_PROJECT": "other"}), "UV_PROJECT"),
+        (
+            _steps(
+                {"run": "uv sync --locked", "working-directory": "other"},
+                {"run": "uv run --frozen x"},
+            ),
+            "before a completed",
+        ),
+        (
+            _steps(
+                {"run": "uv sync --locked", "shell": "sh -c true {0}"}, {"run": "uv run --frozen x"}
+            ),
+            "before a completed",
+        ),
+        (
+            {
+                "defaults": {"run": {"shell": "sh -c true {0}"}},
+                "jobs": {
+                    "j": {"steps": [{"run": "uv sync --locked"}, {"run": "uv run --frozen x"}]}
+                },
+            },
+            "before a completed",
+        ),
+        # Self-review (#274): a `#` inside quotes is not a comment.
+        (_job('echo "build #1"; uv run --frozen pytest'), "before a completed"),
+        (_job("echo 'a #b'\nuv sync --frozen"), "a sync without --locked"),
+        (_job("echo ${#PATH}; uv run --frozen x"), "before a completed"),
+        # Overseer F3 (#274): a consumer inside grouping or command substitution.
+        (_job("out=$(uv run --frozen python -V)"), "before a completed lock check"),
+        (_job("{ uv run --frozen x; }"), "before a completed lock check"),
+        (_job("(cd node && uv export --frozen)"), "before a completed lock check"),
         (
             {"jobs": {"j": {"continue-on-error": True, "steps": [{"run": "uv sync --locked"}]}}},
             "sets continue-on-error",
@@ -311,8 +512,16 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
         _steps(
             {"run": "uv sync --locked", "if": "runner.os == 'Linux'"}, {"run": "uv run --locked x"}
         ),
-        _steps({"run": "uv sync --locked\nuv run --frozen x", "if": "always()"}),
         _steps({"run": "uv sync --locked && uv run --frozen x", "if": "matrix.os == 1"}),
+        _steps({"run": "uv sync --locked && uv run --frozen x", "if": "always()"}),
+        _job("uv --offline sync --locked --no-install-workspace", "uv run --frozen x"),
+        _job('echo "build #1"', "uv sync --locked", "uv run --frozen pytest  # done"),
+        {
+            "defaults": {"run": {"shell": "bash"}},
+            "jobs": {"j": {"steps": [{"run": "uv sync --locked"}, {"run": "uv run --frozen x"}]}},
+        },
+        _job("uv sync --locked", "out=$(uv run --frozen python -V)"),
+        _job("uv run --locked -- tool --frozen"),
         _job("uv sync --locked", "uv run --frozen pytest | tee out.log"),
     ],
 )
@@ -329,16 +538,25 @@ def release_problems(workflow: dict) -> list[str]:
         if not any(c[0] == "build" for s in steps for c in uv_commands(str(s.get("run") or ""))):
             continue
         builders += 1
+        defaults = _run_defaults(workflow, job)
+        bad += _env_problems(job.get("env"), f"job {job_id}")
         if job.get("continue-on-error"):
             bad.append(f"job {job_id} sets continue-on-error")
         checked = False
-        for step in steps:
+        for n, step in enumerate(steps, 1):
+            bad += _env_problems(step.get("env"), f"job {job_id} step {n}")
             after_failure = bool(_AFTER_FAILURE.search(str(step.get("if") or "")))
             here = False
             for cmd in uv_commands(str(step.get("run") or "")):
-                if cmd[0] == "lock" and "--check" in cmd and "--offline" in cmd:
-                    here = here or _fails_on_check(step)
-                    checked = checked or _always_reached(step)
+                opts = _uv_options(cmd)
+                if (
+                    _is_check(cmd)
+                    and cmd[0] == "lock"
+                    and "--check" in opts
+                    and "--offline" in opts
+                ):
+                    here = here or _completes(step, defaults)
+                    checked = checked or _always_reached(step, defaults)
                 elif cmd[0] == "build" and not here:
                     if checked and after_failure:
                         bad.append(f"job {job_id} builds even after the lock check failed")
@@ -377,10 +595,27 @@ _CHECK = {"run": "uv lock --check --offline"}
         ),
         (_steps({"run": "uv build && uv lock --check --offline"}), "without a completed"),
         (
+            _steps({"run": "set +e\nuv lock --check --offline\necho ok"}, _BUILD),
+            "without a completed",
+        ),
+        (_steps({"run": "set +e\nuv lock --check --offline\nuv build"}), "without a completed"),
+        (
+            _steps({"run": 'test -n "$TAG" && uv lock --check --offline\nuv build'}),
+            "without a completed",
+        ),
+        (_steps({"run": "uv lock --check --offline | tee l.log"}, _BUILD), "without a completed"),
+        (
             {"jobs": {"j": {"continue-on-error": True, "steps": [_CHECK, _BUILD]}}},
             "continue-on-error",
         ),
         (_steps(_CHECK), "no `uv build` step"),
+        (_steps({"run": "uv lock --check --offline --directory x"}, _BUILD), "without a completed"),
+        (
+            _steps({**_CHECK, "working-directory": "elsewhere"}, _BUILD),
+            "without a completed",
+        ),
+        ({"jobs": {"j": {"env": {"UV_PROJECT": "x"}, "steps": [_CHECK, _BUILD]}}}, "UV_PROJECT"),
+        (_steps(_CHECK, {**_BUILD, "env": {"UV_NO_SYNC": "1"}}), "UV_NO_SYNC"),
     ],
 )
 def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> None:

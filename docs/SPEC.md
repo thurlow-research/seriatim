@@ -2808,14 +2808,26 @@ command output, and never just says "tests pass".
     scanner runs on the old dependency set (#252). The `uv run --frozen` and `uv export
     --frozen` steps after it use the lock that step has just checked. A test
     (`tests/tools/test_locked_sync.py`) fails a workflow job that uses the lock without a
-    completed check before it. A check completes for later steps only in a step with no
-    `if:`, no `continue-on-error` and no `|` or `||` that could hide its exit status, in a job
-    without `continue-on-error`; within one step it covers the commands after it. A step that
-    runs even after a failure (`always()`, `failure()`, `cancelled()`) must check the lock in
-    that step. The release scan applies the same rules to `uv build`. The test reads `run:`
-    scripts that call `uv` by that name, as bash runs them; it does not follow quoted strings,
-    a `uv` reached through a variable or another script, a reusable workflow, or a PowerShell
-    step's exit status (only its last command's counts);
+    completed check before it. The scan credits only a check it can establish: one in a
+    step whose script is a single line of plain `uv` commands joined by `&&` (no newline,
+    `;`, `||`, pipe, `&`, `!`, redirect, quotes, `$` or grouping), because there every later
+    command runs only after the check succeeds, whatever the shell's `-e` or `pipefail`
+    settings, in a step with no custom `shell:` (bash, sh or pwsh only) and no
+    `working-directory`. Within that step it covers the commands after it. It completes for
+    later steps only if the step also has no `if:` and no `continue-on-error`, in a job
+    without `continue-on-error`. A step that runs even after a failure (`always()`, `failure()`,
+    `cancelled()`) must check the lock in that step. `--locked` counts only as uv's own
+    option: for `uv run`, only the options before the launched program (a check written
+    after an option's value isn't credited). A check with `--no-sync` or `--no-project`
+    (which make uv skip it) or with `--project`, `--directory` or `--script` (which aim it at
+    another project) isn't credited, and `UV_FROZEN`, `UV_NO_SYNC`, `UV_NO_PROJECT`,
+    `UV_PROJECT` or `UV_WORKING_DIRECTORY` in any workflow, job or step `env` fails the scan.
+    A `uv run --locked` or `uv export --locked` without those checks the lock itself. The
+    release scan applies the same rules to `uv build`. To find lock users, the test reads `run:` scripts through grouping, subshells, command
+    substitution and quotes (a `#` inside quotes starts no comment); it does not follow a `uv`
+    reached through a variable, an alias or another script, or a reusable workflow or
+    composite action, and it doesn't notice a lock rewritten after the check (`uv lock`,
+    `uv add`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
     (#124). Tests aren't type-checked yet;
