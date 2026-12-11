@@ -1781,6 +1781,28 @@ A log line, one per request:
     - It fails if the export is missing or malformed, has missing or unexpected keys or a
       non-integer field, reports an interrupted run, or has categories that don't add up to
       its total (unchecked mutants), or if the score is below 75 %.
+    - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
+      threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
+      machine.
+      - `mutation-plan` lists the changed files' mutants with mutmut's own generator and
+        naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut).
+        It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
+        The count is this fixed cost model, never read from env, labels or config. The plan
+        (files, mutant counts, each shard's names, the run id and attempt) is an artifact; the
+        shard indices are the job's output. No mutants: no shards, and the notices above.
+      - `mutation-shard` (a matrix, `fail-fast: false`) runs `mutmut run <its names>` and
+        counts only those mutants, with mutmut's own exit-code table
+        (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
+        hash, the run and the shard.
+      - `mutation`, the required check, runs with `if: always()`. It fails unless the plan
+        job succeeded and the shard job succeeded (or was skipped for a plan with no
+        shards). It also fails on a missing, duplicated, malformed or foreign report (another
+        plan or run), on a shard whose counts don't cover its planned mutants, and on
+        package totals that don't add up to the plan. It then scores each package's summed
+        counts as above.
+      - The workflow's `concurrency` group is one per pull request, with
+        `cancel-in-progress`, so a body edit right after opening leaves one run. Each push to
+        main has a group of its own and is never cancelled.
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services:
     - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118

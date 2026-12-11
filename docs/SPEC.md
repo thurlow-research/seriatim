@@ -2612,6 +2612,10 @@ command output, and never just says "tests pass".
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
     mutants).
+  - **CI may shard the run** (#239). Each shard counts its own mutants in the export's
+    format, from mutmut's records, and the gate scores the sum per package. A missing,
+    failed, duplicated or foreign shard fails the job, and so do counts that don't add up to
+    the planned mutants.
   - **Nothing to score.** A PR that changes no Python file under `node/` or `gateway/`, or
     whose changed files have no mutable code (mutmut generates no mutants, such as for a
     version-only change), passes with a visible notice. It never computes a score from zero
