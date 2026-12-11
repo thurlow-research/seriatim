@@ -1166,7 +1166,9 @@ def switch_error(result: Result) -> str:
     `NO_DIRECTORY`'s install instruction, even when a failed write's cause follows it."""
     if result.error is not None and result.error.startswith(state.NO_DIRECTORY):
         return state.NO_DIRECTORY
-    if result.memory_only:
+    if result.changed and result.state.revision == 0:
+        # Only an `offline` held in memory only is published at revision 0, in a new epoch
+        # (#243 F9): every written change is the previous revision plus one, at least 1.
         return SWITCH_MEMORY_ONLY
     return SWITCH_NOT_DURABLE if result.changed else SWITCH_NOT_WRITTEN
 

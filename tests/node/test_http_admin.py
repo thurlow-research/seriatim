@@ -21,7 +21,6 @@ import anyio
 import anyio.to_thread
 import httpx
 import pytest
-from fakefs import MovedAwayOnOpen
 from harness import (
     LOOPBACK,
     PASSING_ADDRESSES,
@@ -455,6 +454,20 @@ def test_a_refused_directory_tells_the_caller_to_repair_and_re_send_offline(
     resp = call(car, "POST", OFFLINE, "as16-resent", keys.admin)
     assert resp.status_code == 200
     assert state.load(directory, test_mode=True).offline is True
+
+
+class MovedAwayOnOpen(state.RealFs):
+    """The directory is moved away as the temporary file is opened (#243 F17; as
+    `test_admin.py`'s, kept here so this PR stays within pr-size's file limit)."""
+
+    def __init__(self, sdir) -> None:
+        self.sdir, self.armed = sdir, False
+
+    def open_excl(self, path, mode):
+        if self.armed:
+            self.armed = False
+            os.rename(self.sdir, self.sdir.with_name("moved"))
+        return super().open_excl(path, mode)
 
 
 @pytest.mark.td("AS16")
