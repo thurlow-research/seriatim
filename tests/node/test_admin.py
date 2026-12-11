@@ -607,7 +607,7 @@ def test_landed_problem_judges_the_file_through_the_directory(sdir, monkeypatch)
     assert state.landed_problem(sdir, data, True) is None
     assert "does not hold what was written" in str(state.landed_problem(sdir, data + b" ", True))
     assert state.landed_problem(sdir / "nope", data, True).startswith("cannot open ")  # type: ignore[union-attr]
-    os.chmod(sdir, 0o750)
+    os.chmod(sdir, 0o750)  # nosec B103 # a too-open directory, which the landed check must refuse
     assert "group or other permission bits" in str(state.landed_problem(sdir, data, True))
     os.chmod(sdir, 0o700)
     other = sdir.with_name("other")
@@ -618,7 +618,7 @@ def test_landed_problem_judges_the_file_through_the_directory(sdir, monkeypatch)
     # The directory's owner and mode come from the handle, not the path: a path lookup
     # that reports a valid 0700 directory doesn't hide the opened one's group bits.
     good = real_lstat(sdir)
-    os.chmod(sdir, 0o750)
+    os.chmod(sdir, 0o750)  # nosec B103 # group bits the opened handle must still show
     monkeypatch.setattr(os, "lstat", lambda p: good if p == sdir else real_lstat(p))
     assert "group or other permission bits" in str(state.landed_problem(sdir, data, True))
     os.chmod(sdir, 0o700)
