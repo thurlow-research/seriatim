@@ -608,6 +608,38 @@ def test_the_second_check_refuses_a_directory_it_cannot_find(sdir, what, problem
     assert not r.changed and sw.offline and not sw.persisted
 
 
+@pytest.mark.td("AS16")
+@pytest.mark.parametrize("when", ["second lookup", "after a failed write"])
+def test_a_directory_gone_before_the_rename_is_missing_not_refused(sdir, monkeypatch, when):
+    """#243 F17: an online node whose directory goes between two lookups before the rename
+    answers `NO_DIRECTORY` and stays online, as when the first lookup sees it gone; never
+    the refusal's memory-only offline in a new epoch. (Test mode: production refuses
+    tmp_path's parents at start; the branch is the same in both modes.)"""
+    initialised(sdir)
+    sw = switch(sdir)
+    assert not sw.offline and sw.persisted
+    before = sw.state
+    # The lookup that sees the directory gone: the pre-write check's (2nd), or the one
+    # after a failed write (4th: the switch's own, its check, the post-failure one, then).
+    gone_at = 2 if when == "second lookup" else 4
+    looked: list[Path] = []
+
+    def missing(directory):
+        looked.append(directory)
+        return len(looked) >= gone_at
+
+    monkeypatch.setattr(state, "directory_missing", missing)
+    if when == "after a failed write":
+        monkeypatch.setattr(state, "write_atomic", lambda *a, **k: state.FailedBefore("boom"))
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    monkeypatch.undo()
+    assert r.error is not None and r.error.startswith(state.NO_DIRECTORY)
+    assert ("boom" in r.error) == (when == "after a failed write")
+    assert not r.changed and sw.state == before and not sw.offline and sw.persisted
+    assert len(looked) == gone_at
+    assert on_disk(sdir) == before
+
+
 class ReplaceTheDirectory(RealFs):
     """Swaps a valid 0700 directory in at the path while the write is under way (#243 F1,
     round 3). `after`: once the file is renamed into place, the directory is moved away and

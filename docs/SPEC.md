@@ -975,7 +975,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       production a write to a missing directory fails before the rename (500 `INTERNAL`,
       "state directory missing: re-run the install step") and changes nothing: the node
       keeps the state it had, so one that started offline stays offline, while an online
-      node whose directory was removed stays online after a refused `offline`. A start
+      node whose directory was removed stays online after a refused `offline`, whichever
+      lookup before the rename finds it gone. A start
       with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
       `init-state` as the service account (REQ-57, REQ-58). In test mode

@@ -266,8 +266,11 @@ class AdminSwitch:
         # any later change is. A missing
         # directory is never looked up twice: production reports it here (the install step
         # recreates it), and test mode's `write_atomic` creates it (0700), which the second
-        # check then covers. A directory that can't be looked up at all (a parent denying
-        # traversal) is refused, not taken for a missing one (#243 F2).
+        # check then covers. A directory found and then gone before the rename (between
+        # this lookup and the next, or after a failed write) is absence too, in either
+        # mode: `NO_DIRECTORY`, live state unchanged (#243 F17). A directory that can't be
+        # looked up at all (a parent denying traversal) is refused, not taken for a missing
+        # one (#243 F2).
         missing = st.directory_missing(self._dir)
         if missing is True and not self._test_mode:
             return st.FailedBefore(st.NO_DIRECTORY)
@@ -308,6 +311,10 @@ class AdminSwitch:
         missing = st.directory_missing(self._dir)
         if isinstance(missing, str):
             return self._refusal(new, missing, written=written)
+        if missing and not written:
+            # Gone before the rename (#243 F17): absence, not a refusal, as at the first
+            # lookup, so the live state stays as it was whichever lookup saw it go.
+            return st.FailedBefore(st.NO_DIRECTORY)
         if missing:
             problem: str | None = "the directory is gone"
         elif written and self._platform != "win32":
