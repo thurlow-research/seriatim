@@ -1785,7 +1785,10 @@ A log line, one per request:
       its total (unchecked mutants), or if the score is below 75 %.
     - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
       threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
-      machine, always in the files scope (below), so a local run is stricter than a PR's.
+      machine, always in the files scope (below). It scores a different set of mutants from a
+      PR's run, so its result can differ either way: it covers more functions, but the
+      mutants of untouched, well-tested functions can lift a score the PR's run would fail
+      (2 of 4 in scope is 50 %; add 8 killed elsewhere and it is 10 of 12, 83 %).
       - `mutation-plan` lists the changed files' mutants with mutmut's own generator and
         naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut),
         then keeps those in scope (`--scope`, below). It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
@@ -1820,7 +1823,9 @@ A log line, one per request:
           the diff touches. The touched lines come from `git diff -U0 --no-renames`'s hunk
           headers, on both sides: a function counts when its span in HEAD holds an added
           or changed line, or its span at the merge base held a removed or changed one (so
-          deleting its last statement keeps it); a pure deletion also touches the new
+          deleting its last statement keeps it), or a pure insertion landed inside its
+          span at the merge base, between two of its lines (so extracting a `def` from
+          its middle keeps it, overseer F6 on #246); a pure deletion also touches the new
           lines on both sides of it. The spans come from `ast`, parsed from the file's
           bytes (so a BOM or a coding line is honoured), for the code mutmut mutates:
           module-level functions and the methods of module-level classes, each from its
@@ -1833,12 +1838,14 @@ A log line, one per request:
           can't hide one), a lone carriage return on either side, where Python and git
           count lines differently, or a merge-base version that doesn't parse.
         - The plan job prints, per package, how many of the generated mutants are in scope.
-          None in scope (a constant-only change): no shards, and the "nothing to score"
+          None in scope (a constant-only change): no shards, and the "no mutants to score"
           notice.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
-          deleted last statement; a new function; a new and a moved file (whole); an
+          deleted last statement; a `def` extracted from inside a function (both kept) and
+          one inserted between two functions (only the new one); a new function; a new and
+          a moved file (whole); an
           unattributable mutant (kept); a `-diff` attribute, a lone carriage return on
           either side and an unparseable merge base (whole); the merge base, not `--base`,
           as the old side; an edit to a file with a BOM; a function name

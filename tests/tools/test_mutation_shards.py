@@ -598,7 +598,7 @@ def test_main_merge_with_nothing_to_mutate(tmp_path, monkeypatch, capsys):
     no_code = write(tmp_path / "plan2.json", plan_of({"node": []}, 0))
     argv[3] = str(no_code)
     assert mutation.main(argv) == 0
-    assert "no mutants in scope" in capsys.readouterr().out
+    assert "no mutants to score" in capsys.readouterr().out
 
 
 def test_main_needs_a_mode():
@@ -782,6 +782,40 @@ def test_functions_scope_keeps_only_the_touched_functions(repo, monkeypatch, why
     assert files_plan["packages"]["node"]["mutants"] == len(info["generated"])
 
 
+SPLIT_BEFORE = (
+    "def f(values):\n    values.append(1)\n    values.append(2)\n\n\ndef h():\n    return 0\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("why", "after", "want"),
+    [
+        # git emits @@ -2,0 +3,2 @@: no old line goes, yet f loses its second append to g.
+        ("a def extracted from inside f",
+         SPLIT_BEFORE.replace("    values.append(2)", "\ndef g(values):\n    values.append(2)"),
+         {"x_f", "x_g"}),
+        ("a def inserted between f and h",
+         SPLIT_BEFORE.replace("\n\ndef h", "\n\ndef g():\n    return 1\n\n\ndef h"),
+         {"x_g"}),
+        # @@ -3,0 +4 @@: the gap is f's last line, so the insertion is after f, not inside it.
+        ("a statement right under f's last line",
+         SPLIT_BEFORE.replace("    values.append(2)\n", "    values.append(2)\nY = 2\n"),
+         set()),
+    ],
+    ids=lambda v: v if isinstance(v, str) and len(v) < 40 else "",
+)  # fmt: skip
+def test_functions_scope_keeps_a_function_an_insertion_splits(repo, monkeypatch, why, after, want):
+    """overseer F6 on #246: an insertion inside a function's old span keeps that function,
+    and one just after it (even with no blank line between) leaves it out."""
+    root, _ = repo
+    path = "node/seriatim_node/s.py"
+    commit(root, {path: SPLIT_BEFORE})
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {path: after})
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == want, why
+
+
 def test_functions_scope_counts_a_new_or_moved_file_whole(repo, monkeypatch):
     root, base = repo
     commit(root, {"node/seriatim_node/m.py": None, "node/seriatim_node/moved.py": BEFORE,
@@ -826,7 +860,7 @@ def test_touched_lines(repo):
     # LIMIT's line was deleted (old 3; new: the lines either side); plain's return changed.
     mb = mutation.merge_base(base)
     assert mb == base
-    assert mutation.touched_lines(mb, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6})
+    assert mutation.touched_lines(mb, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6}, set())
     assert mutation.base_source(mb, "node/seriatim_node/m.py") == BEFORE.encode()
     for call in (mutation.touched_lines, mutation.base_source):
         with pytest.raises(mutation.GateError, match="40-character"):

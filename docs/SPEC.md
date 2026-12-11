@@ -2605,7 +2605,8 @@ command output, and never just says "tests pass".
   - **Scope** (ruled, #240). **A pull request** mutates only the functions and methods
     whose lines its diff touches (decorators included). A function counts when its new
     lines hold an added or changed line, or its lines at the merge base held a removed or
-    changed one; a deletion also touches the lines either side of it. Every mutant of a file
+    changed one, or an insertion landed between two of its lines there; a deletion also
+    touches the lines either side of it. Every mutant of a file
     the PR adds counts. A moved or renamed file counts as
     added. A mutant the gate can't attribute to a function or method of its file, such as
     module-level code, always counts. A file whose diff the gate can't map to lines (no

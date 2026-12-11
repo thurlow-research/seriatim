@@ -2,7 +2,8 @@
 """Mutation gate (SPEC REQ-61; TD-slice-1 Appendix B). Standard library only.
 
     mutation.py --base <sha>      run mutmut on the Python files changed since <sha> (one runner;
-                                  always the files scope, so stricter than a PR's CI run)
+                                  always the files scope, so its score can differ either way
+                                  from a PR's CI run, which scores the changed functions only)
     mutation.py --score <file>    only score an existing `mutmut export-cicd-stats` file
 
 CI runs the same gate sharded (#239), in three modes:
@@ -193,10 +194,13 @@ def base_source(mb: str, path: str) -> bytes:
     return _git("show", f"{mb}:{path}")
 
 
-def touched_lines(mb: str, path: str) -> tuple[set[int], set[int]]:
-    """(old, new): the lines of path at the merge base mb that the diff removes or changes,
-    and the lines in HEAD that it adds or changes. A pure deletion also touches the new
-    lines on both sides of it; the old side is what maps a deletion to its own function."""
+def touched_lines(mb: str, path: str) -> tuple[set[int], set[int], set[int]]:
+    """(old, new, gaps): the lines of path at the merge base mb that the diff removes or
+    changes; the lines in HEAD that it adds or changes; and, for each pure insertion, the
+    old line it follows. A pure deletion also touches the new lines on both sides of it;
+    the old side is what maps a deletion to its own function. A gap is what maps an
+    insertion that splits a function (an extracted `def` between two of its statements)
+    to the function that loses its tail."""
     if not SHA_RE.fullmatch(mb):
         raise GateError("the merge base must be a 40-character commit SHA")
     r = subprocess.run(
@@ -209,12 +213,15 @@ def touched_lines(mb: str, path: str) -> tuple[set[int], set[int]]:
         raise GateError(f"git diff failed: {r.stderr.decode(errors='replace').strip()}")
     old: set[int] = set()
     new: set[int] = set()
+    gaps: set[int] = set()
     for m in HUNK_RE.finditer(r.stdout):
         o_start, o_n = int(m[1]), 1 if m[2] is None else int(m[2])
         start, n = int(m[3]), 1 if m[4] is None else int(m[4])
         old.update(range(o_start, o_start + o_n))
+        if o_n == 0:
+            gaps.add(o_start)
         new.update((start, start + 1) if n == 0 else range(start, start + n))
-    return old, new
+    return old, new, gaps
 
 
 def function_spans(source: str | bytes, name: str) -> dict[str, list[tuple[int, int]]]:
@@ -250,6 +257,12 @@ def mutant_key(name: str) -> str:
 
 def touched(spans: dict[str, list[tuple[int, int]]], lines: set[int]) -> set[str]:
     return {k for k, ss in spans.items() if any(a <= n <= b for a, b in ss for n in lines)}
+
+
+def split(spans: dict[str, list[tuple[int, int]]], gaps: set[int]) -> set[str]:
+    """The functions an insertion lands inside: the old lines on both sides of the gap
+    are in one span. An insertion just before or after a function leaves it whole."""
+    return {k for k, ss in spans.items() if any(a <= g < b for a, b in ss for g in gaps)}
 
 
 def in_scope(
@@ -406,7 +419,8 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
     Python and git count lines differently, or an old side that doesn't parse.
 
     A function is changed when its new span holds an added or changed line, or its old span
-    held a removed or changed line (so deleting a function's last statement keeps it)."""
+    held a removed or changed line (so deleting a function's last statement keeps it), or
+    an insertion landed inside its old span (so extracting part of it keeps it)."""
     out: list[str] = []
     mb = ""
     for f, names in by_file.items():
@@ -417,7 +431,7 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
         raw = Path(pkg, f).read_bytes()
         mb = mb or merge_base(base)
         old_raw = base_source(mb, path)
-        old, new = touched_lines(mb, path)
+        old, new, gaps = touched_lines(mb, path)
         lone_cr = any(b"\r" in s.replace(b"\r\n", b"") for s in (raw, old_raw))
         try:
             old_spans = None if lone_cr else function_spans(old_raw, f"{path} (merge base)")
@@ -428,7 +442,8 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
             out += names
             continue
         spans = function_spans(raw, path)
-        out += in_scope(names, spans, touched(spans, new) | touched(old_spans, old))
+        changed = touched(spans, new) | touched(old_spans, old) | split(old_spans, gaps)
+        out += in_scope(names, spans, changed)
     return sorted(out)
 
 
@@ -712,9 +727,7 @@ def main(argv: list[str] | None = None) -> int:
     ok = True
     for name, (value, scored) in results.items():
         if scored == 0:
-            print(
-                f"::notice::{name}: no mutants in scope (no mutable code changed); nothing to score"
-            )
+            print(f"::notice::{name}: no mutants to score (none in scope, or every one skipped)")
             continue
         verdict = "ok" if value >= THRESHOLD else "below 75 %"
         print(f"{name}: mutation score {value:.1%} of {scored} mutants ({verdict})")

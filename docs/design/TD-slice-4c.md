@@ -490,8 +490,9 @@ Each lands in the PR whose code it describes (docs with code):
 
 ### 8.1 Quality gates
 
-As every slice: combined and branch coverage at 80% or more, mutation at 75% or more on the
-changed node modules, `td-test-ids` green, `pr-size` under its limit. Each PR quotes the CI
+As every slice: combined and branch coverage at 80% or more, mutation at 75% or more in
+REQ-61's scope (#240: on a PR, the changed functions and methods of the node modules; on
+a push to main, the changed modules whole), `td-test-ids` green, `pr-size` under its limit. Each PR quotes the CI
 output in its body.
 
 ## 9. Delivery: the S4c PR series
