@@ -970,3 +970,6 @@ def _log_outcome(outcome: Outcome) -> tuple[str, str]:
     if outcome.upstream_done:
         return "ok", "INFO"
     return "cancelled", "INFO"
+
+
+# #239: a temporary line so CI runs the sharded mutation gate on this file; reverted before submit.
