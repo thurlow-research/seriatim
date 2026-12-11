@@ -2230,6 +2230,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     that the file pins every `[build-system]` requirement in `node/pyproject.toml` at its
     exact version (`tools/ci/release_checks.py build-constraints`), so a backend bump without
     a recompiled file fails. CI runs the same check and the same build on every pull request.
+  - **The lock matches the manifests.** Before building, the build job runs `uv lock
+    --check`, which fails if `uv.lock` no longer matches the `pyproject.toml` manifests, so
+    a release declares the dependency set CI tested and audited (#252).
   - **What it publishes:** a GitHub Release with a SHA-256 checksum for every asset, and a
     build-provenance attestation (`actions/attest-build-provenance`) for each. The image
     goes to GHCR, and deployers refer to it **by digest**, never by tag.
@@ -2796,6 +2799,11 @@ command output, and never just says "tests pass".
 ### 8.4 CI checks (rules as checks, not prose)
 
 - **REQ-63. CI on `ubuntu-latest` runs these checks:**
+  - **The lock is current.** Every job in `ci.yml` and `security.yml` installs with `uv sync
+    --locked`, never `--frozen`, so a `uv.lock` that no longer matches the `pyproject.toml`
+    manifests fails the job before any test or scanner runs on the old dependency set
+    (#252). The `uv run --frozen` and `uv export --frozen` steps after it use the lock that
+    step has just checked;
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
     (#124). Tests aren't type-checked yet;
