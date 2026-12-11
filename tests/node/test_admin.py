@@ -326,7 +326,7 @@ def test_production_never_recreates_a_missing_directory(tmp_path):
 def test_a_refused_directory_never_gets_a_recovery(sdir, caplog):
     """#237 F1: the startup refuses a directory with group bits, so `online` into it is a
     failed write (500): the node stays offline, unpersisted, and nothing is written."""
-    os.chmod(sdir, 0o770)
+    os.chmod(sdir, 0o770)  # nosec B103 # a too-open directory, which the startup must refuse
     sw = switch(sdir)
     assert sw.offline and sw.state.reason == "state file unreadable"
     before = sw.state
@@ -355,7 +355,7 @@ def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog
     if start == "online":
         initialised(sdir)
     sw = switch(sdir) if start == "online" else None
-    os.chmod(sdir, 0o707)
+    os.chmod(sdir, 0o707)  # nosec B103 # a too-open directory, which the switch must refuse
     if sw is None:
         sw = switch(sdir)
     files = sorted(os.listdir(sdir))
