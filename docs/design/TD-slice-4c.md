@@ -174,6 +174,11 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   cleared, since the file may now say online) and `offline` `FailedAfter(written=False)`
   (the file may hold the offline, but a refused directory is no record to rely on, so it
   counts as in memory only and the next call writes again).
+  On POSIX the second check is `landed_problem`: it opens the directory once (no symlink
+  followed), checks its owner and mode by `fstat`, reads the state file relative to it,
+  which must hold exactly the bytes written, and then confirms the path still names that
+  directory. A path check alone would pass a valid directory swapped in during the write
+  (#243 F1, round 3), though the write went elsewhere.
   A change after that second check is one the next start meets, as any later change is.
   A missing directory is looked up once: production answers `NO_DIRECTORY` from that
   lookup, and test mode's `write_atomic` creates it, which the second check covers. A
@@ -432,7 +437,8 @@ not yet read.
 | a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
 | a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
 | `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared |
-| `FailedAfter` (including `offline` into a directory the ownership check refuses, which is not written) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` |
+| `FailedAfter` (the directory fsync; Windows: the move failed after the rename) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` that it may not survive a power loss |
+| `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written) or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state, not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted" |
 | unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
 
 ## 5. Behaviour fixed in this TD
@@ -494,7 +500,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
 | AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
-| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right; the same when the directory's mode changes during the write (the second check, #243 F1), including after test mode creates it, and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2) | 19a |
+| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right; the same when the directory's mode changes during the write (the second check, #243 F1), including after test mode creates it, when another valid directory is swapped in at the path during the write (after the rename, or before the write with the original put back), and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2) | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |

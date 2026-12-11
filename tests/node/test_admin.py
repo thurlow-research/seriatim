@@ -529,6 +529,115 @@ def test_the_second_check_refuses_a_directory_it_cannot_find(sdir, what, problem
     assert not r.changed and sw.offline and not sw.persisted
 
 
+class ReplaceTheDirectory(RealFs):
+    """Swaps a valid 0700 directory in at the path while the write is under way (#243 F1,
+    round 3). `after`: once the file is renamed into place, the directory is moved away and
+    a fresh one holding the old file takes its place. `around`: a fresh directory is put
+    at the path before the write and the original put back after it."""
+
+    def __init__(self, sdir: Path, how: str) -> None:
+        self.sdir, self.how, self.armed = sdir, how, False
+        self.aside = sdir.with_name("aside")
+        self.old = b""
+
+    def exists(self, path):
+        if self.armed and self.how == "around" and path == self.sdir:
+            os.rename(self.sdir, self.aside)
+            os.mkdir(self.sdir, 0o700)
+        return super().exists(path)
+
+    def open_excl(self, path, mode):
+        if self.armed and self.how == "after":
+            self.old = (self.sdir / state.FILE_NAME).read_bytes()
+        return super().open_excl(path, mode)
+
+    def fsync_dir(self, path):
+        super().fsync_dir(path)
+        if not self.armed:
+            return
+        self.armed = False
+        os.rename(self.sdir, self.sdir.with_name("written"))
+        if self.how == "after":
+            os.mkdir(self.sdir, 0o700)
+            (self.sdir / state.FILE_NAME).write_bytes(self.old)
+        else:
+            os.rename(self.aside, self.sdir)
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("how", ["after", "around"])
+def test_offline_is_memory_only_when_the_directory_is_replaced_during_the_write(sdir, how):
+    initialised(sdir)
+    fs = ReplaceTheDirectory(sdir, how)
+    sw = switch(sdir, fs=fs)
+    fs.armed = True
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert "offline is in memory only" in r.error
+    assert r.changed and sw.offline and not sw.persisted
+    assert not on_disk(sdir).offline  # what the next start reads: hence the re-send
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("how", ["after", "around"])
+def test_online_is_refused_when_the_directory_is_replaced_during_the_write(sdir, how):
+    """#243 F1 (round 3): the directory at the path passes the ownership check, but it is
+    not the one the write went into, and its file still says offline. The second check
+    reads the file through the directory it judged, so `online` is refused."""
+    initialised(sdir)
+    fs = ReplaceTheDirectory(sdir, how)
+    sw = switch(sdir, fs=fs)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted
+    before = sw.state
+    fs.armed = True
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert "may now say online" in r.error
+    assert not r.changed and sw.state == before and sw.offline and not sw.persisted
+    assert on_disk(sdir).offline  # what the next start reads
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX only")
+def test_landed_problem_judges_the_file_through_the_directory(sdir, monkeypatch):
+    initialised(sdir)
+    data = (sdir / state.FILE_NAME).read_bytes()
+    assert state.landed_problem(sdir, data, True) is None
+    assert "does not hold what was written" in str(state.landed_problem(sdir, data + b" ", True))
+    assert state.landed_problem(sdir / "nope", data, True).startswith("cannot open ")  # type: ignore[union-attr]
+    os.chmod(sdir, 0o750)
+    assert "group or other permission bits" in str(state.landed_problem(sdir, data, True))
+    os.chmod(sdir, 0o700)
+    other = sdir.with_name("other")
+    other.mkdir(mode=0o700)
+    real_lstat = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p: real_lstat(other if p == sdir else p))
+    assert "was replaced during the write" in str(state.landed_problem(sdir, data, True))
+    # The directory's owner and mode come from the handle, not the path: a path lookup
+    # that reports a valid 0700 directory doesn't hide the opened one's group bits.
+    good = real_lstat(sdir)
+    os.chmod(sdir, 0o750)
+    monkeypatch.setattr(os, "lstat", lambda p: good if p == sdir else real_lstat(p))
+    assert "group or other permission bits" in str(state.landed_problem(sdir, data, True))
+    os.chmod(sdir, 0o700)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    def no_read(fd, n):
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(os, "read", no_read)
+    assert str(state.landed_problem(sdir, data, True)).startswith("cannot check ")
+    monkeypatch.undo()
+    (sdir / state.FILE_NAME).unlink()
+    (sdir / state.FILE_NAME).mkdir()
+    assert "is not a regular file" in str(state.landed_problem(sdir, data, True))
+    os.rmdir(sdir / state.FILE_NAME)
+    os.symlink(other, sdir / state.FILE_NAME)
+    assert str(state.landed_problem(sdir, data, True)).startswith("cannot open ")
+
+
 def test_stale_temporary_files_are_removed_after_a_good_read(sdir):
     initialised(sdir)
     stale = sdir / f"{state.FILE_NAME}.1.deadbeef.tmp"

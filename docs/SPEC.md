@@ -889,8 +889,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       missing one. The switch runs the same check before every write, and again once the
       file is in place, so a change made while it writes is caught: it never writes to a
       directory it refuses before the write, and never reports a write that a refused
-      directory holds. `online` fails (500 `INTERNAL`) with the state unchanged, and
-      `offline` takes effect in memory only, not persisted, and also answers 500, its
+      directory holds. On POSIX the second check judges, through one handle on the
+      directory, both the directory and the file in it, which must hold exactly what was
+      written, so a directory replaced during the write is refused as well. `online` fails
+      (500 `INTERNAL`) with memory unchanged (refused after the rename, the file may now
+      say online: see the failures below), and `offline` takes effect in memory only, not persisted, and also answers 500, its
       error saying to put the directory right and re-send `offline` before any restart (a
       start while the directory stays refused is offline anyway, but one after it is put
       right reads whatever file is there, which may be the old one). In test mode only the
@@ -927,9 +930,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **A failure after the rename** (the directory fsync) gets 500 `INTERNAL` too. The
       file may already hold the new state, so memory takes the new state as well, and an
       `ERROR` says the change may not survive a power loss. Re-sending the same call is
-      safe, because it is idempotent. An `offline` into a directory the ownership check
-      refuses (above) is answered the same way, though nothing was written, and its
-      `ERROR` says the change is in memory only.
+      safe, because it is idempotent. An `offline` the ownership check refuses (above) is
+      answered the same way, and its `ERROR` says the change is in memory only: refused
+      before the write, nothing was written; refused by the check after the rename, the
+      file may hold the offline, but a refused directory is no record to rely on, so it
+      counts as not persisted and the next call writes again. An `online` refused after
+      the rename leaves memory as it was, though the file may now say online.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:

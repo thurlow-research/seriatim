@@ -455,6 +455,52 @@ def directory_problem(
         return f"cannot check {directory}: {e}"
 
 
+def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
+    """After a write, on POSIX: None if the directory the path names passes the ownership
+    check and its state file holds exactly `data`, else what is wrong (#243 F1).
+
+    The directory is opened once, without following a symlink, and everything is judged
+    through that handle: its owner and mode come from `fstat`, the file is read relative to
+    it, and the path is then looked up again to confirm it still names the same directory.
+    So a directory replaced while the write was under way (the write landing in the old
+    one, or in the new one and the old one put back) is caught, not just a mode change: what
+    is reported as written is what the next start would read."""
+    # POSIX only (the switch never calls it on Windows), so read the flags with getattr.
+    nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(directory, flags)
+    except OSError as e:
+        return f"cannot open {directory}: {e}"
+    try:
+        held = os.fstat(dfd)
+        problem = check_ownership(
+            directory, test_mode, lstat=lambda p: held if p == directory else os.lstat(p)
+        )
+        if problem is not None:
+            return problem
+        try:
+            ffd = os.open(FILE_NAME, os.O_RDONLY | nofollow, dir_fd=dfd)
+        except OSError as e:
+            return f"cannot open {directory / FILE_NAME}: {e}"
+        try:
+            if not stat.S_ISREG(os.fstat(ffd).st_mode):
+                return f"{directory / FILE_NAME} is not a regular file"
+            got = os.read(ffd, len(data) + 1)
+        finally:
+            os.close(ffd)
+        if got != data:
+            return f"{directory / FILE_NAME} does not hold what was written"
+        now = os.lstat(directory)
+        if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
+            return f"{directory} was replaced during the write"
+        return None
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+    finally:
+        os.close(dfd)
+
+
 def directory_missing(directory: Path) -> bool | str:
     """True if `directory` does not exist, False if it does, else why it can't be looked up
     (#243 F2). `os.path.lexists` says False for a parent that denies traversal too, which

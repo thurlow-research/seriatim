@@ -245,8 +245,12 @@ class AdminSwitch:
         #
         # The check runs before the write and again after it (#243 F1), so a directory whose
         # owner or mode changes while the write is under way is caught too: what is reported
-        # as written was written into a directory that passed once the file was in place. A
-        # change after that is one the next start meets, as any later change is. A missing
+        # as written was written into a directory that passed once the file was in place. On
+        # POSIX the second check opens the directory once and judges it, and the file in it,
+        # through that handle (`landed_problem`), so a directory replaced by another valid
+        # one during the write is refused too: the file the next start reads must hold
+        # exactly what was written. A change after that is one the next start meets, as
+        # any later change is. A missing
         # directory is never looked up twice: production reports it here (the install step
         # recreates it), and test mode's `write_atomic` creates it (0700), which the second
         # check then covers. A directory that can't be looked up at all (a parent denying
@@ -271,11 +275,14 @@ class AdminSwitch:
         missing = st.directory_missing(self._dir)
         if isinstance(missing, str):
             return self._refusal(new, missing, written=written)
-        problem = (
-            "the directory is gone"
-            if missing
-            else st.directory_problem(self._dir, self._test_mode, platform=self._platform)
-        )
+        if missing:
+            problem: str | None = "the directory is gone"
+        elif written and self._platform != "win32":
+            # After the write, judge the directory the path names now, and the file in it,
+            # through one handle (#243 F1): a replaced directory passes a path check alone.
+            problem = st.landed_problem(self._dir, st.encode(new), self._test_mode)
+        else:
+            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
         return None if problem is None else self._refusal(new, problem, written=written)
 
     def _refusal(self, new: st.AdminState, problem: str, *, written: bool) -> st.WriteResult:
