@@ -370,7 +370,10 @@ def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog
     assert (sw.state.reason, sw.state.changed_by) == ("maintenance", "ops")
     assert (sw.state.epoch, sw.state.revision) == (before.epoch, before.revision + 1)
     assert sorted(os.listdir(sdir)) == files
-    assert any(rec.levelno == logging.ERROR for rec in caplog.records)
+    assert "re-send offline before any restart" in r.error
+    errors = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+    assert any("in memory only, not persisted" in m for m in errors)
+    assert not any("power loss" in m for m in errors)
     os.chmod(sdir, 0o700)
     # Not persisted, so the same call writes once the directory is put right.
     r = anyio.run(sw.set_offline, "maintenance", "ops")

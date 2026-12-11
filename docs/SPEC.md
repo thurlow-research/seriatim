@@ -882,9 +882,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the process's effective uid and has no group or other permission bit, and every parent
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
-      the bit, and the state is treated as unreadable (below). In test mode only the
-      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked by
-      the sidecar;
+      the bit, and the state is treated as unreadable (below). The switch runs the same
+      check before every write and never writes to a directory it refuses: `online`
+      fails (500 `INTERNAL`) with the state unchanged, and `offline` takes effect in
+      memory only, not persisted, and also answers 500, its error saying to put the
+      directory right and re-send `offline` before any restart (a start while the
+      directory stays refused is offline anyway, but one after it is put right reads the
+      old file). In test mode only the directory itself is checked. On Windows the
+      installer's ACL (REQ-57) is not checked by the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
       runs in from S4a-5;
@@ -916,7 +921,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **A failure after the rename** (the directory fsync) gets 500 `INTERNAL` too. The
       file may already hold the new state, so memory takes the new state as well, and an
       `ERROR` says the change may not survive a power loss. Re-sending the same call is
-      safe, because it is idempotent.
+      safe, because it is idempotent. An `offline` into a directory the ownership check
+      refuses (above) is answered the same way, though nothing was written, and its
+      `ERROR` says the change is in memory only.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:
@@ -930,7 +937,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (`revision: 1`), and the node returns to service. The gateway accepts it, because the
       epoch is new (REQ-42a), whatever revision it held before. An explicit `offline` call
       also writes a fresh file (`revision: 1`), keeping the node offline with the
-      operator's reason.
+      operator's reason. Either needs a directory the ownership check accepts: into one it
+      refuses, `online` answers 500 and the node stays offline (above).
     - **A missing state directory is the install step's to recreate** (TD-slice-4c §2.1).
       Its parent is an administrator's, so the service account cannot create it there. In
       production a write to a missing directory fails before the rename (500 `INTERNAL`,

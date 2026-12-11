@@ -81,9 +81,11 @@ class FailedBefore:
 @dataclass(frozen=True)
 class FailedAfter:
     """Failed after the rename: the file may hold the new state, which may not survive a
-    power loss."""
+    power loss. `written` is False when nothing reached disk at all: the switch's `offline`
+    into a directory the ownership check refuses (TD §2.1), published in memory only."""
 
     error: str
+    written: bool = True
 
 
 WriteResult = Written | FailedBefore | FailedAfter
@@ -145,8 +147,10 @@ def reason_problem(reason: object) -> str | None:
 
 
 def since_problem(since: object) -> str | None:
-    """Why `since` is not a timestamp the contract's `date-time` accepts, or None: null, or
-    RFC 3339 in UTC (`2026-12-11T06:45:00Z`, a fraction allowed) naming a real instant."""
+    """Why `since` is not a timestamp the switch writes, or None: null, or RFC 3339 in UTC
+    naming a real instant (`2026-12-11T06:45:00Z`). This is a strict subset of the
+    contract's `date-time`: uppercase `T` and `Z`, at most 9 fraction digits, no leap
+    second, a year from 0001."""
     if since is None:
         return None
     if not isinstance(since, str) or not _SINCE.fullmatch(since):

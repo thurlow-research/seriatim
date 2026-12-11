@@ -217,6 +217,13 @@ class AdminSwitch:
             new.epoch,
             new.revision,
         )
+        if isinstance(written, st.FailedAfter) and not written.written:
+            log.error(
+                "admin state changed to offline=%s in memory only, not persisted: %s",
+                new.offline,
+                written.error,
+            )
+            return Result(new, changed=True, error=written.error)
         if isinstance(written, st.FailedAfter):
             log.error(
                 "admin state changed to offline=%s but may not survive a power loss: %s",
@@ -230,15 +237,22 @@ class AdminSwitch:
         # The startup's ownership check again (#237 F1): a directory it refuses is never
         # written. `online` fails (500) and the node stays as it is, so the switch never
         # reports a recovery the next start would undo. `offline` is published in memory,
-        # not persisted, and still answers 500, as a `FailedAfter` is: the next start reads
-        # that directory as unreadable and starts offline anyway, so an emergency `offline`
-        # takes effect. Decided (#237); reply to overrule. A missing directory is
+        # not persisted, and still answers 500, so an emergency `offline` takes effect. A
+        # start while the directory stays refused is offline anyway; once it is put right,
+        # the old file is read again, so the error tells the operator to re-send `offline`
+        # before any restart. Decided (#237); reply to overrule. A missing directory is
         # `write_atomic`'s to report or (test mode) create.
         if os.path.lexists(self._dir):
             problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
             if problem is not None:
                 error = f"state directory refused: {problem}"
-                return st.FailedAfter(error) if new.offline else st.FailedBefore(error)
+                if not new.offline:
+                    return st.FailedBefore(error)
+                return st.FailedAfter(
+                    f"{error}; offline is in memory only: put the directory right, then "
+                    "re-send offline before any restart",
+                    written=False,
+                )
         return st.write_atomic(
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
         )

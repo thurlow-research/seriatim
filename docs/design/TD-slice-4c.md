@@ -117,8 +117,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
   characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
   a reason the switch's route would refuse, a `since` that is not RFC 3339 in UTC naming a
-  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: what the switch writes, and
-  what the contract's `date-time` accepts, #237 F3), or a string field holding a lone
+  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: the subset of the contract's
+  `date-time` the switch writes, so uppercase `T` and `Z`, at most 9 fraction digits and
+  no leap second, #237 F3), or a string field holding a lone
   surrogate, which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
@@ -160,10 +161,13 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **Ownership** on POSIX is checked at startup, not set, and again before every write the
   switch makes, and a directory the check refuses is never written (#237 F1). For
   `online` it is `FailedBefore` (500 `INTERNAL`, the node stays as it is), so the switch
-  never reports a recovery the next start would undo. For `offline` it is `FailedAfter`
-  (500 `INTERNAL`, memory takes the new state, not `persisted`), so an emergency `offline`
-  takes effect; the next start reads that directory as unreadable and starts offline
-  anyway. Decided (#237); reply to overrule. The directory is owned by the
+  never reports a recovery the next start would undo. For `offline` it is
+  `FailedAfter(written=False)` (500 `INTERNAL`, memory takes the new state, not
+  `persisted`, and the `ERROR` says "in memory only, not persisted" rather than the power
+  loss line), so an emergency `offline` takes effect. A start while the directory stays
+  refused reads it as unreadable and starts offline; once it is put right, the old file
+  is read again, so the 500's error says to re-send `offline` before any restart.
+  Decided (#237); reply to overrule. The directory is owned by the
   process's effective uid with no group or other permission bits. Every parent up to `/`
   is owned by uid 0 and has no group or other write bit, unless it has the sticky bit. The
   group is not checked: macOS's parents are `root:admin` as often as `root:wheel`, and the
@@ -184,6 +188,8 @@ class AdminSwitch:
                  capacity: CapacitySampler | None, settings: AdminSettings,
                  fs: Fs = REAL_FS, clock=time.monotonic, wall=time.time) -> None
     def start(self) -> None                      # reads the file; before the first admission
+    @property
+    def started(self) -> bool                    # start() has run (the lifespan's check)
     @property
     def offline(self) -> bool                    # read by the proxy's synchronous step
     def view(self) -> dict[str, object]          # contract AdminState, with the light
@@ -526,6 +532,12 @@ S4c-2b marks AS4, AS6, AS14, AS15 and AS17, and the switch's half of AS7, AS8, A
 AS16 and AS33. S4c-2c marks AS1–AS3, AS5, AS18–AS21, AS31 and AS32, and completes AS7,
 AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory) and
 AS33 (the route's `rejected` lines). The row above is rewritten when S4c-2c lands.
+
+**S4c-2c's prep** (PR #243, split from #237 for `pr-size`; Decided, reply to overrule)
+lands first: the switch's ownership re-check before every write (#237 F1), a `since` the
+state file must hold in the switch's own format (#237 F3), and `AdminSwitch.started`. It
+adds the switch's refused-directory part of AS16 and the `since` cases of AS10, and
+REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
 
 ## 10. Questions for the maintainer
 
