@@ -1627,7 +1627,9 @@ tests and `Enforced: yes`.
   separate check of the branch percentage alone (from `coverage json`, `totals.percent_branches_covered`
   ≥ 80), with the output.
 - **Mutation.** `mutmut run` on the changed files (`config.py`, `gate.py`, `proxy.py` and
-  `app.py`), with a score of at least 75 % (SPEC REQ-61). The PR lists each survivor, with one
+  `app.py`), with a score of at least 75 % (SPEC REQ-61). This was S1's rule; since #240
+  a pull request mutates only its changed functions and main its changed files whole
+  (Appendix B, "Scope"). The PR lists each survivor, with one
   line on why it is equivalent or which test was added.
 - **PPE.** The `ppe` job's P1 to P7 output, including the P6 latency.
 - **Size.** Each PR in the §9 series passes the PR-size check on its own. Together they
@@ -1783,10 +1785,13 @@ A log line, one per request:
       its total (unchecked mutants), or if the score is below 75 %.
     - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
       threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
-      machine.
+      machine, always in the files scope (below). It scores a different set of mutants from a
+      PR's run, so its result can differ either way: it covers more functions, but the
+      mutants of untouched, well-tested functions can lift a score the PR's run would fail
+      (2 of 4 in scope is 50 %; add 8 killed elsewhere and it is 10 of 12, 83 %).
       - `mutation-plan` lists the changed files' mutants with mutmut's own generator and
-        naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut).
-        It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
+        naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut),
+        then keeps those in scope (`--scope`, below). It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
         The count is this fixed cost model, never read from env, labels or config. The plan
         (files, mutant counts, each shard's names, the run id and attempt) is an artifact; the
         shard indices are the job's output. No mutants: no shards, and the notices above.
@@ -1804,9 +1809,61 @@ A log line, one per request:
         still binds every report to it.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
+      - **Every mutant skipped.** When shards run but every mutant they report is skipped
+        (`total` equals `skipped`), the score has no denominator. The merge (and `--base`
+        alike) passes that package with the "no mutants to score" notice and computes no
+        score (SPEC REQ-61's fourth nothing-to-score case).
       - Each shard also checks that mutmut's records for the planned files hold exactly the
-        plan's mutants, so a mutant made at run time that the plan never dealt can't go
-        unscored.
+        mutants the plan saw mutmut generate for them (the plan's `generated` list, in scope
+        or not), so a mutant made at run time that the plan never saw can't go unscored.
+      - **Scope (#240, SPEC REQ-61).** The plan job passes `--scope functions` on a pull
+        request and `--scope files` on a push to main; the `mutation` job passes the same
+        and fails on a plan of another scope. `files` keeps every mutant of the changed
+        files. `functions` keeps:
+        - every mutant of a file the PR adds (`git diff --no-renames --diff-filter=A`), so a
+          moved or renamed file, whose mutant names change with its module path, counts
+          whole;
+        - in any other changed file, the mutants of the functions and methods whose lines
+          the diff touches. The touched lines come from `git diff -U0 --no-renames`'s hunk
+          headers, on both sides: a function counts when its span in HEAD holds an added
+          or changed line, or its span at the merge base held a removed or changed one (so
+          deleting its last statement keeps it), or a pure insertion landed inside its
+          span at the merge base, between two of its lines (so extracting a `def` from
+          its middle keeps it, overseer F6 on #246), or one of its unchanged lines, mapped
+          back through the hunks, lay outside every merge-base span of its own key (so a
+          method moved to another class or whose class was renamed counts though none of
+          its own lines changed, overseer F10 on #246); a pure deletion also
+          touches the new lines on both sides of it. The spans come from `ast`, parsed
+          from the file's bytes (so a BOM or a coding line is honoured), for the code
+          mutmut mutates: module-level functions and the methods of module-level
+          classes, each from its first decorator to its last line. A mutant's key
+          (`x_f`, or `xǁClassǁmethod`) is its name without the final `__mutmut_<n>`, after the last dot;
+        - every mutant whose key names no function or method of its file (module-level
+          code, should a mutmut version mutate it), whatever the diff touched;
+        - every mutant of a file whose diff it can't map to lines: no hunk header in the
+          diff (run with `--text --no-color`, so a `-diff` attribute or a colour setting
+          can't hide one), a lone carriage return on either side, where Python and git
+          count lines differently, or a merge-base version that doesn't parse.
+        - The plan job prints, per package, how many of the generated mutants are in scope.
+          None in scope (a constant-only change): no shards, and the "no mutants to score"
+          notice.
+        - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
+          changed function, method and decorator; module-level code and a class attribute
+          only (nothing in scope); a renamed function; a deleted function; a function's
+          deleted last statement; a `def` extracted from inside a function (both kept) and
+          one inserted between two functions (only the new one); a method moved to an
+          inserted class and a renamed class (each moved method kept); a class header
+          deleted onto a same-named method, which checks only the selector's line
+          ownership with a stand-in generator (with pinned mutmut the two methods get the
+          same mutant name, and the plan refuses a repeated name before it selects); the
+          old-line mapping across an insertion, a
+          change and a deletion; a new function; a new and
+          a moved file (whole); an
+          unattributable mutant (kept); a `-diff` attribute, a lone carriage return on
+          either side and an unparseable merge base (whole); the merge base, not `--base`,
+          as the old side; an edit to a file with a BOM; a function name
+          holding `__mutmut_`; a plan of either wrong scope (refused); and that the `ast`
+          keys cover every mutant mutmut names in `gate.py` and `proxy.py`.
       - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
         `edited`, so a body edit starts no run. `td-test-ids` reads the PR's current body
         from the API when it runs, so after a waiver edit, re-running the head's failed jobs
