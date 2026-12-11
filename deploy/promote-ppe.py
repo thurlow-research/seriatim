@@ -31,6 +31,8 @@ import urllib.request
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+TOKEN_RE = re.compile(r"^[!-~]+$")  # visible ASCII: a header-safe value, redactable as is
 
 
 class Fail(Exception):
@@ -62,11 +64,17 @@ def _build_opener() -> urllib.request.OpenerDirector:
 _OPENER = _build_opener()
 
 
-def _one_line(text: str) -> str:
-    return " ".join(text.split())
+def _diagnostic(text: str, token: str) -> str:
+    """Upstream text made safe for stderr (#273 F6): the credential is redacted before the
+    text is joined onto one line and cut to 300 characters, so no part of it survives."""
+    if token:
+        text = text.replace(token, "[redacted]")
+    return " ".join(text.split())[:300]
 
 
-def call(token: str, method: str, path: str, body: dict | None = None):
+def call(token: str, method: str, path: str, body: dict | None = None, *, expect: type = dict):
+    """One API call. The response must be a JSON document of type `expect` (#273 F5):
+    every operation here reads an object, except the pull request search, a list."""
     if not API.startswith("https://"):  # urlopen would also accept file: and custom schemes
         raise Fail("GITHUB_API_URL must be an https:// URL")
     data = None if body is None else json.dumps(body).encode()
@@ -91,12 +99,13 @@ def call(token: str, method: str, path: str, body: dict | None = None):
         ) from None
     except urllib.error.HTTPError as e:
         try:
-            detail = _one_line(e.read().decode(errors="replace")[:300]) or "(empty body)"
+            detail = _diagnostic(e.read().decode(errors="replace"), token) or "(empty body)"
         except (OSError, http.client.HTTPException):  # the error body itself failed
             detail = "(no body)"
         raise Fail(f"{method} {path}: HTTP {e.code}: {detail}") from None
     except urllib.error.URLError as e:
-        raise Fail(f"{method} {path}: request failed: {_one_line(str(e.reason))}") from None
+        reason = _diagnostic(str(e.reason), token)
+        raise Fail(f"{method} {path}: request failed: {reason}") from None
     except (OSError, http.client.HTTPException) as e:  # timeouts, resets, short reads
         raise Fail(f"{method} {path}: request failed: {type(e).__name__}") from None
     # Every call here expects a JSON document; an empty 200 would leave the caller
@@ -104,16 +113,25 @@ def call(token: str, method: str, path: str, body: dict | None = None):
     if not raw.strip():
         raise Fail(f"{method} {path}: the response is empty")
     try:
-        return json.loads(raw)
+        doc = json.loads(raw)
     except ValueError:  # a 200 that isn't JSON, e.g. a proxy's HTML page
         raise Fail(f"{method} {path}: the response is not JSON") from None
+    if not isinstance(doc, expect):
+        raise Fail(f"{method} {path}: the response is not a JSON {_KIND[expect]}")
+    return doc
+
+
+_KIND = {dict: "object", list: "array"}
 
 
 def github_tree(token: str, repo: str, ref: str) -> str | None:
     tree = call(token, "GET", f"/repos/{repo}/git/trees/{urllib.parse.quote(ref, safe='')}")
     if tree.get("truncated"):
         raise Fail(f"tree listing for {ref} is truncated")
-    for e in tree["tree"]:
+    entries = tree["tree"]
+    if not isinstance(entries, list):
+        raise Fail(f"tree listing for {ref} has no list of entries")
+    for e in entries:
         if e["path"] == ".github" and e["type"] == "tree":
             return e["sha"]
     return None
@@ -142,6 +160,9 @@ def main() -> int:
     if not token:
         print("GH_TOKEN is empty", file=sys.stderr)
         return 2
+    if not TOKEN_RE.fullmatch(token):  # http.client would raise with the token in its message
+        print("GH_TOKEN has whitespace or a non-printable character", file=sys.stderr)
+        return 2
     if not REPO_RE.fullmatch(a.repo) or not BRANCH_RE.fullmatch(a.source) or ".." in a.source:
         print("bad --repo or --source", file=sys.stderr)
         return 2
@@ -158,6 +179,10 @@ def main() -> int:
         s_sha = src["commit"]["sha"]
         s_tree = src["commit"]["commit"]["tree"]["sha"]
         t_sha = call(token, "GET", f"/repos/{repo}/branches/ppe")["commit"]["sha"]
+        if not (isinstance(s_sha, str) and SHA_RE.fullmatch(s_sha)) or not (
+            isinstance(t_sha, str) and SHA_RE.fullmatch(t_sha)
+        ):
+            raise Fail("a branch lookup returned a commit SHA that is not 40 hex digits")
 
         # promotion-source refuses this anyway; fail early with a clear message.
         main_github = github_tree(token, repo, "main")
@@ -177,7 +202,11 @@ def main() -> int:
             "GET",
             f"/repos/{repo}/pulls?state=open&base=ppe"
             f"&head={urllib.parse.quote(owner + ':' + branch, safe='')}",
+            expect=list,
         )
+        # Checked here, before any write, though html_url is only read after them.
+        if not all(isinstance(x, dict) and isinstance(x.get("html_url"), str) for x in open_prs):
+            raise Fail("the open pull request search returned an entry without an html_url")
         existing = ref_sha(token, repo, branch)
         if existing and open_prs:
             parents = [
@@ -239,7 +268,7 @@ def main() -> int:
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    except (KeyError, IndexError, TypeError):  # valid JSON of the wrong shape, e.g. null
+    except (KeyError, IndexError, TypeError, AttributeError):  # a nested field's shape
         print("error: an API response did not have the expected shape", file=sys.stderr)
         return 1
 

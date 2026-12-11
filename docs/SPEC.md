@@ -2389,9 +2389,16 @@ before S12. It is temporary.
         at once on a redirect, without retrying. A 301, 302, 303, 307 or 308 counts as a
         redirect whether or not it carries a `Location`. A redirect, an HTTP error, a
         transport failure (DNS, timeout, reset), or a response that is empty or isn't JSON
-        ends the builder with exit 1 and one line naming the request (an error body's line
-        breaks are collapsed). JSON of an unexpected shape ends it with exit 1 and a one-line
-        error. Neither ever prints a traceback or the token.
+        ends the builder with exit 1 and one line naming the request. Upstream text in that
+        line (an error body, a transport reason) has the token replaced by `[redacted]`
+        before its line breaks are collapsed and it is cut to 300 characters. Each response
+        must be the JSON type its operation reads (an object, or an array for the open pull
+        request search), and a wrong type names the request. Every lookup is checked before
+        the builder writes anything: both commit SHAs are 40 hex digits and each pull
+        request in the search has an `html_url`. Each write's response is checked when it
+        arrives. A nested field of the wrong shape ends it with exit 1 and a one-line error.
+        A `GH_TOKEN` with whitespace or a non-printable character is refused with exit 2
+        before any request. Neither ever prints a traceback or the token.
 
       While `T` is still the `ppe` tip, `T` is the merge base, so the merge's tree equals
       `S`'s tree. If `ppe` has moved, the promotion is out of date: the ruleset blocks its

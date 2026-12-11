@@ -9,6 +9,7 @@ from __future__ import annotations
 import email.message
 import importlib.util
 import io
+import json
 import re
 import sys
 import textwrap
@@ -93,15 +94,104 @@ def test_main_exits_1_when_the_first_lookup_returns_an_empty_body(fake, monkeypa
     assert TOKEN not in err
 
 
-@pytest.mark.parametrize("body", [b"null", b"{}", b"[]"], ids=["null", "object", "list"])
-def test_main_exits_1_when_the_first_lookup_has_the_wrong_shape(fake, monkeypatch, capsys, body):
+@pytest.mark.parametrize(
+    ("body", "expect"),
+    [
+        (b"null", "GET /repos/o/r/branches/feat: the response is not a JSON object"),
+        (b"[]", "GET /repos/o/r/branches/feat: the response is not a JSON object"),
+        (b"{}", "an API response did not have the expected shape"),
+    ],
+    ids=["null", "list", "object"],
+)
+def test_main_exits_1_when_the_first_lookup_has_the_wrong_shape(
+    fake, monkeypatch, capsys, body, expect
+):
     """Self-review on #273's fix round: valid JSON of the wrong shape escaped main."""
     fake({f"{pp.API}/repos/o/r/branches/feat": (200, body, None)})
     monkeypatch.setenv("GH_TOKEN", TOKEN)
     monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
     assert pp.main() == 1
-    err = capsys.readouterr().err
-    assert err == "error: an API response did not have the expected shape\n"
+    assert capsys.readouterr().err == f"error: {expect}\n"
+
+
+def test_call_accepts_the_shape_it_expects(fake):
+    fake({f"{pp.API}/x": (200, b"[]", None)})
+    assert pp.call(TOKEN, "GET", "/x", expect=list) == []
+    fake({f"{pp.API}/x": (200, b"{}", None)})
+    with pytest.raises(pp.Fail, match=r"^GET /x: the response is not a JSON array$"):
+        pp.call(TOKEN, "GET", "/x", expect=list)
+
+
+S_SHA = "1" * 40
+T_SHA = "2" * 40
+
+
+def _promotion(tree_main: bytes, prs: bytes = b"[]") -> dict:
+    """Lookups up to the open-PR search, with no write URL in the table. The fake records
+    each URL before looking it up, so a test's `seen` check catches any write attempt."""
+    a = pp.API
+    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "g"}]}'
+    return {
+        f"{a}/repos/o/r/branches/feat": (
+            200,
+            b'{"commit": {"sha": "%s", "commit": {"tree": {"sha": "t"}}}}' % S_SHA.encode(),
+            None,
+        ),
+        f"{a}/repos/o/r/branches/ppe": (200, b'{"commit": {"sha": "%s"}}' % T_SHA.encode(), None),
+        f"{a}/repos/o/r/git/trees/main": (200, tree_main, None),
+        f"{a}/repos/o/r/git/trees/{S_SHA}": (200, tree_ok, None),
+        f"{a}/repos/o/r/pulls?state=open&base=ppe&head=o%3Apromote%2Fppe-{S_SHA[:12]}": (
+            200,
+            prs,
+            None,
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("tree", "expect"),
+    [
+        (b"[]", "GET /repos/o/r/git/trees/main: the response is not a JSON object"),
+        (b'{"tree": {}}', "tree listing for main has no list of entries"),
+        (b'{"tree": "x"}', "tree listing for main has no list of entries"),
+    ],
+    ids=["list", "entries-object", "entries-string"],
+)
+def test_a_wrong_shaped_tree_lookup_is_a_one_line_exit(fake, monkeypatch, capsys, tree, expect):
+    """Overseer F5 on #273: a tree lookup returning [] escaped main as AttributeError."""
+    fake(_promotion(tree))
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    assert capsys.readouterr().err == f"error: {expect}\n"
+
+
+@pytest.mark.parametrize(
+    ("prs", "expect"),
+    [
+        (b"{}", "{url}: the response is not a JSON array"),
+        (b"null", "{url}: the response is not a JSON array"),
+        (b'"x"', "{url}: the response is not a JSON array"),
+        (b"[{}]", "the open pull request search returned an entry without an html_url"),
+        (b"[null]", "the open pull request search returned an entry without an html_url"),
+        (
+            b'[{"html_url": 1}]',
+            "the open pull request search returned an entry without an html_url",
+        ),
+    ],
+    ids=["object", "null", "string", "item-empty", "item-null", "item-url-not-text"],
+)
+def test_a_wrong_shaped_pr_search_stops_before_any_write(fake, monkeypatch, capsys, prs, expect):
+    """Overseer F5 on #273: an open-PR search returning {} read as "no PRs", and the
+    builder went on to write the promotion."""
+    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "g"}]}'
+    h = fake(_promotion(tree_ok, prs))
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    url = f"GET /repos/o/r/pulls?state=open&base=ppe&head=o%3Apromote%2Fppe-{S_SHA[:12]}"
+    assert capsys.readouterr().err == "error: " + expect.format(url=url) + "\n"
+    assert all("/pulls?" in u or "/branches/" in u or "/git/trees/" in u for u, _ in h.seen)
 
 
 @pytest.mark.parametrize(
@@ -154,6 +244,41 @@ def test_an_http_error_detail_is_one_line(fake, body, detail):
     with pytest.raises(pp.Fail) as e:
         pp.call(TOKEN, "GET", "/x")
     assert str(e.value) == f"GET /x: HTTP 502: {detail}"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"bad credentials Bearer {TOKEN}".encode(),
+        ("x" * 290 + TOKEN).encode(),  # the cut at 300 would leave a prefix of it
+        f"{TOKEN}\n{TOKEN}".encode(),
+    ],
+    ids=["inline", "at-the-cut", "repeated"],
+)
+def test_an_http_error_detail_never_carries_the_token(fake, body):
+    """Overseer F6 on #273: an upstream error body echoing the credential reached stderr."""
+    fake({f"{pp.API}/x": (401, body, None)})
+    with pytest.raises(pp.Fail) as e:
+        pp.call(TOKEN, "GET", "/x")
+    assert TOKEN[:8] not in str(e.value)
+    assert "[redacted]" in str(e.value)
+
+
+def test_a_transport_reason_never_carries_the_token(monkeypatch, capsys):
+    """Overseer F6 on #273: transport reasons are copied into the diagnostic too."""
+
+    class Boom:
+        def open(self, req, timeout=None):
+            raise urllib.error.URLError(f"proxy refused {req.get_header('Authorization')}")
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == (
+        "error: GET /repos/o/r/branches/feat: request failed: proxy refused Bearer [redacted]\n"
+    )
 
 
 def test_a_multiline_transport_reason_is_one_line(monkeypatch):
@@ -255,3 +380,40 @@ def test_each_token_workflow_refuses_redirects(workflow, location, code):
     with pytest.raises(SystemExit, match=f"refused an HTTP {code} redirect"):
         opener.open(req, timeout=30)
     assert [u for u, _ in h.seen] == [start]
+
+
+@pytest.mark.parametrize("token", [f"{TOKEN}\n", f"{TOKEN} x", f"{TOKEN}\x7f"])
+def test_a_token_that_is_not_a_header_value_is_refused_before_any_request(
+    monkeypatch, capsys, token
+):
+    """Self-review on #273's F5/F6 round: http.client raised ValueError with the token in
+    it, which main printed as a traceback."""
+
+    class Boom:
+        def open(self, req, timeout=None):
+            raise AssertionError("no request may be made")
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    monkeypatch.setenv("GH_TOKEN", token)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 2
+    assert capsys.readouterr().err == "GH_TOKEN has whitespace or a non-printable character\n"
+
+
+@pytest.mark.parametrize("sha", ["abc", "G" * 40, None], ids=["short", "not-hex", "null"])
+def test_a_branch_sha_that_is_not_40_hex_stops_the_builder(fake, monkeypatch, capsys, sha):
+    """Self-review on #273's F5/F6 round: API SHAs went unchecked into paths and output."""
+    table = _promotion(b"{}")
+    src = f"{pp.API}/repos/o/r/branches/feat"
+    table[src] = (
+        200,
+        json.dumps({"commit": {"sha": sha, "commit": {"tree": {"sha": "t"}}}}).encode(),
+        None,
+    )
+    h = fake(table)
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == "error: a branch lookup returned a commit SHA that is not 40 hex digits\n"
+    assert [u for u, _ in h.seen] == [src, f"{pp.API}/repos/o/r/branches/ppe"]
