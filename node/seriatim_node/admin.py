@@ -308,20 +308,24 @@ class AdminSwitch:
         self, new: st.AdminState, *, written: bool
     ) -> st.FailedBefore | st.FailedAfter | None:
         missing = st.directory_missing(self._dir)
+        problem: str | st.Absent | None
         if isinstance(missing, str):
-            return self._refusal(new, missing, written=written)
-        if missing and not written:
-            # Gone before the rename (#243 F17): absence, not a refusal, as at the first
-            # lookup, so the live state stays as it was whichever lookup saw it go.
-            return st.FailedBefore(st.NO_DIRECTORY)
-        if missing:
-            problem: str | None = "the directory is gone"
+            problem = missing
+        elif missing:
+            problem = st.GONE
         elif written and self._platform != "win32":
             # After the write, judge the directory the path names now, and the file in it,
             # through one handle (#243 F1): a replaced directory passes a path check alone.
             problem = st.landed_problem(self._dir, st.encode(new), self._test_mode)
         else:
+            # Gone by the ownership lookup is `GONE` too (#243 F17, round 10).
             problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
+        if problem is st.GONE:
+            if not written:
+                # Gone before the rename (#243 F17): absence, not a refusal, as at the first
+                # lookup, so the live state stays as it was whichever lookup saw it go.
+                return st.FailedBefore(st.NO_DIRECTORY)
+            problem = "the directory is gone"
         return None if problem is None else self._refusal(new, problem, written=written)
 
     def _refusal(

@@ -660,6 +660,50 @@ def test_a_directory_gone_before_the_rename_is_missing_not_refused(sdir, monkeyp
         assert len(looked) == gone_at and on_disk(sdir) == before
 
 
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="the ownership lookup runs on POSIX only")
+@pytest.mark.parametrize("when", ["pre-write check", "after a failed write"])
+def test_a_directory_gone_at_the_ownership_lookup_is_missing_not_refused(sdir, monkeypatch, when):
+    """#243 F17, round 10: `directory_missing` sees the directory, then it goes before the
+    ownership check looks it up. That is absence too: `NO_DIRECTORY`, the node stays online,
+    never the refusal's memory-only offline in a new epoch."""
+    initialised(sdir)
+    sw = switch(sdir)
+    before = sw.state
+    real = state.check_ownership
+    calls: list[Path] = []
+    gone_at = 1 if when == "pre-write check" else 2
+
+    def vanishing(directory, *a, **k):
+        calls.append(directory)
+        if len(calls) == gone_at:
+            os.rename(sdir, sdir.with_name("moved"))
+        return real(directory, *a, **k)
+
+    monkeypatch.setattr(state, "check_ownership", vanishing)
+    if when == "after a failed write":
+        monkeypatch.setattr(state, "write_atomic", lambda *a, **k: state.FailedBefore("boom"))
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    monkeypatch.undo()
+    assert r.error is not None and r.error.startswith(state.NO_DIRECTORY)
+    assert ("the write also failed" in r.error) == (when == "after a failed write")
+    assert not r.changed and sw.state == before and not sw.offline and sw.persisted
+    assert len(calls) == gone_at and on_disk(sdir.with_name("moved")) == before
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="the ownership lookup runs on POSIX only")
+def test_load_takes_a_directory_gone_at_the_ownership_lookup_for_missing(sdir, monkeypatch):
+    """#243 F17, round 10: the startup read agrees with the switch: gone is `MISSING`."""
+    initialised(sdir)
+
+    def gone(*a, **k):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    loaded = state.load(sdir, test_mode=True, lstat=gone)
+    assert isinstance(loaded, Lost) and loaded.reason == state.MISSING
+
+
 class ReplaceTheDirectory(RealFs):
     """Swaps a valid 0700 directory in at the path while the write is under way (#243 F1,
     round 3). `after`: once the file is renamed into place, the directory is moved away and

@@ -308,8 +308,17 @@ def test_directory_problem_is_none_on_windows(tmp_path):
 
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
 def test_directory_problem_names_a_directory_it_cannot_check(tmp_path):
-    problem = state.directory_problem(tmp_path / "gone", True, platform="linux")
-    assert problem is not None and problem.startswith("cannot check ")
+    def denied(path):
+        raise PermissionError(13, "Permission denied")
+
+    problem = state.directory_problem(tmp_path, True, platform="linux", lstat=denied)
+    assert isinstance(problem, str) and problem.startswith("cannot check ")
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_directory_problem_takes_a_gone_directory_for_absent_not_a_problem(tmp_path):
+    """#243 F17, round 10: absence at the ownership lookup is `GONE`, never a refusal."""
+    assert state.directory_problem(tmp_path / "gone", True, platform="linux") is state.GONE
 
 
 @pytest.mark.td("AS11")

@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -438,6 +439,15 @@ def check_ownership(
     return None
 
 
+class Absent(Enum):
+    """`directory_problem`'s result for a directory gone by the time it is looked up."""
+
+    GONE = "gone"
+
+
+GONE = Absent.GONE
+
+
 def directory_problem(
     directory: Path,
     test_mode: bool,
@@ -445,15 +455,21 @@ def directory_problem(
     platform: str = sys.platform,
     lstat: Callable[[Path], os.stat_result] = os.lstat,
     euid: int | None = None,
-) -> str | None:
+) -> str | Absent | None:
     """`check_ownership` on POSIX, with an `OSError` as the problem; None on Windows. Run by
     the startup read and before every write the switch makes (#237 F1), so a directory the
     startup refuses is never written to and the switch never reports a recovery the next
-    start would undo."""
+    start would undo.
+
+    A directory (or a parent) gone when the check looks it up is `GONE`, not a problem
+    (#243 F17): absence is absence at whichever lookup sees it, so a directory removed
+    between `directory_missing` and this check is treated as `directory_missing` would."""
     if platform == "win32":
         return None
     try:
         return check_ownership(directory, test_mode, lstat=lstat, euid=euid)
+    except FileNotFoundError:
+        return GONE
     except OSError as e:
         return f"cannot check {directory}: {e}"
 
@@ -570,13 +586,15 @@ def load(
     can't be read or parsed). A failed ownership check is `state file unreadable`, logged at
     `ERROR` naming the path and the bit (TD §2.1)."""
     missing = directory_missing(directory)
-    if missing is True:
-        return Lost(MISSING, f"{directory} does not exist")
     problem = (
         missing
         if isinstance(missing, str)
+        else GONE
+        if missing
         else directory_problem(directory, test_mode, platform=platform, lstat=lstat, euid=euid)
     )
+    if problem is GONE:
+        return Lost(MISSING, f"{directory} does not exist")
     if problem:
         log.error("state directory refused: %s", problem)
         return Lost(UNREADABLE, problem)
