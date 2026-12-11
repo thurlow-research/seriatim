@@ -199,6 +199,10 @@ PROBE_THREADS = 32  # the check's own limiter, so probes never take the shared t
 
 NOT_STARTED = "not_started"  # a leftover address's mark in `failed`: its probe never began
 
+# The probe's errno names for "the interface is down" (#199): `ENETDOWN`, and Windows' name
+# for the same code, which `errno.errorcode` may give there.
+NET_DOWN = frozenset({"ENETDOWN", "WSAENETDOWN"})
+
 
 def probes_bound_s(timeout_s: float) -> float:
     """How long the probes may run, all together (§2.1, "The probes' bound")."""
@@ -220,18 +224,27 @@ def combine(
     # S4a-R18 (Q18): an IPv6 link-local TIMEOUT (a macOS `utun` address, say) doesn't make
     # the check uncertain once another address has answered definitely. It stays in `failed`.
     # An address that was never probed (`NOT_STARTED`) always counts (§2.1, step 3).
+    # #199 extends it to `ENETDOWN` on an IPv6 link-local address: the interface is down (a
+    # Mac's `nan0`), so nothing can reach that address until it comes back up. Every other
+    # error, and `ENETDOWN` anywhere else, still counts.
     definite = bool(kinds & {Outcome.REFUSED, Outcome.CONNECTED})
+
+    def discounted(a: Address) -> bool:
+        return definite and a.ip.version == 6 and a.ip.is_link_local
+
     timeouts = [
         a
         for a, o, n in outcomes
-        if o is Outcome.TIMEOUT
-        and not (definite and n != NOT_STARTED and a.ip.version == 6 and a.ip.is_link_local)
+        if o is Outcome.TIMEOUT and not (n != NOT_STARTED and discounted(a))
+    ]
+    errors = [
+        a for a, o, n in outcomes if o is Outcome.ERROR and not (n in NET_DOWN and discounted(a))
     ]
     if exposed:
         state, reason = Exposure.EXPOSED, "connected"
     elif timeouts:
         state, reason = Exposure.UNVERIFIED, "probe_timeout"
-    elif Outcome.ERROR in kinds:
+    elif errors:
         state, reason = Exposure.UNVERIFIED, "probe_error"
     else:
         state, reason = Exposure.LOCAL_ONLY, "refused"
