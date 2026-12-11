@@ -368,7 +368,8 @@ def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog
     assert r.changed and r.state == sw.state
     assert sw.offline and not sw.persisted
     assert (sw.state.reason, sw.state.changed_by) == ("maintenance", "ops")
-    assert (sw.state.epoch, sw.state.revision) == (before.epoch, before.revision + 1)
+    # In memory only: a new epoch at revision 0, as a fail-closed start has (#243 F9).
+    assert sw.state.epoch != before.epoch and sw.state.revision == 0
     assert sorted(os.listdir(sdir)) == files
     assert "re-send offline before any restart" in r.error
     errors = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
@@ -378,6 +379,65 @@ def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog
     # Not persisted, so the same call writes once the directory is put right.
     r = anyio.run(sw.set_offline, "maintenance", "ops")
     assert r.error is None and sw.persisted and on_disk(sdir) == sw.state
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_a_restart_after_a_memory_only_offline_is_a_new_epoch(sdir):
+    """#243 F9: the memory-only `offline` is in a new epoch, so what an ordinary restart
+    reads once the directory is put right (the old file, a lower revision of the old epoch)
+    is a different epoch, which the gateway reconciles (REQ-42a), not one it ignores."""
+    initialised(sdir)
+    sw = switch(sdir)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    anyio.run(sw.set_online, "ops")
+    persisted = sw.state
+    assert sw.persisted and not sw.offline and persisted.revision >= 2
+    os.chmod(sdir, 0o707)  # nosec B103 # a too-open directory, which the switch must refuse
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and r.changed and sw.offline and not sw.persisted
+    first = sw.state
+    assert first.epoch != persisted.epoch and first.revision == 0
+    # Re-sent while still refused: another new epoch each time.
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and not sw.persisted
+    held = sw.state  # what a status poll shows the gateway
+    assert held.epoch not in (first.epoch, persisted.epoch) and held.revision == 0
+    os.chmod(sdir, 0o700)  # repaired, then restarted before any re-send
+    restarted = switch(sdir)
+    assert restarted.state == persisted and restarted.state.epoch != held.epoch
+    # Re-sent instead, the offline is written in the memory-only state's epoch.
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted and on_disk(sdir) == sw.state
+    assert (sw.state.epoch, sw.state.revision) == (held.epoch, 1)
+
+
+class FsyncFailsAndRefuses(RealFs):
+    """The directory fsync fails and the directory gets group bits: a `FailedAfter` that
+    the second check then refuses (#243 F12)."""
+
+    def __init__(self, sdir: Path) -> None:
+        self.sdir, self.armed = sdir, False
+
+    def fsync_dir(self, path):
+        if not self.armed:
+            return super().fsync_dir(path)
+        os.chmod(self.sdir, 0o770)  # nosec B103 # the refusal after the failed fsync
+        raise OSError(5, "injected fsync_dir failure")
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="the directory fsync is POSIX's")
+def test_a_late_refusal_keeps_the_failed_fsync_error(sdir):
+    initialised(sdir)
+    fs = FsyncFailsAndRefuses(sdir)
+    sw = switch(sdir, fs=fs)
+    anyio.run(sw.set_offline, "maintenance", "ops")
+    fs.armed = True
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert "the write also failed: " in r.error and "injected fsync_dir failure" in r.error
+    assert not r.changed and sw.offline and not sw.persisted
 
 
 class ChmodDuringWrite(RealFs):
@@ -429,9 +489,12 @@ def test_online_is_refused_when_the_directory_changes_during_the_write(sdir, cap
 def test_offline_is_memory_only_when_the_directory_changes_during_the_write(sdir):
     initialised(sdir)
     sw = switch(sdir, fs=ChmodDuringWrite(sdir))
+    before = sw.state
     r = anyio.run(sw.set_offline, "maintenance", "ops")
     assert r.error is not None and "offline is in memory only" in r.error
     assert r.changed and sw.offline and not sw.persisted
+    # The file may hold the offline in the old epoch; memory is a new one (#243 F9).
+    assert sw.state.epoch != before.epoch and sw.state.revision == 0
 
 
 class ChmodAfterMkdir(RealFs):
@@ -640,6 +703,45 @@ def test_online_is_refused_when_the_mode_changes_during_the_final_check(sdir, mo
     assert r.error is not None and "group or other permission bits" in r.error
     assert not r.changed and sw.state == before and sw.offline and not sw.persisted
     assert isinstance(state.load(sdir, test_mode=True), Lost)  # the next start: offline too
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("how", ["restored", "rewritten", "removed"])
+def test_online_is_refused_when_the_file_changes_during_the_read_back(sdir, monkeypatch, how):
+    """#243 F10: the directory stays in place, but its state file is restored (renamed over),
+    rewritten in place or removed while the written file is read back. The final check
+    compares the name with the file read, so `online` is refused: the next start would read
+    the old offline, or start offline for a missing file."""
+    initialised(sdir)
+    sw = switch(sdir)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted
+    before = sw.state
+    target = sdir / state.FILE_NAME
+    old = target.read_bytes()
+    real = state._read_upto
+
+    def change_then_read(fd, limit):
+        got = real(fd, limit)
+        if how == "restored":
+            aside = sdir / "restore.tmp"
+            aside.write_bytes(old)
+            os.replace(aside, target)
+        elif how == "rewritten":
+            target.write_bytes(old)
+        else:
+            target.unlink()
+        return got
+
+    monkeypatch.setattr(state, "_read_upto", change_then_read)
+    r = anyio.run(sw.set_online, "ops")
+    monkeypatch.undo()
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert "during the read-back" in r.error
+    assert not r.changed and sw.state == before and sw.offline and not sw.persisted
+    loaded = state.load(sdir, test_mode=True)
+    assert isinstance(loaded, Lost) if how == "removed" else loaded == before
 
 
 class RefuseThenFailOpen(RealFs):

@@ -847,7 +847,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Epoch and revision.** The state carries two persisted values, so an observer can
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
-      every recovery from a lost or unreadable state (below). It is never reused, and a
+      every recovery from a lost or unreadable state (below), and by every `offline` held
+      in memory only because the ownership check refused its directory (below), each such
+      call another. A new epoch is never one used before, though a restart after such an
+      `offline` may return to the epoch its file holds; a
       random epoch is never the zero epoch (32 zeros), which only the staged state uses.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
@@ -940,8 +943,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       before the write, or after a write that failed before the rename, nothing was
       written; refused by the check after the rename, the
       file may hold the offline, but a refused directory is no record to rely on, so it
-      counts as not persisted and the next call writes again. An `online` refused after
-      the rename leaves memory as it was, though the file may now say online.
+      counts as not persisted and the next call writes again. Held in memory only, that
+      `offline` begins a **new epoch** with `revision: 0`, as a fail-closed start does, so
+      the file an ordinary restart reads once the directory is put right is a different
+      epoch, which the gateway reconciles (REQ-42a), never a lower revision it would
+      ignore. An `online` refused after the rename leaves memory as it was, though the
+      file may now say online. After the write, the check also confirms that the state
+      file's name still holds the file it read back (the same inode, size and timestamps),
+      so a file restored, removed, or rewritten in a way that changes its size or
+      timestamps meanwhile refuses the call too.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:
@@ -1573,10 +1583,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
            the held observation (any revision is accepted, because the epoch is new) and the
            node leaves reconciling. If it shows yet another epoch, or fails, the read is
            retried up to 3 times, 1 s apart.
-        4. **Not yet routable.** A new epoch means the sidecar restarted or recovered, so its
-           models may have changed. On leaving reconciling, its `lists_model` becomes
-           `unknown` and it is routed to only after its `/api/tags` is refreshed (below),
-           whatever its state was before.
+        4. **Not yet routable.** A new epoch means the sidecar restarted, recovered or held
+           an `offline` in memory only, so its models may have changed. On leaving
+           reconciling, its `lists_model` becomes `unknown` and it is routed to only after
+           its `/api/tags` is refreshed (below), whatever its state was before.
         5. **Bounded.** After those retries the node stays reconciling, out of routing, and
            the regular 15 s status read tries again. No answer from before the new epoch can
            end reconciliation, because every read in it was started after the epoch was

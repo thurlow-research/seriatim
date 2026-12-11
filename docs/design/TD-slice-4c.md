@@ -159,12 +159,18 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
   inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
 - **Ownership** on POSIX is checked at startup, not set, and again before every write the
-  switch makes, and a directory the check refuses is never written (#237 F1). For
+  switch makes, and a directory the check refuses before the write is never written
+  (#237 F1); one refused only by the check after the write (below) may already hold the
+  new file (#243 F11). For
   `online` it is `FailedBefore` (500 `INTERNAL`, the node stays as it is), so the switch
   never reports a recovery the next start would undo. For `offline` it is
   `FailedAfter(written=False)` (500 `INTERNAL`, memory takes the new state, not
   `persisted`, and the `ERROR` says "in memory only, not persisted" rather than the power
-  loss line), so an emergency `offline` takes effect. A start while the directory stays
+  loss line), so an emergency `offline` takes effect. Held in memory only, it takes a new
+  epoch at revision 0, as a fail-closed start does (#243 F9): in the file's epoch, an
+  ordinary restart after the directory is put right would read a lower revision of that
+  epoch, which REQ-42a's gateway ignores, keeping the stale offline; a different epoch is
+  reconciled instead. Each such call, re-sent while the directory stays refused, takes another new epoch. Decided (#243 F9); reply to overrule. A start while the directory stays
   refused reads it as unreadable and starts offline; once it is put right, whatever file
   is there is read, which may be the old one, so the 500's error says to re-send
   `offline` before any restart.
@@ -179,7 +185,11 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   which must hold exactly the bytes written (read on to EOF or one byte past them, since
   one `read` may return less, #243 F5), and then confirms the path still names that
   directory and runs the ownership check again on what the path names now, so an owner or
-  mode changed while the file was read back is refused too (#243 F1, round 4). A path
+  mode changed while the file was read back is refused too (#243 F1, round 4). Last, the
+  state file's name, looked up through the held directory, must still be the file read
+  (device, inode, size, modification and change times), so a file restored, rewritten or
+  removed during the read-back is refused too (#243 F10). A late refusal keeps a failed
+  directory fsync's own error in its message (#243 F12). A path
   check alone would pass a valid directory swapped in during the write (#243 F1, round
   3), though the write went elsewhere.
   A write that fails before the rename is checked against the directory again (#243 F4):
@@ -241,8 +251,10 @@ rule with `ValueError`, so a state it writes is always one the next start can re
   an offline node is a no-op only when its reason and key match the published ones, and
   otherwise replaces `reason` and `changed_by`, keeps `since` and increments `revision`.
   The rule applies only while the published state is `persisted`. A fail-closed start's
-  in-memory state, and a state published after `FailedAfter`, are `persisted: False`, so
-  the next call writes. That is what makes REQ-19a's "re-sending the same call is safe"
+  in-memory state, a state published after `FailedAfter`, and a state kept after
+  `FailedBefore(disk_changed=True)` (an `online` refused after the write, when the file
+  may say online) are `persisted: False`, so the next call writes: an otherwise identical
+  `offline` must write over a file that may say online. That is what makes REQ-19a's "re-sending the same call is safe"
   true after a failed directory fsync: the re-send fsyncs again, rather than answering 200
   from memory.
 - **Cancellation.** Starlette does not cancel a handler when its client disconnects, so the
@@ -445,7 +457,7 @@ not yet read.
 | a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
 | `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared |
 | `FailedAfter` (the directory fsync; Windows: the move failed after the rename) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` that it may not survive a power loss |
-| `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written), after a write that failed before the rename (nothing written, #243 F4), or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state, not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted" |
+| `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written), after a write that failed before the rename (nothing written, #243 F4), or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state in a new epoch at revision 0 (#243 F9), not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted" |
 | unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
 
 ## 5. Behaviour fixed in this TD
@@ -507,7 +519,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
 | AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
-| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right; the same when the directory's mode changes during the write (the second check, #243 F1), including after test mode creates it, when another valid directory is swapped in at the path during the write (after the rename, or before the write with the original put back), and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2); a mode change while the written file is read back refuses `online` (#243 F1, round 4); a write that fails before the rename into a directory refused since the first check is that refusal, so `offline` takes effect in memory, while the same failure in a directory that passes changes nothing (#243 F4); a short read of an intact written file is no refusal (#243 F5) | 19a |
+| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses before the write is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory in a new epoch at revision 0, each re-send another, so an ordinary restart after the directory is put right reads a different epoch (#243 F9), and either succeeds once the directory is put right; the same refusal when the directory's mode changes during the write (the second check, #243 F1), though the file may then already hold the new state (#243 F11), including after test mode creates it, when another valid directory is swapped in at the path during the write (after the rename, or before the write with the original put back), and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2); a mode change while the written file is read back refuses `online` (#243 F1, round 4); a write that fails before the rename into a directory refused since the first check is that refusal, so `offline` takes effect in memory, while the same failure in a directory that passes changes nothing (#243 F4); a short read of an intact written file is no refusal (#243 F5); a state file restored, rewritten in place or removed during the read-back refuses `online` (#243 F10); a late refusal after a failed directory fsync keeps the fsync's error (#243 F12) | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |

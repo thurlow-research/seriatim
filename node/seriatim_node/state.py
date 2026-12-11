@@ -473,6 +473,12 @@ def _read_upto(fd: int, limit: int, read: Callable[[int, int], bytes] | None = N
     return b"".join(chunks)
 
 
+def _identity(s: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What changes when a file is replaced, rewritten in place or has its metadata changed:
+    its inode, size, and modification and change times (#243 F10)."""
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
 def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
     """After a write, on POSIX: None if the directory the path names passes the ownership
     check and its state file holds exactly `data`, else what is wrong (#243 F1).
@@ -480,7 +486,8 @@ def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
     The directory is opened once, without following a symlink, and everything is judged
     through that handle: its owner and mode come from `fstat`, the file is read relative to
     it (on to EOF, #243 F5), and the path is then looked up again to confirm it still names
-    the same directory, which must still pass the ownership check as it is then (#243 F1).
+    the same directory, which must still pass the ownership check as it is then (#243 F1),
+    and the state file's name must still be the file read, unchanged (#243 F10).
     So a directory replaced while the write was under way (the write landing in the old
     one, or in the new one and the old one put back) is caught, not just a mode change: what
     is reported as written is what the next start would read."""
@@ -503,7 +510,8 @@ def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
         except OSError as e:
             return f"cannot open {directory / FILE_NAME}: {e}"
         try:
-            if not stat.S_ISREG(os.fstat(ffd).st_mode):
+            read = os.fstat(ffd)
+            if not stat.S_ISREG(read.st_mode):
                 return f"{directory / FILE_NAME} is not a regular file"
             got = _read_upto(ffd, len(data) + 1)
         finally:
@@ -516,6 +524,16 @@ def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
         now = os.lstat(directory)
         if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
             return f"{directory} was replaced during the write"
+        # And the name must still be the file read, unchanged (#243 F10): a file restored,
+        # removed, or rewritten so its size or timestamps change, during the read-back, is
+        # what the next start would read. (A same-size rewrite within one timestamp tick
+        # is not seen: the residual window, as for any change after the check.)
+        try:
+            named = os.stat(FILE_NAME, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return f"{directory / FILE_NAME} was removed during the read-back"
+        if _identity(named) != _identity(read):
+            return f"{directory / FILE_NAME} was changed during the read-back"
         return check_ownership(
             directory, test_mode, lstat=lambda p: now if p == directory else os.lstat(p)
         )

@@ -66,7 +66,8 @@ class Result:
     what memory holds afterwards. That follows the write result, not the side of the rename:
     `FailedBefore` leaves memory unchanged (for a refused `online`, even after the rename,
     when the file may say online); `FailedAfter` publishes the new state, including an
-    `offline` the ownership check refused before or after the rename (in memory only)."""
+    `offline` the ownership check refused before or after the rename (in memory only, in a
+    new epoch at revision 0, #243 F9)."""
 
     state: st.AdminState
     changed: bool
@@ -205,13 +206,20 @@ class AdminSwitch:
                 self._persisted = False  # the file may no longer match memory: a call rewrites
             log.error("admin state not changed: %s", written.error)
             return Result(cur, changed=False, error=written.error)
+        if isinstance(written, st.FailedAfter) and not written.written:
+            # In memory only, so a new epoch at revision 0, as a fail-closed start has
+            # (#243 F9): kept in the file's epoch, the next start could read a lower revision
+            # of that epoch, which the gateway ignores (REQ-42a), and keep the stale offline.
+            # A new epoch makes whatever the next start reads a different epoch, which the
+            # gateway reconciles. Decided (#243 F9); reply to overrule.
+            new = replace(new, epoch=st.new_epoch(), revision=0)
         # The commit point: one synchronous step, no await between it and the return.
         self._state = new
         self._persisted = isinstance(written, st.Written)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
-            "epoch %s revision %d)",
+            "epoch %s revision %d, was epoch %s revision %d)",
             new.offline,
             new.reason,
             new.changed_by,
@@ -220,6 +228,8 @@ class AdminSwitch:
             cur.changed_by,
             new.epoch,
             new.revision,
+            cur.epoch,
+            cur.revision,
         )
         if isinstance(written, st.FailedAfter) and not written.written:
             log.error(
@@ -278,13 +288,15 @@ class AdminSwitch:
             if st.directory_missing(self._dir) is True:
                 return result
             return self._refused(new, written=False, cause=result.error) or result
-        return self._refused(new, written=True) or result
+        # A late refusal keeps a failed directory fsync's own error too (#243 F12).
+        cause = result.error if isinstance(result, st.FailedAfter) else None
+        return self._refused(new, written=True, cause=cause) or result
 
     def _refused(
         self, new: st.AdminState, *, written: bool, cause: str | None = None
     ) -> st.FailedBefore | st.FailedAfter | None:
         """The refusal if the directory is refused now, else None. `cause` is a failed
-        write's own error, kept in the refusal so it isn't lost (#243 F4)."""
+        write's own error, kept in the refusal so it isn't lost (#243 F4, F12)."""
         refused = self._refused_now(new, written=written)
         if refused is None or cause is None:
             return refused
