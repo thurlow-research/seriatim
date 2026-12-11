@@ -1063,7 +1063,9 @@ when all of these hold:
 - **No slot is stuck.** `gate.any_stuck()` is false.
 - **The node is not starting.** `gate.starting()` is false.
 
-Otherwise it returns 503 `{"status":"degraded","reasons":[…]}`. The reasons, in this order:
+Otherwise it returns 503 `{"status":"degraded","reasons":[…]}` (S1's result: S4a adds the
+exposure reasons, and from S4c the status is `offline`, with `offline_admin` last, whenever
+the admin switch is offline; REQ-18, TD-slice-4a §4). The reasons, in this order:
 - `ollama_unreachable`: a connect error or any timeout, including the health client's pool
   timeout when many probes wait for its one connection (HL8). No probe error escapes as a
   500;

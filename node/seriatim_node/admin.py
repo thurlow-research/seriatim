@@ -67,11 +67,13 @@ class Result:
     `FailedBefore` leaves memory unchanged (for a refused `online`, even after the rename,
     when the file may say online); `FailedAfter` publishes the new state, including an
     `offline` the ownership check refused before or after the rename (in memory only, in a
-    new epoch at revision 0, #243 F9)."""
+    new epoch at revision 0, #243 F9). `memory_only` marks that refused `offline`, so the
+    route can tell the caller to put the directory right and re-send (#237 F12)."""
 
     state: st.AdminState
     changed: bool
     error: str | None = None
+    memory_only: bool = False
 
 
 def _rfc3339(t: float) -> str:
@@ -237,7 +239,7 @@ class AdminSwitch:
                 new.offline,
                 written.error,
             )
-            return Result(new, changed=True, error=written.error)
+            return Result(new, changed=True, error=written.error, memory_only=True)
         if isinstance(written, st.FailedAfter):
             log.error(
                 "admin state changed to offline=%s but may not survive a power loss: %s",

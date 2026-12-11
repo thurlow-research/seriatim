@@ -1101,11 +1101,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **The admin switch** (slice S4c; TD-slice-4c §2.6): a gated request refused because
     the node is offline has `outcome: offline`, at `INFO`. The switch's own calls are
     logged with their method: a 200 is `ok` and its 400, 408 and 413 `rejected`, at `INFO`;
-    a failed state write is `internal_error` at `ERROR`; a call whose task is cancelled (a
-    shutdown, for one) while its body arrives or its write runs is `cancelled` at `INFO`
-    with `status` null, since the change may still have committed; one cancelled while its
-    answer is sent keeps that answer's outcome and status and marks `client_write_failed`
-    (L2), as every refusal the node sends does, the gated request's `offline` 503 included. The change itself is not a request
+    a failed state write is `internal_error` at `ERROR`; a call whose task is cancelled
+    directly (a shutdown, for one) while its body arrives or its write runs is `cancelled`
+    at `INFO` with `status` null, since the change may still have committed; one cancelled
+    while its answer is sent keeps that answer's outcome and status and marks
+    `client_write_failed` (L2), as every refusal the node sends does, the gated request's
+    `offline` 503 included. A cancel scope's cancellation during the write is held until
+    the change is committed and then reaches the answer, so it is logged that second way:
+    committed, with `client_write_failed`, though the client may have received nothing
+    (TD-slice-4c §2.6). The change itself is not a request
     line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
     the startup's configuration errors are), and it is the one place the operator's reason
     appears in the log, since that is the record REQ-19a asks for. The key id appears both

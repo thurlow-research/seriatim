@@ -66,7 +66,7 @@ from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw
 from seriatim_node.num_ctx import LimitsError
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
-    from seriatim_node.admin import AdminSwitch
+    from seriatim_node.admin import AdminSwitch, Result
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
 
@@ -949,15 +949,10 @@ class _Dispatcher:
             self._cancelled(rid, method, where, len(body))
             raise
         if result.error is not None:
-            message = (
-                result.error
-                if result.error == state.NO_DIRECTORY
-                else "the admin state could not be written; see the node's log"
-            )
             await self.reply(
                 send,
                 ErrorCode.INTERNAL,
-                message,
+                switch_error(result),
                 request_id=rid,
                 method=method,
                 log_level="ERROR",
@@ -1149,6 +1144,31 @@ def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(doc) != len(pairs):
         raise _RepeatedKey
     return doc
+
+
+# A failed switch call's public 500 message (TD-slice-4c §2.1, #237 F12): what happened and
+# what the caller must do, without the OS error, which may name a path and goes to the log.
+SWITCH_MEMORY_ONLY = (
+    "offline took effect in memory only and was not persisted: put the state directory "
+    "right, then re-send offline before any restart; see the node's log"
+)
+SWITCH_NOT_DURABLE = (
+    "the change took effect but may not survive a power loss; re-sending the same call is "
+    "safe; see the node's log"
+)
+SWITCH_NOT_WRITTEN = (
+    "the admin state could not be written and the node stays as it was; see the node's log"
+)
+
+
+def switch_error(result: Result) -> str:
+    """The 500's message for a failed switch write. A missing directory keeps
+    `NO_DIRECTORY`'s install instruction, even when a failed write's cause follows it."""
+    if result.error is not None and result.error.startswith(state.NO_DIRECTORY):
+        return state.NO_DIRECTORY
+    if result.memory_only:
+        return SWITCH_MEMORY_ONLY
+    return SWITCH_NOT_DURABLE if result.changed else SWITCH_NOT_WRITTEN
 
 
 def _switch_body(body: bytes, *, going_offline: bool) -> tuple[str | None, str | None]:
