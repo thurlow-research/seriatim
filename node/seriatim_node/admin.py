@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import time
 from collections.abc import Callable, Coroutine
@@ -102,6 +103,10 @@ class AdminSwitch:
         if self._state is None:
             raise RuntimeError("AdminSwitch.start() has not run")
         return self._state
+
+    @property
+    def started(self) -> bool:
+        return self._state is not None
 
     @property
     def offline(self) -> bool:
@@ -222,6 +227,18 @@ class AdminSwitch:
         return Result(new, changed=True)
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
+        # The startup's ownership check again (#237 F1): a directory it refuses is never
+        # written. `online` fails (500) and the node stays as it is, so the switch never
+        # reports a recovery the next start would undo. `offline` is published in memory,
+        # not persisted, and still answers 500, as a `FailedAfter` is: the next start reads
+        # that directory as unreadable and starts offline anyway, so an emergency `offline`
+        # takes effect. Decided (#237); reply to overrule. A missing directory is
+        # `write_atomic`'s to report or (test mode) create.
+        if os.path.lexists(self._dir):
+            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
+            if problem is not None:
+                error = f"state directory refused: {problem}"
+                return st.FailedAfter(error) if new.offline else st.FailedBefore(error)
         return st.write_atomic(
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
         )

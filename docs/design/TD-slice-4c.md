@@ -116,8 +116,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **The file** is one JSON object with exactly the six fields and a `format: 1` key.
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
   characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
-  a reason the switch's route would refuse, or a string field holding a lone surrogate,
-  which status's UTF-8 answer could not encode, #209)
+  a reason the switch's route would refuse, a `since` that is not RFC 3339 in UTC naming a
+  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: what the switch writes, and
+  what the contract's `date-time` accepts, #237 F3), or a string field holding a lone
+  surrogate, which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
 - **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
@@ -155,7 +157,13 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,
   fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
   inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
-- **Ownership** on POSIX is checked at startup, not set. The directory is owned by the
+- **Ownership** on POSIX is checked at startup, not set, and again before every write the
+  switch makes, and a directory the check refuses is never written (#237 F1). For
+  `online` it is `FailedBefore` (500 `INTERNAL`, the node stays as it is), so the switch
+  never reports a recovery the next start would undo. For `offline` it is `FailedAfter`
+  (500 `INTERNAL`, memory takes the new state, not `persisted`), so an emergency `offline`
+  takes effect; the next start reads that directory as unreadable and starts offline
+  anyway. Decided (#237); reply to overrule. The directory is owned by the
   process's effective uid with no group or other permission bits. Every parent up to `/`
   is owned by uid 0 and has no group or other write bit, unless it has the sticky bit. The
   group is not checked: macOS's parents are `root:admin` as often as `root:wheel`, and the
@@ -404,8 +412,8 @@ not yet read.
 | an `infer` key on the switch | 403 `FORBIDDEN_SCOPE` |
 | a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
 | a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
-| `FailedBefore` (including a missing state directory in production) | 500 `INTERNAL`; file and memory unchanged |
-| `FailedAfter` | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` |
+| `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged |
+| `FailedAfter` (including `offline` into a directory the ownership check refuses, which is not written) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` |
 | unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
 
 ## 5. Behaviour fixed in this TD
@@ -461,13 +469,13 @@ Each lands in the PR whose code it describes (docs with code):
 | AS7 | first write and replacement, each with a fault injected before the rename (open, write, fsync, replace) → 500 `INTERNAL`, file and memory unchanged, no temporary file left | 19a |
 | AS8 | a fault after the rename (directory fsync; Windows: the move fails with the temporary file gone), for a first write and for a replacement separately → 500 `INTERNAL`, memory takes the new state, `ERROR` logged; the same call re-sent writes again (fsyncs) and answers 200 | 19a |
 | AS9 | a kill during the write (a child process killed after the temporary file's fsync and before the rename) → restart reads the old state | 19a |
-| AS10 | unreadable file (bad JSON, a wrong type, the zero epoch, an extra key) → offline, `state file unreadable`, new epoch, revision 0, `ERROR` | 19a |
+| AS10 | unreadable file (bad JSON, a wrong type, the zero epoch, an extra key, a `since` that is not RFC 3339 UTC) → offline, `state file unreadable`, new epoch, revision 0, `ERROR` | 19a |
 | AS11 | missing file → offline, `state file missing`, new epoch; missing directory → the same | 19a |
 | AS12 | Linux: the state survives an emptied tmpfs lock directory between runs | 19a, 12b |
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
 | AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
-| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline | 19a |
+| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |
