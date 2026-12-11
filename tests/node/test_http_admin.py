@@ -21,6 +21,7 @@ import anyio
 import anyio.to_thread
 import httpx
 import pytest
+from fakefs import MovedAwayOnOpen
 from harness import (
     LOOPBACK,
     PASSING_ADDRESSES,
@@ -454,19 +455,6 @@ def test_a_refused_directory_tells_the_caller_to_repair_and_re_send_offline(
     resp = call(car, "POST", OFFLINE, "as16-resent", keys.admin)
     assert resp.status_code == 200
     assert state.load(directory, test_mode=True).offline is True
-
-
-class MovedAwayOnOpen(state.RealFs):
-    """The directory is moved away as the temporary file is opened (#243 F17)."""
-
-    def __init__(self, directory) -> None:
-        self.directory, self.armed = directory, False
-
-    def open_excl(self, path, mode):
-        if self.armed:
-            self.armed = False
-            os.rename(self.directory, self.directory.with_name("moved"))
-        return super().open_excl(path, mode)
 
 
 @pytest.mark.td("AS16")
@@ -990,6 +978,81 @@ def test_a_switch_request_cancelled_while_its_answer_is_sent_notes_the_failed_wr
         "CancelledError",
     )
     assert (line["bytes_in"], line["bytes_out"]) == (len(body), 0)
+
+
+@pytest.mark.td("AS33")
+@pytest.mark.parametrize(
+    ("yields", "frames_sent", "write_failed"),
+    [
+        pytest.param(False, ["http.response.start", "http.response.body"], None, id="no-yield"),
+        pytest.param(True, [], True, id="send-yields-first"),
+    ],
+)
+def test_a_cancel_scope_during_the_write_reaches_the_answer_only_at_a_checkpoint(
+    tmp_path, capsys, yields, frames_sent, write_failed
+):
+    """#237 F13: a cancel scope cancelled while the switch's fsync is paused. The shield
+    holds it until the commit; it then lands at the task's next real checkpoint. A `send`
+    that never yields (uvicorn's, with an unpaused transport) sends the whole 200 and the
+    line is a plain `ok`; one that yields first is cancelled there, sends nothing, and the
+    line is `ok`/200 with `client_write_failed`. The change is committed either way."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    fs = PausingFs()
+    fs.pause_at = "fsync"
+    switch = AdminSwitch(directory, test_mode=True, fs=fs)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9")
+    app = create_app(
+        settings, gate=ready_gate()[0], exposure=passing_monitor(settings), admin=switch
+    )
+    body = b'{"reason":"maintenance"}'
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": OFFLINE,
+        "raw_path": OFFLINE.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"x"),
+            (b"content-length", str(len(body)).encode()),
+            (b"x-request-id", b"as33-scope"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [{"type": "http.request", "body": body, "more_body": False}]
+    sent: list[str] = []
+
+    async def receive():
+        if frames:
+            return frames.pop()
+        await anyio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if yields:
+            await anyio.sleep(0)
+        sent.append(message["type"])
+
+    async def main():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(app, scope, receive, send)
+            assert await anyio.to_thread.run_sync(fs.paused.wait, WAIT_S)
+            tg.cancel_scope.cancel()
+            fs.release.set()
+
+    capsys.readouterr()
+    anyio.run(main)
+    assert sent == frames_sent
+    assert switch.offline and switch.persisted and state.load(directory, test_mode=True).offline
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-scope"]
+    assert len(lines) == 1
+    (line,) = lines
+    assert (line["method"], line["outcome"], line["status"]) == ("POST", "ok", 200)
+    assert line.get("client_write_failed") is write_failed
 
 
 @pytest.mark.td("AS33")

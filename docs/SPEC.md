@@ -1107,9 +1107,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     while its answer is sent keeps that answer's outcome and status and marks
     `client_write_failed` (L2), as every refusal the node sends does, the gated request's
     `offline` 503 included. A cancel scope's cancellation during the write is held until
-    the change is committed and then reaches the answer, so it is logged that second way:
-    committed, with `client_write_failed`, though the client may have received nothing
-    (TD-slice-4c §2.6). The change itself is not a request
+    the change is committed. If it then reaches the answer's send, it is logged that
+    second way, with `client_write_failed`, though the client may have received nothing;
+    if the answer goes out before it lands, the call is logged as usual (TD-slice-4c
+    §2.6). The change itself is not a request
     line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
     the startup's configuration errors are), and it is the one place the operator's reason
     appears in the log, since that is the record REQ-19a asks for. The key id appears both

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import anyio
 import pytest
-from fakefs import FaultyFs
+from fakefs import FaultyFs, MovedAwayOnOpen
 
 from seriatim_node import admin, state
 from seriatim_node.admin import AdminSwitch
@@ -606,20 +606,6 @@ def test_the_second_check_refuses_a_directory_it_cannot_find(sdir, what, problem
         os.chmod(sdir.parent, 0o700)
     assert r.error is not None and r.error.startswith(f"state directory refused: {problem}")
     assert not r.changed and sw.offline and not sw.persisted
-
-
-class MovedAwayOnOpen(RealFs):
-    """Moves the directory away just before the temporary file is opened, so the write
-    itself fails on the missing directory (#243 F17, self-review)."""
-
-    def __init__(self, sdir: Path) -> None:
-        self.sdir, self.armed = sdir, False
-
-    def open_excl(self, path, mode):
-        if self.armed:
-            self.armed = False
-            os.rename(self.sdir, self.sdir.with_name("moved"))
-        return super().open_excl(path, mode)
 
 
 @pytest.mark.td("AS16")
