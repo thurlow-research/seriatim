@@ -73,9 +73,12 @@ class Written:
 
 @dataclass(frozen=True)
 class FailedBefore:
-    """Failed before the rename: nothing changed, the temporary file is gone."""
+    """Failed before the rename: nothing changed, the temporary file is gone. `disk_changed`
+    is True only for the switch's `online` whose write landed in a directory the ownership
+    check refused afterwards (#243 F1): memory stays as it was, but the file may now differ."""
 
     error: str
+    disk_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -451,6 +454,19 @@ def directory_problem(
         return f"cannot check {directory}: {e}"
 
 
+def directory_missing(directory: Path) -> bool | str:
+    """True if `directory` does not exist, False if it does, else why it can't be looked up
+    (#243 F2). `os.path.lexists` says False for a parent that denies traversal too, which
+    would take a directory that can't be checked for a missing one."""
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+    return False
+
+
 def load(
     directory: Path,
     *,
@@ -462,9 +478,14 @@ def load(
     """The persisted state, or `Lost` (REQ-19a: a missing directory or file, or a file that
     can't be read or parsed). A failed ownership check is `state file unreadable`, logged at
     `ERROR` naming the path and the bit (TD §2.1)."""
-    if not os.path.lexists(directory):
+    missing = directory_missing(directory)
+    if missing is True:
         return Lost(MISSING, f"{directory} does not exist")
-    problem = directory_problem(directory, test_mode, platform=platform, lstat=lstat, euid=euid)
+    problem = (
+        missing
+        if isinstance(missing, str)
+        else directory_problem(directory, test_mode, platform=platform, lstat=lstat, euid=euid)
+    )
     if problem:
         log.error("state directory refused: %s", problem)
         return Lost(UNREADABLE, problem)

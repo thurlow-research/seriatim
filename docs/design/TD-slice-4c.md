@@ -167,7 +167,15 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   loss line), so an emergency `offline` takes effect. A start while the directory stays
   refused reads it as unreadable and starts offline; once it is put right, the old file
   is read again, so the 500's error says to re-send `offline` before any restart.
-  Decided (#237); reply to overrule. The directory is owned by the
+  Decided (#237); reply to overrule. The check runs again once `write_atomic` has put the
+  file in place (#243 F1), so an owner or mode change during the write is caught as well:
+  `online` then answers `FailedBefore(disk_changed=True)` (memory unchanged, `persisted`
+  cleared, since the file may now say online) and `offline` `FailedAfter(written=False)`.
+  A change after that second check is one the next start meets, as any later change is.
+  A missing directory is looked up once: production answers `NO_DIRECTORY` from that
+  lookup, and test mode's `write_atomic` creates it, which the second check covers. A
+  lookup that fails for any reason but absence (a parent denying traversal) is a refusal,
+  never a missing directory, both here and in `load` (#243 F2). The directory is owned by the
   process's effective uid with no group or other permission bits. Every parent up to `/`
   is owned by uid 0 and has no group or other write bit, unless it has the sticky bit. The
   group is not checked: macOS's parents are `root:admin` as often as `root:wheel`, and the
@@ -232,7 +240,9 @@ rule with `ValueError`, so a state it writes is always one the next start can re
   task.
 - **Logging:** each committed change at `WARNING` with the key id, the reason and the
   previous state; a fail-closed start at `ERROR`; `FailedAfter` at `ERROR` saying the change
-  may not survive a power loss.
+  may not survive a power loss, or for `FailedAfter(written=False)` (a refused directory)
+  that it is in memory only, not persisted; `FailedBefore` at `ERROR` saying the state was
+  not changed.
 
 ### 2.3 The traffic light and the unload (#133)
 
@@ -418,7 +428,7 @@ not yet read.
 | an `infer` key on the switch | 403 `FORBIDDEN_SCOPE` |
 | a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
 | a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
-| `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged |
+| `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared |
 | `FailedAfter` (including `offline` into a directory the ownership check refuses, which is not written) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` |
 | unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
 

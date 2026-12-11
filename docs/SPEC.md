@@ -837,7 +837,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       keeps running, and may still reach Ollama afterwards, because a body is buffered after
       admission (REQ-20). The switch never claims otherwise.
     - **Concurrent calls** are serialised by the admin lock. Once each call has finished,
-      memory and disk hold the state of the last call to commit.
+      memory and disk hold the state of the last call to commit, unless that call answered
+      500: memory then holds what its error says, and a refused directory's file may not
+      match it (`persisted` is false, so the next call writes again).
   - **Epoch and revision.** The state carries two persisted values, so an observer can
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
@@ -882,14 +884,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the process's effective uid and has no group or other permission bit, and every parent
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
-      the bit, and the state is treated as unreadable (below). The switch runs the same
-      check before every write and never writes to a directory it refuses: `online`
-      fails (500 `INTERNAL`) with the state unchanged, and `offline` takes effect in
-      memory only, not persisted, and also answers 500, its error saying to put the
-      directory right and re-send `offline` before any restart (a start while the
-      directory stays refused is offline anyway, but one after it is put right reads the
-      old file). In test mode only the directory itself is checked. On Windows the
-      installer's ACL (REQ-57) is not checked by the sidecar;
+      the bit, and the state is treated as unreadable (below). A directory that can't be
+      looked up (a parent denying access) fails the check too; it is not taken for a
+      missing one. The switch runs the same check before every write, and again once the
+      file is in place, so a change made while it writes is caught: it never writes to a
+      directory it refuses before the write, and never reports a write that a refused
+      directory holds. `online` fails (500 `INTERNAL`) with the state unchanged, and
+      `offline` takes effect in memory only, not persisted, and also answers 500, its
+      error saying to put the directory right and re-send `offline` before any restart (a
+      start while the directory stays refused is offline anyway, but one after it is put
+      right reads whatever file is there, which may be the old one). In test mode only the
+      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked
+      by the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
       runs in from S4a-5;
@@ -957,11 +963,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
       node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
-      where the lock directory is on a tmpfs. There are two exceptions, both on a power
-      loss: after a write that failed after the rename (above: the call got 500 and an
-      `ERROR` was logged), and on a macOS file system that refuses `F_FULLFSYNC` (above). In
-      both the last change may be lost, so the node may come back in the state before it
-      (online, if that was it).
+      where the lock directory is on a tmpfs, provided the last call succeeded. There are
+      three exceptions. Two are on a power loss: after a write that failed after the rename
+      (above: the call got 500 and an `ERROR` was logged), and on a macOS file system that
+      refuses `F_FULLFSYNC` (above). In both the last change may be lost, so the node may
+      come back in the state before it (online, if that was it). The third is a call
+      refused by the ownership check (above, 500): if the directory is put right and the
+      node restarts before the call is re-sent, it reads the file that is there, which may
+      be online. Re-send `offline` before any restart.
 
   *Tests:* AS1–AS20:
   - offline refuses new gated work with `NODE_OFFLINE`, while a request already admitted

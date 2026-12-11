@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sys
 import time
 from collections.abc import Callable, Coroutine
@@ -199,6 +198,8 @@ class AdminSwitch:
     async def _persist_and_publish(self, cur: st.AdminState, new: st.AdminState) -> Result:
         written = await anyio.to_thread.run_sync(self._write, new)
         if isinstance(written, st.FailedBefore):
+            if written.disk_changed:
+                self._persisted = False  # the file may no longer match memory: a call rewrites
             log.error("admin state not changed: %s", written.error)
             return Result(cur, changed=False, error=written.error)
         # The commit point: one synchronous step, no await between it and the return.
@@ -240,19 +241,51 @@ class AdminSwitch:
         # not persisted, and still answers 500, so an emergency `offline` takes effect. A
         # start while the directory stays refused is offline anyway; once it is put right,
         # the old file is read again, so the error tells the operator to re-send `offline`
-        # before any restart. Decided (#237); reply to overrule. A missing directory is
-        # `write_atomic`'s to report or (test mode) create.
-        if os.path.lexists(self._dir):
-            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
-            if problem is not None:
-                error = f"state directory refused: {problem}"
-                if not new.offline:
-                    return st.FailedBefore(error)
-                return st.FailedAfter(
-                    f"{error}; offline is in memory only: put the directory right, then "
-                    "re-send offline before any restart",
-                    written=False,
-                )
-        return st.write_atomic(
+        # before any restart. Decided (#237); reply to overrule.
+        #
+        # The check runs before the write and again after it (#243 F1), so a directory whose
+        # owner or mode changes while the write is under way is caught too: what is reported
+        # as written was written into a directory that passed once the file was in place. A
+        # change after that is one the next start meets, as any later change is. A missing
+        # directory is never looked up twice: production reports it here (the install step
+        # recreates it), and test mode's `write_atomic` creates it (0700), which the second
+        # check then covers. A directory that can't be looked up at all (a parent denying
+        # traversal) is refused, not taken for a missing one (#243 F2).
+        missing = st.directory_missing(self._dir)
+        if missing is True and not self._test_mode:
+            return st.FailedBefore(st.NO_DIRECTORY)
+        if missing is False:
+            refused = self._refused(new, written=False)
+            if refused is not None:
+                return refused
+        elif missing is not True:
+            return self._refusal(new, missing, written=False)
+        result = st.write_atomic(
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
+        )
+        if isinstance(result, st.FailedBefore):
+            return result
+        return self._refused(new, written=True) or result
+
+    def _refused(self, new: st.AdminState, *, written: bool) -> st.WriteResult | None:
+        missing = st.directory_missing(self._dir)
+        if isinstance(missing, str):
+            return self._refusal(new, missing, written=written)
+        problem = (
+            "the directory is gone"
+            if missing
+            else st.directory_problem(self._dir, self._test_mode, platform=self._platform)
+        )
+        return None if problem is None else self._refusal(new, problem, written=written)
+
+    def _refusal(self, new: st.AdminState, problem: str, *, written: bool) -> st.WriteResult:
+        error = f"state directory refused: {problem}"
+        if not new.offline:
+            if written:
+                error += "; the file there may now say online, but the node stays as it was"
+            return st.FailedBefore(error, disk_changed=written)
+        return st.FailedAfter(
+            f"{error}; offline is in memory only: put the directory right, then re-send "
+            "offline before any restart",
+            written=False,
         )

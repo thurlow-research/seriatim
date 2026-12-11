@@ -380,6 +380,148 @@ def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog
     assert r.error is None and sw.persisted and on_disk(sdir) == sw.state
 
 
+class ChmodDuringWrite(RealFs):
+    """Opens the temporary file, then gives the directory group bits: an ownership or mode
+    change while the write is under way (#243 F1)."""
+
+    def __init__(self, sdir: Path) -> None:
+        self.sdir = sdir
+
+    def open_excl(self, path, mode):
+        fd = super().open_excl(path, mode)
+        os.chmod(self.sdir, 0o770)  # nosec B103 # the change the second check must catch
+        return fd
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_online_is_refused_when_the_directory_changes_during_the_write(sdir, caplog):
+    """#243 F1: the check runs again once the file is in place, so `online` is never reported
+    for a directory the next start refuses. Memory stays as it was and is no longer
+    persisted, so the next call writes again."""
+    sw = switch(sdir, fs=ChmodDuringWrite(sdir))
+    anyio.run(sw.set_offline, "maintenance", "ops")
+    os.chmod(sdir, 0o700)
+    before = sw.state
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert "may now say online" in r.error
+    assert not r.changed and r.state == before == sw.state
+    assert sw.offline and not sw.persisted
+    assert isinstance(state.load(sdir, test_mode=True), Lost)  # the next start: offline
+    os.chmod(sdir, 0o700)
+    sw._fs = state.REAL_FS
+    r = anyio.run(sw.set_offline, "maintenance", "ops")  # not persisted: written again
+    assert r.error is None and r.changed and sw.persisted and on_disk(sdir) == sw.state
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_offline_is_memory_only_when_the_directory_changes_during_the_write(sdir):
+    initialised(sdir)
+    sw = switch(sdir, fs=ChmodDuringWrite(sdir))
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and "offline is in memory only" in r.error
+    assert r.changed and sw.offline and not sw.persisted
+
+
+class ChmodAfterMkdir(RealFs):
+    def mkdir(self, path, mode):
+        super().mkdir(path, mode)
+        os.chmod(path, 0o770)  # nosec B103 # a refused directory where a missing one was
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_a_directory_test_mode_creates_is_checked_after_the_write(tmp_path):
+    """#243 F1: the missing-directory path is checked too, after `write_atomic` makes it."""
+    sdir = tmp_path / "state"
+    sw = switch(sdir, fs=ChmodAfterMkdir())
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert not r.changed and sw.offline and not sw.persisted
+
+
+class CreateWhenLookedUp(RealFs):
+    """Creates a refused directory the moment the writer looks for it."""
+
+    def exists(self, path):
+        if path.name == "state" and not os.path.lexists(path):
+            os.mkdir(path, 0o770)
+            os.chmod(path, 0o770)  # nosec B103 # the racing, refused directory
+        return super().exists(path)
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_production_looks_a_missing_directory_up_once(tmp_path):
+    """#243 F1: a directory created after the absence check is never written to. Production
+    answers a missing directory from its one lookup, without the writer's second one."""
+    sdir = tmp_path / "state"
+    fs = CreateWhenLookedUp()
+    sw = AdminSwitch(sdir, test_mode=False, fs=fs, wall=Clock())
+    sw.start()
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error == state.NO_DIRECTORY and not r.changed and sw.offline
+    assert not sdir.exists()
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="POSIX permissions, not as root")
+def test_a_directory_that_cannot_be_looked_up_is_refused_not_missing(sdir):
+    """#243 F2: a parent denying traversal is not a missing directory. An emergency `offline`
+    still takes effect in memory; `online` is refused and changes nothing."""
+    initialised(sdir)
+    sw = switch(sdir)
+    assert not sw.offline
+    os.chmod(sdir.parent, 0o600)  # no search permission on the parent
+    try:
+        loaded = state.load(sdir, test_mode=True)
+        assert isinstance(loaded, Lost) and loaded.reason == state.UNREADABLE
+        r = anyio.run(sw.set_offline, "maintenance", "ops")
+        assert r.error is not None and r.error.startswith("state directory refused: cannot ")
+        assert "offline is in memory only" in r.error
+        assert r.changed and sw.offline and not sw.persisted
+        before = sw.state
+        r = anyio.run(sw.set_online, "ops")
+        assert r.error is not None and r.error.startswith("state directory refused: cannot ")
+        assert not r.changed and sw.state == before
+    finally:
+        os.chmod(sdir.parent, 0o700)
+
+
+class AfterTheRename(RealFs):
+    """Once the directory is fsynced, moves it away or denies its parent's traversal."""
+
+    def __init__(self, sdir: Path, what: str) -> None:
+        self.sdir, self.what = sdir, what
+
+    def fsync_dir(self, path):
+        super().fsync_dir(path)
+        if self.what == "gone":
+            os.rename(self.sdir, self.sdir.with_name("moved"))
+        else:
+            os.chmod(self.sdir.parent, 0o600)
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="POSIX permissions, not as root")
+@pytest.mark.parametrize(
+    ("what", "problem"), [("gone", "the directory is gone"), ("denied", "cannot ")]
+)
+def test_the_second_check_refuses_a_directory_it_cannot_find(sdir, what, problem):
+    sw = switch(sdir, fs=AfterTheRename(sdir, what))
+    try:
+        r = anyio.run(sw.set_online, "ops")
+    finally:
+        os.chmod(sdir.parent, 0o700)
+    assert r.error is not None and r.error.startswith(f"state directory refused: {problem}")
+    assert not r.changed and sw.offline and not sw.persisted
+
+
 def test_stale_temporary_files_are_removed_after_a_good_read(sdir):
     initialised(sdir)
     stale = sdir / f"{state.FILE_NAME}.1.deadbeef.tmp"
