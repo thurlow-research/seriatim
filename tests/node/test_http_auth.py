@@ -33,6 +33,7 @@ from harness import (
     key_tables,
     log_lines,
     make_settings,
+    online_switch,
     raw_connect,
     raw_exchange,
     read_response,
@@ -739,7 +740,7 @@ WARNING_KEYS = ["ts", "level", "event", "message", "node"]  # Appendix A, in ord
 
 def serve(settings: Settings, **kwargs: object) -> ThreadServer:
     """A sidecar run directly, so a test can pass `create_app` its `warn_every_s`."""
-    app = create_app(settings, gate=ready_gate()[0], **kwargs)
+    app = create_app(settings, gate=ready_gate()[0], **kwargs, admin=online_switch())
     return ThreadServer(app, reserve_socket(), lifespan="on").start()
 
 
@@ -928,7 +929,7 @@ def test_a13_rotation(fake_ollama, tmp_path, capsys):
     }
 
     def serve() -> ThreadServer:
-        app = create_app(load_settings(env), gate=ready_gate()[0])
+        app = create_app(load_settings(env), gate=ready_gate()[0], admin=online_switch())
         return ThreadServer(app, reserve_socket(), lifespan="on").start()
 
     log = Log(capsys)
