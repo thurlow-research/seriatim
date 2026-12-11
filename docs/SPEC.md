@@ -884,8 +884,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
       the bit, and the state is treated as unreadable (below). The switch runs the same
-      check before every write, and a write to a directory it refuses fails (500
-      `INTERNAL`) with the state unchanged. In test mode only the directory itself is
+      check before every write and never writes to a directory it refuses: `online`
+      fails (500 `INTERNAL`) with the state unchanged, and `offline` takes effect in
+      memory only, not persisted, and also answers 500, as the next start is offline
+      anyway. In test mode only the directory itself is
       checked. On Windows the installer's ACL (REQ-57) is not checked by
       the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
@@ -1052,7 +1054,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **The admin switch** (slice S4c; TD-slice-4c §2.6): a gated request refused because
     the node is offline has `outcome: offline`, at `INFO`. The switch's own calls are
     logged with their method: a 200 is `ok` and its 400, 408 and 413 `rejected`, at `INFO`;
-    a failed write is `internal_error` at `ERROR`. The change itself is not a request
+    a failed write is `internal_error` at `ERROR`; a call whose task is cancelled (a
+    shutdown, for one) while its body arrives or its write runs is `cancelled` at `INFO`
+    with `status` null, since the change may still have committed. The change itself is not a request
     line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
     the startup's configuration errors are), and it is the one place the operator's reason
     and the key id appear in the log, since that is the record REQ-19a asks for.

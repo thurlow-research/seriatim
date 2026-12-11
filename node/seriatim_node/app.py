@@ -878,6 +878,9 @@ class _Dispatcher:
             body = await read_body(
                 counted, limit=SWITCH_BODY_LIMIT, timeout_s=self.settings.body_timeout_s
             )
+        except anyio.get_cancelled_exc_class():  # e.g. a shutdown while the body arrives
+            self._cancelled(rid, method, where, received)
+            raise
         except BodyTooLarge:
             await self.reply(
                 send,
@@ -940,18 +943,7 @@ class _Dispatcher:
         except anyio.get_cancelled_exc_class():
             # The switch finishes its write and publish before re-raising a cancellation
             # (§2.2), so the change may be committed: it still gets its one line (#237 F2).
-            self.log.emit(
-                level="INFO",
-                request_id=rid,
-                method=method,
-                **where,
-                outcome="cancelled",
-                status=None,
-                slot_end="none",
-                **_NO_GATE,
-                bytes_in=len(body),
-                bytes_out=0,
-            )
+            self._cancelled(rid, method, where, len(body))
             raise
         if result.error is not None:
             message = (
@@ -1002,6 +994,21 @@ class _Dispatcher:
                 bytes_in=len(body),
                 bytes_out=sent.count,
             )
+
+    def _cancelled(self, rid: str, method: str, where: _Where, bytes_in: int) -> None:
+        """A switch request's one line when its task is cancelled (TD-slice-4c §2.6)."""
+        self.log.emit(
+            level="INFO",
+            request_id=rid,
+            method=method,
+            **where,
+            outcome="cancelled",
+            status=None,
+            slot_end="none",
+            **_NO_GATE,
+            bytes_in=bytes_in,
+            bytes_out=0,
+        )
 
     async def _probe(self) -> str | None:
         """None if Ollama answers well; otherwise the health reason (TD §3.4)."""

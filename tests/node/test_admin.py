@@ -323,19 +323,14 @@ def test_production_never_recreates_a_missing_directory(tmp_path):
 @pytest.mark.td("AS16")
 @pytest.mark.td("AS34")
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
-@pytest.mark.parametrize("call", ["online", "offline"])
-def test_a_refused_directory_is_never_written(sdir, call, caplog):
-    """#237 F1: the startup refuses a directory with group bits, so the switch must not
-    report a recovery into it that the next start would undo. Each call is a failed write;
-    the node stays offline and nothing is written."""
+def test_a_refused_directory_never_gets_a_recovery(sdir, caplog):
+    """#237 F1: the startup refuses a directory with group bits, so `online` into it is a
+    failed write (500): the node stays offline, unpersisted, and nothing is written."""
     os.chmod(sdir, 0o770)
     sw = switch(sdir)
     assert sw.offline and sw.state.reason == "state file unreadable"
     before = sw.state
-    if call == "online":
-        r = anyio.run(sw.set_online, "ops")
-    else:
-        r = anyio.run(sw.set_offline, "maintenance", "ops")
+    r = anyio.run(sw.set_online, "ops")
     assert r.error is not None and r.error.startswith("state directory refused: ")
     assert not r.changed and r.state == before
     assert sw.state == before and sw.offline and not sw.persisted
@@ -349,15 +344,34 @@ def test_a_refused_directory_is_never_written(sdir, call, caplog):
     assert r.error is None and on_disk(sdir) == r.state
 
 
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
-def test_a_directory_refused_after_a_good_start_is_not_written(sdir):
-    initialised(sdir)
-    sw = switch(sdir)
+@pytest.mark.parametrize("start", ["fail-closed", "online"])
+def test_offline_into_a_refused_directory_still_takes_effect(sdir, start, caplog):
+    """An emergency `offline` is published in memory, not persisted, and answers with the
+    error, as a `FailedAfter` does: the next start reads the refused directory as
+    unreadable and starts offline anyway. Nothing is written to it."""
+    if start == "online":
+        initialised(sdir)
+    sw = switch(sdir) if start == "online" else None
     os.chmod(sdir, 0o707)
-    r = anyio.run(sw.set_offline, None, "ops")
-    assert r.error is not None and not r.changed and not sw.offline
+    if sw is None:
+        sw = switch(sdir)
+    files = sorted(os.listdir(sdir))
+    before = sw.state
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert r.changed and r.state == sw.state
+    assert sw.offline and not sw.persisted
+    assert (sw.state.reason, sw.state.changed_by) == ("maintenance", "ops")
+    assert (sw.state.epoch, sw.state.revision) == (before.epoch, before.revision + 1)
+    assert sorted(os.listdir(sdir)) == files
+    assert any(rec.levelno == logging.ERROR for rec in caplog.records)
     os.chmod(sdir, 0o700)
-    assert on_disk(sdir) == sw.state
+    # Not persisted, so the same call writes once the directory is put right.
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted and on_disk(sdir) == sw.state
 
 
 def test_stale_temporary_files_are_removed_after_a_good_read(sdir):
