@@ -816,6 +816,54 @@ def test_functions_scope_keeps_a_function_an_insertion_splits(repo, monkeypatch,
     assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == want, why
 
 
+MOVE_BEFORE = "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n"
+MOVE_SAME = (
+    'class A:\n    def f(self):\n        return 1\n\n\nclass B:\n    """doc"""\n\n'
+    "    def f(self):\n        return 2\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("why", "after", "want"),
+    [
+        # @@ -4,0 +5 @@: only `class B:` is added; g's own lines are unchanged but its key
+        # moves from A.g to B.g.
+        ("a method moved to an inserted class",
+         MOVE_BEFORE.replace("    def g", "class B:\n    def g"),
+         {f"x{SEP}B{SEP}g"}),
+        ("a renamed class",
+         MOVE_BEFORE.replace("class A:", "class C:"),
+         {f"x{SEP}C{SEP}f", f"x{SEP}C{SEP}g"}),
+        # Only `class B:` goes: B's docstring and f join A, whose key A.f exists already;
+        # the moved f now overrides A's own, so A.f counts.
+        ("a class header deleted onto a same-named method",
+         MOVE_SAME.replace("class B:\n", ""),
+         {f"x{SEP}A{SEP}f"}),
+    ],
+    ids=lambda v: v if isinstance(v, str) and len(v) < 40 else "",
+)  # fmt: skip
+def test_functions_scope_keeps_a_method_whose_class_changes(repo, monkeypatch, why, after, want):
+    """overseer F10 on #246: a method whose unchanged lines lay outside its key's spans at
+    the merge base counts, even when none of its own lines changed."""
+    root, _ = repo
+    path = "node/seriatim_node/k.py"
+    commit(root, {path: MOVE_SAME if "same-named" in why else MOVE_BEFORE})
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {path: after})
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == want, why
+
+
+@pytest.mark.parametrize(
+    ("line", "want"),
+    [(1, 1), (4, 4), (5, None), (6, 5), (7, None), (8, 7), (9, 9)],
+)
+def test_old_line_maps_unchanged_lines_across_insertions_and_deletions(line, want):
+    # @@ -4,0 +5 @@ inserts new 5; @@ -6 +7 @@ changes old 6 into new 7;
+    # @@ -8 +8,0 @@ deletes old 8, after new 8.
+    assert mutation.old_line([(4, 0, 5, 1), (6, 1, 7, 1), (8, 1, 8, 0)], line) == want
+
+
 def test_functions_scope_counts_a_new_or_moved_file_whole(repo, monkeypatch):
     root, base = repo
     commit(root, {"node/seriatim_node/m.py": None, "node/seriatim_node/moved.py": BEFORE,
@@ -860,7 +908,8 @@ def test_touched_lines(repo):
     # LIMIT's line was deleted (old 3; new: the lines either side); plain's return changed.
     mb = mutation.merge_base(base)
     assert mb == base
-    assert mutation.touched_lines(mb, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6}, set())
+    got = mutation.touched_lines(mb, "node/seriatim_node/m.py")
+    assert got == ({3, 7}, {2, 3, 6}, set(), [(3, 1, 2, 0), (7, 1, 6, 1)])
     assert mutation.base_source(mb, "node/seriatim_node/m.py") == BEFORE.encode()
     for call in (mutation.touched_lines, mutation.base_source):
         with pytest.raises(mutation.GateError, match="40-character"):

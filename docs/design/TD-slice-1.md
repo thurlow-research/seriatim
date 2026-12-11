@@ -1825,12 +1825,16 @@ A log line, one per request:
           or changed line, or its span at the merge base held a removed or changed one (so
           deleting its last statement keeps it), or a pure insertion landed inside its
           span at the merge base, between two of its lines (so extracting a `def` from
-          its middle keeps it, overseer F6 on #246); a pure deletion also touches the new
-          lines on both sides of it. The spans come from `ast`, parsed from the file's
-          bytes (so a BOM or a coding line is honoured), for the code mutmut mutates:
-          module-level functions and the methods of module-level classes, each from its
-          first decorator to its last line. A mutant's key (`x_f`, or `xǁClassǁmethod`) is
-          its name without the final `__mutmut_<n>`, after the last dot;
+          its middle keeps it, overseer F6 on #246), or one of its unchanged lines, mapped
+          back through the hunks, lay outside every merge-base span of its own key (so a
+          method moved to another class, whose class was renamed, or whose class header
+          was deleted so it joins a same-named method of the class above, counts though
+          none of its own lines changed, overseer F10 on #246); a pure deletion also
+          touches the new lines on both sides of it. The spans come from `ast`, parsed
+          from the file's bytes (so a BOM or a coding line is honoured), for the code
+          mutmut mutates: module-level functions and the methods of module-level
+          classes, each from its first decorator to its last line. A mutant's key
+          (`x_f`, or `xǁClassǁmethod`) is its name without the final `__mutmut_<n>`, after the last dot;
         - every mutant whose key names no function or method of its file (module-level
           code, should a mutmut version mutate it), whatever the diff touched;
         - every mutant of a file whose diff it can't map to lines: no hunk header in the
@@ -1844,7 +1848,10 @@ A log line, one per request:
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
           deleted last statement; a `def` extracted from inside a function (both kept) and
-          one inserted between two functions (only the new one); a new function; a new and
+          one inserted between two functions (only the new one); a method moved to an
+          inserted class, a renamed class and a class header deleted onto a same-named
+          method (each moved method kept); the old-line mapping across an insertion, a
+          change and a deletion; a new function; a new and
           a moved file (whole); an
           unattributable mutant (kept); a `-diff` attribute, a lone carriage return on
           either side and an unparseable merge base (whole); the merge base, not `--base`,

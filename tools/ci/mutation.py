@@ -194,13 +194,16 @@ def base_source(mb: str, path: str) -> bytes:
     return _git("show", f"{mb}:{path}")
 
 
-def touched_lines(mb: str, path: str) -> tuple[set[int], set[int], set[int]]:
-    """(old, new, gaps): the lines of path at the merge base mb that the diff removes or
+def touched_lines(
+    mb: str, path: str
+) -> tuple[set[int], set[int], set[int], list[tuple[int, int, int, int]]]:
+    """(old, new, gaps, hunks): the lines of path at the merge base mb that the diff removes or
     changes; the lines in HEAD that it adds or changes; and, for each pure insertion, the
     old line it follows. A pure deletion also touches the new lines on both sides of it;
     the old side is what maps a deletion to its own function. A gap is what maps an
     insertion that splits a function (an extracted `def` between two of its statements)
-    to the function that loses its tail."""
+    to the function that loses its tail. hunks are git's (old start, old count, new start,
+    new count), for old_line."""
     if not SHA_RE.fullmatch(mb):
         raise GateError("the merge base must be a 40-character commit SHA")
     r = subprocess.run(
@@ -214,14 +217,29 @@ def touched_lines(mb: str, path: str) -> tuple[set[int], set[int], set[int]]:
     old: set[int] = set()
     new: set[int] = set()
     gaps: set[int] = set()
+    hunks: list[tuple[int, int, int, int]] = []
     for m in HUNK_RE.finditer(r.stdout):
         o_start, o_n = int(m[1]), 1 if m[2] is None else int(m[2])
         start, n = int(m[3]), 1 if m[4] is None else int(m[4])
+        hunks.append((o_start, o_n, start, n))
         old.update(range(o_start, o_start + o_n))
         if o_n == 0:
             gaps.add(o_start)
         new.update((start, start + 1) if n == 0 else range(start, start + n))
-    return old, new, gaps
+    return old, new, gaps, hunks
+
+
+def old_line(hunks: list[tuple[int, int, int, int]], line: int) -> int | None:
+    """The merge-base line that HEAD's unchanged line became, or None for a line the diff
+    adds or changes. A hunk shifts every line after it by its new count less its old one;
+    a pure deletion (new count 0) sits after its new start line."""
+    delta = 0
+    for _, o_n, start, n in hunks:
+        if n and start <= line < start + n:
+            return None
+        if line >= start + max(n, 1):
+            delta += n - o_n
+    return line - delta
 
 
 def function_spans(source: str | bytes, name: str) -> dict[str, list[tuple[int, int]]]:
@@ -263,6 +281,27 @@ def split(spans: dict[str, list[tuple[int, int]]], gaps: set[int]) -> set[str]:
     """The functions an insertion lands inside: the old lines on both sides of the gap
     are in one span. An insertion just before or after a function leaves it whole."""
     return {k for k, ss in spans.items() if any(a <= g < b for a, b in ss for g in gaps)}
+
+
+def rehomed(
+    spans: dict[str, list[tuple[int, int]]],
+    old_spans: dict[str, list[tuple[int, int]]],
+    hunks: list[tuple[int, int, int, int]],
+) -> set[str]:
+    """The functions and methods holding an unchanged line that, at the merge base, lay
+    outside every span of the same key: a method moved to another class or whose class
+    was renamed (its key changed though its lines did not), or one whose name now also
+    holds the lines of another (a class header deleted, so its methods join the class
+    above, overseer F10 on #246)."""
+    out: set[str] = set()
+    for k, ss in spans.items():
+        mine = old_spans.get(k, [])
+        for a, b in ss:
+            for line in range(a, b + 1):
+                o = old_line(hunks, line)
+                if o is not None and not any(x <= o <= y for x, y in mine):
+                    out.add(k)
+    return out
 
 
 def in_scope(
@@ -420,7 +459,9 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
 
     A function is changed when its new span holds an added or changed line, or its old span
     held a removed or changed line (so deleting a function's last statement keeps it), or
-    an insertion landed inside its old span (so extracting part of it keeps it)."""
+    an insertion landed inside its old span (so extracting part of it keeps it), or one of
+    its unchanged lines lay outside its key's old spans (so a method moved to another
+    class, or whose class was renamed, counts though none of its own lines changed)."""
     out: list[str] = []
     mb = ""
     for f, names in by_file.items():
@@ -431,7 +472,7 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
         raw = Path(pkg, f).read_bytes()
         mb = mb or merge_base(base)
         old_raw = base_source(mb, path)
-        old, new, gaps = touched_lines(mb, path)
+        old, new, gaps, hunks = touched_lines(mb, path)
         lone_cr = any(b"\r" in s.replace(b"\r\n", b"") for s in (raw, old_raw))
         try:
             old_spans = None if lone_cr else function_spans(old_raw, f"{path} (merge base)")
@@ -443,6 +484,7 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
             continue
         spans = function_spans(raw, path)
         changed = touched(spans, new) | touched(old_spans, old) | split(old_spans, gaps)
+        changed |= rehomed(spans, old_spans, hunks)
         out += in_scope(names, spans, changed)
     return sorted(out)
 
