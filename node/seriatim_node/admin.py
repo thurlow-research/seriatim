@@ -104,6 +104,10 @@ class AdminSwitch:
         return self._state
 
     @property
+    def started(self) -> bool:
+        return self._state is not None
+
+    @property
     def offline(self) -> bool:
         """Read by the proxy's synchronous refusal step (TD §3)."""
         return self.state.offline

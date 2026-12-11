@@ -66,6 +66,7 @@ from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw
 from seriatim_node.num_ctx import LimitsError
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
+    from seriatim_node.admin import AdminSwitch
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
 
@@ -468,6 +469,7 @@ class _Dispatcher:
         warn_every_s: float,
         exposure: ExposureMonitor | None,
         capacity: CapacitySampler | None,
+        admin: AdminSwitch | None = None,
     ) -> None:
         self.settings = settings
         self.warn_every_s = warn_every_s
@@ -485,6 +487,7 @@ class _Dispatcher:
         self.status_client: httpx.AsyncClient | None = None
         self.exposure = exposure  # the lifespan builds the real monitor if None
         self.capacity = capacity  # the lifespan builds the real sampler if None
+        self.admin = admin  # the lifespan builds the real switch if None (TD-slice-4c §3)
         self.errors = ErrorFactory(settings.id)
         self.log = RequestLog(settings.log_level, settings.id)
         self.proxy: Any = None  # set by the lifespan, which runs before any request
@@ -501,10 +504,18 @@ class _Dispatcher:
     async def _lifespan(self, _app: Starlette) -> AsyncIterator[None]:
         s = self.settings
         # proxy.py imports this module, so it is imported here rather than at the top.
+        from seriatim_node.admin import AdminSwitch
         from seriatim_node.proxy import Proxy, new_ungated_client
 
         if self.gate is None:  # a new Gate starts in its startup quarantine (REQ-12a)
             self.gate = Gate(s.slots, s.retry_after_s, s.drain_s, s.max_hold_s)
+        if self.admin is None:
+            self.admin = AdminSwitch(s.state_dir, test_mode=s.allow_unauthenticated)
+        # TD-slice-4c §3: the state is read before the proxy exists and before uvicorn opens
+        # its listener, so no request is admitted on a state not yet read. A test's injected
+        # switch may have started already.
+        if not self.admin.started:
+            self.admin.start()
         owned = self.client is None
         client = new_ungated_client(s) if self.client is None else self.client
         self.client = client
@@ -514,7 +525,9 @@ class _Dispatcher:
             self.capacity = self._new_sampler()
         self.health_client = new_health_client(s)
         self.status_client = new_status_client(s)
-        self.proxy = Proxy(s, self.gate, client, self.log, self.errors, self.limits, monitor)
+        self.proxy = Proxy(
+            s, self.gate, client, self.log, self.errors, self.limits, monitor, self.admin
+        )
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -811,9 +824,148 @@ class _Dispatcher:
                 extra_headers=[(b"allow", allow)],
                 **where,
             )
+        elif raw_path in _SWITCH_PATHS:
+            await self._switch(scope, receive, send, where, rid, raw_path == _OFFLINE_PATH)
         else:
             scope[_RID_KEY] = rid
             await self._seriatim_route(scope, receive, send, where)
+
+    def _admin_state(self) -> state.AdminState:
+        admin = self.admin
+        assert admin is not None  # set at construction or by the lifespan
+        return admin.state
+
+    async def _switch(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        where: _Where,
+        rid: str,
+        going_offline: bool,
+    ) -> None:
+        """`POST /seriatim/admin/offline` or `/online` (REQ-19a; TD-slice-4c §2.6). The body
+        is read before the admin lock is taken, so a slow client never holds it: at most
+        `SWITCH_BODY_LIMIT` bytes (413) within the body timeout (408). Its refusals are
+        `rejected` lines at `INFO`, a failed write `internal_error` at `ERROR`, and a 200 an
+        `ok` line at `INFO` (the committed change has its own `WARNING`, §2.2). The 200's
+        `reason` and `changed_by` are redacted as status's are (§2.4)."""
+        from seriatim_node import status as status_doc  # it imports this module
+        from seriatim_node.proxy import (
+            BodyTimeout,
+            BodyTooLarge,
+            ClientGone,
+            declared_length,
+            read_body,
+        )
+
+        method = scope["method"]
+        headers = scope["headers"]
+        length = declared_length(headers)
+        try:
+            if length is not None and length > SWITCH_BODY_LIMIT:
+                raise BodyTooLarge
+            body = await read_body(
+                receive, limit=SWITCH_BODY_LIMIT, timeout_s=self.settings.body_timeout_s
+            )
+        except BodyTooLarge:
+            await self.reply(
+                send,
+                ErrorCode.BODY_TOO_LARGE,
+                "the request body is too large",
+                request_id=rid,
+                method=method,
+                extra_headers=[(b"connection", b"close")],
+                **where,
+            )
+            return
+        except BodyTimeout:
+            await self.reply(
+                send,
+                ErrorCode.REQUEST_BODY_TIMEOUT,
+                "the request body did not arrive in time",
+                request_id=rid,
+                method=method,
+                extra_headers=[(b"connection", b"close")],
+                **where,
+            )
+            return
+        except ClientGone:  # no answer can reach it; one line, as the proxy writes one
+            self.log.emit(
+                level="INFO",
+                request_id=rid,
+                method=method,
+                **where,
+                outcome="client_disconnect",
+                status=None,
+                slot_end="none",
+                **_NO_GATE,
+                bytes_in=0,
+                bytes_out=0,
+            )
+            return
+        problem, reason = _switch_body(body, going_offline=going_offline)
+        if problem is not None:
+            await self.reply(
+                send, ErrorCode.BAD_REQUEST_BODY, problem, request_id=rid, method=method, **where
+            )
+            return
+        admin = self.admin
+        assert admin is not None  # set at construction or by the lifespan
+        principal = scope.get(PRINCIPAL_KEY)
+        key_id = None if principal is None else principal.id
+        if going_offline:
+            result = await admin.set_offline(reason, key_id)
+        else:
+            result = await admin.set_online(key_id)
+        if result.error is not None:
+            message = (
+                result.error
+                if result.error == state.NO_DIRECTORY
+                else "the admin state could not be written; see the node's log"
+            )
+            await self.reply(
+                send,
+                ErrorCode.INTERNAL,
+                message,
+                request_id=rid,
+                method=method,
+                log_level="ERROR",
+                outcome="internal_error",
+                **where,
+            )
+            return
+        full = self.keyring is None if principal is None else status_doc.full_view(principal)
+        payload = json.dumps(
+            status_doc.admin_doc(result.state, full=full), separators=(",", ":")
+        ).encode()
+        response_headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+            (b"x-seriatim-gate", b"ungated"),
+            (b"x-seriatim-node", self.settings.id.encode()),
+            (b"x-request-id", rid.encode()),
+        ]
+        sent = SentBytes(send)
+        fields: dict[str, object] = {}
+        try:
+            await _send_response(sent, 200, response_headers, payload)
+        except Exception as exc:  # only a write can raise: the client is gone (S1-10)
+            note_write_failed(fields, type(exc).__name__)
+        finally:
+            self.log.emit(
+                level="INFO",
+                request_id=rid,
+                method=method,
+                **where,
+                **fields,
+                outcome="ok",
+                status=200,
+                slot_end="none",
+                **_NO_GATE,
+                bytes_in=len(body),
+                bytes_out=sent.count,
+            )
 
     async def _probe(self) -> str | None:
         """None if Ollama answers well; otherwise the health reason (TD §3.4)."""
@@ -856,10 +1008,15 @@ class _Dispatcher:
         exposed = exposure.health_reason()  # REQ-18's order: after `starting`
         if exposed is not None:
             reasons.append(exposed)
+        admin = self.admin
+        assert admin is not None  # likewise
+        offline = admin.offline
+        if offline:  # last in REQ-18's order; health never shows the reason text
+            reasons.append("offline_admin")
         doc: dict[str, object] = {"status": "ok"}
         status = 200
         if reasons:
-            doc = {"status": "degraded", "reasons": reasons}
+            doc = {"status": "offline" if offline else "degraded", "reasons": reasons}
             status = 503
         request.scope[_STATUS_KEY] = status  # logged by `_seriatim_route`, after the send
         return Response(
@@ -915,6 +1072,7 @@ class _Dispatcher:
             exposure=exposure.current(),
             full=full,
             capacity=report,
+            admin=self._admin_state(),
         )
         response = JSONResponse(
             doc,
@@ -928,6 +1086,34 @@ class _Dispatcher:
         return response
 
 
+_OFFLINE_PATH = b"/seriatim/admin/offline"
+_SWITCH_PATHS = frozenset({_OFFLINE_PATH, b"/seriatim/admin/online"})
+SWITCH_BODY_LIMIT = 4096  # the switch's body cap, a constant (TD-slice-4c §6)
+
+
+def _switch_body(body: bytes, *, going_offline: bool) -> tuple[str | None, str | None]:
+    """`(problem, reason)` for a switch body (TD-slice-4c §2.6; REQ-19a): `problem` is the
+    400's message, or None. `online` takes no body at all. `offline` takes none, or a JSON
+    object whose only key is `reason`, a string REQ-19a's rule accepts, or null."""
+    if not body:
+        return None, None
+    if not going_offline:
+        return "online takes no request body", None
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "the request body is not valid JSON", None
+    if not isinstance(doc, dict):
+        return "the request body is not a JSON object", None
+    if set(doc) - {"reason"}:  # the key itself is not echoed: it is the caller's text
+        return "the request body has a key other than reason", None
+    reason = doc.get("reason")
+    problem = state.reason_problem(reason)
+    if problem is not None:
+        return problem, None
+    return None, reason
+
+
 WARN_EVERY_S = 3600.0  # test mode's warning, every hour (REQ-15; TD-slice-2 Q14)
 
 
@@ -939,6 +1125,7 @@ def create_app(
     warn_every_s: float = WARN_EVERY_S,
     exposure: ExposureMonitor | None = None,
     capacity: CapacitySampler | None = None,
+    admin: AdminSwitch | None = None,
 ) -> ASGIApp:
     """The sidecar's ASGI app (TD §2.4). Tests may inject the shared ungated `client`, the
     `gate`, the `exposure` monitor (TD-slice-4a §2.3) and the `capacity` sampler (TD-slice-4b
@@ -963,7 +1150,7 @@ def create_app(
     if settings.probe_fixture is not None and not settings.allow_unauthenticated:
         raise ConfigError(PROBE_FIXTURE_NEEDS_ALLOW)  # likewise (TD-slice-4b Q1)
     check_capacity(settings)  # the service's name and the visible devices (TD-slice-4b §2.6)
-    return _Dispatcher(settings, gate, client, warn_every_s, exposure, capacity)
+    return _Dispatcher(settings, gate, client, warn_every_s, exposure, capacity, admin)
 
 
 # Libraries whose own log records can carry a secret (a query string, a `Set-Cookie`).

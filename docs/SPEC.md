@@ -1046,6 +1046,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Never a request or response body, beyond that `model` value, never a credential, and
     never query values: the `path` field is the path without its query string, so a key put
     in a URL is not logged (REQ-13; ruling S2-R6).
+  - **The admin switch** (slice S4c; TD-slice-4c §2.6): a gated request refused because
+    the node is offline has `outcome: offline`, at `INFO`. The switch's own calls are
+    logged with their method: a 200 is `ok` and its 400, 408 and 413 `rejected`, at `INFO`;
+    a failed write is `internal_error` at `ERROR`. The change itself is a `WARNING`
+    (REQ-19a).
   - **Exposure** (slice S4a; TD-slice-4a §2.1, §2.4):
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal

@@ -51,6 +51,7 @@ from seriatim_node.num_ctx import (
 )
 
 if TYPE_CHECKING:  # exposure.py imports app.py, as this module does; no cycle at runtime
+    from seriatim_node.admin import AdminSwitch
     from seriatim_node.exposure import ExposureMonitor
 
 Scope = MutableMapping[str, Any]
@@ -497,6 +498,7 @@ class Proxy:
         errors: ErrorFactory,
         limits: Limits | None = None,
         exposure: ExposureMonitor | None = None,
+        admin: AdminSwitch | None = None,
     ) -> None:
         self.settings = settings
         self.gate = gate
@@ -507,6 +509,9 @@ class Proxy:
         # The exposure monitor (TD-slice-4a §2.4). The app always passes its own; None, for a
         # proxy a test builds alone, has no exposure step.
         self.exposure = exposure
+        # The admin switch (TD-slice-4c §3). The app always passes its own; None, for a proxy
+        # a test builds alone, has no offline step.
+        self.admin = admin
 
     async def _reply(
         self,
@@ -590,8 +595,20 @@ class Proxy:
             )
             return
         if route.kind is Kind.GATED:
-            # The exposure refusal, then admission: one synchronous step, with no await
-            # between them, so S4c can put NODE_OFFLINE first (TD-slice-4a §2.4, REQ-19a).
+            # The admin switch, the exposure refusal, then admission: one synchronous step,
+            # with no await between them (TD-slice-4c §3, REQ-19a; TD-slice-4a §2.4).
+            if self.admin is not None and self.admin.offline:  # the body is never read
+                outcome.wait_ms = _ms(time.perf_counter() - arrived)
+                await self._refuse(
+                    send,
+                    where,
+                    outcome,
+                    "offline",
+                    ErrorCode.NODE_OFFLINE,
+                    "the node is offline: its admin switch is off",
+                    close=outcome.body_pending,
+                )
+                return
             refusal = None if self.exposure is None else self.exposure.refusal()
             if refusal is not None:  # the body is never read (B3); no slot is asked for
                 outcome.wait_ms = _ms(time.perf_counter() - arrived)

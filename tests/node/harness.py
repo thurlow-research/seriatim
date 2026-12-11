@@ -25,6 +25,7 @@ binds its own listen port, which the harness picks with `closed_port()`.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import contextlib
 import functools
@@ -32,6 +33,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -49,7 +51,8 @@ import jsonschema
 import uvicorn
 import yaml
 
-from seriatim_node import apple, nvidia
+from seriatim_node import apple, nvidia, state
+from seriatim_node.admin import AdminSwitch
 from seriatim_node.app import RequestLog, _Dispatcher, create_app
 from seriatim_node.capacity import (
     CapacitySampler,
@@ -246,7 +249,8 @@ class ContractBodies:
 
 
 def contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
-    """Validators for `ErrorEnvelope`, `StreamErrorRecord`, `Health` and `NodeStatus`, whose
+    """Validators for `ErrorEnvelope`, `StreamErrorRecord`, `Health`, `AdminState` (the
+    switch's 200, TD-slice-4c) and `NodeStatus`, whose
     local `$ref`s resolve within the contract. `NodeStatus` checks formats too (`date-time`),
     as ST4 does."""
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
@@ -255,7 +259,7 @@ def contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
         name: jsonschema.Draft202012Validator(
             {**components["schemas"][name], "components": components}
         )
-        for name in ("ErrorEnvelope", "StreamErrorRecord", "Health")
+        for name in ("ErrorEnvelope", "StreamErrorRecord", "Health", "AdminState")
     }
     validators["NodeStatus"] = jsonschema.Draft202012Validator(
         {**components["schemas"]["NodeStatus"], "components": components},
@@ -919,6 +923,23 @@ def probe_fixture_file(path: Path, recorded: Mapping[str, Any] | None = None) ->
     return path
 
 
+# --- the admin switch (TD-slice-4c §3) ---------------------------------------------------------
+
+_STATE_DIRS: list[str] = []
+atexit.register(lambda: [shutil.rmtree(d, ignore_errors=True) for d in _STATE_DIRS])
+
+
+def online_switch(settings: Settings) -> AdminSwitch:
+    """A switch over a new temporary state directory that `init-state` has made online, as
+    every S1 to S4b test assumes. Test mode's rules apply to the directory whatever the
+    settings' keys, since its parents are the temporary directory's."""
+    directory = tempfile.mkdtemp(prefix="seriatim-state-")
+    _STATE_DIRS.append(directory)
+    result = state.init_state(Path(directory), test_mode=True)
+    assert result.outcome == "created", result
+    return AdminSwitch(Path(directory), test_mode=True)
+
+
 @dataclass
 class Sidecar:
     settings: Settings
@@ -944,15 +965,23 @@ def start_sidecar(
     gate: Any = None,
     exposure: Callable[[Settings], ExposureMonitor] = passing_monitor,
     capacity: Callable[[Settings], CapacitySampler] = sampler_for,
+    admin: Callable[[Settings], AdminSwitch] = online_switch,
     wrap: Callable[[Any], Any] | None = None,
     **overrides: object,
 ) -> Sidecar:
     """`wrap(app)`, if given, is the ASGI app the server runs (E14 wraps `receive`).
     `exposure(settings)` builds the monitor: by default one that passes (TD-slice-4a
     Appendix B); `capacity(settings)` the sampler: by default `NONE_CASE` replayed
-    (TD-slice-4b Appendix B)."""
+    (TD-slice-4b Appendix B); `admin(settings)` the switch: by default an online one
+    (TD-slice-4c §3)."""
     settings = make_settings(ollama_url, **overrides)
-    app = create_app(settings, gate=gate, exposure=exposure(settings), capacity=capacity(settings))
+    app = create_app(
+        settings,
+        gate=gate,
+        exposure=exposure(settings),
+        capacity=capacity(settings),
+        admin=admin(settings),
+    )
     server = ThreadServer(wrap(app) if wrap else app, reserve_socket(), lifespan="on").start()
     return Sidecar(settings, app, server)
 
@@ -1151,6 +1180,10 @@ def start_process(
     # file that a later spawn is rewriting (or, on Windows, holds it open against the write).
     fixture = fixture_file(log_dir / f"{stem}-exposure.json", "refused")
     probes = probe_fixture_file(log_dir / f"{stem}-probe.json")
+    if "state_dir" not in overrides:  # an online state, as `init-state` leaves it (TD-slice-4c)
+        state_dir = log_dir / f"{stem}-state"
+        assert state.init_state(state_dir, test_mode=True).outcome == "created"
+        overrides["state_dir"] = state_dir
     out = open(log_dir / f"{stem}.out", "wb")  # closed by close_files
     err_path = log_dir / f"{stem}.err"
     err = open(err_path, "wb")  # closed by close_files

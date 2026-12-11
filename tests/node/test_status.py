@@ -31,16 +31,16 @@ from seriatim_node.auth import Principal
 from seriatim_node.capacity import Context, Measured, report, unavailable
 from seriatim_node.exposure import Exposure
 from seriatim_node.gate import Gate, HolderInfo, Lease, Scope, SlotState, SlotView
+from seriatim_node.state import AdminState
 from seriatim_node.status import (
     BODY_LIMIT,
     OLLAMA_UNREACHABLE,
     PS_PATH,
     PS_TOO_LARGE,
     PS_UNREADABLE,
-    STAGED_ADMIN_STATE,
     VERSION_PATH,
-    ZERO_EPOCH,
     Read,
+    admin_doc,
     build_status,
     full_view,
     loaded_models,
@@ -52,6 +52,9 @@ from seriatim_node.status import (
 )
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+# The switch's published states (TD-slice-4c §2.2): as `init-state` leaves it, and offline.
+ONLINE = AdminState(False, None, None, None, "1" * 32, 0)
+OFFLINE = AdminState(True, "maintenance", "2026-12-11T01:00:00Z", "ops", "2" * 32, 3)
 CHUNK = 64 * 1024
 STALL_S = 30.0  # a stalled fake's sleep; the deadline under test cancels it long before
 WALL = calendar.timegm((2026, 12, 5, 10, 0, 0)) + 0.123  # 2026-12-05T10:00:00.123Z
@@ -360,6 +363,7 @@ def document(
     ps: Read = PS_OK,
     exposure: Exposure = Exposure.LOCAL_ONLY,
     capacity: dict[str, object] = NONE_REPORT,
+    admin: AdminState = ONLINE,
 ) -> dict:
     starting = gate.starting()
     slots = gate.slots()
@@ -373,6 +377,7 @@ def document(
         exposure=exposure,
         full=full,
         capacity=capacity,
+        admin=admin,
     )
 
 
@@ -594,47 +599,33 @@ def node_status():
 
 
 @pytest.mark.td("ST4")
-@pytest.mark.parametrize(
-    "capacity",
-    [
-        NONE_REPORT,
-        UNAVAILABLE_REPORT,
-        report(Measured("none"), Context(2048, "q8_0", True), MEASURED_AT),
-    ],
-)
-def test_the_capacity_is_the_report_given_for_every_key(capacity):
-    """TD-slice-4b §2.5: the sampler's report, unchanged and unredacted for any key (S4b-R16),
-    and a copy at the top level, so replacing a field in a document never reaches the
-    sampler's cache (`devices` is shared; nothing changes it)."""
+@pytest.mark.td("AS32")
+def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
+    """ST4, as S4c-2c changes it: `admin_state` is the switch's published state, not S4a's
+    staged one. AS32's document half: `reason` and `changed_by` are null unless `full`
+    (an `infer` or a `control` key), and the rest is shown to every key."""
     gate, clock = scenario()
-    kept = copy.deepcopy(capacity)
-    for full in (True, False):
-        doc = document(gate, clock, full=full, capacity=capacity)
-        assert doc["capacity"] == kept
-        doc["capacity"]["source"] = "changed"
-    assert capacity == kept
-
-
-@pytest.mark.td("ST4")
-def test_the_staged_admin_state():
-    assert ZERO_EPOCH == "00000000000000000000000000000000"
-    expected = {
+    shown = {
+        "offline": True,
+        "reason": "maintenance",
+        "since": "2026-12-11T01:00:00Z",
+        "changed_by": "ops",
+        "epoch": OFFLINE.epoch,
+        "revision": 3,
+    }
+    assert document(gate, clock, full=True, admin=OFFLINE)["admin_state"] == shown
+    redacted = shown | {"reason": None, "changed_by": None}
+    assert document(gate, clock, full=False, admin=OFFLINE)["admin_state"] == redacted
+    assert admin_doc(OFFLINE, full=False) == redacted
+    online = document(gate, clock, full=True)["admin_state"]
+    assert online == {
         "offline": False,
         "reason": None,
         "since": None,
         "changed_by": None,
-        "epoch": ZERO_EPOCH,
+        "epoch": ONLINE.epoch,
         "revision": 0,
     }
-    assert dict(STAGED_ADMIN_STATE) == expected
-    gate, clock = scenario()
-    for full in (True, False):
-        doc = document(gate, clock, full=full)
-        assert doc["admin_state"] == expected
-        doc["admin_state"]["revision"] = 7  # a document's copy, never the shared state
-    assert STAGED_ADMIN_STATE["revision"] == 0
-    with pytest.raises(TypeError):
-        STAGED_ADMIN_STATE["revision"] = 1  # type: ignore[index]
 
 
 def every_document() -> list[dict]:

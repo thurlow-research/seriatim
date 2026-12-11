@@ -1,0 +1,419 @@
+"""The admin switch over real sockets (TD-slice-4c §2.6, §3; SPEC REQ-19a): S4c-2c's part.
+
+The real sidecar on a loopback port, in front of `fake_ollama`, with an `infer`, a `control`
+and an `admin` key, and a switch over its own temporary state directory, which `init-state`
+has made online (`harness.online_switch`). Keys come from `new_key()`, never from a literal.
+Each error body and health body is checked against the contract by `conftest.py`'s hook.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass
+
+import httpx
+import pytest
+from harness import (
+    PASSING_ADDRESSES,
+    WAIT_S,
+    FakeClock,
+    all_free,
+    log_lines,
+    monitor_for,
+    raw_connect,
+    read_response,
+    ready_gate,
+    status,
+    timer_slack,
+    wait_for,
+)
+
+from seriatim_node import state
+from seriatim_node.admin import AdminSwitch
+from seriatim_node.auth import new_key
+from seriatim_node.config import Settings
+from seriatim_node.exposure import Address, ExposureMonitor, Outcome
+from seriatim_node.gate import Gate, Lease
+
+VERSION_OK = status(200, b'{"version":"0.40.16"}', [(b"content-type", b"application/json")])
+OK = status(200, b'{"ok":true}', [(b"content-type", b"application/json")])
+CHAT = b'{"model":"m","messages":[]}'
+OFFLINE = "/seriatim/admin/offline"
+ONLINE = "/seriatim/admin/online"
+
+
+@dataclass(frozen=True)
+class Keys:
+    infer: str
+    control: str
+    admin: str
+
+    @property
+    def tables(self) -> list[tuple[str, str, str]]:
+        return [
+            ("client-a", "infer", self.infer),
+            ("hand", "control", self.control),
+            ("ops", "admin", self.admin),
+        ]
+
+
+@pytest.fixture
+def keys() -> Keys:
+    return Keys(new_key(), new_key(), new_key())
+
+
+def auth(key: str) -> dict[str, str]:
+    return {"authorization": f"Bearer {key}"}
+
+
+def call(car, method: str, path: str, rid: str, key: str | None, content: bytes | None = None):
+    headers = {"x-request-id": rid} | (auth(key) if key is not None else {})
+    return httpx.request(method, car.url + path, headers=headers, content=content, timeout=WAIT_S)
+
+
+class Log:
+    def __init__(self, capsys: pytest.CaptureFixture[str]) -> None:
+        self.capsys = capsys
+        self.text = ""
+        capsys.readouterr()
+
+    def read(self) -> str:
+        out, err = self.capsys.readouterr()
+        self.text += out + err
+        return self.text
+
+    def line(self, rid: str) -> dict:
+        wait_for(lambda: any(d["request_id"] == rid for d in log_lines(self.read())))
+        (found,) = [d for d in log_lines(self.text) if d["request_id"] == rid]
+        return found
+
+
+def started(car_factory, fake_ollama, keys: Keys, **kw):
+    gate, _ = ready_gate()
+    car = car_factory(fake_ollama.url, gate=gate, keys=keys.tables, **kw)
+    return car, gate
+
+
+# --- AS1, AS2, AS18: what offline refuses and what it serves ------------------------------------
+
+
+@pytest.mark.td("AS1")
+@pytest.mark.td("AS18")
+def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
+    fake_ollama, sidecar, keys, capsys, contract_schemas
+):
+    fake_ollama.script("POST", "/api/chat", OK)
+    fake_ollama.script("POST", "/api/create", OK)
+    fake_ollama.script("POST", "/api/new-feature", OK)
+    car, gate = started(sidecar, fake_ollama, keys)
+    log = Log(capsys)
+    resp = call(car, "POST", OFFLINE, "as1-off", keys.control, b'{"reason":"maintenance"}')
+    assert resp.status_code == 200
+    contract_schemas["AdminState"].validate(resp.json())
+    assert resp.json()["offline"] is True
+    # A gated request whose body never arrives is refused at once: the body is never read.
+    with raw_connect(car.port) as sock:
+        sock.sendall(
+            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nX-Request-Id: as1-nobody\r\n"
+            b"Authorization: Bearer " + keys.infer.encode() + b"\r\n"
+            b"Content-Length: 100\r\n\r\n"
+        )
+        got = read_response(sock)
+    assert got.status == 503
+    assert got.header("x-seriatim-gate") == ["refused"]
+    assert got.header("connection") == ["close"]
+    doc = json.loads(got.body)
+    assert (doc["error_code"], doc["retryable"], doc["replay_safe"]) == (
+        "NODE_OFFLINE",
+        False,
+        True,
+    )
+    line = log.line("as1-nobody")
+    assert (line["outcome"], line["status"], line["slot_end"]) == ("offline", 503, "none")
+    # AS18: gated admin routes and unknown endpoints are refused the same way.
+    for i, path in enumerate(("/api/create", "/api/new-feature")):
+        resp = call(car, "POST", path, f"as18-{i}", keys.admin, b"{}")
+        assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE", path
+    assert fake_ollama.requests == []
+    assert all_free(gate)
+    resp = call(car, "POST", ONLINE, "as1-on", keys.control)
+    assert resp.status_code == 200 and resp.json()["offline"] is False
+    resp = call(car, "POST", "/api/chat", "as1-after", keys.infer, CHAT)
+    assert resp.status_code == 200
+    assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
+
+
+@pytest.mark.td("AS2")
+@pytest.mark.td("AS18")
+def test_ungated_routes_and_seriatim_routes_are_served_while_offline(fake_ollama, sidecar, keys):
+    fake_ollama.script("GET", "/api/tags", OK)
+    fake_ollama.script("POST", "/api/pull", OK)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    fake_ollama.script("GET", "/api/ps", status(200, b'{"models":[]}', []))
+    car, _ = started(sidecar, fake_ollama, keys)
+    assert call(car, "POST", OFFLINE, "as2-off", keys.admin).status_code == 200
+    resp = call(car, "GET", "/api/tags", "as2-tags", keys.infer)
+    assert resp.status_code == 200 and resp.headers.get_list("x-seriatim-gate") == ["ungated"]
+    resp = call(car, "POST", "/api/pull", "as2-pull", keys.admin, b'{"model":"m"}')
+    assert resp.status_code == 200 and resp.headers.get_list("x-seriatim-gate") == ["ungated"]
+    resp = call(car, "GET", "/seriatim/status", "as2-status", keys.infer)
+    assert resp.status_code == 200 and resp.json()["admin_state"]["offline"] is True
+    resp = call(car, "GET", "/seriatim/health", "as2-health", None)
+    assert resp.status_code == 503  # AS31 checks its body
+
+
+# --- AS20, AS21: the bodies and the scopes -------------------------------------------------------
+
+
+BAD_BODIES = [
+    json.dumps({"reason": "x" * 201}).encode(),
+    b'{"reason":""}',
+    b'{"reason":"a\\u0007b"}',
+    b'{"reason":"a\\nb"}',
+    b'{"reason":"a\\u00a0b"}',
+    b'{"reason":"a\\u200bb"}',
+    b'{"reason":"a\\ud800b"}',
+    b'{"reason":5}',
+    b'{"reason":',
+    b"[]",
+    b'{"why":"x"}',
+    b"\xff\xfe",
+]
+GOOD_BODIES = [
+    (json.dumps({"reason": "x" * 200}).encode(), "x" * 200),
+    ('{"reason":"Wartung é ✓ ±"}'.encode(), "Wartung é ✓ ±"),
+    (None, None),
+    (b"{}", None),
+    (b'{"reason":null}', None),
+]
+
+
+@pytest.mark.td("AS20")
+@pytest.mark.td("AS33")
+def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas):
+    car, _ = started(sidecar, fake_ollama, keys)
+    log = Log(capsys)
+    resp = call(car, "POST", OFFLINE, "as20-infer", keys.infer)
+    assert resp.status_code == 403 and resp.json()["error_code"] == "FORBIDDEN_SCOPE"
+    assert resp.json()["error"] == "this route needs the control scope"
+    for i, body in enumerate(BAD_BODIES):
+        resp = call(car, "POST", OFFLINE, f"as20-bad-{i}", keys.admin, body)
+        assert resp.status_code == 400, body
+        assert resp.json()["error_code"] == "BAD_REQUEST_BODY", body
+    for i, (body, reason) in enumerate(GOOD_BODIES):
+        resp = call(car, "POST", OFFLINE, f"as20-good-{i}", keys.admin, body)
+        assert resp.status_code == 200, body
+        contract_schemas["AdminState"].validate(resp.json())
+        assert resp.json()["reason"] == reason, body
+    for i, body in enumerate((b"{}", b'{"reason":null}', b"x")):
+        resp = call(car, "POST", ONLINE, f"as20-online-{i}", keys.admin, body)
+        assert resp.status_code == 400 and resp.json()["error_code"] == "BAD_REQUEST_BODY", body
+    resp = call(car, "POST", OFFLINE, "as20-large", keys.admin, b" " * 4097)
+    assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
+    assert call(car, "POST", ONLINE, "as20-on", keys.admin).status_code == 200
+    # AS33's route half: the refusals are at INFO with the request's method; the 400 and 413
+    # are `rejected`, and the 403 keeps auth's own `forbidden` (TD-slice-2 §2.4).
+    for rid, outcome in (
+        ("as20-infer", "forbidden"),
+        ("as20-bad-0", "rejected"),
+        ("as20-large", "rejected"),
+    ):
+        line = log.line(rid)
+        assert (line["outcome"], line["level"], line["method"]) == (outcome, "INFO", "POST")
+
+
+@pytest.mark.td("AS20")
+def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys):
+    car, _ = started(sidecar, fake_ollama, keys, body_timeout_s=0.5)
+    with raw_connect(car.port) as sock:
+        sock.sendall(
+            b"POST /seriatim/admin/offline HTTP/1.1\r\nHost: x\r\nX-Request-Id: as20-slow\r\n"
+            b"Authorization: Bearer " + keys.admin.encode() + b"\r\n"
+            b"Content-Length: 20\r\n\r\n{"
+        )
+        got = read_response(sock)
+    assert got.status == 408
+    assert json.loads(got.body)["error_code"] == "REQUEST_BODY_TIMEOUT"
+    assert (
+        call(car, "GET", "/seriatim/status", "as20-after", keys.admin).json()["admin_state"][
+            "offline"
+        ]
+        is False
+    )
+
+
+@pytest.mark.td("AS21")
+@pytest.mark.td("AS32")
+def test_a_control_key_uses_the_switch_redacted(fake_ollama, sidecar, keys, contract_schemas):
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys)
+    resp = call(car, "POST", OFFLINE, "as21-off", keys.control, b'{"reason":"hand-over"}')
+    assert resp.status_code == 200
+    doc = resp.json()
+    contract_schemas["AdminState"].validate(doc)
+    assert (doc["offline"], doc["reason"], doc["changed_by"]) == (True, None, None)
+    for key, shown in ((keys.infer, False), (keys.control, False), (keys.admin, True)):
+        admin_state = call(car, "GET", "/seriatim/status", "as32", key).json()["admin_state"]
+        want = ("hand-over", "hand") if shown else (None, None)
+        assert (admin_state["reason"], admin_state["changed_by"]) == want
+    resp = call(car, "POST", OFFLINE, "as32-admin", keys.admin, b'{"reason":"hand-over"}')
+    assert (resp.json()["reason"], resp.json()["changed_by"]) == ("hand-over", "ops")
+    resp = call(car, "POST", ONLINE, "as21-on", keys.control)
+    assert resp.status_code == 200 and resp.json()["offline"] is False
+    assert resp.json()["changed_by"] is None
+
+
+# --- AS31: health --------------------------------------------------------------------------------
+
+
+@pytest.mark.td("AS31")
+def test_health_while_offline(fake_ollama, sidecar, keys):
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys)
+    assert (
+        call(car, "POST", OFFLINE, "as31-off", keys.admin, b'{"reason":"secret"}').status_code
+        == 200
+    )
+    resp = call(car, "GET", "/seriatim/health", "as31-h1", None)
+    assert resp.status_code == 503
+    assert resp.json() == {"status": "offline", "reasons": ["offline_admin"]}
+    assert b"secret" not in resp.content
+    fake_ollama.script("GET", "/api/version", status(500, b"", []))
+    resp = call(car, "GET", "/seriatim/health", "as31-h2", None)
+    assert resp.json() == {"status": "offline", "reasons": ["ollama_bad_response", "offline_admin"]}
+
+
+# --- AS7, AS8, AS16: the route's 500 --------------------------------------------------------------
+
+
+@pytest.mark.td("AS16")
+def test_a_missing_state_directory_in_production_gives_500_naming_the_install_step(
+    fake_ollama, sidecar, keys, tmp_path, capsys
+):
+    """The switch in production mode over a directory that is gone after its start: the write
+    is `FailedBefore` with `NO_DIRECTORY`, the 500 names the install step, the node stays as
+    it was, and the line is `internal_error` at `ERROR`."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+
+    def production(_settings) -> AdminSwitch:
+        switch = AdminSwitch(
+            directory, test_mode=False, load=lambda d, **kw: state.load(d, test_mode=True)
+        )
+        switch.start()
+        (directory / "node-state.json").unlink()
+        directory.rmdir()
+        return switch
+
+    car, _ = started(sidecar, fake_ollama, keys, admin=production)
+    log = Log(capsys)
+    resp = call(car, "POST", OFFLINE, "as16-500", keys.admin)
+    assert resp.status_code == 500
+    assert resp.json()["error_code"] == "INTERNAL"
+    assert resp.json()["error"] == state.NO_DIRECTORY
+    line = log.line("as16-500")
+    assert (line["outcome"], line["level"]) == ("internal_error", "ERROR")
+    assert car.app.admin.offline is False
+
+
+@pytest.mark.td("AS7")
+@pytest.mark.td("AS8")
+def test_a_failed_write_gives_500_with_no_path(fake_ollama, sidecar, keys, monkeypatch):
+    """The route's half of AS7 and AS8: a write that fails before the rename leaves the node
+    as it was, and one after it publishes; both answer 500 `INTERNAL` without the OS error,
+    which may name a path."""
+    car, _ = started(sidecar, fake_ollama, keys)
+    switch = car.app.admin
+    monkeypatch.setattr(switch, "_write", lambda new: state.FailedBefore("open /x/y: EIO"))
+    resp = call(car, "POST", OFFLINE, "as7", keys.admin)
+    assert resp.status_code == 500 and "/x/y" not in resp.text
+    assert switch.offline is False
+    monkeypatch.setattr(switch, "_write", lambda new: state.FailedAfter("fsync /x: EIO"))
+    resp = call(car, "POST", OFFLINE, "as8", keys.admin)
+    assert resp.status_code == 500 and "/x" not in resp.text
+    assert switch.offline is True and switch.persisted is False
+
+
+# --- AS5: precedence; AS19: a slow write blocks nothing ------------------------------------------
+
+
+def exposed(settings: Settings) -> ExposureMonitor:
+    """A monitor whose every address accepts: the node is exposed (REQ-19)."""
+
+    def connected(address: Address, port: int, timeout_s: float) -> tuple[Outcome, str]:
+        return Outcome.CONNECTED, ""
+
+    return monitor_for(settings, lambda: list(PASSING_ADDRESSES), connected)
+
+
+def chat(car, rid: str, key: str) -> httpx.Response:
+    return call(car, "POST", "/api/chat", rid, key, CHAT)
+
+
+@pytest.mark.td("AS5")
+def test_offline_comes_first_in_the_refusals(fake_ollama, sidecar, keys):
+    """Offline beats exposure, `NODE_STARTING` (during the startup quarantine) and busy; and
+    `online` during the quarantine or with a slot held shortens neither."""
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=keys.tables, exposure=exposed)
+    assert chat(car, "as5-exposed", keys.infer).json()["error_code"] == "OLLAMA_EXPOSED"
+    assert call(car, "POST", OFFLINE, "as5-off-1", keys.admin).status_code == 200
+    assert chat(car, "as5-exposed-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+
+    clock = FakeClock()
+    starting = Gate(1, 15, 10, 1800, clock=clock, wall=lambda: 1.7e9)
+    car = sidecar(fake_ollama.url, gate=starting, keys=keys.tables)
+    assert call(car, "POST", OFFLINE, "as5-off-2", keys.admin).status_code == 200
+    assert chat(car, "as5-starting-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert call(car, "POST", ONLINE, "as5-on-2", keys.admin).status_code == 200
+    assert chat(car, "as5-starting", keys.infer).json()["error_code"] == "NODE_STARTING"
+
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, keys=keys.tables)
+    lease = gate.try_acquire("/api/chat", "as5-holder")
+    assert isinstance(lease, Lease)
+    assert call(car, "POST", OFFLINE, "as5-off-3", keys.admin).status_code == 200
+    assert chat(car, "as5-busy-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert call(car, "POST", ONLINE, "as5-on-3", keys.admin).status_code == 200
+    assert chat(car, "as5-busy", keys.infer).json()["error_code"] == "GPU_BUSY"
+    lease.finish(clean=True)
+
+
+@pytest.mark.td("AS19")
+def test_a_slow_write_blocks_neither_ungated_requests_nor_admission(
+    fake_ollama, sidecar, keys, monkeypatch
+):
+    """The write runs in a worker thread (TD-slice-4c §2.2): while it takes 2 s, an ungated
+    request and a gated one (admitted: the change is not yet published) answer within 500 ms."""
+    fake_ollama.script("GET", "/api/tags", OK)
+    fake_ollama.script("POST", "/api/chat", OK)
+    car, gate = started(sidecar, fake_ollama, keys)
+    switch = car.app.admin
+    writing = threading.Event()
+    real_write = switch._write
+
+    def slow(new: state.AdminState) -> state.WriteResult:
+        writing.set()
+        time.sleep(2)
+        return real_write(new)
+
+    monkeypatch.setattr(switch, "_write", slow)
+    results: list[httpx.Response] = []
+    worker = threading.Thread(
+        target=lambda: results.append(call(car, "POST", OFFLINE, "as19-off", keys.admin))
+    )
+    worker.start()
+    assert writing.wait(WAIT_S)
+    for rid, method, path, body in (
+        ("as19-tags", "GET", "/api/tags", None),
+        ("as19-chat", "POST", "/api/chat", CHAT),
+    ):
+        began = time.perf_counter()
+        resp = call(car, method, path, rid, keys.infer, body)
+        assert resp.status_code == 200, path
+        assert time.perf_counter() - began < 0.5 + timer_slack(), path
+    worker.join(WAIT_S)
+    assert results and results[0].status_code == 200
+    assert switch.offline is True
+    assert all_free(gate)

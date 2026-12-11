@@ -74,15 +74,14 @@ INFER_PAIRS = PAIRS["ungated_infer"] + PAIRS["gated_infer"]
 UNKNOWN_PAIRS = [("OPTIONS", "/api/tags"), ("PUT", "/api/chat"), ("POST", "/api/new-feature")]
 # POST /api/create is the gated_admin class
 ADMIN_PAIRS = PAIRS["ungated_admin"] + PAIRS["gated_admin"] + UNKNOWN_PAIRS
-# Unknown `/seriatim/*` pairs: `admin` (S2-R3); the admin switch is not served yet
-SERIATIM_404 = [
-    ("GET", "/seriatim/nope"),
-    ("POST", "/seriatim/admin/offline"),
-    ("POST", "/seriatim/admin/online"),
+# Unknown `/seriatim/*` pairs: `admin` (S2-R3). The switch's two `POST`s are served under
+# `control` (TD-slice-4c §2.4, AS21); a wrong method on them is a 405 under `admin`.
+SERIATIM_404 = [("GET", "/seriatim/nope"), ("GET", "/seriatim/health/")]
+SERIATIM_405 = [
+    ("POST", "/seriatim/health"),
+    ("HEAD", "/seriatim/health"),
     ("GET", "/seriatim/admin/offline"),
-    ("GET", "/seriatim/health/"),
 ]
-SERIATIM_405 = [("POST", "/seriatim/health"), ("HEAD", "/seriatim/health")]
 # §4's exact-matching cases that are unknown pairs (rule 5), so gated `admin`
 UNLISTED = [("GET", "/SERIATIM/HEALTH"), ("GET", "/api/tags/"), ("POST", "/API/chat")]
 NEEDS_ADMIN = ADMIN_PAIRS + SERIATIM_404 + SERIATIM_405 + UNLISTED
@@ -324,7 +323,8 @@ def test_a7_an_admin_key_passes_every_route_class(fake_ollama, sidecar, keys, ca
         resp = call(car, method, path, rid, [bearer(keys.admin)])
         want = 404 if (method, path) in SERIATIM_404 else 405
         assert resp.status_code == want, (method, path)
-        assert resp.headers.get_list("allow") == ([] if want == 404 else ["GET"])
+        allow = "POST" if path.startswith("/seriatim/admin/") else "GET"
+        assert resp.headers.get_list("allow") == ([] if want == 404 else [allow])
         line = log.line(rid)
         assert (line["status"], line["outcome"], line["client"]) == (want, "rejected", "ops")
     assert len(fake_ollama.requests) == len(forwarded)
