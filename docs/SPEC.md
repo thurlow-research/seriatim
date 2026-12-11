@@ -2620,7 +2620,8 @@ command output, and never just says "tests pass".
     whose changed files have no mutable code (mutmut generates no mutants, such as for a
     version-only change), passes with a visible notice. It never computes a score from zero
     mutants. mutmut then exits non-zero and writes no export, so the gate decides "no
-    mutants" from mutmut's own per-file records; a failed run that did generate mutants,
+    mutants" from mutmut's own per-file records (in sharded CI, from the plan's own
+    generation of the mutants); a failed run that did generate mutants,
     or a missing export after a successful run, still fails.
   - **How it runs** (TD-slice-1 Appendix B): from each package directory, with `only_mutate`
     set to the changed files, and with `tests/` and `contract/` staged beside the mutated

@@ -1742,7 +1742,7 @@ A log line, one per request:
     - `lint`;
     - `test` (matrix: ubuntu, windows, macos);
     - `coverage` (ubuntu, `--cov-fail-under=80`);
-    - `mutation`;
+    - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
@@ -1794,15 +1794,24 @@ A log line, one per request:
         counts only those mutants, with mutmut's own exit-code table
         (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
         hash, the run and the shard.
-      - `mutation`, the required check, runs with `if: always()`. It fails unless the plan
+      - `mutation`, the gate's own check (the name `ci` needs, unchanged), runs with `if: always()`. It fails unless the plan
         job succeeded and the shard job succeeded (or was skipped for a plan with no
         shards). It also fails on a missing, duplicated, malformed or foreign report (another
         plan or run), on a shard whose counts don't cover its planned mutants, and on
         package totals that don't add up to the plan. It then scores each package's summed
-        counts as above.
+        counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
+        failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
+        still binds every report to it.
+      - In CI the plan decides "no mutants": a package whose files generate none. The
+        per-file records rule above is `--base`'s, on one machine.
+      - Each shard also checks that mutmut's records for the planned files hold exactly the
+        plan's mutants, so a mutant made at run time that the plan never dealt can't go
+        unscored.
       - The workflow's `concurrency` group is one per pull request, with
         `cancel-in-progress`, so a body edit right after opening leaves one run. Each push to
-        main has a group of its own and is never cancelled.
+        main has a group of its own and is never cancelled. A cancelled run's `always()` jobs
+        (`mutation`, `td-test-ids`, `ci`) still run and fail; the newer run on the same head
+        is the one to read.
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services:
     - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118

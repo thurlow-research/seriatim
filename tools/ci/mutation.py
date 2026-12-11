@@ -351,7 +351,8 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     counts: dict[str, dict[str, int]] = {}
     for pkg, names in sorted(shards[index].items()):
         files: list[str] = plan["packages"][pkg]["files"]  # type: ignore[index]
-        counts[pkg] = shard_package(pkg, files, names)
+        planned = [m for s in shards for m in s.get(pkg, [])]
+        counts[pkg] = shard_package(pkg, files, names, planned)
     out.parent.mkdir(parents=True, exist_ok=True)
     fragment = {
         "schema": FRAGMENT_SCHEMA,
@@ -367,7 +368,11 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     return 0
 
 
-def shard_package(pkg: str, files: list[str], names: list[str]) -> dict[str, int]:
+def shard_package(
+    pkg: str, files: list[str], names: list[str], planned: list[str]
+) -> dict[str, int]:
+    """Run mutmut on names (this shard's mutants of pkg) and count them. planned is every
+    mutant the plan dealt for pkg: mutmut's records must hold exactly those."""
     pdir = Path(pkg)
     pyproject = pdir / "pyproject.toml"
     original = pyproject.read_bytes()
@@ -381,7 +386,7 @@ def shard_package(pkg: str, files: list[str], names: list[str]) -> dict[str, int
             if r.returncode:
                 raise GateError(f"`mutmut run` in {pkg}/ exited {r.returncode}")
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-                json.dump(names, f)
+                json.dump({"files": files, "planned": planned, "wanted": names}, f)
             try:
                 counts = _helper(pdir, ["stats", f.name])
             finally:
@@ -408,13 +413,26 @@ def check_needs(needs: object, shards: int) -> None:
         raise GateError(f"the shard job's result is {results['mutation-shard']}")
 
 
+def same_run(planned: object, current: str) -> bool:
+    """The plan is this workflow run's, from this attempt or an earlier one: "re-run failed
+    jobs" keeps the plan job's earlier result and artifact. The plan's hash, which names its
+    attempt, still binds every shard report to that one plan."""
+    if not isinstance(planned, str) or not RUN_RE.fullmatch(planned):
+        return False
+    if not RUN_RE.fullmatch(current):
+        raise GateError("--run must be <run id>.<attempt>")
+    p_id, p_attempt = planned.split(".")
+    c_id, c_attempt = current.split(".")
+    return p_id == c_id and int(p_attempt) <= int(c_attempt)
+
+
 def merge(
     fragments: Path, plan_file: Path, run: str, needs: object
 ) -> dict[str, tuple[float, int]]:
     plan = load_plan(plan_file)
     shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
     check_needs(needs, len(shards))
-    if plan["run"] != run:
+    if not same_run(plan["run"], run):
         raise GateError(f"the plan is from run {plan['run']}, not this run ({run})")
     expected = plan_hash(plan)
     seen: dict[int, dict[str, object]] = {}
@@ -425,7 +443,7 @@ def merge(
             raise GateError(f"unreadable shard report {path.name} ({type(e).__name__})") from None
         if not isinstance(frag, dict) or frag.get("schema") != FRAGMENT_SCHEMA:
             raise GateError(f"shard report {path.name} has an unknown format")
-        if frag.get("plan") != expected or frag.get("run") != run:
+        if frag.get("plan") != expected or frag.get("run") != plan["run"]:
             raise GateError(f"shard report {path.name} is from another plan or run")
         k = frag.get("shard")
         if type(k) is not int or not 0 <= k < len(shards):

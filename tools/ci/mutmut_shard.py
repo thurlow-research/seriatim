@@ -4,8 +4,9 @@ directory (node/), under the package's environment, by tools/ci/mutation.py only
 
     mutmut_shard.py names <file>...     print, as JSON, the sorted mutant names mutmut
                                         generates for each file (paths relative to here)
-    mutmut_shard.py stats <names.json>  print, as JSON, `mutmut export-cicd-stats`'s nine
-                                        counts over these mutants only, from mutants/*.meta
+    mutmut_shard.py stats <shard.json>  print, as JSON, `mutmut export-cicd-stats`'s nine
+                                        counts over the shard's mutants only, from the
+                                        planned files' mutants/<file>.meta records
 
 This is the only gate code that imports mutmut (pinned in uv.lock): `names` uses mutmut's own
 generator and naming, `stats` its own exit-code table, so a shard counts exactly as the
@@ -45,16 +46,24 @@ def names(files: list[str]) -> dict[str, list[str]]:
     return out
 
 
-def stats(wanted: list[str]) -> dict[str, int]:
+def stats(files: list[str], planned: list[str], wanted: list[str]) -> dict[str, int]:
+    """Count wanted (this shard's mutants) from the records of files. The records must hold
+    exactly planned (every mutant the plan dealt for these files, in any shard): a mutant
+    mutmut made at run time that the plan never dealt would go unscored."""
     from mutmut.stats import status_by_exit_code
 
     codes: dict[str, object] = {}
-    for meta in sorted(Path("mutants").rglob("*.py.meta")):
-        found = json.loads(meta.read_text(encoding="utf-8"))["exit_code_by_key"]
-        codes.update(found)
-    missing = [n for n in wanted if n not in codes]
-    if missing:
-        raise SystemExit(f"{len(missing)} planned mutants have no mutmut record, e.g. {missing[0]}")
+    for f in files:
+        found = json.loads(Path("mutants", f"{f}.meta").read_text(encoding="utf-8"))
+        codes.update(found["exit_code_by_key"])
+    if set(codes) != set(planned):
+        extra, lost = sorted(set(codes) - set(planned)), sorted(set(planned) - set(codes))
+        raise SystemExit(
+            f"mutmut's records don't match the plan: {len(extra)} unplanned, {len(lost)} "
+            f"missing, e.g. {(extra + lost)[0]}"
+        )
+    if not set(wanted) <= set(planned):
+        raise SystemExit("the shard names mutants the plan doesn't hold")
     counts = dict.fromkeys(status_by_exit_code.values(), 0)
     for n in wanted:
         counts[status_by_exit_code[codes[n]]] += 1
@@ -70,8 +79,8 @@ def main(argv: list[str]) -> int:
         print(json.dumps(names(argv[1:])))
         return 0
     if len(argv) == 2 and argv[0] == "stats":
-        wanted = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        print(json.dumps(stats(wanted)))
+        doc = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        print(json.dumps(stats(doc["files"], doc["planned"], doc["wanted"])))
         return 0
     print(__doc__, file=sys.stderr)
     return 2

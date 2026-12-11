@@ -233,8 +233,9 @@ def test_helper_stats_counts_only_the_shards_mutants_with_mutmuts_table(tmp_path
     codes = {"k1": 1, "k3": 3, "s": 0, "nt": 33, "sk": 34, "to": 36, "sx": -24, "sg": -11,
              "su": 99, "nc": None, "tc": 37, "other": 0}  # fmt: skip
     (meta / "a.py.meta").write_text(json.dumps({"exit_code_by_key": codes}))
-    wanted = [k for k in codes if k != "other"]
-    got = helper.stats(wanted)
+    files, planned = ["seriatim_node/a.py"], list(codes)
+    wanted = [k for k in codes if k != "other"]  # "other" is another shard's
+    got = helper.stats(files, planned, wanted)
     assert got == {
         "killed": 2,
         "survived": 1,
@@ -248,17 +249,34 @@ def test_helper_stats_counts_only_the_shards_mutants_with_mutmuts_table(tmp_path
     }
     with pytest.raises(mutation.GateError, match="not checked"):
         mutation.score(got)  # so the gate's sum check refuses them
-    with pytest.raises(SystemExit, match="no mutmut record"):
-        helper.stats(["absent"])
+    with pytest.raises(SystemExit, match="1 unplanned, 0 missing"):
+        helper.stats(files, planned[1:], wanted[1:])  # mutmut made one the plan never dealt
+    with pytest.raises(SystemExit, match="0 unplanned, 1 missing"):
+        helper.stats(files, [*planned, "absent"], wanted)
+    with pytest.raises(SystemExit, match="doesn't hold"):
+        helper.stats(files, planned, [*wanted, "absent"])
 
 
 def test_helper_main(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(helper, "names", lambda files: {"f": files})
     assert helper.main(["names", "a.py"]) == 0
     assert json.loads(capsys.readouterr().out) == {"f": ["a.py"]}
-    monkeypatch.setattr(helper, "stats", lambda wanted: {"n": len(wanted)})
-    assert helper.main(["stats", str(write(tmp_path / "w.json", ["a", "b"]))]) == 0
-    assert json.loads(capsys.readouterr().out) == {"n": 2}
+    monkeypatch.setattr(helper, "stats", lambda f, p, w: {"n": len(f) + len(p) + len(w)})
+    assert (
+        helper.main(
+            [
+                "stats",
+                str(
+                    write(
+                        tmp_path / "w.json",
+                        {"files": ["f"], "planned": ["a", "b"], "wanted": ["a"]},
+                    )
+                ),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {"n": 4}
     assert helper.main([]) == 2
     assert helper.main(["names"]) == 2
 
@@ -271,7 +289,8 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     pf = write(tmp_path / "plan.json", plan)
     seen = []
 
-    def fake_package(pkg, files, ns):
+    def fake_package(pkg, files, ns, planned):
+        assert sorted(planned) == sorted(names("n.x_f", 6))
         seen.append((pkg, files, ns))
         return counts(killed=len(ns), total=len(ns))
 
@@ -305,7 +324,11 @@ def test_shard_package(tmp_path, monkeypatch, outcome):
     }
 
     def fake_helper(d, args):
-        assert args[0] == "stats" and json.loads(Path(args[1]).read_text()) == ns
+        assert args[0] == "stats" and json.loads(Path(args[1]).read_text()) == {
+            "files": ["seriatim_node/a.py"],
+            "planned": [*ns, "n.x_f__mutmut_3"],
+            "wanted": ns,
+        }
         return answer[outcome]
 
     monkeypatch.chdir(tmp_path)
@@ -313,11 +336,14 @@ def test_shard_package(tmp_path, monkeypatch, outcome):
     monkeypatch.setattr(mutation, "_helper", fake_helper)
     monkeypatch.setattr(mutation, "staged", lambda pdir: __import__("contextlib").nullcontext())
     if outcome == "ok":
-        assert mutation.shard_package("node", ["seriatim_node/a.py"], ns) == answer["ok"]
+        assert (
+            mutation.shard_package("node", ["seriatim_node/a.py"], ns, [*ns, "n.x_f__mutmut_3"])
+            == answer["ok"]
+        )
         assert runs == [["uv", "run", "--frozen", "mutmut", "run", *ns]]
     else:
         with pytest.raises(mutation.GateError):
-            mutation.shard_package("node", ["seriatim_node/a.py"], ns)
+            mutation.shard_package("node", ["seriatim_node/a.py"], ns, [*ns, "n.x_f__mutmut_3"])
     assert (pdir / "pyproject.toml").read_text() == original
 
 
@@ -412,8 +438,28 @@ def test_merge_rejects_an_unreadable_report_and_a_plan_from_another_run(two_shar
     (frags / "x" / "s.json").write_text("{")
     with pytest.raises(mutation.GateError, match="unreadable"):
         mutation.merge(frags, pf, RUN, OK_NEEDS)
-    with pytest.raises(mutation.GateError, match="from run 123.1"):
+    for other in ("124.1", "123.0"):  # another run; an attempt before the plan's
+        with pytest.raises(mutation.GateError, match="from run 123.1"):
+            mutation.merge(frags, pf, other, OK_NEEDS)
+    with pytest.raises(mutation.GateError, match="--run"):
+        mutation.merge(frags, pf, "123", OK_NEEDS)
+
+
+def test_merge_accepts_the_plan_after_re_run_failed_jobs(two_shards):
+    """Re-running failed jobs keeps the plan job's attempt-1 plan; the merge runs at 2."""
+    plan, pf, frags = two_shards
+    put(frags, 0, fragment(plan, 0))
+    put(frags, 1, fragment(plan, 1))
+    assert mutation.merge(frags, pf, "123.2", OK_NEEDS)
+    put(frags, 1, fragment(plan, 1, run="123.2"))  # a report claiming another attempt
+    with pytest.raises(mutation.GateError, match="another plan or run"):
         mutation.merge(frags, pf, "123.2", OK_NEEDS)
+
+
+def test_same_run():
+    assert mutation.same_run("5.1", "5.1") and mutation.same_run("5.1", "5.3")
+    assert not mutation.same_run("5.2", "5.1") and not mutation.same_run("6.1", "5.1")
+    assert not mutation.same_run(None, "5.1") and not mutation.same_run("5", "5.1")
 
 
 def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):

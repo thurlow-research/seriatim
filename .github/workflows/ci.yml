@@ -277,7 +277,7 @@ jobs:
 
   # The mutation gate, sharded (#239; TD-slice-1 Appendix B): mutation-plan lists the changed
   # files' mutants and deals them into at most 8 shards, mutation-shard runs each shard on its
-  # own runner, and mutation (the required name) merges and scores them. A whole-run timeout
+  # own runner, and mutation (the job name the ci rollup needs, unchanged) merges and scores them. A whole-run timeout
   # fails a job; it never counts as a pass.
   mutation-plan:
     runs-on: ubuntu-latest
@@ -351,9 +351,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The required check. It always runs, so a failed plan (which skips the shards) can't pass
-  # as skipped, and fails closed on any job result but success, and on a missing, failed,
-  # duplicated or foreign shard report.
+  # The gate's own check (ci needs it). It always runs, so a failed plan (which skips the
+  # shards) can't pass as skipped, and it fails closed on any job result but success, and on
+  # a missing, failed, duplicated or foreign shard report. In a run the concurrency group
+  # cancelled it still runs and fails, as td-test-ids and ci do: that red check belongs to
+  # the cancelled run, and the newer run on the same head is the one to read.
   mutation:
     if: always()
     needs: [mutation-plan, mutation-shard]
