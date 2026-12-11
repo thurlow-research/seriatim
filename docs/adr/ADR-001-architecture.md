@@ -194,7 +194,7 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
 **Decision.**
 - **Keys.** 256-bit random keys. Nodes store SHA-256 hashes, compared in constant time against
   every configured hash.
-- **Scopes.** `infer` or `admin` (ruling Q5). The scope a route needs comes from the same
+- **Scopes.** `infer` or `admin` (ruling Q5), and `control` for the sidecar's offline/online switch only (#131, TD-slice-4c §2.4). The scope a route needs comes from the same
   `classify()` that decides admission, so authorisation and the gate can't disagree. Unknown
   endpoints need `admin`.
 - **Ambiguous credentials are rejected.** That covers more than one `Authorization` header,
@@ -724,7 +724,7 @@ The details are in TD-slice-1 §3.
 | T12 | Information disclosure through status, errors and metrics | Health, the 429 body; the metrics file (REQ-67) carries no keys, addresses or model names, but is served to anyone who can reach the host exporter | Health gives only a status and reasons; the 429 shows only `busy_for_s`; status, `/seriatim/nodes` and `/seriatim/models` need a key, and an `infer` key sees the operator's offline reason, key ids and other clients' slot details as `null` (SPEC REQ-5); capacity is shown whole to every key (S4b-R16); the exporter's own listener, authentication and firewall are the boundary for metrics, and the docs say so | Key holders see which models are loaded. And, as a risk the maintainer accepted: an `infer` key can read a GPU's stable identifier (its UUID, with its model name) and, by polling status, watch other programs' GPU memory use on the node over time. Accepted for phase 1 (S4b-R16) |
 | T13 | Elevation: two sidecars on one Ollama | A second instance on another port, or with another lock directory | The host-wide OS lock in a fixed directory (D11); the local-only check's one-process check | Containers with separate filesystems (D11) |
 | T14 | Supply chain | A malicious dependency or Action | `uv.lock`, whose runtime packages include `psutil` and, on macOS only, `pyobjc-core`, `pyobjc-framework-Cocoa` and `pyobjc-framework-Metal`, all hash-locked and updated only by reviewed Dependabot PRs; Actions pinned by SHA; gitleaks verified by checksum; releases are built only by CI from commits on `main`, with SHA-256 checksums and build-provenance attestations, and installers and the follower verify both before installing; images are deployed by digest, never by tag; Dependabot updates are never auto-merged (SPEC §7.6, REQ-68); pip-audit runs on Ubuntu, macOS and Windows, so a platform-marked dependency (pyobjc on macOS) is audited where it installs (SPEC §7.9); the capacity recording line (TD-slice-4b §2.7) runs, on the maintainer's machines as his user, the recording script fetched by its raw URL at the commit hash the line gives, a uv release binary of the version the script pins, checked against the SHA-256 written in the script for its platform, the repository's archive at that hash, a Python (the machine's own, or a CPython uv checks against the checksum built into it), and `seriatim-node`'s dependencies, installed from `uv.lock` with their hashes, with no build backend run (`--no-build`; a dependency with no wheel is refused); the machine's uv configuration files and `UV_` variables don't apply, but for its cache and managed-Python directories, interpreter choice and offline switch; and the tool runs from the archive's source, never from the current directory (`python -P`): everything it runs is pinned, and all but the script and the archive is hashed | A compromise between pinned updates; native-code wheels run inside the sidecar's process on every node (`psutil`; PyObjC on macOS); GitHub serving the recording script and the archive as the commit holds them: the commit is content-addressed, but the archive's bytes are made by GitHub and checked against no hash |
-| T16 | DoS: the admin switch takes nodes out of service | A stolen admin key calls `offline` on every node | The switch is `admin` scope on the sidecar and the gateway; each change is logged with the key id; read-only routes stay available, so the state is visible; `online` reverses it, including after lost state, which starts a new epoch (SPEC REQ-19a, §6.1a); routing errors never show the operator's reason | Admin key holders are trusted; they can already delete models |
+| T16 | DoS: the admin switch takes nodes out of service | A stolen admin or `control` key calls `offline` on every node | The switch is `control` scope on the sidecar (an `admin` key has it too; a `control` key can do nothing else but read status, #131, TD-slice-4c §2.4) and `admin` on the gateway until S8 (#44); each change is logged with the key id; read-only routes stay available, so the state is visible; `online` reverses it, including after lost state, which starts a new epoch (SPEC REQ-19a, §6.1a); routing errors never show the operator's reason | Admin and `control` key holders are trusted; an admin key can already delete models |
 | T17 | Elevation: untrusted code reaches a self-hosted runner (interim deployment) | A pull request adds a workflow with `runs-on: self-hosted` and no `environment:` key, which deployment approval never sees; a fork, an unreviewed branch, or a branch that rewrites `deploy.yml`, is promoted | Two runner groups, PPE only `deploy.yml@refs/heads/ppe` and production only `deploy.yml@refs/heads/prod`, so a `ppe` promotion can't reach the production runner; fork workflows need approval for all external contributors; `ppe`/`prod` change only by a pull request the code owner approves, with no bypass; `promotion-source` (on `pull_request_target`, `contents: read`, no checkout, bound to GitHub Actions, run from `main`, the protected default branch) refuses any fork, any `ppe` source but a `promote/ppe-*` commit with exactly its source's tree, **any `ppe` tree whose `.github/` differs from `main`'s**, and any `prod` source but `main`; `deploy.yml` runs only on `push` to `ppe`/`prod`, with `contents: read`, no secrets, an approved environment and the pushed SHA, and fails closed unless the merge adds nothing, the pull request came from this repository with its base equal to the pushed branch, and, for `prod`, the head is a `main` commit; a non-administrator, preferably ephemeral runner (SPEC §7.8, §7.9) | A branch deployed to `ppe` runs on the PPE host, but only after the maintainer approves both the pull request and the environment, and only with `main`'s workflows; forks can never be promoted; `prod` always runs a `main` commit, which passed every required check; retired with the follower |
 | T18 | Tampering: a compromised, substituted or relabelled release asset (installers, follower) | A replaced wheel or image; an older release or an rc offered under a newer or full-release name | Installers and the follower verify the checksum and an attestation bound to this repository, `release.yml`, `refs/tags/<expected tag>`, that tag's commit and the artifact digest, with self-hosted runners denied; the package and image versions must equal the tag; the release channel takes only full `vX.Y.Z` releases; tags are immutable and releases immutable; only the `release` job holds publish permissions (SPEC REQ-68, REQ-68a) | A compromise of the release workflow itself, or of the maintainer's approval |
 | T19 | Tampering: a downgrade or rollback attack (follower) | An attacker offers an older, vulnerable release | SPEC REQ-69: the follower installs only versions newer than its durable last-good record, in semantic-version order per channel; an older one only by an operator pin, by tag and digest, in the host's local config, never read from GitHub; held versions are never retried | A pinned old version is the operator's choice |
@@ -1358,8 +1358,8 @@ paths:
   /seriatim/status:
     get:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: infer
-      x-seriatim-redaction: For infer keys, admin_state.reason, admin_state.changed_by and every slot's path, model and request_id are null (SPEC REQ-5).
+      x-seriatim-scope: any
+      x-seriatim-redaction: For infer and control keys, admin_state.reason, admin_state.changed_by and every slot's path, model and request_id are null (SPEC REQ-5).
       responses:
         '200': { description: Node status, content: { application/json: { schema: { $ref: '#/components/schemas/NodeStatus' } } } }
         '400': { $ref: '#/components/responses/Error' }
@@ -1368,7 +1368,7 @@ paths:
   /seriatim/admin/offline:
     post:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: admin
+      x-seriatim-scope: control
       requestBody:
         required: false
         content: { application/json: { schema: { $ref: '#/components/schemas/AdminOfflineRequest' } } }
@@ -1384,7 +1384,7 @@ paths:
   /seriatim/admin/online:
     post:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: admin
+      x-seriatim-scope: control
       responses:
         '200': { description: The resulting state, content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
         '400': { $ref: '#/components/responses/Error' }

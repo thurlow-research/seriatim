@@ -418,7 +418,6 @@ _AUTH_MESSAGES: Mapping[Verdict, str] = MappingProxyType(
     {
         Verdict.MISSING: "a Bearer key is required",
         Verdict.INVALID: "the key is not valid",
-        Verdict.FORBIDDEN: "this route needs the admin scope",
     }
 )
 X_API_KEY_HINT = "X-API-Key is not accepted; send Authorization: Bearer <key>"  # Q11
@@ -662,6 +661,8 @@ class _Dispatcher:
         extra = [_WWW_AUTHENTICATE] if ERROR_TABLE[code].status == 401 else []
         if verdict is Verdict.AMBIGUOUS:
             message = f"ambiguous credentials: {decision.reason}"  # one of auth.py's 3 reasons
+        elif verdict is Verdict.FORBIDDEN:  # names the scope the route needs (TD-slice-4c §2.4)
+            message = f"this route needs the {where['scope']} scope"
         else:
             message = _AUTH_MESSAGES[verdict]
         hinted = verdict is Verdict.MISSING and decision.api_key_seen
@@ -1024,7 +1025,7 @@ def acquire_singleton(settings: Settings) -> None:
     _SINGLETON_FD = fd
 
 
-USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|admin | init-state]"
+USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state]"
 
 
 def init_state_command() -> int:

@@ -63,6 +63,8 @@ class Scope(StrEnum):
     NONE = "none"
     INFER = "infer"
     ADMIN = "admin"
+    CONTROL = "control"  # the offline/online switch only (TD-slice-4c §2.4, #131)
+    ANY_KEY = "any"  # internal: any configured key; no key has it (TD-slice-4c §2.4)
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class SeriatimPath:
 SERIATIM_ROUTES: Mapping[bytes, SeriatimPath] = MappingProxyType(
     {
         b"/seriatim/health": SeriatimPath(frozenset({"GET"}), Scope.NONE),
-        b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.INFER),
+        b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.ANY_KEY),
     }
 )
 UNGATED_INFER: frozenset[tuple[str, bytes]] = frozenset(
@@ -137,7 +139,7 @@ def classify(method: str, raw_path: bytes) -> Route:
     """
     if raw_path == b"/seriatim" or raw_path.startswith(b"/seriatim/"):
         # An unlisted `/seriatim/*` pair takes the contract's unknown-endpoint scope, `admin`
-        # (TD-slice-2 §2.3, S2-R3); a listed one, its own: none for health, `infer` for status.
+        # (TD-slice-2 §2.3, S2-R3); a listed one, its own: none for health, any key for status.
         known = SERIATIM_ROUTES.get(raw_path)
         if known is None:
             return Route(Kind.SERIATIM, Scope.ADMIN, False, 404)

@@ -168,16 +168,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `METHOD_NOT_ALLOWED`. Any other path under `/seriatim/` gets 404 `NOT_FOUND`. These are
     never forwarded to Ollama.
     - **Their scopes** are fixed by the contract (`x-seriatim-scope` on each path):
-      `/seriatim/health` needs no key; `/seriatim/status`, `/seriatim/nodes`,
-      `/seriatim/models` and `/models/select` need `infer`; every `/seriatim/admin/*` route
-      needs `admin`.
-    - **Redaction.** With an `infer` key, the operator's offline `reason`, `changed_by`, and
+      `/seriatim/health` needs no key; the sidecar's `/seriatim/status` needs any key
+      (`any`: `infer`, `control` or `admin`); `/seriatim/nodes`, `/seriatim/models` and
+      `/models/select` need `infer`; the sidecar's `/seriatim/admin/offline` and `/online`
+      need `control` (TD-slice-4c §2.4, #131); every other `/seriatim/admin/*` route needs
+      `admin`.
+    - **Redaction.** With an `infer` or a `control` key, the operator's offline `reason`, `changed_by`, and
       every slot's holder details (`path`, `model` and `request_id`) are returned as
       `null`. A key can't be matched to a slot across the gateway, so no slot is shown in
-      full to an `infer` key. On `/seriatim/nodes` the gateway redacts its cached copies,
+      full to an `infer` or a `control` key. On `/seriatim/nodes` the gateway redacts its cached copies,
       fetched with the node's admin key: each `admin_state`, and the embedded status's
       `admin_state` and slots. An `admin` key sees everything. The fields stay present, so the
-      schema is the same for both. In unauthenticated test mode, where no key is presented
+      schema is the same for every scope. In unauthenticated test mode, where no key is presented
       and every route passes, status is shown in full (TD-slice-4a Q11).
     - **Capacity is not redacted** (TD-slice-4b Q16, S4b-R16). Status's `capacity` is the
       same for every key, each device's `uuid`, `name` and figures included: it is
@@ -349,12 +351,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
   *Tests:* TD-slice-2 §8: A1, A2, A6, A8–A11, A13; in the PPE, P10 (from S4a-5).
 - **REQ-14. Scopes (ruling Q5).**
-  - A key has the scope `infer` or `admin`. The admin key is a separate key; an `admin` key
-    may also use `infer` routes.
+  - A key has the scope `infer`, `control` or `admin`. The admin key is a separate key; an
+    `admin` key may also use `infer` and `control` routes.
+  - A `control` key (#131, TD-slice-4c §2.4) may use only the sidecar's offline/online
+    switch and the read-only `/seriatim/status` and `/seriatim/health`: never an Ollama
+    route, gated or not, and never an `admin` route. It lets a program that shares a node's
+    GPU hand the GPU over and back without holding a key that can delete models.
   - The scope each route needs comes from REQ-5, so unknown endpoints need `admin`.
   - A key without the scope a route needs gets 403 `FORBIDDEN_SCOPE`.
 
-  *Tests:* TD-slice-2 §8: A2, A7.
+  *Tests:* TD-slice-2 §8: A2, A7; TD-slice-4c §8: AS21, AS22 (the `control` scope).
 - **REQ-15. Fail closed on missing keys.**
   - With no keys configured, the sidecar MUST refuse to start, unless
     `SERIATIM_NODE_ALLOW_UNAUTHENTICATED=true` is set. That setting exists for tests (and,
@@ -678,7 +684,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Each slot's `state` (`free`, `held`, `draining` or `stuck`), and for each holder its
     `path`, its `model` (when known), its `request_id`, `started_at`, `elapsed_s` and
     `drain_remaining_s` (contract `Slot`). `path`, `model` and `request_id` are `null` for
-    `infer` keys (REQ-5).
+    `infer` and `control` keys (REQ-5).
 
   *Tests:* G6 (S1); ST1–ST5 (S4a: the `/api/ps` error state, slot details, redaction for
   `infer` keys, the contract, and the route); P10 (S4a: status in the PPE, for both keys,
@@ -767,7 +773,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   `exposed` while a listener holds Ollama's port on the namespace's own address).
 - **REQ-19a. Admin offline/online switch (slice S4c).** The operator can take a node out of
   service on purpose, and the sidecar owns that state.
-  - **Routes**, both in the `admin` scope:
+  - **Routes**, both in the `control` scope (an `admin` key has it too; #131, TD-slice-4c §2.4):
     - `POST /seriatim/admin/offline`, with an optional JSON body `{"reason": "…"}`. The
       reason is at most 200 printable characters; anything else gets 400
       `BAD_REQUEST_BODY`.
@@ -981,7 +987,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     ungated admin requests are served;
   - state I/O never runs under the gate's lock: with an injected slow fsync during an
     `offline` call, ungated requests and the admission check keep answering;
-  - a non-admin key gets 403; a reason that is too long, empty or has a control character
+  - an `infer` key gets 403; a reason that is too long, empty or has a control character
     gets 400.
 
 ### 4.4 Sidecar: limits, process, errors and logging
@@ -1044,7 +1050,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal
       error, so the gateway's polling adds no lines at `INFO` (Q12); a status line has the
-      `infer` scope and the key's `client`;
+      `any` scope (any configured key; `infer` before S4c-2a, TD-slice-4c §2.4) and the
+      key's `client`;
     - each check's result is an `event: exposure` line with its state, reason, port, the
       number of addresses probed, the addresses that accepted and those that timed out or
       failed: `INFO` for a pass when it is the first result or a change, `ERROR` for an
@@ -1982,9 +1989,12 @@ Four independent layers protect the bind:
 
 ### 6.1a The admin switch
 
-The offline switch (REQ-19a, REQ-42a) can take a node out of service, so it is an `admin`
-route on both the sidecar and the gateway, and every change is logged with the key id. A
-holder of an admin key can already delete models, so the switch adds no new class of power.
+The offline switch (REQ-19a, REQ-42a) can take a node out of service, so it needs a key
+of its own scope, and every change is logged with the key id. On the sidecar the switch
+needs `control` (#131), which an `admin` key also has; on the gateway it needs `admin`
+until S8 (#44). A `control` key can do nothing else but read status, so the GPU-sharing
+program that holds one can take its node out of service and nothing more; a holder of an
+admin key can already delete models, so for it the switch adds no new class of power.
 An offline node still serves the read-only routes, so taking it offline hides nothing from
 the operator. It also accepts admin pulls (REQ-19a), so its models can be updated while it
 is out of service.
@@ -1996,7 +2006,7 @@ key that the gateway's allow list names, and the list is empty by default.
 
 ### 6.2 Key handling
 
-- **Generation (S2).** `seriatim-node keygen --id <client> --scope infer|admin` prints a new
+- **Generation (S2).** `seriatim-node keygen --id <client> --scope infer|control|admin` prints a new
   256-bit random key once, with the config line (`id`, `scope`, `sha256`). The key itself is
   never written to disk.
 - **On nodes.** Only SHA-256 hashes are stored. Plain SHA-256 is enough for 256-bit random

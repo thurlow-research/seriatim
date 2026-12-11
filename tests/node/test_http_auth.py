@@ -299,7 +299,7 @@ def test_a7_an_infer_key_passes_infer_routes_and_gets_403_on_admin_ones(
         )
         assert line["scope"] == "admin"
         if doc is not None:
-            assert doc["error"] == "this route needs the admin scope"
+            assert doc["error"] == "this route needs the admin scope"  # names the scope
     assert len(fake_ollama.requests) == len(INFER_PAIRS)  # nothing more reached Ollama
     assert all_free(gate)
 
@@ -328,6 +328,45 @@ def test_a7_an_admin_key_passes_every_route_class(fake_ollama, sidecar, keys, ca
         line = log.line(rid)
         assert (line["status"], line["outcome"], line["client"]) == (want, "rejected", "ops")
     assert len(fake_ollama.requests) == len(forwarded)
+    assert all_free(gate)
+
+
+@pytest.mark.td("AS22")
+def test_as22_a_control_key_reaches_no_ollama_route(
+    fake_ollama, sidecar, keys, capsys, envelope, contract_schemas
+):
+    """AS22 (TD-slice-4c §2.4, #131), the HTTP half: a configured `control` key gets 403
+    `FORBIDDEN_SCOPE` on every gated and ungated Ollama pair and every `admin` one, with a
+    message naming the scope the route needs; it reads status (redacted as `infer`'s) and
+    health. Nothing reaches Ollama. (The switch routes, its own, are S4c-2b's: AS21.)"""
+    script_every_pair(fake_ollama)
+    gate, _ = ready_gate()
+    control = new_key()
+    car = sidecar(fake_ollama.url, gate=gate, keys=[*keys.tables, ("hand", "control", control)])
+    log = Log(capsys)
+    for i, (method, path) in enumerate(INFER_PAIRS + NEEDS_ADMIN):
+        rid = f"as22-403-{i}"
+        resp = call(car, method, path, rid, [bearer(control)], body_for(method, path))
+        line = log.line(rid)
+        doc = assert_refused(
+            resp, line, method, "FORBIDDEN_SCOPE", validator=envelope, client="hand"
+        )
+        need = "infer" if (method, path) in INFER_PAIRS else "admin"
+        assert line["scope"] == need, (method, path)
+        if doc is not None:
+            assert doc["error"] == f"this route needs the {need} scope"
+    assert fake_ollama.requests == []
+    resp = call(car, "GET", "/seriatim/status", "as22-status", [bearer(control)])
+    assert resp.status_code == 200
+    doc = resp.json()
+    contract_schemas["NodeStatus"].validate(doc)
+    assert (doc["admin_state"]["reason"], doc["admin_state"]["changed_by"]) == (None, None)
+    # Status's own reads of Ollama (its version and /api/ps), never a forwarded request.
+    own = {("GET", b"/api/version"), ("GET", b"/api/ps")}
+    assert {(r.method, r.raw_path) for r in fake_ollama.requests} <= own
+    fake_ollama.script("GET", "/api/version", VERSION_OK)  # health's own read of Ollama
+    resp = call(car, "GET", "/seriatim/health", "as22-health", [bearer(control)])
+    assert resp.status_code == 200
     assert all_free(gate)
 
 

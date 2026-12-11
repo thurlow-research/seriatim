@@ -537,8 +537,8 @@ paths:
   /seriatim/status:
     get:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: infer
-      x-seriatim-redaction: For infer keys, admin_state.reason, admin_state.changed_by and every slot's path, model and request_id are null (SPEC REQ-5).
+      x-seriatim-scope: any
+      x-seriatim-redaction: For infer and control keys, admin_state.reason, admin_state.changed_by and every slot's path, model and request_id are null (SPEC REQ-5).
       responses:
         '200': { description: Node status, content: { application/json: { schema: { $ref: '#/components/schemas/NodeStatus' } } } }
         '400': { $ref: '#/components/responses/Error' }
@@ -547,7 +547,7 @@ paths:
   /seriatim/admin/offline:
     post:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: admin
+      x-seriatim-scope: control
       requestBody:
         required: false
         content: { application/json: { schema: { $ref: '#/components/schemas/AdminOfflineRequest' } } }
@@ -563,7 +563,7 @@ paths:
   /seriatim/admin/online:
     post:
       x-seriatim-roles: [sidecar]
-      x-seriatim-scope: admin
+      x-seriatim-scope: control
       responses:
         '200': { description: The resulting state, content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
         '400': { $ref: '#/components/responses/Error' }
