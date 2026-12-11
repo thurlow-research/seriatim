@@ -73,9 +73,10 @@ class Written:
 
 @dataclass(frozen=True)
 class FailedBefore:
-    """Failed before the rename: nothing changed, the temporary file is gone. `disk_changed`
+    """Not committed: memory is unchanged, and so is the file unless `disk_changed`. From
+    `write_atomic` it failed before the rename and the temporary file is gone. `disk_changed`
     is True only for the switch's `online` whose write landed in a directory the ownership
-    check refused afterwards (#243 F1): memory stays as it was, but the file may now differ."""
+    check refused afterwards (#243 F1): the file there may now say online."""
 
     error: str
     disk_changed: bool = False
@@ -457,7 +458,9 @@ def directory_problem(
 def directory_missing(directory: Path) -> bool | str:
     """True if `directory` does not exist, False if it does, else why it can't be looked up
     (#243 F2). `os.path.lexists` says False for a parent that denies traversal too, which
-    would take a directory that can't be checked for a missing one."""
+    would take a directory that can't be checked for a missing one. Always the real
+    `os.lstat`: `load`'s `lstat` seam is the ownership check's, and existence is looked up
+    on the real disk."""
     try:
         os.lstat(directory)
     except FileNotFoundError:

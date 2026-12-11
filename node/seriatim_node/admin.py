@@ -240,8 +240,8 @@ class AdminSwitch:
         # reports a recovery the next start would undo. `offline` is published in memory,
         # not persisted, and still answers 500, so an emergency `offline` takes effect. A
         # start while the directory stays refused is offline anyway; once it is put right,
-        # the old file is read again, so the error tells the operator to re-send `offline`
-        # before any restart. Decided (#237); reply to overrule.
+        # whatever file is there is read, which may be the old one, so the error tells the
+        # operator to re-send `offline` before any restart. Decided (#237); reply to overrule.
         #
         # The check runs before the write and again after it (#243 F1), so a directory whose
         # owner or mode changes while the write is under way is caught too: what is reported
@@ -284,6 +284,8 @@ class AdminSwitch:
             if written:
                 error += "; the file there may now say online, but the node stays as it was"
             return st.FailedBefore(error, disk_changed=written)
+        # After the write the file may hold the offline too, but a refused directory is no
+        # record to rely on: it counts as in memory only, and the next call writes again.
         return st.FailedAfter(
             f"{error}; offline is in memory only: put the directory right, then re-send "
             "offline before any restart",

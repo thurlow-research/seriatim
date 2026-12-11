@@ -165,12 +165,15 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   `FailedAfter(written=False)` (500 `INTERNAL`, memory takes the new state, not
   `persisted`, and the `ERROR` says "in memory only, not persisted" rather than the power
   loss line), so an emergency `offline` takes effect. A start while the directory stays
-  refused reads it as unreadable and starts offline; once it is put right, the old file
-  is read again, so the 500's error says to re-send `offline` before any restart.
+  refused reads it as unreadable and starts offline; once it is put right, whatever file
+  is there is read, which may be the old one, so the 500's error says to re-send
+  `offline` before any restart.
   Decided (#237); reply to overrule. The check runs again once `write_atomic` has put the
   file in place (#243 F1), so an owner or mode change during the write is caught as well:
   `online` then answers `FailedBefore(disk_changed=True)` (memory unchanged, `persisted`
-  cleared, since the file may now say online) and `offline` `FailedAfter(written=False)`.
+  cleared, since the file may now say online) and `offline` `FailedAfter(written=False)`
+  (the file may hold the offline, but a refused directory is no record to rely on, so it
+  counts as in memory only and the next call writes again).
   A change after that second check is one the next start meets, as any later change is.
   A missing directory is looked up once: production answers `NO_DIRECTORY` from that
   lookup, and test mode's `write_atomic` creates it, which the second check covers. A
@@ -491,7 +494,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
 | AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
-| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right | 19a |
+| AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory, and either succeeds once the directory is put right; the same when the directory's mode changes during the write (the second check, #243 F1), including after test mode creates it, and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2) | 19a |
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |
@@ -509,7 +512,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's 400 and 403 lines are `rejected` at `INFO` with the request's method | 19a, 22 |
-| AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
+| AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
 ### 8.1 Quality gates
@@ -544,7 +547,8 @@ AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing director
 AS33 (the route's `rejected` lines). The row above is rewritten when S4c-2c lands.
 
 **S4c-2c's prep** (PR #243, split from #237 for `pr-size`; Decided, reply to overrule)
-lands first: the switch's ownership re-check before every write (#237 F1), a `since` the
+lands first: the switch's ownership re-check before and after every write (#237 F1, #243
+F1), a lookup failure that is not absence treated as a refusal (#243 F2), a `since` the
 state file must hold in the switch's own format (#237 F3), and `AdminSwitch.started`. It
 adds the switch's refused-directory part of AS16 and the `since` cases of AS10, and
 REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.

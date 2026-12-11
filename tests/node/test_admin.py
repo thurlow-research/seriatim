@@ -384,12 +384,13 @@ class ChmodDuringWrite(RealFs):
     """Opens the temporary file, then gives the directory group bits: an ownership or mode
     change while the write is under way (#243 F1)."""
 
-    def __init__(self, sdir: Path) -> None:
-        self.sdir = sdir
+    def __init__(self, sdir: Path, armed: bool = True) -> None:
+        self.sdir, self.armed = sdir, armed
 
     def open_excl(self, path, mode):
         fd = super().open_excl(path, mode)
-        os.chmod(self.sdir, 0o770)  # nosec B103 # the change the second check must catch
+        if self.armed:
+            os.chmod(self.sdir, 0o770)  # nosec B103 # the change the second check must catch
         return fd
 
 
@@ -399,21 +400,27 @@ class ChmodDuringWrite(RealFs):
 def test_online_is_refused_when_the_directory_changes_during_the_write(sdir, caplog):
     """#243 F1: the check runs again once the file is in place, so `online` is never reported
     for a directory the next start refuses. Memory stays as it was and is no longer
-    persisted, so the next call writes again."""
-    sw = switch(sdir, fs=ChmodDuringWrite(sdir))
-    anyio.run(sw.set_offline, "maintenance", "ops")
-    os.chmod(sdir, 0o700)
+    persisted, so re-sending the same `offline` writes it again rather than being a no-op
+    over a file that now says online."""
+    initialised(sdir)
+    fs = ChmodDuringWrite(sdir, armed=False)
+    sw = switch(sdir, fs=fs)
+    r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is None and sw.persisted  # a persisted offline to start from
     before = sw.state
+    fs.armed = True
     r = anyio.run(sw.set_online, "ops")
+    fs.armed = False
     assert r.error is not None and r.error.startswith("state directory refused: ")
     assert "may now say online" in r.error
     assert not r.changed and r.state == before == sw.state
     assert sw.offline and not sw.persisted
     assert isinstance(state.load(sdir, test_mode=True), Lost)  # the next start: offline
     os.chmod(sdir, 0o700)
-    sw._fs = state.REAL_FS
-    r = anyio.run(sw.set_offline, "maintenance", "ops")  # not persisted: written again
+    assert not on_disk(sdir).offline  # put right, the file there says online
+    r = anyio.run(sw.set_offline, "maintenance", "ops")  # the re-send the error asks for
     assert r.error is None and r.changed and sw.persisted and on_disk(sdir) == sw.state
+    assert on_disk(sdir).offline
 
 
 @pytest.mark.td("AS16")
