@@ -954,7 +954,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       file may now say online. After the write, the check also confirms that the state
       file's name still holds the file it read back (the same inode, size and timestamps),
       so a file restored, removed, or rewritten in a way that changes its size or
-      timestamps meanwhile refuses the call too.
+      timestamps meanwhile refuses the call too. A same-size rewrite within one timestamp
+      tick is not seen: that residual window is accepted, as for any change after the check.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:

@@ -602,6 +602,21 @@ def test_ownership_check_error_is_unreadable(sdir):
     assert isinstance(result, Lost) and result.reason == "state file unreadable"
 
 
+def test_a_parent_gone_at_the_ownership_lookup_is_missing(sdir):
+    """#243 F17, round 10 (self-review): in production the parents are looked up too, and
+    one not found means the directory is gone at its path: `GONE`, so `MISSING`."""
+
+    def parent_gone(path: Path) -> os.stat_result:
+        if path == sdir:
+            return os.stat_result((D | 0o700, 0, 0, 1, 1000, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(2, "No such file or directory")
+
+    seams = {"platform": "linux", "lstat": parent_gone, "euid": 1000}
+    assert state.directory_problem(sdir, False, **seams) is state.GONE
+    result = state.load(sdir, test_mode=False, **seams)
+    assert isinstance(result, Lost) and result.reason == state.MISSING
+
+
 def test_init_state_fails_on_a_directory_the_sidecar_would_refuse(sdir, monkeypatch):
     """Self-review finding 5: never a false success for an install step."""
     if not POSIX:
