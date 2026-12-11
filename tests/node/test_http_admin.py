@@ -9,6 +9,7 @@ Each error body and health body is checked against the contract by `conftest.py`
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -16,15 +17,20 @@ from dataclasses import dataclass
 import httpx
 import pytest
 from harness import (
+    LOOPBACK,
     PASSING_ADDRESSES,
     WAIT_S,
     FakeClock,
+    ThreadServer,
     all_free,
     log_lines,
+    make_settings,
     monitor_for,
+    passing_monitor,
     raw_connect,
     read_response,
     ready_gate,
+    reserve_socket,
     status,
     timer_slack,
     wait_for,
@@ -32,6 +38,7 @@ from harness import (
 
 from seriatim_node import state
 from seriatim_node.admin import AdminSwitch
+from seriatim_node.app import create_app
 from seriatim_node.auth import new_key
 from seriatim_node.config import Settings
 from seriatim_node.exposure import Address, ExposureMonitor, Outcome
@@ -416,4 +423,147 @@ def test_a_slow_write_blocks_neither_ungated_requests_nor_admission(
     worker.join(WAIT_S)
     assert results and results[0].status_code == 200
     assert switch.offline is True
-    assert all_free(gate)
+    wait_for(lambda: all_free(gate))  # a slot is freed just after its response is sent
+
+
+# --- AS3: the barrier ---------------------------------------------------------------------------
+
+# The write's steps on this OS (TD-slice-4c §2.1): each is paused in turn.
+STEPS = (
+    ("open_excl", "write", "fsync", "close", "move_file_ex")
+    if sys.platform == "win32"
+    else ("open_excl", "write", "fsync", "close", "replace", "fsync_dir")
+)
+
+
+class PausingFs(state.RealFs):
+    """The real file system, paused at the step `pause_at` names until `release` is set."""
+
+    def __init__(self) -> None:
+        self.pause_at: str | None = None
+        self.paused = threading.Event()
+        self.release = threading.Event()
+
+    def _step(self, name: str) -> None:
+        if name == self.pause_at:
+            self.paused.set()
+            assert self.release.wait(WAIT_S)
+
+    def open_excl(self, path, mode):  # type: ignore[no-untyped-def]
+        self._step("open_excl")
+        return super().open_excl(path, mode)
+
+    def write(self, fd, data):  # type: ignore[no-untyped-def]
+        self._step("write")
+        super().write(fd, data)
+
+    def fsync(self, fd):  # type: ignore[no-untyped-def]
+        self._step("fsync")
+        super().fsync(fd)
+
+    def close(self, fd):  # type: ignore[no-untyped-def]
+        self._step("close")
+        super().close(fd)
+
+    def replace(self, src, dst):  # type: ignore[no-untyped-def]
+        self._step("replace")
+        super().replace(src, dst)
+
+    def fsync_dir(self, path):  # type: ignore[no-untyped-def]
+        self._step("fsync_dir")
+        super().fsync_dir(path)
+
+    def move_file_ex(self, src, dst):  # type: ignore[no-untyped-def]
+        self._step("move_file_ex")
+        super().move_file_ex(src, dst)
+
+
+@pytest.mark.td("AS3")
+def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, keys, tmp_path):
+    """With each step of the write paused in turn, during an `offline` call and then an
+    `online` one: a gated request sent during the pause is admitted on the state before the
+    commit, and one sent after the call has answered sees the new state. The gate records
+    what the switch published at every `try_acquire`: nothing is ever admitted while it is
+    offline."""
+    fake_ollama.script("POST", "/api/chat", OK)
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    fs = PausingFs()
+    switch = AdminSwitch(directory, test_mode=True, fs=fs)
+    gate, _ = ready_gate()
+    car = sidecar(fake_ollama.url, gate=gate, keys=keys.tables, admin=lambda _s: switch)
+    seen: list[tuple[bool, int, bool]] = []
+    acquire = gate.try_acquire
+
+    def recording(path: str, rid: str):  # type: ignore[no-untyped-def]
+        published = switch.state
+        result = acquire(path, rid)
+        seen.append((published.offline, published.revision, isinstance(result, Lease)))
+        return result
+
+    gate.try_acquire = recording  # type: ignore[method-assign]
+    for i, step in enumerate(STEPS * 2):
+        going_offline = i % 2 == 0
+        before = switch.state.revision
+        fs.pause_at, fs.paused, fs.release = step, threading.Event(), threading.Event()
+        replies: list[httpx.Response] = []
+        path = OFFLINE if going_offline else ONLINE
+        worker = threading.Thread(
+            target=lambda p=path, n=i, r=replies: r.append(
+                call(car, "POST", p, f"as3-{n}", keys.admin)
+            )
+        )
+        worker.start()
+        assert fs.paused.wait(WAIT_S), step
+        during = chat(car, f"as3-during-{i}", keys.infer)
+        want_during = "NODE_OFFLINE" if not going_offline else None
+        if want_during is None:
+            assert during.status_code == 200, step
+        else:
+            assert during.json()["error_code"] == want_during, step
+        fs.release.set()
+        worker.join(WAIT_S)
+        assert replies and replies[0].status_code == 200, step
+        assert switch.state.revision == before + 1
+        after = chat(car, f"as3-after-{i}", keys.infer)
+        if going_offline:
+            assert after.json()["error_code"] == "NODE_OFFLINE", step
+        else:
+            assert after.status_code == 200, step
+    assert seen, "no request reached admission"
+    assert not any(offline for offline, _, _ in seen)  # none reached admission while offline
+    assert all(admitted for _, _, admitted in seen)
+    wait_for(lambda: all_free(gate))  # a slot is freed just after its response is sent
+
+
+# --- AS11: the startup half ----------------------------------------------------------------------
+
+
+@pytest.mark.td("AS11")
+@pytest.mark.td("AS13")
+def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path):
+    """The app builds its own switch from `SERIATIM_NODE_STATE_DIR` (test mode) and reads it
+    before the listener opens: a missing file starts the node offline, `state file missing`,
+    so a gated request gets `NODE_OFFLINE`; after `init-state` the next start is online."""
+    fake_ollama.script("POST", "/api/chat", OK)
+    directory = tmp_path / "state"
+    settings = make_settings(fake_ollama.url, state_dir=directory)
+    app = create_app(settings, gate=ready_gate()[0], exposure=passing_monitor(settings))
+    server = ThreadServer(app, reserve_socket(), lifespan="on").start()
+    try:
+        url = f"http://{LOOPBACK}:{server.port}"
+        resp = httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S)
+        assert resp.json()["error_code"] == "NODE_OFFLINE"
+        admin_state = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()["admin_state"]
+        assert (admin_state["offline"], admin_state["reason"]) == (True, "state file missing")
+        assert admin_state["revision"] == 0
+    finally:
+        server.stop()
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    app = create_app(settings, gate=ready_gate()[0], exposure=passing_monitor(settings))
+    server = ThreadServer(app, reserve_socket(), lifespan="on").start()
+    try:
+        url = f"http://{LOOPBACK}:{server.port}"
+        assert httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S).status_code == 200
+    finally:
+        server.stop()

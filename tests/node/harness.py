@@ -930,14 +930,16 @@ atexit.register(lambda: [shutil.rmtree(d, ignore_errors=True) for d in _STATE_DI
 
 
 def online_switch(_settings: Settings | None = None) -> AdminSwitch:
-    """A switch over a new temporary state directory that `init-state` has made online, as
-    every S1 to S4b test assumes. Test mode's rules apply to the directory whatever the
+    """A started switch over a new temporary state directory that `init-state` has made
+    online, as every S1 to S4b test assumes. Test mode's rules apply to the directory whatever the
     settings' keys, since its parents are the temporary directory's."""
     directory = tempfile.mkdtemp(prefix="seriatim-state-")
     _STATE_DIRS.append(directory)
     result = state.init_state(Path(directory), test_mode=True)
     assert result.outcome == "created", result
-    return AdminSwitch(Path(directory), test_mode=True)
+    switch = AdminSwitch(Path(directory), test_mode=True)
+    switch.start()  # for tests that call the app without its lifespan; the lifespan skips it
+    return switch
 
 
 @dataclass
