@@ -9,7 +9,9 @@ from __future__ import annotations
 import email.message
 import importlib.util
 import io
+import re
 import sys
+import textwrap
 import urllib.error
 import urllib.request
 import urllib.response
@@ -133,3 +135,53 @@ def test_main_exits_1_without_a_traceback_when_the_first_lookup_fails(monkeypatc
     err = capsys.readouterr().err
     assert err == "error: GET /repos/o/r/branches/feat: request failed: timed out\n"
     assert TOKEN not in err
+
+
+def test_an_http_error_whose_body_fails_to_read_is_still_a_named_failure(monkeypatch):
+    class Body(io.BytesIO):
+        def read(self, *a):
+            raise TimeoutError("body stalled")
+
+    class Boom:
+        def open(self, req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", None, Body())
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    with pytest.raises(pp.Fail, match=r"^GET /x: HTTP 502: \(no body\)$"):
+        pp.call(TOKEN, "GET", "/x")
+
+
+def test_a_response_that_is_not_json_is_a_named_failure(fake):
+    fake({f"{pp.API}/x": (200, b"<html>captive portal</html>", None)})
+    with pytest.raises(pp.Fail, match=r"^GET /x: the response is not JSON$"):
+        pp.call(TOKEN, "GET", "/x")
+
+
+# The workflows that send a token to the API carry their own copy of the refusal (#249).
+WORKFLOWS = [".github/workflows/deploy.yml", ".github/workflows/promotion-source.yml"]
+
+
+def _no_redirect_class(workflow: str):
+    text = (ROOT / workflow).read_text()
+    m = re.search(r"^( *)class NoRedirect\(.*?(?=^\1\S)", text, re.M | re.S)
+    assert m, f"{workflow}: no NoRedirect class"
+    ns = {"sys": sys, "urllib": urllib}
+    exec(textwrap.dedent(m.group(0)), ns)  # nosec B102 # this repo's own workflow code
+    return text, ns["NoRedirect"]
+
+
+@pytest.mark.parametrize("workflow", WORKFLOWS)
+def test_each_token_workflow_refuses_redirects(workflow):
+    text, cls = _no_redirect_class(workflow)
+    assert "urlopen(" not in text
+    assert "build_opener(NoRedirect)" in text
+    assert text.count("opener.open(req, timeout=30)") == 1
+
+    start, target = "https://api.github.com/a", "https://elsewhere.example/b"
+    h = FakeHTTPS({start: (302, b"", target), target: (200, b"{}", None)})
+    opener = urllib.request.build_opener(cls)
+    opener.add_handler(h)
+    req = urllib.request.Request(start, headers={"Authorization": f"Bearer {TOKEN}"})
+    with pytest.raises(SystemExit, match="refused an HTTP 302 redirect"):
+        opener.open(req, timeout=30)
+    assert [u for u, _ in h.seen] == [start]

@@ -95,8 +95,8 @@ jobs:
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               # urllib's default handler forwards Authorization to any redirect
               # target; refuse redirects so the token reaches only the API (#249).
-              def redirect_request(self, *args):
-                  return None
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  sys.exit(f"::error::refused an HTTP {code} redirect from the API")
           opener = urllib.request.build_opener(NoRedirect)
           req = urllib.request.Request(
               f"{env['API']}/repos/{env['REPO']}/commits/{env['SHA']}/pulls",

@@ -84,12 +84,17 @@ def call(token: str, method: str, path: str, body: dict | None = None):
             "(the token goes only to GITHUB_API_URL)"
         ) from None
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:300]
+        try:
+            detail = e.read().decode(errors="replace")[:300]
+        except (OSError, http.client.HTTPException):  # the error body itself failed
+            detail = "(no body)"
         raise Fail(f"{method} {path}: HTTP {e.code}: {detail}") from None
     except urllib.error.URLError as e:
         raise Fail(f"{method} {path}: request failed: {e.reason}") from None
     except (OSError, http.client.HTTPException) as e:  # timeouts, resets, short reads
         raise Fail(f"{method} {path}: request failed: {type(e).__name__}") from None
+    except ValueError:  # a 200 that isn't JSON, e.g. a proxy's HTML page
+        raise Fail(f"{method} {path}: the response is not JSON") from None
 
 
 def github_tree(token: str, repo: str, ref: str) -> str | None:

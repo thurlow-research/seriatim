@@ -2385,10 +2385,10 @@ before S12. It is temporary.
       - **Its HTTP client** sends the token only to `GITHUB_API_URL` (https only) and
         **refuses every redirect**, because urllib's default handler copies the
         `Authorization` header to any redirect target, of any origin or scheme (#249). The
-        workflows that call the API with a token (`deploy.yml`, `promotion-source.yml`) refuse
-        redirects the same way. A redirect, an HTTP error or a transport failure (DNS,
-        timeout, reset) ends the builder with exit 1 and one line naming the request, never
-        a traceback or the token.
+        workflows that call the API with a token (`deploy.yml`, `promotion-source.yml`) fail
+        at once on a redirect, without retrying. A redirect, an HTTP error, a transport
+        failure (DNS, timeout, reset) or a response that isn't JSON ends the builder with
+        exit 1 and one line naming the request, never a traceback or the token.
 
       While `T` is still the `ppe` tip, `T` is the merge base, so the merge's tree equals
       `S`'s tree. If `ppe` has moved, the promotion is out of date: the ruleset blocks its
