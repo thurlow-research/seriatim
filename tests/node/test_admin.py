@@ -608,36 +608,56 @@ def test_the_second_check_refuses_a_directory_it_cannot_find(sdir, what, problem
     assert not r.changed and sw.offline and not sw.persisted
 
 
+class MovedAwayOnOpen(RealFs):
+    """Moves the directory away just before the temporary file is opened, so the write
+    itself fails on the missing directory (#243 F17, self-review)."""
+
+    def __init__(self, sdir: Path) -> None:
+        self.sdir, self.armed = sdir, False
+
+    def open_excl(self, path, mode):
+        if self.armed:
+            self.armed = False
+            os.rename(self.sdir, self.sdir.with_name("moved"))
+        return super().open_excl(path, mode)
+
+
 @pytest.mark.td("AS16")
-@pytest.mark.parametrize("when", ["second lookup", "after a failed write"])
+@pytest.mark.parametrize("when", ["second lookup", "after a failed write", "during the write"])
 def test_a_directory_gone_before_the_rename_is_missing_not_refused(sdir, monkeypatch, when):
-    """#243 F17: an online node whose directory goes between two lookups before the rename
-    answers `NO_DIRECTORY` and stays online, as when the first lookup sees it gone; never
-    the refusal's memory-only offline in a new epoch. (Test mode: production refuses
+    """#243 F17: an online node whose directory goes after the first lookup but before the
+    rename answers `NO_DIRECTORY` and stays online, as when the first lookup sees it gone;
+    never the refusal's memory-only offline in a new epoch. (Test mode: production refuses
     tmp_path's parents at start; the branch is the same in both modes.)"""
     initialised(sdir)
-    sw = switch(sdir)
+    fs = MovedAwayOnOpen(sdir)
+    sw = switch(sdir, fs=fs)
     assert not sw.offline and sw.persisted
     before = sw.state
-    # The lookup that sees the directory gone: the pre-write check's (2nd), or the one
-    # after a failed write (4th: the switch's own, its check, the post-failure one, then).
-    gone_at = 2 if when == "second lookup" else 4
     looked: list[Path] = []
+    if when == "during the write":
+        fs.armed = True
+    else:
+        # The lookup that sees it gone: the pre-write check's (2nd), or the one after a
+        # failed write (3rd: the switch's own, its check, then the post-failure one).
+        gone_at = 2 if when == "second lookup" else 3
 
-    def missing(directory):
-        looked.append(directory)
-        return len(looked) >= gone_at
+        def missing(directory):
+            looked.append(directory)
+            return len(looked) >= gone_at
 
-    monkeypatch.setattr(state, "directory_missing", missing)
+        monkeypatch.setattr(state, "directory_missing", missing)
     if when == "after a failed write":
         monkeypatch.setattr(state, "write_atomic", lambda *a, **k: state.FailedBefore("boom"))
     r = anyio.run(sw.set_offline, "maintenance", "ops")
     monkeypatch.undo()
     assert r.error is not None and r.error.startswith(state.NO_DIRECTORY)
-    assert ("boom" in r.error) == (when == "after a failed write")
+    assert ("the write also failed" in r.error) == (when != "second lookup")
     assert not r.changed and sw.state == before and not sw.offline and sw.persisted
-    assert len(looked) == gone_at
-    assert on_disk(sdir) == before
+    if when == "during the write":
+        assert not sdir.exists() and on_disk(sdir.with_name("moved")) == before
+    else:
+        assert len(looked) == gone_at and on_disk(sdir) == before
 
 
 class ReplaceTheDirectory(RealFs):

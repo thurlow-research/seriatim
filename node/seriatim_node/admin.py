@@ -286,10 +286,9 @@ class AdminSwitch:
         if isinstance(result, st.FailedBefore):
             # A write that failed before the rename, into a directory refused since the
             # first check, is the refusal (#243 F4): an emergency `offline` is still
-            # published in memory. A missing directory keeps the write's own error, as at
-            # the first check, and so does an ordinary failure in a directory that passes.
-            if st.directory_missing(self._dir) is True:
-                return result
+            # published in memory. A directory gone by then answers `NO_DIRECTORY` with the
+            # write's error kept (#243 F17), and live state stays as it was; an ordinary
+            # failure in a directory that passes keeps the write's own error.
             return self._refused(new, written=False, cause=result.error) or result
         # A late refusal keeps a failed directory fsync's own error too (#243 F12).
         cause = result.error if isinstance(result, st.FailedAfter) else None
