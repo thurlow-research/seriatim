@@ -92,6 +92,12 @@ jobs:
           token = env.get("GH_TOKEN", "")
           if not token:
               sys.exit("::error::empty token")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              # urllib's default handler forwards Authorization to any redirect
+              # target; refuse redirects so the token reaches only the API (#249).
+              def redirect_request(self, *args):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect)
           req = urllib.request.Request(
               f"{env['API']}/repos/{env['REPO']}/commits/{env['SHA']}/pulls",
               headers={"Authorization": f"Bearer {token}",
@@ -100,7 +106,7 @@ jobs:
           match = []
           for attempt in range(7):  # the first try, then 6 retries, 10 s apart
               try:
-                  with urllib.request.urlopen(req, timeout=30) as r:
+                  with opener.open(req, timeout=30) as r:
                       pulls = json.load(r)
               except (urllib.error.URLError, TimeoutError) as e:
                   print(f"lookup failed: {e}")

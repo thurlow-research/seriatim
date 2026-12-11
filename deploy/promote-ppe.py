@@ -19,6 +19,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,28 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 class Fail(Exception):
     pass
+
+
+class _Redirect(Exception):
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect (#249): urllib's default handler copies the Authorization
+    header into the redirected request, whatever its origin or scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise _Redirect(code)
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirect)
+
+
+_OPENER = _build_opener()
 
 
 def call(token: str, method: str, path: str, body: dict | None = None):
@@ -52,12 +75,21 @@ def call(token: str, method: str, path: str, body: dict | None = None):
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:  # nosec B310 # API is checked https
+        with _OPENER.open(req, timeout=30) as r:  # nosec B310 # API is checked https
             raw = r.read()
             return json.loads(raw) if raw else None
+    except _Redirect as e:
+        raise Fail(
+            f"{method} {path}: refused an HTTP {e.code} redirect "
+            "(the token goes only to GITHUB_API_URL)"
+        ) from None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
         raise Fail(f"{method} {path}: HTTP {e.code}: {detail}") from None
+    except urllib.error.URLError as e:
+        raise Fail(f"{method} {path}: request failed: {e.reason}") from None
+    except (OSError, http.client.HTTPException) as e:  # timeouts, resets, short reads
+        raise Fail(f"{method} {path}: request failed: {type(e).__name__}") from None
 
 
 def github_tree(token: str, repo: str, ref: str) -> str | None:

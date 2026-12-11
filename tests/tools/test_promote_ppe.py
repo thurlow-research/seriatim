@@ -1,0 +1,135 @@
+"""Tests for the promotion builder's HTTP client, deploy/promote-ppe.py (SPEC REQ-70; #249).
+
+Offline: a fake HTTPS handler stands in for the network, placed ahead of urllib's own in the
+builder's real opener, so the redirect policy under test is the one the builder ships.
+"""
+
+from __future__ import annotations
+
+import email.message
+import importlib.util
+import io
+import sys
+import urllib.error
+import urllib.request
+import urllib.response
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("promote_ppe", ROOT / "deploy/promote-ppe.py")
+pp = importlib.util.module_from_spec(_spec)
+sys.modules["promote_ppe"] = pp
+_spec.loader.exec_module(pp)
+
+TOKEN = "placeholder-token-249"  # not a credential
+
+
+def _response(url: str, code: int, body: bytes = b"", location: str | None = None):
+    headers = email.message.Message()
+    if location is not None:
+        headers["Location"] = location
+    r = urllib.response.addinfourl(io.BytesIO(body), headers, url, code)
+    r.msg = "fake"
+    return r
+
+
+class FakeHTTPS(urllib.request.BaseHandler):
+    """Answers https requests from a table of url -> (code, body, location); records each
+    request's URL and Authorization header."""
+
+    handler_order = 100  # ahead of urllib's HTTPSHandler (500)
+
+    def __init__(self, table: dict):
+        self.table = table
+        self.seen: list[tuple[str, str | None]] = []
+
+    def https_open(self, req):
+        self.seen.append((req.full_url, req.get_header("Authorization")))
+        code, body, location = self.table[req.full_url]
+        return _response(req.full_url, code, body, location)
+
+    http_open = https_open
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    def install(table: dict) -> FakeHTTPS:
+        opener = pp._build_opener()
+        handler = FakeHTTPS(table)
+        opener.add_handler(handler)
+        monkeypatch.setattr(pp, "_OPENER", opener)
+        return handler
+
+    return install
+
+
+def test_call_returns_the_json_body(fake):
+    url = f"{pp.API}/repos/o/r/branches/ppe"
+    h = fake({url: (200, b'{"commit": {"sha": "abc"}}', None)})
+    assert pp.call(TOKEN, "GET", "/repos/o/r/branches/ppe") == {"commit": {"sha": "abc"}}
+    assert h.seen == [(url, f"Bearer {TOKEN}")]
+
+
+def test_call_returns_none_for_an_empty_body(fake):
+    fake({f"{pp.API}/x": (200, b"", None)})
+    assert pp.call(TOKEN, "GET", "/x") is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["https://elsewhere.example/steal", "http://elsewhere.example/steal", None],
+    ids=["cross-origin", "https-to-http", "same-origin"],
+)
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_redirect_is_refused_and_the_token_never_follows_it(fake, code, target):
+    """F22-A: urllib's default handler copied Authorization into the redirected request."""
+    start = f"{pp.API}/repos/o/r/branches/main"
+    target = target or f"{pp.API}/repositories/1/branches/main"
+    h = fake({start: (code, b"", target), target: (200, b"{}", None)})
+    with pytest.raises(pp.Fail, match=rf"GET /repos/o/r/branches/main: refused an HTTP {code}"):
+        pp.call(TOKEN, "GET", "/repos/o/r/branches/main")
+    assert [u for u, _ in h.seen] == [start]
+
+
+def test_an_http_error_keeps_its_status_and_detail(fake):
+    fake({f"{pp.API}/x": (404, b"Not Found", None)})
+    with pytest.raises(pp.Fail, match=r"^GET /x: HTTP 404: Not Found$"):
+        pp.call(TOKEN, "GET", "/x")
+
+
+@pytest.mark.parametrize(
+    ("exc", "expect"),
+    [
+        (urllib.error.URLError("timed out"), "request failed: timed out"),
+        (TimeoutError("read timed out"), "request failed: TimeoutError"),
+        (ConnectionResetError(), "request failed: ConnectionResetError"),
+    ],
+    ids=["url-error", "timeout", "reset"],
+)
+def test_a_transport_failure_is_a_named_failure(monkeypatch, exc, expect):
+    class Boom:
+        def open(self, req, timeout=None):
+            raise exc
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    with pytest.raises(pp.Fail) as e:
+        pp.call(TOKEN, "POST", "/repos/o/r/git/refs", {"ref": "x"})
+    assert str(e.value) == f"POST /repos/o/r/git/refs: {expect}"
+
+
+def test_main_exits_1_without_a_traceback_when_the_first_lookup_fails(monkeypatch, capsys):
+    """F22-B: a transport failure in the source-branch lookup escaped main as a traceback."""
+
+    class Boom:
+        def open(self, req, timeout=None):
+            raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == "error: GET /repos/o/r/branches/feat: request failed: timed out\n"
+    assert TOKEN not in err
