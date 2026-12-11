@@ -307,6 +307,18 @@ def load_plan(path: Path) -> dict[str, object]:
         raise GateError("the plan has an unknown format")
     if len(shards) > SHARDS_MAX or any(not isinstance(s, dict) or not s for s in shards):
         raise GateError("the plan's shards are malformed")
+    for pkg in packages:
+        if pkg not in PACKAGES:
+            raise GateError(f"the plan names an unknown package {pkg!r}")
+    # Each shard's entries before the per-package count, which iterates them (overseer F4).
+    for s in shards:
+        if not set(s) <= set(packages):
+            raise GateError("a shard names a package the plan doesn't")
+        for names in s.values():
+            if not isinstance(names, list) or not names:
+                raise GateError("the plan's shards are malformed")
+            if not all(isinstance(m, str) and m for m in names):
+                raise GateError("the plan's shards are malformed")
     for pkg, info in packages.items():
         if pkg not in PACKAGES or not isinstance(info, dict):
             raise GateError(f"the plan names an unknown package {pkg!r}")
@@ -316,14 +328,6 @@ def load_plan(path: Path) -> dict[str, object]:
         dealt = [m for s in shards for m in s.get(pkg, [])]
         if len(dealt) != count or len(set(dealt)) != count:
             raise GateError(f"the plan's shards don't hold {pkg}'s {count} mutants once each")
-    for s in shards:
-        if not set(s) <= set(packages):
-            raise GateError("a shard names a package the plan doesn't")
-        for names in s.values():
-            if not isinstance(names, list) or not names:
-                raise GateError("the plan's shards are malformed")
-            if not all(isinstance(m, str) and m for m in names):
-                raise GateError("the plan's shards are malformed")
     return plan
 
 
@@ -456,7 +460,7 @@ def merge(
         raise GateError(f"no report from shard(s) {missing}")
     totals = {pkg: dict.fromkeys(EXPECTED_KEYS, 0) for pkg in plan["packages"]}  # type: ignore[attr-defined]
     for k, frag in sorted(seen.items()):
-        counts = frag["counts"]
+        counts = frag.get("counts")
         if not isinstance(counts, dict) or set(counts) != set(shards[k]):
             raise GateError(f"shard {k} reported other packages than planned")
         for pkg, c in counts.items():
@@ -509,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(NOTHING_CHANGED)
                 return 0
         elif a.score:
+            if a.base:  # as the one-machine CLI does (overseer F5)
+                raise GateError("give --score or --base, not both")
             results = {str(a.score): score_file(a.score)}
         elif a.base:
             files = changed_files(a.base)

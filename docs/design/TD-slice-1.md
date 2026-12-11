@@ -1807,11 +1807,22 @@ A log line, one per request:
       - Each shard also checks that mutmut's records for the planned files hold exactly the
         plan's mutants, so a mutant made at run time that the plan never dealt can't go
         unscored.
-      - The workflow's `concurrency` group is one per pull request, with
-        `cancel-in-progress`, so a body edit right after opening leaves one run. Each push to
-        main has a group of its own and is never cancelled. A cancelled run's `always()` jobs
-        (`mutation`, `td-test-ids`, `ci`) still run and fail; the newer run on the same head
-        is the one to read.
+      - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
+        `edited`, so a body edit starts no run. `td-test-ids` reads the PR's current body
+        from the API when it runs, so after a waiver edit, re-running the head's failed jobs
+        re-checks it. The `concurrency` group is one per pull request, with
+        `cancel-in-progress`, so a newer push cancels the older head's run. Each push to
+        main has a group of its own and is never cancelled. A cancelled run's `always()`
+        jobs still run, on the superseded head: `td-test-ids` and `mutation` fail unless the
+        jobs they need had already finished (then they check them as usual), and `ci` fails.
+      - **A retarget starts no run either** (GitHub sends it as `edited`). The head keeps
+        the checks it got against the old base. Push, or close and reopen the PR, to run CI
+        against the new one.
+      - **Reruns.** Every artifact upload uses `overwrite: true`, since a rerun uploads under
+        the same run id. "Re-run all jobs" replaces the attempt-1 artifacts (a new plan, a
+        new hash, every shard again), and the hash check rejects any attempt-1 report that
+        wasn't replaced. "Re-run failed jobs" keeps the plan and the passed shards' reports
+        and replaces only the re-run shards'.
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services:
     - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118

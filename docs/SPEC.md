@@ -2844,8 +2844,12 @@ command output, and never just says "tests pass".
         the PR body has a line `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
 
       The separator may be ` - ` or ` — `. The human-proxy confirms each waiver at review.
-      The PR body reaches the script only through `env:`. `ci.yml` also runs on the
-      `edited` event, so adding a waiver line re-runs the check. A base TD written before
+      The PR body reaches the script only through `env:`. The job reads the pull
+      request's current body from the API when it runs, not the event's copy, so after
+      adding a waiver line, re-running the failed jobs of the head's run re-checks it
+      (`ci.yml` doesn't run on `edited`, so a body edit never starts a second run; #239).
+      Deleting a waiver line re-runs nothing; the human-proxy's review covers that.
+      A base TD written before
       this check existed has no `Enforced:` line and counts as `no`.
     - **On a push to `main`** the removal and enforcement checks are skipped, with a
       visible notice. `main` changes only by pull request, whose run enforced them, and a
@@ -3043,7 +3047,16 @@ command output, and never just says "tests pass".
   (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
-  CI runs on every pull request and on every push to `main`. The security
+  **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
+  `mutation`; `ci` doesn't list them, because `mutation` always runs and fails unless
+  `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
+  no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
+  its notice.
+
+  CI runs on every pull request (`opened`, `synchronize`, `reopened`) and on every push to
+  `main`, with one run per head: a newer push to the same pull request cancels its run in
+  progress, and a body edit starts no run (the waiver rule above). Nor does a retarget to
+  another base: push, or close and reopen the PR, to run CI against the new base. The security
   scanners also run weekly on a schedule, to catch newly disclosed vulnerabilities in pinned
   dependencies. Actions are pinned by commit SHA, and dependencies are locked (`uv.lock`).
 

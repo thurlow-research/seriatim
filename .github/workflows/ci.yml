@@ -6,17 +6,18 @@ name: ci
 
 on:
   pull_request:
-    # edited: td-test-ids reads waiver lines from the PR body, so a body edit re-runs CI.
-    types: [opened, synchronize, reopened, edited]
+    # Not edited (#239): a body edit starts no run. td-test-ids reads the PR's current body
+    # from the API, so re-running the head's failed jobs re-checks a waiver added later.
+    # A retarget (also edited) starts none either: push, or close and reopen, to re-run.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
-# One run per pull request (#239): a newer event (a push, or a body edit right after opening)
-# cancels the PR's run in progress. Every push to main gets a group of its own, so none is
-# cancelled or dropped from the queue.
+# One run per head (#239): a newer push to the PR cancels its run in progress. Every push to
+# main gets a group of its own, so none is cancelled or dropped from the queue.
 concurrency:
   group: >-
     ${{ github.event_name == 'pull_request'
@@ -96,6 +97,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: junit-test-ubuntu
+          overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: error
           retention-days: 7
@@ -108,6 +110,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: junit-test-${{ matrix.os }}
+          overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: warn
           retention-days: 7
@@ -159,6 +162,7 @@ jobs:
         if: always()
         with:
           name: ppe-capture
+          overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/ollama-0.40.21.json
           if-no-files-found: warn
           retention-days: 30
@@ -185,6 +189,7 @@ jobs:
         if: failure() || cancelled()
         with:
           name: ppe-logs
+          overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/ppe-logs
           if-no-files-found: warn
           retention-days: 30
@@ -192,6 +197,7 @@ jobs:
         if: always()
         with:
           name: junit-ppe
+          overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/junit-ppe.xml
           if-no-files-found: error
           retention-days: 7
@@ -214,6 +220,9 @@ jobs:
     needs: [test, ppe]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -231,16 +240,26 @@ jobs:
         with:
           name: junit-ppe
           path: ${{ runner.temp }}/junit-ppe
+      # The body as it is now, not the event's copy, so a rerun sees a waiver added since.
+      - name: Read the pull request's current body
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: timeout 60 gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$RUNNER_TEMP/pr-body.txt"
       - name: Every TD test ID is discharged by a passing test
         env:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           NEEDS: ${{ toJSON(needs) }}
-        run: >-
-          python3 -I tools/ci/td_test_ids.py
-          --junit "$RUNNER_TEMP/junit/junit.xml"
-          --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"
+        run: |
+          PR_BODY=""
+          if [ -f "$RUNNER_TEMP/pr-body.txt" ]; then PR_BODY="$(cat "$RUNNER_TEMP/pr-body.txt")"; fi
+          export PR_BODY
+          python3 -I tools/ci/td_test_ids.py \
+            --junit "$RUNNER_TEMP/junit/junit.xml" \
+            --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"
 
   coverage:
     runs-on: ubuntu-latest
@@ -312,6 +331,7 @@ jobs:
         with:
           name: mutation-plan
           path: ${{ runner.temp }}/mutation-plan.json
+          overwrite: true  # a rerun uploads under the same run id
           if-no-files-found: error
           retention-days: 7
 
@@ -348,14 +368,14 @@ jobs:
         with:
           name: mutation-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard
+          overwrite: true  # a rerun uploads under the same run id
           if-no-files-found: error
           retention-days: 7
 
   # The gate's own check (ci needs it). It always runs, so a failed plan (which skips the
   # shards) can't pass as skipped, and it fails closed on any job result but success, and on
   # a missing, failed, duplicated or foreign shard report. In a run the concurrency group
-  # cancelled it still runs and fails, as td-test-ids and ci do: that red check belongs to
-  # the cancelled run, and the newer run on the same head is the one to read.
+  # cancelled (a newer push) it still runs, on the superseded head.
   mutation:
     if: always()
     needs: [mutation-plan, mutation-shard]

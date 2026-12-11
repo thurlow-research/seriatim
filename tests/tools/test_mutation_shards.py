@@ -158,6 +158,7 @@ def _bad_plans():
     extra = [*good["shards"][:1], {**good["shards"][1], "gateway": ["g"]}]
     yield "unplanned package", {**good, "shards": extra}, "doesn't"
     yield "names not strings", {**good, "shards": [{"node": [1, 2]}, {"node": [3, 4]}]}, "malformed"
+    yield "names a number", {**good, "shards": [{"node": 4}, good["shards"][1]]}, "malformed"
 
 
 @pytest.mark.parametrize(("why", "plan", "match"), list(_bad_plans()), ids=lambda v: str(v)[:20])
@@ -408,6 +409,8 @@ def _bad_merges(plan):
     )
     yield "schema", {0: {**fragment(plan, 0), "schema": "x"}, 1: fragment(plan, 1)}, "format"
     yield "not a dict", {0: [], 1: fragment(plan, 1)}, "format"
+    no_counts = {k: v for k, v in fragment(plan, 0).items() if k != "counts"}
+    yield "no counts", {0: no_counts, 1: fragment(plan, 1)}, "other packages"
     wrong_pkgs = fragment(plan, 0, {"node": counts()})
     yield "packages", {0: wrong_pkgs, 1: fragment(plan, 1)}, "other packages"
     short = {
@@ -548,3 +551,9 @@ def test_main_merge_with_nothing_to_mutate(tmp_path, monkeypatch, capsys):
 
 def test_main_needs_a_mode():
     assert mutation.main([]) == 1
+
+
+def test_main_rejects_score_with_base(tmp_path, capsys):
+    """Overseer F5: --score with --base is an error, as in the one-machine CLI."""
+    assert mutation.main(["--score", str(tmp_path / "x.json"), "--base", "0" * 40]) == 1
+    assert "not both" in capsys.readouterr().out
