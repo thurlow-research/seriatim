@@ -708,7 +708,7 @@ def fake_mutmut(monkeypatch, per_key: int = 2):
         out = {}
         for f in files:
             module = f.removesuffix(".py").replace("/", ".")
-            keys = mutation.function_spans(Path(pkg, f).read_text(), f)
+            keys = mutation.function_spans(Path(pkg, f).read_bytes(), f)
             out[f] = sorted(f"{module}.{k}__mutmut_{i}" for k in keys for i in range(per_key))
         return out
 
@@ -823,14 +823,63 @@ def test_touched_lines(repo):
     root, base = repo
     text = BEFORE.replace("return x + 1", "return x + 2").replace("LIMIT = 3\n", "")
     commit(root, {"node/seriatim_node/m.py": text})
-    # LIMIT's line was deleted (touches the lines either side); plain's return changed.
-    assert mutation.touched_lines(base, "node/seriatim_node/m.py") == {2, 3, 6}
+    # LIMIT's line was deleted (old 3; new: the lines either side); plain's return changed.
+    assert mutation.touched_lines(base, "node/seriatim_node/m.py") == ({3, 7}, {2, 3, 6})
     with pytest.raises(mutation.GateError, match="40-character"):
         mutation.touched_lines("HEAD", "node/seriatim_node/m.py")
     with pytest.raises(mutation.GateError, match="git diff failed"):
         mutation.touched_lines("b" * 40, "node/seriatim_node/m.py")
     with pytest.raises(mutation.GateError, match="git diff failed"):
         mutation.added_files("b" * 40)
+    with pytest.raises(mutation.GateError, match="40-character"):
+        mutation.base_source("HEAD", "node/seriatim_node/m.py")
+    with pytest.raises(mutation.GateError, match="git merge-base failed"):
+        mutation.base_source("b" * 40, "node/seriatim_node/m.py")
+
+
+def test_deleting_a_functions_last_statement_keeps_it(repo, monkeypatch):
+    """Overseer F1 on d59d8a9: with a blank line and a comment before it, a deleted last
+    statement's neighbours both lie outside the function's new span; its old span maps it."""
+    root, base = repo
+    two = BEFORE.replace("    return x - 1\n", "    y = x - 1\n\n    # then\n    return y\n")
+    commit(root, {"node/seriatim_node/m.py": two})
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {"node/seriatim_node/m.py": two.replace("    return y\n", "")})
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {"x_doomed"}
+
+
+def test_an_old_side_that_does_not_parse_counts_whole(repo, monkeypatch, capsys):
+    root, base = repo
+    commit(root, {"node/seriatim_node/m.py": BEFORE + "def (:\n"})
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("return x + 1", "return x + 2")})
+    fake_mutmut(monkeypatch)
+    info = mutation.make_plan(base, RUN, "functions")["packages"]["node"]
+    assert info["mutants"] == len(info["generated"]) > 0
+    assert "m.py: counted whole" in capsys.readouterr().out
+
+
+def test_an_existing_file_with_a_bom_parses(repo, monkeypatch):
+    """Overseer F2 on d59d8a9: a UTF-8 BOM is valid Python; the spans honour it."""
+    root, base = repo
+    path = root / "node" / "seriatim_node" / "m.py"
+    path.write_bytes(b"\xef\xbb\xbf" + BEFORE.encode())
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "bom")
+    base = git(root, "rev-parse", "HEAD")
+    path.write_bytes(b"\xef\xbb\xbf" + BEFORE.replace("return x + 1", "return x + 2").encode())
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "edit")
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {"x_plain"}
+
+
+def test_mutant_key_strips_only_mutmuts_own_suffix():
+    """Overseer F5 on d59d8a9: a function whose name holds __mutmut_ keeps its own key."""
+    assert mutation.mutant_key("p.m.x_f__mutmut_meta__mutmut_3") == "x_f__mutmut_meta"
+    assert mutation.mutant_key(f"p.m.x{SEP}C{SEP}m__mutmut_12") == f"x{SEP}C{SEP}m"
+    assert mutation.mutant_key("p.m.x_f") == "x_f"
 
 
 def test_a_diff_attribute_or_colour_cannot_hide_the_hunks(repo, monkeypatch):

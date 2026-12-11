@@ -89,7 +89,8 @@ NOTHING_CHANGED = "::notice::no changed Python files under node/ or gateway/; no
 SCOPES = ("functions", "files")
 FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SEP = "\u01c1"  # mutmut's class separator in a method's key: x<SEP>Class<SEP>method
-HUNK_RE = re.compile(rb"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
+HUNK_RE = re.compile(rb"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
+MUTANT_SUFFIX_RE = re.compile(r"__mutmut_[0-9]+$")
 
 
 class GateError(Exception):
@@ -167,9 +168,25 @@ def added_files(base: str) -> set[str]:
     return _git_paths(base, "--no-renames", "--diff-filter=A")
 
 
-def touched_lines(base: str, path: str) -> set[int]:
-    """The lines of path (in HEAD) that the diff adds or changes. A deletion touches the
-    lines on both sides of it, so a function that lost lines counts as changed."""
+def _git(*args: str) -> bytes:
+    r = subprocess.run(["git", *args], capture_output=True, check=False)
+    if r.returncode:
+        raise GateError(f"git {args[0]} failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def base_source(base: str, path: str) -> bytes:
+    """path as it was at the merge base, the old side of `git diff base...HEAD`."""
+    if not SHA_RE.fullmatch(base):
+        raise GateError("--base must be a 40-character commit SHA")
+    mb = _git("merge-base", base, "HEAD").decode().strip()
+    return _git("show", f"{mb}:{path}")
+
+
+def touched_lines(base: str, path: str) -> tuple[set[int], set[int]]:
+    """(old, new): the lines of path at the merge base that the diff removes or changes,
+    and the lines in HEAD that it adds or changes. A pure deletion also touches the new
+    lines on both sides of it; the old side is what maps a deletion to its own function."""
     if not SHA_RE.fullmatch(base):
         raise GateError("--base must be a 40-character commit SHA")
     r = subprocess.run(
@@ -180,18 +197,21 @@ def touched_lines(base: str, path: str) -> set[int]:
     )  # fmt: skip
     if r.returncode:
         raise GateError(f"git diff failed: {r.stderr.decode(errors='replace').strip()}")
-    lines: set[int] = set()
+    old: set[int] = set()
+    new: set[int] = set()
     for m in HUNK_RE.finditer(r.stdout):
-        start = int(m[1])
-        n = 1 if m[2] is None else int(m[2])
-        lines.update((start, start + 1) if n == 0 else range(start, start + n))
-    return lines
+        o_start, o_n = int(m[1]), 1 if m[2] is None else int(m[2])
+        start, n = int(m[3]), 1 if m[4] is None else int(m[4])
+        old.update(range(o_start, o_start + o_n))
+        new.update((start, start + 1) if n == 0 else range(start, start + n))
+    return old, new
 
 
-def function_spans(source: str, name: str) -> dict[str, list[tuple[int, int]]]:
+def function_spans(source: str | bytes, name: str) -> dict[str, list[tuple[int, int]]]:
     """mutmut's key (x_f, or x<SEP>C<SEP>m) -> the line spans, decorators included, of each
     function and method mutmut mutates: module-level functions and the methods of
-    module-level classes. A name defined twice (a property's setter) has two spans."""
+    module-level classes. A name defined twice (a property's setter) has two spans.
+    Pass the file's bytes, so a BOM or a coding line is honoured as Python honours it."""
     try:
         tree = ast.parse(source, filename=name)
     except SyntaxError as e:
@@ -213,17 +233,21 @@ def function_spans(source: str, name: str) -> dict[str, list[tuple[int, int]]]:
 
 
 def mutant_key(name: str) -> str:
-    """seriatim_node.proxy.x<SEP>C<SEP>m__mutmut_3 -> x<SEP>C<SEP>m"""
-    return name.partition("__mutmut_")[0].rpartition(".")[2]
+    """seriatim_node.proxy.x<SEP>C<SEP>m__mutmut_3 -> x<SEP>C<SEP>m. Only the final
+    __mutmut_<n> is mutmut's, so a function named f__mutmut_meta keeps its own key."""
+    return MUTANT_SUFFIX_RE.sub("", name).rpartition(".")[2]
+
+
+def touched(spans: dict[str, list[tuple[int, int]]], lines: set[int]) -> set[str]:
+    return {k for k, ss in spans.items() if any(a <= n <= b for a, b in ss for n in lines)}
 
 
 def in_scope(
-    names: list[str], spans: dict[str, list[tuple[int, int]]], lines: set[int]
+    names: list[str], spans: dict[str, list[tuple[int, int]]], changed: set[str]
 ) -> list[str]:
-    """The mutants of the functions and methods whose spans hold a touched line. A mutant
-    whose key names no function or method of the file (module-level code, should a mutmut
-    version mutate it) always counts: the filter fails toward mutating more."""
-    changed = {k for k, ss in spans.items() if any(a <= n <= b for a, b in ss for n in lines)}
+    """The mutants of the changed functions and methods. A mutant whose key names no
+    function or method of the file (module-level code, should a mutmut version mutate it)
+    always counts: the filter fails toward mutating more."""
     return [m for m in names if mutant_key(m) in changed or mutant_key(m) not in spans]
 
 
@@ -368,8 +392,11 @@ def plan_hash(plan: dict[str, object]) -> str:
 def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) -> list[str]:
     """The changed-function scope of one package's mutants. A file counts whole when the
     filter can't map its diff to lines safely: no hunk found for a file git says changed (a
-    mode-only change, or a diff git won't print as text), or a lone CR, where Python and git
-    count lines differently."""
+    mode-only change, or a diff git won't print as text), a lone CR on either side, where
+    Python and git count lines differently, or an old side that doesn't parse.
+
+    A function is changed when its new span holds an added or changed line, or its old span
+    held a removed or changed line (so deleting a function's last statement keeps it)."""
     out: list[str] = []
     for f, names in by_file.items():
         path = f"{pkg}/{f}"
@@ -377,12 +404,19 @@ def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) 
             out += names
             continue
         raw = Path(pkg, f).read_bytes()
-        lines = touched_lines(base, path)
-        if not lines or b"\r" in raw.replace(b"\r\n", b""):
+        old_raw = base_source(base, path)
+        old, new = touched_lines(base, path)
+        lone_cr = any(b"\r" in s.replace(b"\r\n", b"") for s in (raw, old_raw))
+        try:
+            old_spans = None if lone_cr else function_spans(old_raw, f"{path} (merge base)")
+        except GateError:
+            old_spans = None
+        if not (old or new) or old_spans is None:
             print(f"{path}: counted whole (its diff can't be mapped to lines)")
             out += names
             continue
-        out += in_scope(names, function_spans(raw.decode("utf-8"), path), lines)
+        spans = function_spans(raw, path)
+        out += in_scope(names, spans, touched(spans, new) | touched(old_spans, old))
     return sorted(out)
 
 

@@ -2603,15 +2603,19 @@ command output, and never just says "tests pass".
   - mutmut, pinned to one major version (`mutmut>=3.3,<4`), runs on the Python code a
     change touches under `node/` and `gateway/`.
   - **Scope** (ruled, #240). **A pull request** mutates only the functions and methods
-    whose lines its diff touches (decorators included; a deletion touches the lines either
-    side of it), and every mutant of a file it adds. A moved or renamed file counts as
+    whose lines its diff touches (decorators included). A function counts when its new
+    lines hold an added or changed line, or its lines at the merge base held a removed or
+    changed one; a deletion also touches the lines either side of it. Every mutant of a file
+    the PR adds counts. A moved or renamed file counts as
     added. A mutant the gate can't attribute to a function or method of its file, such as
     module-level code, always counts. A file whose diff the gate can't map to lines (no
-    hunk, or a lone carriage return) counts whole. **A push to main** mutates its changed
-    files whole, as the backstop: an untouched function in a file the PR changed, whose
-    tests the PR weakened, fails main's run after the merge. A PR that weakens tests only
-    (no file under `node/` or `gateway/`) is not caught by either run. The score, the threshold and every fail-closed rule are the same for
-    both.
+    hunk, a lone carriage return on either side, or a merge-base version that doesn't
+    parse) counts whole. **A push to main** mutates its changed files whole, as the
+    backstop: the mutants of an untouched function in a file the PR changed, whose tests
+    the PR weakened, are scored in main's run after the merge. That run fails only if the
+    package's score falls below 75 %, so a weakened test can still pass it. A PR that
+    weakens tests only (no file under `node/` or `gateway/`) is not scored by either run.
+    The score, the threshold and every fail-closed rule are the same for both.
   - **Score** = (killed + per-mutant timeouts) ÷ (all mutants − skipped). Survivors, mutants
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
@@ -2626,14 +2630,18 @@ command output, and never just says "tests pass".
     format, from mutmut's records, and the gate scores the sum per package. A missing,
     failed, duplicated or foreign shard fails the job, and so do counts that don't add up to
     the planned mutants.
-  - **Nothing to score.** A PR that changes no Python file under `node/` or `gateway/`, or
-    whose changed files have no mutable code (mutmut generates no mutants, such as for a
-    version-only change), or whose diff touches no function or method (a constant only),
-    passes with a visible notice. It never computes a score from zero
-    mutants. mutmut then exits non-zero and writes no export, so the gate decides "no
-    mutants" from mutmut's own per-file records (in sharded CI, from the plan's own
-    generation of the mutants); a failed run that did generate mutants,
-    or a missing export after a successful run, still fails.
+  - **Nothing to score.** Three cases pass with a visible notice, and none computes a
+    score from zero mutants:
+    - the change touches no Python file under `node/` or `gateway/`;
+    - its changed files have no mutable code (mutmut generates no mutants, such as for a
+      version-only change);
+    - on a PR, its changed files generate mutants but none is in scope (the diff touches no
+      function or method, such as a constant only).
+
+    In sharded CI the plan decides all three from its own generation of the mutants, and no
+    shard runs. In the one-machine run, mutmut exits non-zero and writes no export when it
+    generates no mutants, so the gate decides from mutmut's own per-file records. A failed
+    run that did generate mutants, or a missing export after a successful run, still fails.
   - **How it runs** (TD-slice-1 Appendix B): from each package directory, with `only_mutate`
     set to the changed files, and with `tests/` and `contract/` staged beside the mutated
     code, so every test result really comes from a mutant.

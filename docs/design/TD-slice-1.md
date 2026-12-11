@@ -1627,7 +1627,9 @@ tests and `Enforced: yes`.
   separate check of the branch percentage alone (from `coverage json`, `totals.percent_branches_covered`
   ≥ 80), with the output.
 - **Mutation.** `mutmut run` on the changed files (`config.py`, `gate.py`, `proxy.py` and
-  `app.py`), with a score of at least 75 % (SPEC REQ-61). The PR lists each survivor, with one
+  `app.py`), with a score of at least 75 % (SPEC REQ-61). This was S1's rule; since #240
+  a pull request mutates only its changed functions and main its changed files whole
+  (Appendix B, "Scope"). The PR lists each survivor, with one
   line on why it is equivalent or which test was added.
 - **PPE.** The `ppe` job's P1 to P7 output, including the P6 latency.
 - **Size.** Each PR in the §9 series passes the PR-size check on its own. Together they
@@ -1816,26 +1818,30 @@ A log line, one per request:
           whole;
         - in any other changed file, the mutants of the functions and methods whose lines
           the diff touches. The touched lines come from `git diff -U0 --no-renames`'s hunk
-          headers; a pure deletion touches the lines on both sides of it. The spans come
-          from `ast`, for the code mutmut mutates: module-level functions and the methods
-          of module-level classes, each from its first decorator to its last line. A
-          mutant's key (`x_f`, or `xǁClassǁmethod`) is the part of its name before
-          `__mutmut_`, after the last dot;
+          headers, on both sides: a function counts when its span in HEAD holds an added
+          or changed line, or its span at the merge base held a removed or changed one (so
+          deleting its last statement keeps it); a pure deletion also touches the new
+          lines on both sides of it. The spans come from `ast`, parsed from the file's
+          bytes (so a BOM or a coding line is honoured), for the code mutmut mutates:
+          module-level functions and the methods of module-level classes, each from its
+          first decorator to its last line. A mutant's key (`x_f`, or `xǁClassǁmethod`) is
+          its name without the final `__mutmut_<n>`, after the last dot;
         - every mutant whose key names no function or method of its file (module-level
           code, should a mutmut version mutate it), whatever the diff touched;
         - every mutant of a file whose diff it can't map to lines: no hunk header in the
           diff (run with `--text --no-color`, so a `-diff` attribute or a colour setting
-          can't hide one), or a lone carriage return, where Python and git count lines
-          differently.
+          can't hide one), a lone carriage return on either side, where Python and git
+          count lines differently, or a merge-base version that doesn't parse.
         - The plan job prints, per package, how many of the generated mutants are in scope.
           None in scope (a constant-only change): no shards, and the "nothing to score"
           notice.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
-          only (nothing in scope); a renamed function; a deleted function; a new function; a
-          new and a moved file (whole); an unattributable mutant (kept); a `-diff`
-          attribute and a lone carriage return (whole); a plan of either wrong scope
-          (refused); and that the `ast`
+          only (nothing in scope); a renamed function; a deleted function; a function's
+          deleted last statement; a new function; a new and a moved file (whole); an
+          unattributable mutant (kept); a `-diff` attribute, a lone carriage return and an
+          unparseable merge base (whole); an edit to a file with a BOM; a function name
+          holding `__mutmut_`; a plan of either wrong scope (refused); and that the `ast`
           keys cover every mutant mutmut names in `gate.py` and `proxy.py`.
       - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
         `edited`, so a body edit starts no run. `td-test-ids` reads the PR's current body
