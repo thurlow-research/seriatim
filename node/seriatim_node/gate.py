@@ -349,6 +349,3 @@ class Gate:
 
     def any_stuck(self) -> bool:
         return any(s.state is SlotState.STUCK for s in self._slots)
-
-
-# #239: temporary, so CI runs a 2-shard mutation gate (rerun evidence); reverted before submit.
