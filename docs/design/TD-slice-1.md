@@ -1742,7 +1742,7 @@ A log line, one per request:
     - `lint`;
     - `test` (matrix: ubuntu, windows, macos);
     - `coverage` (ubuntu, `--cov-fail-under=80`);
-    - `mutation`;
+    - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
@@ -1781,6 +1781,48 @@ A log line, one per request:
     - It fails if the export is missing or malformed, has missing or unexpected keys or a
       non-integer field, reports an interrupted run, or has categories that don't add up to
       its total (unchecked mutants), or if the score is below 75 %.
+    - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
+      threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
+      machine.
+      - `mutation-plan` lists the changed files' mutants with mutmut's own generator and
+        naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut).
+        It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
+        The count is this fixed cost model, never read from env, labels or config. The plan
+        (files, mutant counts, each shard's names, the run id and attempt) is an artifact; the
+        shard indices are the job's output. No mutants: no shards, and the notices above.
+      - `mutation-shard` (a matrix, `fail-fast: false`) runs `mutmut run <its names>` and
+        counts only those mutants, with mutmut's own exit-code table
+        (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
+        hash, the run and the shard.
+      - `mutation`, the gate's own check (the name `ci` needs, unchanged), runs with `if: always()`. It fails unless the plan
+        job succeeded and the shard job succeeded (or was skipped for a plan with no
+        shards). It also fails on a missing, duplicated, malformed or foreign report (another
+        plan or run), on a shard whose counts don't cover its planned mutants, and on
+        package totals that don't add up to the plan. It then scores each package's summed
+        counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
+        failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
+        still binds every report to it.
+      - In CI the plan decides "no mutants": a package whose files generate none. The
+        per-file records rule above is `--base`'s, on one machine.
+      - Each shard also checks that mutmut's records for the planned files hold exactly the
+        plan's mutants, so a mutant made at run time that the plan never dealt can't go
+        unscored.
+      - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
+        `edited`, so a body edit starts no run. `td-test-ids` reads the PR's current body
+        from the API when it runs, so after a waiver edit, re-running the head's failed jobs
+        re-checks it. The `concurrency` group is one per pull request, with
+        `cancel-in-progress`, so a newer push cancels the older head's run. Each push to
+        main has a group of its own and is never cancelled. A cancelled run's `always()`
+        jobs still run, on the superseded head: `td-test-ids` and `mutation` fail unless the
+        jobs they need had already finished (then they check them as usual), and `ci` fails.
+      - **A retarget starts no run either** (GitHub sends it as `edited`). The head keeps
+        the checks it got against the old base. Push, or close and reopen the PR, to run CI
+        against the new one.
+      - **Reruns.** Every artifact upload uses `overwrite: true`, since a rerun uploads under
+        the same run id. "Re-run all jobs" replaces the attempt-1 artifacts (a new plan, a
+        new hash, every shard again), and the hash check rejects any attempt-1 report that
+        wasn't replaced. "Re-run failed jobs" keeps the plan and the passed shards' reports
+        and replaces only the re-run shards'.
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services:
     - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118

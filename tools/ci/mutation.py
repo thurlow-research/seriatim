@@ -1,8 +1,21 @@
 #!/usr/bin/env python3
 """Mutation gate (SPEC REQ-61; TD-slice-1 Appendix B). Standard library only.
 
-    mutation.py --base <sha>      run mutmut on the Python files changed since <sha>
+    mutation.py --base <sha>      run mutmut on the Python files changed since <sha> (one runner)
     mutation.py --score <file>    only score an existing `mutmut export-cicd-stats` file
+
+CI runs the same gate sharded (#239), in three modes:
+
+    mutation.py --plan <out> --base <sha> --run <id>.<attempt> [--github-output <file>]
+        list the changed files' mutants (mutmut's own generator, through mutmut_shard.py)
+        and deal them round-robin into at most SHARDS_MAX shards; write the plan, and the
+        shard indices as `shards=[...]` for the matrix
+    mutation.py --shard <k> --plan-file <plan> --out <fragment>
+        run mutmut on shard k's mutants only and write their counts, bound to the plan
+    mutation.py --merge <dir> --plan-file <plan> --run <id>.<attempt>
+        check the jobs' results (NEEDS), that every shard reported exactly once for this
+        plan and run, and that the counts add up to the plan; then score each package
+        as below. A missing, failed, duplicated or foreign shard fails the gate.
 
 For each package directory (node/, and gateway/ from S7) that has changed Python files, it
 sets `[tool.mutmut] only_mutate` in that package's pyproject.toml to those files, runs
@@ -24,16 +37,29 @@ missing export or a failed run with mutants generated still fails.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 THRESHOLD = 0.75
+# The shard count is a fixed cost model, never read from env, labels or config: one shard per
+# MUTANTS_PER_SHARD mutants (below that a shard's fixed cost, setup and mutmut's own test-stats
+# run, dominates), at most SHARDS_MAX.
+SHARDS_MAX = 8
+MUTANTS_PER_SHARD = 150
+PLAN_SCHEMA = "seriatim-mutation-plan/1"
+FRAGMENT_SCHEMA = "seriatim-mutation-shard/1"
+HELPER = Path(__file__).resolve().with_name("mutmut_shard.py")
+RUN_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 PACKAGES = ("node", "gateway")
 EXPORT = Path("mutants") / "mutmut-cicd-stats.json"
 EXPECTED_KEYS = frozenset(
@@ -195,21 +221,309 @@ def _mutate(pkg: str, pdir: Path, files: list[str]) -> tuple[float, int]:
     return score_file(pdir / EXPORT)
 
 
+# --- sharded (#239) -------------------------------------------------------------------------
+
+
+def _helper(pdir: Path, args: list[str]) -> object:
+    """Run mutmut_shard.py in pdir's environment; return its JSON output."""
+    r = subprocess.run(
+        ["uv", "run", "--frozen", "python", "-I", str(HELPER), *args],
+        cwd=pdir,
+        capture_output=True,
+        check=False,
+    )
+    if r.returncode:
+        tail = r.stderr.decode(errors="replace").strip().splitlines()[-1:]
+        raise GateError(f"mutmut_shard.py {args[0]} in {pdir}/ exited {r.returncode}: {tail}")
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        raise GateError(f"mutmut_shard.py {args[0]} in {pdir}/ printed no JSON") from None
+
+
+def mutant_names(pkg: str, files: list[str]) -> list[str]:
+    """The mutants mutmut generates for files (relative to pkg/), sorted."""
+    out = _helper(Path(pkg), ["names", *files])
+    if not isinstance(out, dict) or sorted(out) != sorted(files):
+        raise GateError(f"mutmut_shard.py names in {pkg}/ answered for other files")
+    names: list[str] = []
+    for f in files:
+        ns = out[f]
+        if not isinstance(ns, list) or not all(isinstance(n, str) and n for n in ns):
+            raise GateError(f"mutmut_shard.py names in {pkg}/: bad list for {f}")
+        names += ns
+    if len(set(names)) != len(names):
+        raise GateError(f"mutmut_shard.py names in {pkg}/: a mutant name repeats")
+    return sorted(names)
+
+
+def shard_count(total: int) -> int:
+    return min(SHARDS_MAX, math.ceil(total / MUTANTS_PER_SHARD))
+
+
+def deal(names_by_pkg: dict[str, list[str]], n: int) -> list[dict[str, list[str]]]:
+    """Deal every mutant round-robin into n shards, in sorted order, so each function's
+    mutants (and so its test cost) spread over the shards. Each shard: package -> names."""
+    flat = [(p, m) for p in sorted(names_by_pkg) for m in sorted(names_by_pkg[p])]
+    shards: list[dict[str, list[str]]] = [{} for _ in range(n)]
+    for i, (p, m) in enumerate(flat):
+        shards[i % n].setdefault(p, []).append(m)
+    return shards
+
+
+def plan_hash(plan: dict[str, object]) -> str:
+    text = json.dumps(plan, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def make_plan(base: str, run: str) -> dict[str, object]:
+    if not RUN_RE.fullmatch(run):
+        raise GateError("--run must be <run id>.<attempt>")
+    packages: dict[str, dict[str, object]] = {}
+    names_by_pkg: dict[str, list[str]] = {}
+    for pkg, files in by_package(changed_files(base)).items():
+        names_by_pkg[pkg] = mutant_names(pkg, files)
+        packages[pkg] = {"files": files, "mutants": len(names_by_pkg[pkg])}
+    total = sum(len(v) for v in names_by_pkg.values())
+    return {
+        "schema": PLAN_SCHEMA,
+        "base": base,
+        "run": run,
+        "packages": packages,
+        "shards": deal(names_by_pkg, shard_count(total)) if total else [],
+    }
+
+
+def load_plan(path: Path) -> dict[str, object]:
+    """Read a plan and check its shape: the shards hold every planned mutant exactly once."""
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise GateError(f"no usable plan at {path} ({type(e).__name__})") from None
+    if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
+        raise GateError("the plan has an unknown format")
+    packages, shards = plan.get("packages"), plan.get("shards")
+    if not isinstance(packages, dict) or not isinstance(shards, list):
+        raise GateError("the plan has an unknown format")
+    if len(shards) > SHARDS_MAX or any(not isinstance(s, dict) or not s for s in shards):
+        raise GateError("the plan's shards are malformed")
+    for pkg in packages:
+        if pkg not in PACKAGES:
+            raise GateError(f"the plan names an unknown package {pkg!r}")
+    # Each shard's entries before the per-package count, which iterates them (overseer F4).
+    for s in shards:
+        if not set(s) <= set(packages):
+            raise GateError("a shard names a package the plan doesn't")
+        for names in s.values():
+            if not isinstance(names, list) or not names:
+                raise GateError("the plan's shards are malformed")
+            if not all(isinstance(m, str) and m for m in names):
+                raise GateError("the plan's shards are malformed")
+    for pkg, info in packages.items():
+        if pkg not in PACKAGES or not isinstance(info, dict):
+            raise GateError(f"the plan names an unknown package {pkg!r}")
+        files, count = info.get("files"), info.get("mutants")
+        if not isinstance(files, list) or not files or type(count) is not int or count < 0:
+            raise GateError(f"the plan's entry for {pkg} is malformed")
+        dealt = [m for s in shards for m in s.get(pkg, [])]
+        if len(dealt) != count or len(set(dealt)) != count:
+            raise GateError(f"the plan's shards don't hold {pkg}'s {count} mutants once each")
+    return plan
+
+
+def write_plan(out: Path, base: str, run: str, github_output: Path | None) -> int:
+    plan = make_plan(base, run)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(plan, indent=1, sort_keys=True), encoding="utf-8")
+    shards = list(range(len(plan["shards"])))  # type: ignore[arg-type]
+    if github_output is not None:
+        with github_output.open("a", encoding="utf-8") as f:
+            f.write(f"shards={json.dumps(shards)}\n")
+    for pkg, info in plan["packages"].items():  # type: ignore[attr-defined]
+        print(f"{pkg}/: {info['mutants']} mutants in {', '.join(info['files'])}")
+    print(f"plan {plan_hash(plan)[:12]}: {len(shards)} shard(s)")
+    if not plan["packages"]:
+        print(NOTHING_CHANGED)
+    return 0
+
+
+def run_shard(index: int, plan_file: Path, out: Path) -> int:
+    plan = load_plan(plan_file)
+    shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
+    if not 0 <= index < len(shards):
+        raise GateError(f"the plan has no shard {index}")
+    counts: dict[str, dict[str, int]] = {}
+    for pkg, names in sorted(shards[index].items()):
+        files: list[str] = plan["packages"][pkg]["files"]  # type: ignore[index]
+        planned = [m for s in shards for m in s.get(pkg, [])]
+        counts[pkg] = shard_package(pkg, files, names, planned)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fragment = {
+        "schema": FRAGMENT_SCHEMA,
+        "plan": plan_hash(plan),
+        "run": plan["run"],
+        "shard": index,
+        "counts": counts,
+    }
+    out.write_text(json.dumps(fragment, sort_keys=True), encoding="utf-8")
+    for pkg, c in counts.items():
+        value, scored = score(c)
+        print(f"shard {index}, {pkg}/: {value:.1%} of {scored} mutants (scored at the merge)")
+    return 0
+
+
+def shard_package(
+    pkg: str, files: list[str], names: list[str], planned: list[str]
+) -> dict[str, int]:
+    """Run mutmut on names (this shard's mutants of pkg) and count them. planned is every
+    mutant the plan dealt for pkg: mutmut's records must hold exactly those."""
+    pdir = Path(pkg)
+    pyproject = pdir / "pyproject.toml"
+    original = pyproject.read_bytes()
+    pyproject.write_text(set_only_mutate(original.decode("utf-8"), files), encoding="utf-8")
+    try:
+        print(f"mutating {len(names)} mutants in {pkg}/", flush=True)
+        with staged(pdir):
+            r = subprocess.run(
+                ["uv", "run", "--frozen", "mutmut", "run", *names], cwd=pdir, check=False
+            )
+            if r.returncode:
+                raise GateError(f"`mutmut run` in {pkg}/ exited {r.returncode}")
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump({"files": files, "planned": planned, "wanted": names}, f)
+            try:
+                counts = _helper(pdir, ["stats", f.name])
+            finally:
+                os.unlink(f.name)
+    finally:
+        pyproject.write_bytes(original)
+    score(counts)  # the export's own checks: format, nothing unchecked
+    if counts["total"] != len(names):  # type: ignore[index]
+        raise GateError(f"{pkg}/: counts cover {counts['total']} of {len(names)} mutants")  # type: ignore[index]
+    return counts  # type: ignore[return-value]
+
+
+def check_needs(needs: object, shards: int) -> None:
+    """The plan job succeeded; the shard job succeeded, or was skipped for an empty plan."""
+    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", "mutation-shard"}:
+        raise GateError("NEEDS doesn't name the plan and shard jobs")
+    results = {}
+    for job, v in needs.items():
+        results[job] = v.get("result") if isinstance(v, dict) else None
+    if results["mutation-plan"] != "success":
+        raise GateError(f"the plan job's result is {results['mutation-plan']}")
+    allowed = {"success"} if shards else {"skipped"}
+    if results["mutation-shard"] not in allowed:
+        raise GateError(f"the shard job's result is {results['mutation-shard']}")
+
+
+def same_run(planned: object, current: str) -> bool:
+    """The plan is this workflow run's, from this attempt or an earlier one: "re-run failed
+    jobs" keeps the plan job's earlier result and artifact. The plan's hash, which names its
+    attempt, still binds every shard report to that one plan."""
+    if not isinstance(planned, str) or not RUN_RE.fullmatch(planned):
+        return False
+    if not RUN_RE.fullmatch(current):
+        raise GateError("--run must be <run id>.<attempt>")
+    p_id, p_attempt = planned.split(".")
+    c_id, c_attempt = current.split(".")
+    return p_id == c_id and int(p_attempt) <= int(c_attempt)
+
+
+def merge(
+    fragments: Path, plan_file: Path, run: str, needs: object
+) -> dict[str, tuple[float, int]]:
+    plan = load_plan(plan_file)
+    shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
+    check_needs(needs, len(shards))
+    if not same_run(plan["run"], run):
+        raise GateError(f"the plan is from run {plan['run']}, not this run ({run})")
+    expected = plan_hash(plan)
+    seen: dict[int, dict[str, object]] = {}
+    for path in sorted(fragments.rglob("*.json")) if fragments.is_dir() else []:
+        try:
+            frag = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise GateError(f"unreadable shard report {path.name} ({type(e).__name__})") from None
+        if not isinstance(frag, dict) or frag.get("schema") != FRAGMENT_SCHEMA:
+            raise GateError(f"shard report {path.name} has an unknown format")
+        if frag.get("plan") != expected or frag.get("run") != plan["run"]:
+            raise GateError(f"shard report {path.name} is from another plan or run")
+        k = frag.get("shard")
+        if type(k) is not int or not 0 <= k < len(shards):
+            raise GateError(f"shard report {path.name} names no shard of the plan")
+        if k in seen:
+            raise GateError(f"shard {k} reported twice")
+        seen[k] = frag
+    missing = sorted(set(range(len(shards))) - set(seen))
+    if missing:
+        raise GateError(f"no report from shard(s) {missing}")
+    totals = {pkg: dict.fromkeys(EXPECTED_KEYS, 0) for pkg in plan["packages"]}  # type: ignore[attr-defined]
+    for k, frag in sorted(seen.items()):
+        counts = frag.get("counts")
+        if not isinstance(counts, dict) or set(counts) != set(shards[k]):
+            raise GateError(f"shard {k} reported other packages than planned")
+        for pkg, c in counts.items():
+            score(c)
+            if c["total"] != len(shards[k][pkg]):
+                raise GateError(
+                    f"shard {k} counted {c['total']} of its {len(shards[k][pkg])} {pkg} mutants"
+                )
+            for key in EXPECTED_KEYS:
+                totals[pkg][key] += c[key]
+    results = {}
+    for pkg, t in totals.items():
+        if t["total"] != plan["packages"][pkg]["mutants"]:  # type: ignore[index]
+            raise GateError(f"{pkg}: the shards' counts don't add up to the plan")
+        results[pkg] = score(t)
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--base", help="the commit to diff against")
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--score", type=Path, help="score this export file only")
+    g.add_argument("--plan", type=Path, help="write the shard plan here (with --base, --run)")
+    g.add_argument("--shard", type=int, help="run this shard of --plan-file, report to --out")
+    g.add_argument("--merge", type=Path, help="merge the shard reports under this directory")
+    ap.add_argument("--base", help="the commit to diff against")
+    ap.add_argument("--run", help="this workflow run, as <run id>.<attempt>")
+    ap.add_argument("--plan-file", type=Path)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--github-output", type=Path)
     a = ap.parse_args(argv)
     try:
-        if a.score:
+        if a.plan:
+            if not a.base or not a.run:
+                raise GateError("--plan needs --base and --run")
+            return write_plan(a.plan, a.base, a.run, a.github_output)
+        if a.shard is not None:
+            if not a.plan_file or not a.out:
+                raise GateError("--shard needs --plan-file and --out")
+            return run_shard(a.shard, a.plan_file, a.out)
+        if a.merge:
+            if not a.plan_file or not a.run:
+                raise GateError("--merge needs --plan-file and --run")
+            try:
+                needs = json.loads(os.environ.get("NEEDS", ""))
+            except ValueError:
+                raise GateError("NEEDS is not the jobs' results as JSON") from None
+            results = merge(a.merge, a.plan_file, a.run, needs)
+            if not results:
+                print(NOTHING_CHANGED)
+                return 0
+        elif a.score:
+            if a.base:  # as the one-machine CLI does (overseer F5)
+                raise GateError("give --score or --base, not both")
             results = {str(a.score): score_file(a.score)}
-        else:
+        elif a.base:
             files = changed_files(a.base)
             if not files:
                 print(NOTHING_CHANGED)
                 return 0
             results = {pkg: run_package(pkg, fs) for pkg, fs in by_package(files).items()}
+        else:
+            raise GateError("give --base, --score, --plan, --shard or --merge")
     except GateError as e:
         print(f"::error::mutation gate: {e}")
         return 1
