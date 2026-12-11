@@ -21,6 +21,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -35,6 +36,8 @@ NO_DIRECTORY = "state directory missing: re-run the install step"
 MOVE_RETRIES = 5  # MoveFileExW's retries on a sharing or access-denied error (REQ-19a)
 MOVE_RETRY_S = 0.1
 _EPOCH = re.compile(r"[0-9a-f]{32}")  # fullmatch: no trailing newline
+# RFC 3339 in UTC, as `admin._rfc3339` writes it; a fraction is accepted (fullmatch).
+_SINCE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z", re.ASCII)
 _FIELDS = ("offline", "reason", "since", "changed_by", "epoch", "revision")
 _STALE = re.compile(r"node-state\.json\..+\.tmp")  # fullmatch
 # Windows error codes MoveFileExW's failure is retried on.
@@ -141,6 +144,20 @@ def reason_problem(reason: object) -> str | None:
     return None
 
 
+def since_problem(since: object) -> str | None:
+    """Why `since` is not a timestamp the contract's `date-time` accepts, or None: null, or
+    RFC 3339 in UTC (`2026-12-11T06:45:00Z`, a fraction allowed) naming a real instant."""
+    if since is None:
+        return None
+    if not isinstance(since, str) or not _SINCE.fullmatch(since):
+        return "since is not an RFC 3339 UTC timestamp"
+    try:
+        datetime.strptime(since[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return "since is not an RFC 3339 UTC timestamp"
+    return None
+
+
 def decode(data: bytes) -> AdminState:
     """The state in `data`, or `ValueError` naming what is wrong. Strict (TD §2.1): exactly
     the six fields and `format: 1`, each of its type."""
@@ -172,6 +189,8 @@ def decode(data: bytes) -> AdminState:
             except UnicodeEncodeError:
                 raise ValueError(f"{name} has a lone surrogate") from None
     if (problem := reason_problem(doc["reason"])) is not None:
+        raise ValueError(problem)
+    if (problem := since_problem(doc["since"])) is not None:
         raise ValueError(problem)
     epoch = doc["epoch"]
     if not isinstance(epoch, str) or not _EPOCH.fullmatch(epoch) or epoch == ZERO_EPOCH:
@@ -408,6 +427,26 @@ def check_ownership(
     return None
 
 
+def directory_problem(
+    directory: Path,
+    test_mode: bool,
+    *,
+    platform: str = sys.platform,
+    lstat: Callable[[Path], os.stat_result] = os.lstat,
+    euid: int | None = None,
+) -> str | None:
+    """`check_ownership` on POSIX, with an `OSError` as the problem; None on Windows. Run by
+    the startup read and before every write the switch makes (#237 F1), so a directory the
+    startup refuses is never written to and the switch never reports a recovery the next
+    start would undo."""
+    if platform == "win32":
+        return None
+    try:
+        return check_ownership(directory, test_mode, lstat=lstat, euid=euid)
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+
+
 def load(
     directory: Path,
     *,
@@ -421,14 +460,10 @@ def load(
     `ERROR` naming the path and the bit (TD §2.1)."""
     if not os.path.lexists(directory):
         return Lost(MISSING, f"{directory} does not exist")
-    if platform != "win32":
-        try:
-            problem = check_ownership(directory, test_mode, lstat=lstat, euid=euid)
-        except OSError as e:
-            problem = f"cannot check {directory}: {e}"
-        if problem:
-            log.error("state directory refused: %s", problem)
-            return Lost(UNREADABLE, problem)
+    problem = directory_problem(directory, test_mode, platform=platform, lstat=lstat, euid=euid)
+    if problem:
+        log.error("state directory refused: %s", problem)
+        return Lost(UNREADABLE, problem)
     path = directory / FILE_NAME
     try:
         data = path.read_bytes()

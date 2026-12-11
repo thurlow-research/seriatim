@@ -166,9 +166,9 @@ components:
       required: [state]
       properties:
         state: { type: string, enum: [free, held, draining, stuck] }
-        path: { type: [string, 'null'], description: null for infer keys (redacted) }
-        model: { type: [string, 'null'], description: null for infer keys (redacted) }
-        request_id: { type: [string, 'null'], description: null for infer keys (redacted) }
+        path: { type: [string, 'null'], description: null for infer and control keys (redacted, SPEC REQ-5) }
+        model: { type: [string, 'null'], description: null for infer and control keys (redacted, SPEC REQ-5) }
+        request_id: { type: [string, 'null'], description: null for infer and control keys (redacted, SPEC REQ-5) }
         started_at: { type: [string, 'null'], format: date-time }
         elapsed_s: { type: [number, 'null'], minimum: 0 }
         drain_remaining_s: { type: [number, 'null'], minimum: 0 }
@@ -238,9 +238,9 @@ components:
         offline: { type: boolean }
         epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: new on init-state and on every recovery from lost or unreadable state (SPEC REQ-19a) }
         revision: { type: integer, minimum: 0, description: persisted; starts at 0 in each epoch and increments on every committed change; ordered only within an epoch }
-        reason: { type: [string, 'null'], maxLength: 200, description: null for infer keys (redacted) }
+        reason: { type: [string, 'null'], maxLength: 200, description: null for infer and control keys (redacted, SPEC REQ-5) }
         since: { type: [string, 'null'], format: date-time }
-        changed_by: { type: [string, 'null'], description: key id, never the key; null for infer keys (redacted) }
+        changed_by: { type: [string, 'null'], description: key id, never the key; null for infer and control keys (redacted, SPEC REQ-5) }
       additionalProperties: false
     AdminOfflineRequest:
       description: >
@@ -552,7 +552,7 @@ paths:
         required: false
         content: { application/json: { schema: { $ref: '#/components/schemas/AdminOfflineRequest' } } }
       responses:
-        '200': { description: The resulting state, content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
+        '200': { description: 'The resulting state. For a control key, reason and changed_by are null (redacted, SPEC REQ-5)', content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Error' }
@@ -565,7 +565,7 @@ paths:
       x-seriatim-roles: [sidecar]
       x-seriatim-scope: control
       responses:
-        '200': { description: The resulting state, content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
+        '200': { description: 'The resulting state. For a control key, reason and changed_by are null (redacted, SPEC REQ-5)', content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Error' }

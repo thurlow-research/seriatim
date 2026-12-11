@@ -883,8 +883,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the process's effective uid and has no group or other permission bit, and every parent
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
-      the bit, and the state is treated as unreadable (below). In test mode only the
-      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked by
+      the bit, and the state is treated as unreadable (below). The switch runs the same
+      check before every write, and a write to a directory it refuses fails (500
+      `INTERNAL`) with the state unchanged. In test mode only the directory itself is
+      checked. On Windows the installer's ACL (REQ-57) is not checked by
       the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer

@@ -320,6 +320,46 @@ def test_production_never_recreates_a_missing_directory(tmp_path):
     assert sw.offline and not sdir.exists()
 
 
+@pytest.mark.td("AS16")
+@pytest.mark.td("AS34")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("call", ["online", "offline"])
+def test_a_refused_directory_is_never_written(sdir, call, caplog):
+    """#237 F1: the startup refuses a directory with group bits, so the switch must not
+    report a recovery into it that the next start would undo. Each call is a failed write;
+    the node stays offline and nothing is written."""
+    os.chmod(sdir, 0o770)
+    sw = switch(sdir)
+    assert sw.offline and sw.state.reason == "state file unreadable"
+    before = sw.state
+    if call == "online":
+        r = anyio.run(sw.set_online, "ops")
+    else:
+        r = anyio.run(sw.set_offline, "maintenance", "ops")
+    assert r.error is not None and r.error.startswith("state directory refused: ")
+    assert not r.changed and r.state == before
+    assert sw.state == before and sw.offline and not sw.persisted
+    assert os.listdir(sdir) == []
+    assert any(
+        rec.levelno == logging.ERROR and "admin state not changed" in rec.getMessage()
+        for rec in caplog.records
+    )
+    os.chmod(sdir, 0o700)  # put right: the same call now recovers
+    r = anyio.run(sw.set_online, "ops")
+    assert r.error is None and on_disk(sdir) == r.state
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_a_directory_refused_after_a_good_start_is_not_written(sdir):
+    initialised(sdir)
+    sw = switch(sdir)
+    os.chmod(sdir, 0o707)
+    r = anyio.run(sw.set_offline, None, "ops")
+    assert r.error is not None and not r.changed and not sw.offline
+    os.chmod(sdir, 0o700)
+    assert on_disk(sdir) == sw.state
+
+
 def test_stale_temporary_files_are_removed_after_a_good_read(sdir):
     initialised(sdir)
     stale = sdir / f"{state.FILE_NAME}.1.deadbeef.tmp"

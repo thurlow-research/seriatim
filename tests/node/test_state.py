@@ -236,6 +236,15 @@ UNREADABLE_CASES = {
     "offline-string": json.dumps(_doc(offline="true")).encode(),
     "reason-number": json.dumps(_doc(reason=3)).encode(),
     "since-number": json.dumps(_doc(since=3)).encode(),
+    # A `since` the contract's `date-time` refuses (#237 F3), or not in UTC.
+    "since-words": json.dumps(_doc(since="yesterday")).encode(),
+    "since-no-zone": json.dumps(_doc(since="2026-12-11T06:45:00")).encode(),
+    "since-offset": json.dumps(_doc(since="2026-12-11T06:45:00+00:00")).encode(),
+    "since-no-date": json.dumps(_doc(since="06:45:00Z")).encode(),
+    "since-not-a-day": json.dumps(_doc(since="2026-02-30T06:45:00Z")).encode(),
+    "since-hour-24": json.dumps(_doc(since="2026-12-11T24:00:00Z")).encode(),
+    "since-newline": json.dumps(_doc(since="2026-12-11T06:45:00Z\n")).encode(),
+    "since-arabic-digits": json.dumps(_doc(since="\u0662026-12-11T06:45:00Z")).encode(),
     "changed-by-list": json.dumps(_doc(changed_by=[])).encode(),
     "zero-epoch": json.dumps(_doc(epoch="0" * 32)).encode(),
     "upper-epoch": json.dumps(_doc(epoch="A" * 32)).encode(),
@@ -281,6 +290,26 @@ def test_a_file_that_cannot_be_read_is_unreadable(sdir):
     os.chmod(sdir / state.FILE_NAME, 0)
     result = read(sdir)
     assert isinstance(result, Lost) and result.reason == "state file unreadable"
+
+
+@pytest.mark.td("AS10")
+@pytest.mark.parametrize(
+    "since", [None, "2026-12-11T06:45:00Z", "2026-12-11T06:45:00.5Z", "2024-02-29T23:59:59Z"]
+)
+def test_a_since_in_utc_or_null_is_read(sdir, since):
+    (sdir / state.FILE_NAME).write_text(json.dumps(_doc(since=since)))
+    result = read(sdir)
+    assert isinstance(result, AdminState) and result.since == since
+
+
+def test_directory_problem_is_none_on_windows(tmp_path):
+    assert state.directory_problem(tmp_path / "gone", False, platform="win32") is None
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_directory_problem_names_a_directory_it_cannot_check(tmp_path):
+    problem = state.directory_problem(tmp_path / "gone", True, platform="linux")
+    assert problem is not None and problem.startswith("cannot check ")
 
 
 @pytest.mark.td("AS11")

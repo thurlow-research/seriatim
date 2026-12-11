@@ -116,8 +116,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **The file** is one JSON object with exactly the six fields and a `format: 1` key.
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
   characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
-  a reason the switch's route would refuse, or a string field holding a lone surrogate,
-  which status's UTF-8 answer could not encode, #209)
+  a reason the switch's route would refuse, a `since` that is not RFC 3339 in UTC naming a
+  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: what the switch writes, and
+  what the contract's `date-time` accepts, #237 F3), or a string field holding a lone
+  surrogate, which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
 - **`write_atomic`** is REQ-19a's sequence, with one change (the next point): a temporary file `node-state.json.<pid>.<8 hex>.tmp`, opened
@@ -155,7 +157,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
 - **The OS seam.** `write_atomic` takes an `Fs` protocol (open, write, fsync, replace,
   fsync_dir, move_file_ex, exists, remove) whose real implementation is the default. Tests
   inject failures at each step through a fake `Fs`, so AS7 and AS8 need no real disk fault.
-- **Ownership** on POSIX is checked at startup, not set. The directory is owned by the
+- **Ownership** on POSIX is checked at startup, not set, and again before every write the
+  switch makes: a directory the check refuses is `FailedBefore` (500 `INTERNAL`, the node
+  stays as it is), so the switch never reports a recovery the next start would undo
+  (#237 F1). The directory is owned by the
   process's effective uid with no group or other permission bits. Every parent up to `/`
   is owned by uid 0 and has no group or other write bit, unless it has the sticky bit. The
   group is not checked: macOS's parents are `root:admin` as often as `root:wheel`, and the
@@ -374,7 +379,9 @@ silent gap.
   status but 200 and 503 to `internal_error` at `ERROR`. S4c-2c handles the switch in the
   dispatcher instead, beside the auth refusals, so its lines carry the request's method:
   400, 408 and 413 are `rejected` at `INFO`, 500 is `internal_error` at `ERROR`, and a
-  200 is `ok` at `INFO` (the change itself has its own `WARNING`, §2.2). An `infer` key's
+  200 is `ok` at `INFO` (the change itself has its own `WARNING`, §2.2). A request
+  cancelled during the write may still have committed (§2.2), so it writes one line too:
+  `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). An `infer` key's
   403 is auth's refusal and keeps auth's `forbidden` outcome (TD-slice-2 §2.4). A gated
   request refused by the switch logs `outcome: offline` at `INFO`, as the exposure
   refusals log `exposure` (REQ-22).
@@ -488,7 +495,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
-| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's 400 and 413 lines are `rejected` and its 403 `forbidden`, at `INFO` with the request's method | 19a, 22 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request cancelled during the write (which may have committed) writes one `cancelled` line at `INFO` with the bytes it received (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
@@ -508,7 +515,7 @@ Each PR branches from `main`; none is stacked.
 | S4c-1 | `state.py`, `init-state`, the state directory setting and ownership check; the PPE's state volume per node, with `ppe up` running `init-state` when it creates one, so that S4c-2's startup read finds an online state and P1–P12 keep passing | AS7–AS13, AS34 (its state-directory part) |
 | S4c-2a | the `control` scope (§2.4): `Scope.CONTROL` and `ANY_KEY`, `allows`, the keyring, `[[keys]]` and `keygen --scope control`, status needing any key, the 403 naming the scope a route needs, the contract's scope values, REQ-5, REQ-14 and §6.1a, §6.2's text; AS21's part that needs no switch route (a `control` key refused on every Ollama route, reading status and health) is tested here under AS22 | AS22 |
 | S4c-2b | `admin.py`'s switch alone (§2.2, no unloader yet), REQ-19a's SPEC text for it | AS4, AS6, AS14, AS15, AS17; the switch's half of AS7, AS8, AS10, AS11, AS16, AS33 |
-| S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS16, AS33 |
+| S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
@@ -521,8 +528,11 @@ adds their startup half (the node starts offline, the `ERROR`) to the same tests
 the refusal step (§3), the startup read in the lifespan, status, health and redaction.
 S4c-2b marks AS4, AS6, AS14, AS15 and AS17, and the switch's half of AS7, AS8, AS10, AS11,
 AS16 and AS33. S4c-2c marks AS1–AS3, AS5, AS18–AS21, AS31 and AS32, and completes AS7,
-AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory) and
-AS33 (the route's `rejected` lines). The rows above give the split.
+AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory, and a
+directory the ownership check refuses), AS10 and AS11 (the startup half through the app's
+lifespan: a missing file, a bad file and a `since` the contract refuses each start the
+node offline, and status's `admin_state` meets the contract) and AS33 (the route's
+`rejected`, `ok`, `internal_error` and `cancelled` lines). The rows above give the split.
 
 ## 10. Questions for the maintainer
 

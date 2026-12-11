@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import time
 from collections.abc import Callable, Coroutine
@@ -226,6 +227,13 @@ class AdminSwitch:
         return Result(new, changed=True)
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
+        # The startup's ownership check again (#237 F1): a directory it refuses is never
+        # written, so a recovery the next start would undo is a 500 and the node stays as it
+        # is. A missing directory is `write_atomic`'s to report or (test mode) create.
+        if os.path.lexists(self._dir):
+            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
+            if problem is not None:
+                return st.FailedBefore(f"state directory refused: {problem}")
         return st.write_atomic(
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
         )

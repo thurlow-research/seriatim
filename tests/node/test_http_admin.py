@@ -8,12 +8,16 @@ Each error body and health body is checked against the contract by `conftest.py`
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import sys
 import threading
 import time
 from dataclasses import dataclass
 
+import anyio
+import anyio.to_thread
 import httpx
 import pytest
 from harness import (
@@ -21,6 +25,7 @@ from harness import (
     PASSING_ADDRESSES,
     WAIT_S,
     FakeClock,
+    Hold,
     ThreadServer,
     all_free,
     log_lines,
@@ -152,6 +157,31 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
 
 
+@pytest.mark.td("AS1")
+def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sidecar, keys):
+    """AS1's admitted half (#237 F4): a request admitted before `offline` is published keeps
+    its slot and finishes with 200; a later one gets `NODE_OFFLINE`, not busy."""
+    hold = Hold()
+    fake_ollama.script("POST", "/api/chat", hold)
+    car, gate = started(sidecar, fake_ollama, keys)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    held = pool.submit(call, car, "POST", "/api/chat", "as1-held", keys.infer, CHAT)
+    pool.shutdown(wait=False)
+    hold.wait_entered()
+    resp = call(car, "POST", OFFLINE, "as1-off-held", keys.control)
+    assert resp.status_code == 200 and resp.json()["offline"] is True
+    resp = call(car, "POST", "/api/chat", "as1-later", keys.infer, CHAT)
+    assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE"
+    assert resp.headers.get_list("x-seriatim-gate") == ["refused"]
+    assert not held.done()
+    hold.release()
+    first = held.result(WAIT_S)
+    assert first.status_code == 200
+    assert first.headers.get_list("x-seriatim-gate") == ["acquired"]
+    wait_for(lambda: all_free(gate))
+    assert hold.entered == 1
+
+
 @pytest.mark.td("AS2")
 @pytest.mark.td("AS18")
 def test_ungated_routes_and_seriatim_routes_are_served_while_offline(fake_ollama, sidecar, keys):
@@ -187,7 +217,7 @@ BAD_BODIES = [
     b"[]",
     b'{"why":"x"}',
     b"\xff\xfe",
-    b'{"reason":"\u0007","reason":"ok"}',  # a repeated key, as the state file refuses
+    b'{"reason":"\\u0007","reason":"ok"}',  # a repeated key, as the state file refuses
 ]
 GOOD_BODIES = [
     (json.dumps({"reason": "x" * 200}).encode(), "x" * 200),
@@ -256,6 +286,7 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
 
 
 @pytest.mark.td("AS20")
+@pytest.mark.td("AS33")
 def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys, capsys):
     car, _ = started(sidecar, fake_ollama, keys, body_timeout_s=0.5)
     log = Log(capsys)
@@ -580,7 +611,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
 
 @pytest.mark.td("AS11")
 @pytest.mark.td("AS13")
-def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path):
+def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path, contract_schemas):
     """The app builds its own switch from `SERIATIM_NODE_STATE_DIR` (test mode) and reads it
     before the listener opens: a missing file starts the node offline, `state file missing`,
     so a gated request gets `NODE_OFFLINE`; after `init-state` the next start is online."""
@@ -596,6 +627,7 @@ def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path):
         admin_state = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()["admin_state"]
         assert (admin_state["offline"], admin_state["reason"]) == (True, "state file missing")
         assert admin_state["revision"] == 0
+        contract_schemas["AdminState"].validate(admin_state)
     finally:
         server.stop()
     assert state.init_state(directory, test_mode=True).outcome == "created"
@@ -606,3 +638,136 @@ def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path):
         assert httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S).status_code == 200
     finally:
         server.stop()
+
+
+_GOOD_FILE = {
+    "format": 1,
+    "offline": False,
+    "reason": None,
+    "since": "2026-12-11T06:45:00Z",
+    "changed_by": None,
+    "epoch": "a" * 32,
+    "revision": 4,
+}
+
+
+@pytest.mark.td("AS10")
+@pytest.mark.td("AS11")
+@pytest.mark.parametrize(
+    ("what", "reason"),
+    [
+        ("missing-file", "state file missing"),
+        ("bad-json", "state file unreadable"),
+        ("since-not-a-time", "state file unreadable"),
+        ("good", None),
+    ],
+)
+def test_the_lifespan_starts_from_what_the_file_holds(
+    fake_ollama, tmp_path, contract_schemas, what, reason
+):
+    """AS10 and AS11's startup half through the app: an unreadable file (bad JSON, or a
+    `since` the contract's `date-time` refuses, #237 F3) or a missing one starts the node
+    offline in a new epoch at revision 0, and status's `admin_state` meets the contract; a
+    good file is served as it is."""
+    fake_ollama.script("POST", "/api/chat", OK)
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    if sys.platform != "win32":
+        directory.chmod(0o700)
+    doc = dict(_GOOD_FILE)
+    if what == "since-not-a-time":
+        doc["since"] = "yesterday"
+    if what == "bad-json":
+        (directory / state.FILE_NAME).write_bytes(b"{not json")
+    elif what != "missing-file":
+        (directory / state.FILE_NAME).write_text(json.dumps(doc))
+    settings = make_settings(fake_ollama.url, state_dir=directory)
+    app = create_app(settings, gate=ready_gate()[0], exposure=passing_monitor(settings))
+    server = ThreadServer(app, reserve_socket(), lifespan="on").start()
+    try:
+        url = f"http://{LOOPBACK}:{server.port}"
+        chat = httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S)
+        admin_state = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()["admin_state"]
+    finally:
+        server.stop()
+    contract_schemas["AdminState"].validate(admin_state)
+    if reason is None:
+        assert chat.status_code == 200
+        assert admin_state == {k: v for k, v in _GOOD_FILE.items() if k != "format"}
+        return
+    assert chat.json()["error_code"] == "NODE_OFFLINE"
+    assert (admin_state["offline"], admin_state["reason"]) == (True, reason)
+    assert admin_state["revision"] == 0 and admin_state["epoch"] != _GOOD_FILE["epoch"]
+
+
+# --- AS33: a cancelled switch request still gets its access line (#237 F2) ---------------------
+
+
+@pytest.mark.td("AS33")
+def test_a_cancelled_switch_request_logs_one_line(tmp_path, capsys):
+    """The switch finishes its write and publish before a cancellation is raised again, so a
+    request cancelled mid-write may have committed: it still writes one access line, with its
+    method, request id and the bytes it received."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    fs = PausingFs()
+    fs.pause_at = "fsync"
+    switch = AdminSwitch(directory, test_mode=True, fs=fs)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9")
+    app = create_app(
+        settings, gate=ready_gate()[0], exposure=passing_monitor(settings), admin=switch
+    )
+    body = b'{"reason":"maintenance"}'
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": OFFLINE,
+        "raw_path": OFFLINE.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"x"),
+            (b"content-length", str(len(body)).encode()),
+            (b"x-request-id", b"as33-cancel"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [{"type": "http.request", "body": body, "more_body": False}]
+    sent: list[dict] = []
+
+    async def receive():
+        if frames:
+            return frames.pop()
+        await anyio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async def main():
+        # A server shutting down cancels the request's task with `Task.cancel()` (§2.2).
+        task = asyncio.ensure_future(app(scope, receive, send))
+        await anyio.to_thread.run_sync(fs.paused.wait, WAIT_S)
+        task.cancel()
+        fs.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    capsys.readouterr()
+    asyncio.run(main())
+    assert sent == []  # cancelled before any answer
+    assert switch.state.offline and switch.state.revision == 1
+    assert state.load(directory, test_mode=True) == switch.state  # committed and persisted
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-cancel"]
+    assert len(lines) == 1
+    (line,) = lines
+    assert (line["method"], line["outcome"], line["status"], line["level"]) == (
+        "POST",
+        "cancelled",
+        None,
+        "INFO",
+    )
+    assert (line["bytes_in"], line["bytes_out"]) == (len(body), 0)

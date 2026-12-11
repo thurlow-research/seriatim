@@ -932,10 +932,27 @@ class _Dispatcher:
         assert admin is not None  # set at construction or by the lifespan
         principal = scope.get(PRINCIPAL_KEY)
         key_id = None if principal is None else principal.id
-        if going_offline:
-            result = await admin.set_offline(reason, key_id)
-        else:
-            result = await admin.set_online(key_id)
+        try:
+            if going_offline:
+                result = await admin.set_offline(reason, key_id)
+            else:
+                result = await admin.set_online(key_id)
+        except anyio.get_cancelled_exc_class():
+            # The switch finishes its write and publish before re-raising a cancellation
+            # (§2.2), so the change may be committed: it still gets its one line (#237 F2).
+            self.log.emit(
+                level="INFO",
+                request_id=rid,
+                method=method,
+                **where,
+                outcome="cancelled",
+                status=None,
+                slot_end="none",
+                **_NO_GATE,
+                bytes_in=len(body),
+                bytes_out=0,
+            )
+            raise
         if result.error is not None:
             message = (
                 result.error
