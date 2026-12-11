@@ -63,7 +63,10 @@ async def _to_completion[T](work: Coroutine[Any, Any, T]) -> T:
 @dataclass(frozen=True)
 class Result:
     """A call's outcome. `error` is set for a failed write (500 `INTERNAL`); `state` is then
-    what memory holds afterwards: unchanged before the rename, the new state after it."""
+    what memory holds afterwards. That follows the write result, not the side of the rename:
+    `FailedBefore` leaves memory unchanged (for a refused `online`, even after the rename,
+    when the file may say online); `FailedAfter` publishes the new state, including an
+    `offline` the ownership check refused before or after the rename (in memory only)."""
 
     state: st.AdminState
     changed: bool

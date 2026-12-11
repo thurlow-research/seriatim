@@ -837,9 +837,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       keeps running, and may still reach Ollama afterwards, because a body is buffered after
       admission (REQ-20). The switch never claims otherwise.
     - **Concurrent calls** are serialised by the admin lock. Once each call has finished,
-      memory and disk hold the state of the last call to commit, unless that call answered
-      500: memory then holds what its error says, and a refused directory's file may not
-      match it (`persisted` is false, so the next call writes again).
+      memory and disk hold the state of the last call, if it succeeded. If the last call
+      answered 500, memory holds what its error says and the file may not match it: an
+      `offline` refused by the ownership check is in memory only, and an `online` refused
+      after the rename leaves memory as the previous call left it (offline, for instance)
+      while the file may say online. Either way `persisted` is false, so the next call
+      writes again.
   - **Epoch and revision.** The state carries two persisted values, so an observer can
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
@@ -926,7 +929,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         the flush were one call, so the sidecar decides which side of the rename it is on by
         checking whether the temporary file still exists.
     - **A failure before the rename** gets 500 `INTERNAL`. Neither the file nor memory
-      changes, and the temporary file is removed.
+      changes, and the temporary file is removed, except for an `offline` whose directory
+      the ownership check now refuses: that `offline` takes effect in memory only (below).
     - **A failure after the rename** (the directory fsync) gets 500 `INTERNAL` too. The
       file may already hold the new state, so memory takes the new state as well, and an
       `ERROR` says the change may not survive a power loss. Re-sending the same call is

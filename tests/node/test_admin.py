@@ -463,15 +463,27 @@ class CreateWhenLookedUp(RealFs):
 
 @pytest.mark.td("AS16")
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
-def test_production_looks_a_missing_directory_up_once(tmp_path):
+def test_production_looks_a_missing_directory_up_once(tmp_path, monkeypatch):
     """#243 F1: a directory created after the absence check is never written to. Production
-    answers a missing directory from its one lookup, without the writer's second one."""
+    answers a missing directory from its one lookup, without the writer's second one (#243
+    F8: the real `os.lstat` is counted, not only the writer's seam)."""
     sdir = tmp_path / "state"
     fs = CreateWhenLookedUp()
     sw = AdminSwitch(sdir, test_mode=False, fs=fs, wall=Clock())
     sw.start()
+    real_lstat = os.lstat
+    looked_up: list[str] = []
+
+    def counting_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(sdir):
+            looked_up.append(os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", counting_lstat)
     r = anyio.run(sw.set_online, "ops")
+    monkeypatch.undo()
     assert r.error == state.NO_DIRECTORY and not r.changed and sw.offline
+    assert len(looked_up) == 1
     assert not sdir.exists()
 
 
