@@ -471,6 +471,10 @@ def test_production_looks_a_missing_directory_up_once(tmp_path, monkeypatch):
     fs = CreateWhenLookedUp()
     sw = AdminSwitch(sdir, test_mode=False, fs=fs, wall=Clock())
     sw.start()
+    # Counts `directory_missing`'s and `landed_problem`'s `os.lstat`, and the seam's
+    # `os.path.lexists`, which calls it. `check_ownership` binds `os.lstat` at definition,
+    # but on a missing directory it would turn the error into "cannot check", which the
+    # `NO_DIRECTORY` assertion refuses; a writer lookup also creates the directory.
     real_lstat = os.lstat
     looked_up: list[str] = []
 

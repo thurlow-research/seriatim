@@ -841,8 +841,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       answered 500, memory holds what its error says and the file may not match it: an
       `offline` refused by the ownership check is in memory only, and an `online` refused
       after the rename leaves memory as the previous call left it (offline, for instance)
-      while the file may say online. Either way `persisted` is false, so the next call
-      writes again.
+      while the file may say online. In those two cases `persisted` is false, so the next
+      call writes again; after any other failure before the rename, memory and the file are
+      as the previous call left them.
   - **Epoch and revision.** The state carries two persisted values, so an observer can
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
