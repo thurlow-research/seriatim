@@ -844,8 +844,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       while the file may say online. In those two cases `persisted` is false, so the next
       call writes again; after any other failure before the rename, memory and the file are
       as the previous call left them.
-  - **Epoch and revision.** The state carries two persisted values, so an observer can
-    always order what it sees:
+  - **Epoch and revision.** The state carries two values, persisted with it, so an
+    observer can always order what it sees. The one exception is an `offline` the
+    ownership check refused (below): its new epoch, at `revision: 0`, is held in memory
+    only until a later call writes it, so status can show an epoch the file does not hold:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
       every recovery from a lost or unreadable state (below), and by every `offline` held
       in memory only because the ownership check refused its directory (below), each such
