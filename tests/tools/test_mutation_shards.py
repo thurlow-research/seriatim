@@ -36,13 +36,16 @@ def names(prefix: str, n: int) -> list[str]:
     return [f"{prefix}__mutmut_{i}" for i in range(1, n + 1)]
 
 
-def plan_of(names_by_pkg: dict[str, list[str]], shards: int, run: str = RUN) -> dict:
+def plan_of(
+    names_by_pkg: dict[str, list[str]], shards: int, run: str = RUN, scope: str = "files"
+) -> dict:
     return {
         "schema": mutation.PLAN_SCHEMA,
         "base": "a" * 40,
         "run": run,
+        "scope": scope,
         "packages": {
-            p: {"files": ["seriatim_node/x.py"], "mutants": len(ns)}
+            p: {"files": ["seriatim_node/x.py"], "mutants": len(ns), "generated": sorted(ns)}
             for p, ns in names_by_pkg.items()
         },
         "shards": mutation.deal(names_by_pkg, shards) if shards else [],
@@ -97,46 +100,56 @@ def test_make_plan(monkeypatch):
 
     def fake_names(pkg, files):
         seen[pkg] = files
-        return names("seriatim_node.a.x_f", 160)
+        return {"seriatim_node/a.py": names("seriatim_node.a.x_f", 160), "seriatim_node/b.py": []}
 
     monkeypatch.setattr(mutation, "mutant_names", fake_names)
-    plan = mutation.make_plan("a" * 40, RUN)
+    plan = mutation.make_plan("a" * 40, RUN, "files")
     assert seen == {"node": ["seriatim_node/a.py", "seriatim_node/b.py"]}
     assert plan["packages"] == {
-        "node": {"files": ["seriatim_node/a.py", "seriatim_node/b.py"], "mutants": 160}
+        "node": {
+            "files": ["seriatim_node/a.py", "seriatim_node/b.py"],
+            "mutants": 160,
+            "generated": sorted(names("seriatim_node.a.x_f", 160)),
+        }
     }
-    assert len(plan["shards"]) == 2 and plan["run"] == RUN
+    assert len(plan["shards"]) == 2 and plan["run"] == RUN and plan["scope"] == "files"
     with pytest.raises(mutation.GateError, match="--run"):
-        mutation.make_plan("a" * 40, "123")
+        mutation.make_plan("a" * 40, "123", "files")
+    with pytest.raises(mutation.GateError, match="--scope"):
+        mutation.make_plan("a" * 40, RUN, "lines")
 
 
 def test_make_plan_with_nothing_changed_or_nothing_mutable(monkeypatch):
     monkeypatch.setattr(mutation, "changed_files", lambda base: [])
-    assert mutation.make_plan("a" * 40, RUN)["shards"] == []
+    assert mutation.make_plan("a" * 40, RUN, "functions")["shards"] == []
     monkeypatch.setattr(mutation, "changed_files", lambda base: ["node/seriatim_node/v.py"])
-    monkeypatch.setattr(mutation, "mutant_names", lambda pkg, files: [])
-    plan = mutation.make_plan("a" * 40, RUN)
+    monkeypatch.setattr(mutation, "mutant_names", lambda pkg, files: {files[0]: []})
+    plan = mutation.make_plan("a" * 40, RUN, "files")
     assert plan["shards"] == [] and plan["packages"]["node"]["mutants"] == 0
 
 
 def test_plan_mode_writes_the_plan_and_the_matrix(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(mutation, "changed_files", lambda base: ["node/seriatim_node/a.py"])
-    monkeypatch.setattr(mutation, "mutant_names", lambda pkg, files: names("n.x_f", 301))
+    monkeypatch.setattr(
+        mutation, "mutant_names", lambda pkg, files: {files[0]: names("n.x_f", 301)}
+    )
     out, gh = tmp_path / "p" / "plan.json", tmp_path / "gh_output"
     gh.write_text("earlier=1\n")
-    argv = ["--plan", str(out), "--base", "a" * 40, "--run", RUN, "--github-output", str(gh)]
+    argv = ["--plan", str(out), "--base", "a" * 40, "--run", RUN, "--scope", "files",
+            "--github-output", str(gh)]  # fmt: skip
     assert mutation.main(argv) == 0
     assert gh.read_text() == "earlier=1\nshards=[0, 1, 2]\n"
     assert mutation.load_plan(out)["packages"]["node"]["mutants"] == 301
-    assert "3 shard(s)" in capsys.readouterr().out
-    assert mutation.main(["--plan", str(out), "--base", "a" * 40]) == 1
+    out_text = capsys.readouterr().out
+    assert "3 shard(s)" in out_text and "node/: 301 of 301 mutants in scope (files)" in out_text
+    assert mutation.main(["--plan", str(out), "--base", "a" * 40, "--run", RUN]) == 1
 
 
 def test_plan_mode_with_nothing_changed_prints_the_notice(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(mutation, "changed_files", lambda base: [])
     gh = tmp_path / "gh"
     assert mutation.main(["--plan", str(tmp_path / "p.json"), "--base", "a" * 40, "--run", RUN,
-                          "--github-output", str(gh)]) == 0  # fmt: skip
+                          "--scope", "functions", "--github-output", str(gh)]) == 0  # fmt: skip
     assert gh.read_text() == "shards=[]\n"
     assert mutation.NOTHING_CHANGED in capsys.readouterr().out
 
@@ -153,8 +166,32 @@ def _bad_plans():
     yield "a mutant lost", {**good, "shards": lost}, "once each"
     twice = [{"node": ["n.x_f__mutmut_1"] * 2}, {"node": ["n.x_f__mutmut_3", "n.x_f__mutmut_4"]}]
     yield "a mutant twice", {**good, "shards": twice}, "once each"
-    yield "no files", {**good, "packages": {"node": {"files": [], "mutants": 4}}}, "malformed"
-    yield "bad count", {**good, "packages": {"node": {"files": ["a"], "mutants": "4"}}}, "malformed"
+    gen = good["packages"]["node"]["generated"]
+    yield (
+        "no files",
+        {**good, "packages": {"node": {"files": [], "mutants": 4, "generated": gen}}},
+        "malformed",
+    )
+    yield (
+        "bad count",
+        {**good, "packages": {"node": {"files": ["a"], "mutants": "4", "generated": gen}}},
+        "malformed",
+    )
+    yield "no scope", {k: v for k, v in good.items() if k != "scope"}, "unknown scope"
+    yield "bad scope", {**good, "scope": "lines"}, "unknown scope"
+    for bad in (None, "x", [1], [""], [*gen, gen[0]]):
+        yield (
+            "bad generated",
+            {**good, "packages": {"node": {**good["packages"]["node"], "generated": bad}}},
+            "malformed",
+        )
+    yield (
+        "dealt not generated",
+        {**good, "packages": {"node": {**good["packages"]["node"], "generated": gen[1:]}}},
+        "doesn't generate",
+    )
+    wider = {"node": {**good["packages"]["node"], "generated": [*gen, "n.x_g__mutmut_1"]}}
+    yield "files scope short", {**good, "packages": wider}, "leaves out"
     extra = [*good["shards"][:1], {**good["shards"][1], "gateway": ["g"]}]
     yield "unplanned package", {**good, "shards": extra}, "doesn't"
     yield "names not strings", {**good, "shards": [{"node": [1, 2]}, {"node": [3, 4]}]}, "malformed"
@@ -165,6 +202,12 @@ def _bad_plans():
 def test_load_plan_rejects_malformed_plans(tmp_path, why, plan, match):
     with pytest.raises(mutation.GateError, match=match):
         mutation.load_plan(write(tmp_path / "plan.json", plan))
+
+
+def test_load_plan_accepts_a_functions_plan_that_leaves_mutants_out(tmp_path):
+    plan = plan_of({"node": names("n.x_f", 2)}, 1, scope="functions")
+    plan["packages"]["node"]["generated"] = sorted([*names("n.x_f", 2), "n.x_g__mutmut_1"])
+    assert mutation.load_plan(write(tmp_path / "plan.json", plan)) == plan
 
 
 def test_load_plan_missing_or_unreadable(tmp_path):
@@ -217,7 +260,7 @@ def test_mutant_names_checks_the_helpers_answer(monkeypatch, answer, match):
     with pytest.raises(mutation.GateError, match=match):
         mutation.mutant_names("node", ["a.py"])
     monkeypatch.setattr(mutation, "_helper", lambda pdir, args: {"a.py": ["z", "b"], "c.py": ["a"]})
-    assert mutation.mutant_names("node", ["a.py", "c.py"]) == ["a", "b", "z"]
+    assert mutation.mutant_names("node", ["a.py", "c.py"]) == {"a.py": ["b", "z"], "c.py": ["a"]}
 
 
 def test_helper_names_match_mutmuts_own_generator(monkeypatch):
@@ -270,7 +313,7 @@ def test_helper_main(tmp_path, monkeypatch, capsys):
                 str(
                     write(
                         tmp_path / "w.json",
-                        {"files": ["f"], "planned": ["a", "b"], "wanted": ["a"]},
+                        {"files": ["f"], "generated": ["a", "b"], "wanted": ["a"]},
                     )
                 ),
             ]
@@ -290,8 +333,8 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     pf = write(tmp_path / "plan.json", plan)
     seen = []
 
-    def fake_package(pkg, files, ns, planned):
-        assert sorted(planned) == sorted(names("n.x_f", 6))
+    def fake_package(pkg, files, ns, generated):
+        assert generated == sorted(names("n.x_f", 6))
         seen.append((pkg, files, ns))
         return counts(killed=len(ns), total=len(ns))
 
@@ -327,7 +370,7 @@ def test_shard_package(tmp_path, monkeypatch, outcome):
     def fake_helper(d, args):
         assert args[0] == "stats" and json.loads(Path(args[1]).read_text()) == {
             "files": ["seriatim_node/a.py"],
-            "planned": [*ns, "n.x_f__mutmut_3"],
+            "generated": [*ns, "n.x_f__mutmut_3"],
             "wanted": ns,
         }
         return answer[outcome]
@@ -371,7 +414,7 @@ def test_merge_sums_the_shards_per_package(two_shards):
         for p, ns in plan["shards"][1].items()
     }
     put(frags, 1, fragment(plan, 1, s1))
-    results = mutation.merge(frags, pf, RUN, OK_NEEDS)
+    results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files")
     assert results == {"node": ((5 - 1) / 5, 5), "gateway": ((3 - 1) / 3, 3)}
 
 
@@ -389,7 +432,7 @@ def test_merge_equals_the_single_runner_score(two_shards):
                                  total=plan["packages"][p]["mutants"]))
         for p in plan["packages"]
     }  # fmt: skip
-    assert mutation.merge(frags, pf, RUN, OK_NEEDS) == single
+    assert mutation.merge(frags, pf, RUN, OK_NEEDS, "files") == single
 
 
 def _bad_merges(plan):
@@ -431,7 +474,7 @@ def test_merge_fails_closed(two_shards):
         for k, doc in docs.items():
             put(frags, k, doc)
         with pytest.raises(mutation.GateError, match=match):
-            mutation.merge(frags, pf, RUN, OK_NEEDS)
+            mutation.merge(frags, pf, RUN, OK_NEEDS, "files")
         assert why
 
 
@@ -440,12 +483,12 @@ def test_merge_rejects_an_unreadable_report_and_a_plan_from_another_run(two_shar
     (frags / "x").mkdir(parents=True)
     (frags / "x" / "s.json").write_text("{")
     with pytest.raises(mutation.GateError, match="unreadable"):
-        mutation.merge(frags, pf, RUN, OK_NEEDS)
+        mutation.merge(frags, pf, RUN, OK_NEEDS, "files")
     for other in ("124.1", "123.0"):  # another run; an attempt before the plan's
         with pytest.raises(mutation.GateError, match="from run 123.1"):
-            mutation.merge(frags, pf, other, OK_NEEDS)
+            mutation.merge(frags, pf, other, OK_NEEDS, "files")
     with pytest.raises(mutation.GateError, match="--run"):
-        mutation.merge(frags, pf, "123", OK_NEEDS)
+        mutation.merge(frags, pf, "123", OK_NEEDS, "files")
 
 
 def test_merge_accepts_the_plan_after_re_run_failed_jobs(two_shards):
@@ -453,10 +496,10 @@ def test_merge_accepts_the_plan_after_re_run_failed_jobs(two_shards):
     plan, pf, frags = two_shards
     put(frags, 0, fragment(plan, 0))
     put(frags, 1, fragment(plan, 1))
-    assert mutation.merge(frags, pf, "123.2", OK_NEEDS)
+    assert mutation.merge(frags, pf, "123.2", OK_NEEDS, "files")
     put(frags, 1, fragment(plan, 1, run="123.2"))  # a report claiming another attempt
     with pytest.raises(mutation.GateError, match="another plan or run"):
-        mutation.merge(frags, pf, "123.2", OK_NEEDS)
+        mutation.merge(frags, pf, "123.2", OK_NEEDS, "files")
 
 
 def test_same_run():
@@ -469,11 +512,11 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
     plan, pf, frags = two_shards
     put(frags, 0, fragment(plan, 0))
     put(frags, 1, fragment(plan, 1))
-    assert mutation.merge(frags, pf, RUN, OK_NEEDS)
+    assert mutation.merge(frags, pf, RUN, OK_NEEDS, "files")
     lying = json.loads(pf.read_text())
     lying["packages"]["gateway"]["mutants"] = 4
     with pytest.raises(mutation.GateError, match="once each"):
-        mutation.merge(frags, write(pf, lying), RUN, OK_NEEDS)
+        mutation.merge(frags, write(pf, lying), RUN, OK_NEEDS, "files")
 
 
 @pytest.mark.parametrize(
@@ -525,7 +568,7 @@ def test_main_merge(two_shards, monkeypatch, capsys):
     put(frags, 0, fragment(plan, 0))
     s1 = {p: counts(survived=len(ns), total=len(ns)) for p, ns in plan["shards"][1].items()}
     put(frags, 1, fragment(plan, 1, s1))
-    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN]
+    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
     monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
     assert mutation.main(argv) == 1  # half survived: below 75 %
     out = capsys.readouterr().out
@@ -540,13 +583,22 @@ def test_main_merge_with_nothing_to_mutate(tmp_path, monkeypatch, capsys):
     skipped = json.dumps({**OK_NEEDS, "mutation-shard": {"result": "skipped"}})
     monkeypatch.setenv("NEEDS", skipped)
     empty = write(tmp_path / "plan.json", plan_of({}, 0))
-    argv = ["--merge", str(tmp_path / "none"), "--plan-file", str(empty), "--run", RUN]
+    argv = [
+        "--merge",
+        str(tmp_path / "none"),
+        "--plan-file",
+        str(empty),
+        "--run",
+        RUN,
+        "--scope",
+        "files",
+    ]
     assert mutation.main(argv) == 0
     assert mutation.NOTHING_CHANGED in capsys.readouterr().out
     no_code = write(tmp_path / "plan2.json", plan_of({"node": []}, 0))
     argv[3] = str(no_code)
     assert mutation.main(argv) == 0
-    assert "no mutable code" in capsys.readouterr().out
+    assert "no mutants in scope" in capsys.readouterr().out
 
 
 def test_main_needs_a_mode():
@@ -557,3 +609,219 @@ def test_main_rejects_score_with_base(tmp_path, capsys):
     """Overseer F5: --score with --base is an error, as in the one-machine CLI."""
     assert mutation.main(["--score", str(tmp_path / "x.json"), "--base", "0" * 40]) == 1
     assert "not both" in capsys.readouterr().out
+
+
+def test_merge_rejects_a_plan_of_another_scope(two_shards):
+    """#240: a push to main must score the files scope; a PR plan can't stand in for it."""
+    plan, pf, frags = two_shards
+    put(frags, 0, fragment(plan, 0))
+    put(frags, 1, fragment(plan, 1))
+    with pytest.raises(mutation.GateError, match="scope is files, not functions"):
+        mutation.merge(frags, pf, RUN, OK_NEEDS, "functions")
+    assert mutation.main(["--merge", str(frags), "--plan-file", str(pf), "--run", RUN]) == 1
+
+
+# --- the changed-function scope (#240) ------------------------------------------------------
+
+SEP = mutation.SEP
+
+BEFORE = """\
+import functools
+
+LIMIT = 3
+
+
+def plain(x):
+    return x + 1
+
+
+@functools.cache
+def decorated(x):
+    return x * 2
+
+
+def doomed(x):
+    return x - 1
+
+
+def old_name(x):
+    return x > 0
+
+
+class Box:
+    size = 1
+
+    def method(self, x):
+        return x + self.size
+
+    def other(self, x):
+        return x - self.size
+
+
+def last(x):
+    return x or 0
+"""
+
+
+def git(repo: Path, *args: str) -> str:
+    r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """A repository with node/seriatim_node/m.py committed as BEFORE; returns (repo, base)."""
+    root = tmp_path / "repo"
+    (root / "node" / "seriatim_node").mkdir(parents=True)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "t@example.invalid")
+    git(root, "config", "user.name", "t")
+    git(root, "config", "commit.gpgsign", "false")
+    (root / "node" / "seriatim_node" / "m.py").write_text(BEFORE)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    monkeypatch.chdir(root)
+    return root, git(root, "rev-parse", "HEAD")
+
+
+def commit(root: Path, files: dict[str, str | None]) -> None:
+    for rel, text in files.items():
+        if text is None:
+            (root / rel).unlink()
+        else:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "change")
+
+
+def fake_mutmut(monkeypatch, per_key: int = 2):
+    """mutant_names as mutmut names them: <module>.<key>__mutmut_<n>, per_key per function."""
+
+    def names_for(pkg, files):
+        out = {}
+        for f in files:
+            module = f.removesuffix(".py").replace("/", ".")
+            keys = mutation.function_spans(Path(pkg, f).read_text(), f)
+            out[f] = sorted(f"{module}.{k}__mutmut_{i}" for k in keys for i in range(per_key))
+        return out
+
+    monkeypatch.setattr(mutation, "mutant_names", names_for)
+
+
+def scoped_keys(plan: dict) -> set[str]:
+    return {mutation.mutant_key(m) for s in plan["shards"] for m in s.get("node", [])}
+
+
+def test_function_spans_cover_functions_methods_and_decorators():
+    spans = mutation.function_spans(BEFORE, "m.py")
+    assert spans["x_decorated"] == [(10, 12)]  # from the decorator line
+    assert spans[f"x{SEP}Box{SEP}method"] == [(26, 27)]
+    assert "x_functools" not in spans and "x_LIMIT" not in spans
+    nested = "class A:\n    class B:\n        def f(self):\n            pass\n"
+    assert mutation.function_spans(nested, "n.py") == {}  # mutmut leaves nested classes alone
+    twice = (
+        "class P:\n    @property\n    def v(self):\n        return 1\n\n"
+        "    @v.setter\n    def v(self, x):\n        pass\n"
+    )
+    assert mutation.function_spans(twice, "p.py") == {f"x{SEP}P{SEP}v": [(2, 4), (6, 8)]}
+    asyn = "async def go():\n    return 1\n"
+    assert mutation.function_spans(asyn, "a.py") == {"x_go": [(1, 2)]}
+    with pytest.raises(mutation.GateError, match="can't parse"):
+        mutation.function_spans("def (:\n", "bad.py")
+
+
+def test_our_keys_match_mutmuts_own_names(monkeypatch):
+    """Every mutant mutmut generates for gate.py and proxy.py maps to a function or method
+    the AST walk finds, so the filter never falls back to whole-file by accident."""
+    monkeypatch.chdir(ROOT / "node")
+    for f in ("seriatim_node/gate.py", "seriatim_node/proxy.py"):
+        got = helper.names([f])[f]
+        spans = mutation.function_spans(Path(f).read_text(encoding="utf-8"), f)
+        assert got and {mutation.mutant_key(m) for m in got} <= set(spans)
+
+
+@pytest.mark.parametrize(
+    ("why", "edit", "want"),
+    [
+        ("a changed method", lambda s: s.replace("x + self.size", "x + 2 * self.size"),
+         {f"x{SEP}Box{SEP}method"}),
+        ("a changed function", lambda s: s.replace("return x + 1", "return x + 2"), {"x_plain"}),
+        ("a changed decorator", lambda s: s.replace("@functools.cache", "@functools.lru_cache"),
+         {"x_decorated"}),
+        ("module-level code only", lambda s: s.replace("LIMIT = 3", "LIMIT = 4"), set()),
+        ("a class attribute only", lambda s: s.replace("size = 1", "size = 2"), set()),
+        ("a renamed function", lambda s: s.replace("def old_name", "def new_name"),
+         {"x_new_name"}),
+        # A deletion touches the lines either side of it: here the blank line before it and
+        # old_name's def, so old_name counts in (the filter errs toward mutating more).
+        ("a deleted function", lambda s: s.replace("def doomed(x):\n    return x - 1\n\n\n", ""),
+         {"x_old_name"}),
+        ("a function's last line", lambda s: s.replace("    return x or 0\n", "    pass\n"),
+         {"x_last"}),
+        ("a new function", lambda s: s + "\n\ndef fresh(x):\n    return -x\n", {"x_fresh"}),
+    ],
+    ids=lambda v: v if isinstance(v, str) else "",
+)  # fmt: skip
+def test_functions_scope_keeps_only_the_touched_functions(repo, monkeypatch, why, edit, want):
+    root, base = repo
+    commit(root, {"node/seriatim_node/m.py": edit(BEFORE)})
+    fake_mutmut(monkeypatch)
+    plan = mutation.make_plan(base, RUN, "functions")
+    info = plan["packages"]["node"]
+    assert scoped_keys(plan) == want, why
+    assert info["mutants"] == 2 * len(want)
+    assert len(info["generated"]) > info["mutants"]  # the file's other functions stay out
+    files_plan = mutation.make_plan(base, RUN, "files")  # main's backstop: the whole file
+    assert files_plan["packages"]["node"]["mutants"] == len(info["generated"])
+
+
+def test_functions_scope_counts_a_new_or_moved_file_whole(repo, monkeypatch):
+    root, base = repo
+    commit(root, {"node/seriatim_node/m.py": None, "node/seriatim_node/moved.py": BEFORE,
+                  "node/seriatim_node/fresh.py": "def a(x):\n    return x\n"})  # fmt: skip
+    fake_mutmut(monkeypatch)
+    plan = mutation.make_plan(base, RUN, "functions")
+    info = plan["packages"]["node"]
+    assert info["files"] == ["seriatim_node/fresh.py", "seriatim_node/moved.py"]
+    assert info["mutants"] == len(info["generated"]) == 2 * (1 + 7)
+
+
+def test_functions_scope_keeps_mutants_it_cannot_attribute(repo, monkeypatch):
+    """A mutant whose key names no function of its file (module-level code, should a mutmut
+    version mutate it) always counts: the filter fails toward mutating more."""
+    root, base = repo
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("LIMIT = 3", "LIMIT = 4")})
+    monkeypatch.setattr(
+        mutation,
+        "mutant_names",
+        lambda pkg, files: {files[0]: ["seriatim_node.m.x_plain__mutmut_1",
+                                       "seriatim_node.m.x_LIMIT__mutmut_1"]},
+    )  # fmt: skip
+    plan = mutation.make_plan(base, RUN, "functions")
+    assert plan["shards"] == [{"node": ["seriatim_node.m.x_LIMIT__mutmut_1"]}]
+
+
+def test_functions_scope_with_no_touched_function_plans_no_shards(repo, monkeypatch, tmp_path):
+    root, base = repo
+    commit(root, {"node/seriatim_node/m.py": BEFORE.replace("LIMIT = 3", "LIMIT = 4")})
+    fake_mutmut(monkeypatch)
+    out = tmp_path / "plan.json"
+    argv = ["--plan", str(out), "--base", base, "--run", RUN, "--scope", "functions"]
+    assert mutation.main(argv) == 0
+    plan = mutation.load_plan(out)
+    assert plan["shards"] == [] and plan["packages"]["node"]["mutants"] == 0
+
+
+def test_touched_lines(repo):
+    root, base = repo
+    text = BEFORE.replace("return x + 1", "return x + 2").replace("LIMIT = 3\n", "")
+    commit(root, {"node/seriatim_node/m.py": text})
+    # LIMIT's line was deleted (touches the lines either side); plain's return changed.
+    assert mutation.touched_lines(base, "node/seriatim_node/m.py") == {2, 3, 6}
+    with pytest.raises(mutation.GateError, match="40-character"):
+        mutation.touched_lines("HEAD", "node/seriatim_node/m.py")
+    with pytest.raises(mutation.GateError, match="git diff failed"):
+        mutation.touched_lines("b" * 40, "node/seriatim_node/m.py")
+    with pytest.raises(mutation.GateError, match="git diff failed"):
+        mutation.added_files("b" * 40)

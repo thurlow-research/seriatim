@@ -295,7 +295,8 @@ jobs:
           PY
 
   # The mutation gate, sharded (#239; TD-slice-1 Appendix B): mutation-plan lists the changed
-  # files' mutants and deals them into at most 8 shards, mutation-shard runs each shard on its
+  # files' mutants, keeps those in scope (#240: a PR's changed functions; on main, all of
+  # them) and deals them into at most 8 shards, mutation-shard runs each shard on its
   # own runner, and mutation (the job name the ci rollup needs, unchanged) merges and scores them. A whole-run timeout
   # fails a job; it never counts as a pass.
   mutation-plan:
@@ -319,6 +320,9 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           RUN: ${{ github.run_id }}.${{ github.run_attempt }}
+          # #240: a pull request mutates only the functions its diff touches; a push to
+          # main mutates its changed files whole, the backstop.
+          SCOPE: ${{ github.event_name == 'pull_request' && 'functions' || 'files' }}
         run: |
           set -euo pipefail
           base="${PR_BASE:-$PUSH_BEFORE}"
@@ -326,7 +330,7 @@ jobs:
             base="$(git rev-parse HEAD^1)"
           fi
           uv run --frozen python -I tools/ci/mutation.py --plan "$RUNNER_TEMP/mutation-plan.json" \
-            --base "$base" --run "$RUN" --github-output "$GITHUB_OUTPUT"
+            --base "$base" --run "$RUN" --scope "$SCOPE" --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: mutation-plan
@@ -395,13 +399,14 @@ jobs:
         with:
           pattern: mutation-shard-*
           path: ${{ runner.temp }}/shards
-      - name: Mutation score >= 75 % on the changed files
+      - name: Mutation score >= 75 % on the changed functions (PR) or files (main)
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUN: ${{ github.run_id }}.${{ github.run_attempt }}
+          SCOPE: ${{ github.event_name == 'pull_request' && 'functions' || 'files' }}
         run: >-
           python3 -I tools/ci/mutation.py --merge "$RUNNER_TEMP/shards"
-          --plan-file "$RUNNER_TEMP/plan/mutation-plan.json" --run "$RUN"
+          --plan-file "$RUNNER_TEMP/plan/mutation-plan.json" --run "$RUN" --scope "$SCOPE"
 
   contract-lint:
     runs-on: ubuntu-latest

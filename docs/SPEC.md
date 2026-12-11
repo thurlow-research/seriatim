@@ -2600,8 +2600,16 @@ command output, and never just says "tests pass".
 ### 8.2 Mutation testing
 
 - **REQ-61. Mutation score.**
-  - mutmut, pinned to one major version (`mutmut>=3.3,<4`), runs on the Python files a PR
-    changes under `node/` and `gateway/`.
+  - mutmut, pinned to one major version (`mutmut>=3.3,<4`), runs on the Python code a
+    change touches under `node/` and `gateway/`.
+  - **Scope** (ruled, #240). **A pull request** mutates only the functions and methods
+    whose lines its diff touches (decorators included; a deletion touches the lines either
+    side of it), and every mutant of a file it adds. A moved or renamed file counts as
+    added. A mutant the gate can't attribute to a function or method of its file, such as
+    module-level code, always counts. **A push to main** mutates its changed files whole,
+    as the backstop: an untouched function whose tests a PR weakened fails main's run
+    after the merge. The score, the threshold and every fail-closed rule are the same for
+    both.
   - **Score** = (killed + per-mutant timeouts) ÷ (all mutants − skipped). Survivors, mutants
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
@@ -2618,7 +2626,8 @@ command output, and never just says "tests pass".
     the planned mutants.
   - **Nothing to score.** A PR that changes no Python file under `node/` or `gateway/`, or
     whose changed files have no mutable code (mutmut generates no mutants, such as for a
-    version-only change), passes with a visible notice. It never computes a score from zero
+    version-only change), or whose diff touches no function or method (a constant only),
+    passes with a visible notice. It never computes a score from zero
     mutants. mutmut then exits non-zero and writes no export, so the gate decides "no
     mutants" from mutmut's own per-file records (in sharded CI, from the plan's own
     generation of the mutants); a failed run that did generate mutants,
