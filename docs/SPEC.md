@@ -845,9 +845,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       call writes again; after any other failure before the rename, memory and the file are
       as the previous call left them.
   - **Epoch and revision.** The state carries two values, persisted with it, so an
-    observer can always order what it sees. The one exception is an `offline` the
-    ownership check refused (below): its new epoch, at `revision: 0`, is held in memory
-    only until a later call writes it, so status can show an epoch the file does not hold:
+    observer can always order what it sees. There are two exceptions, and in each the new
+    epoch, at `revision: 0`, is held in memory only until a later call writes it, so status
+    can show an epoch the file does not hold: a fail-closed start from a lost or unreadable
+    state (below), and an `offline` the ownership check refused (below):
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
       every recovery from a lost or unreadable state (below), and by every `offline` held
       in memory only because the ownership check refused its directory (below), each such
@@ -972,7 +973,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **A missing state directory is the install step's to recreate** (TD-slice-4c §2.1).
       Its parent is an administrator's, so the service account cannot create it there. In
       production a write to a missing directory fails before the rename (500 `INTERNAL`,
-      "state directory missing: re-run the install step"), and the node stays offline. The
+      "state directory missing: re-run the install step") and changes nothing: the node
+      keeps the state it had, so one that started offline stays offline, while an online
+      node whose directory was removed stays online after a refused `offline`. A start
+      with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
       `init-state` as the service account (REQ-57, REQ-58). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
@@ -1021,8 +1025,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **sidecar-side recovery:** after corruption, `online` reports `revision: 1` in a new
     epoch, and so does `offline`, staying offline (the gateway side is GA, in S8); in test
     mode `online` also recreates a missing directory, while in production a write to a
-    missing directory fails (500 `INTERNAL`, the node stays offline) until the install
-    step and `init-state` recreate it;
+    missing directory fails (500 `INTERNAL`, the node keeps the state it had) until the
+    install step and `init-state` recreate it;
   - a repeated `online` on an online node writes nothing and keeps `revision`;
   - gated admin requests (`/api/create`, an unknown endpoint) get `NODE_OFFLINE`, while
     ungated admin requests are served;

@@ -141,8 +141,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   service account cannot create it there (`/var/lib` is root's, and so are its macOS and
   Windows counterparts; a directory Windows let it create would inherit its parent's ACL,
   not REQ-57's). Decided: in production a write to a missing directory is `FailedBefore`
-  (500 `INTERNAL`, "state directory missing: re-run the install step"), and the node stays
-  offline as it started; the install scripts' step (create the directory as an
+  (500 `INTERNAL`, "state directory missing: re-run the install step"), and the live state
+  stays as it was: a node that started offline stays offline, and an online node whose
+  directory was removed stays online after that `offline` (#243 F16); a start with the
+  directory still missing fails closed. The install scripts' step (create the directory as an
   administrator, then `init-state` as the service account, REQ-57, REQ-58) is the
   recovery. In test mode (`SERIATIM_NODE_STATE_DIR` under a temporary directory) the write
   recreates it with mode 0700, so AS16 tests REQ-19a's recovery there. The SPEC's sentence
@@ -195,7 +197,8 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   A write that fails before the rename is checked against the directory again (#243 F4):
   if the directory is refused by then, the result is the refusal (`offline` in memory
   only, `online` refused), not the I/O error. A missing directory, or one that still
-  passes, keeps the write's own `FailedBefore`.
+  passes, keeps the write's own `FailedBefore`, which leaves the live state as it was
+  (online stays online, #243 F16).
   A change after that second check is one the next start meets, as any later change is.
   A missing directory is looked up once: production answers `NO_DIRECTORY` from that
   lookup, and test mode's `write_atomic` creates it, which the second check covers. A
