@@ -837,11 +837,23 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       keeps running, and may still reach Ollama afterwards, because a body is buffered after
       admission (REQ-20). The switch never claims otherwise.
     - **Concurrent calls** are serialised by the admin lock. Once each call has finished,
-      memory and disk hold the state of the last call to commit.
-  - **Epoch and revision.** The state carries two persisted values, so an observer can
-    always order what it sees:
+      memory and disk hold the state of the last call, if it succeeded. If the last call
+      answered 500, memory holds what its error says and the file may not match it: an
+      `offline` refused by the ownership check is in memory only, and an `online` refused
+      after the rename leaves memory as the previous call left it (offline, for instance)
+      while the file may say online. In those two cases `persisted` is false, so the next
+      call writes again; after any other failure before the rename, memory and the file are
+      as the previous call left them.
+  - **Epoch and revision.** The state carries two values, persisted with it, so an
+    observer can always order what it sees. There are two exceptions, and in each the new
+    epoch, at `revision: 0`, is held in memory only until a later call writes it, so status
+    can show an epoch the file does not hold: a fail-closed start from a lost or unreadable
+    state (below), and an `offline` the ownership check refused (below):
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
-      every recovery from a lost or unreadable state (below). It is never reused, and a
+      every recovery from a lost or unreadable state (below), and by every `offline` held
+      in memory only because the ownership check refused its directory (below), each such
+      call another. A new epoch is never one used before, though a restart after such an
+      `offline` may return to the epoch its file holds; a
       random epoch is never the zero epoch (32 zeros), which only S4a's staged state used.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
@@ -883,13 +895,21 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the process's effective uid and has no group or other permission bit, and every parent
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
-      the bit, and the state is treated as unreadable (below). The switch runs the same
-      check before every write and never writes to a directory it refuses: `online`
-      fails (500 `INTERNAL`) with the state unchanged, and `offline` takes effect in
-      memory only, not persisted, and also answers 500, as the next start is offline
-      anyway. In test mode only the directory itself is
-      checked. On Windows the installer's ACL (REQ-57) is not checked by
-      the sidecar;
+      the bit, and the state is treated as unreadable (below). A directory that can't be
+      looked up (a parent denying access) fails the check too; it is not taken for a
+      missing one. The switch runs the same check before every write, and again once the
+      file is in place, so a change made while it writes is caught: it never writes to a
+      directory it refuses before the write, and never reports a write that a refused
+      directory holds. On POSIX the second check judges, through one handle on the
+      directory, both the directory and the file in it, which must hold exactly what was
+      written, so a directory replaced during the write is refused as well. `online` fails
+      (500 `INTERNAL`) with memory unchanged (refused after the rename, the file may now
+      say online: see the failures below), and `offline` takes effect in memory only, not persisted, and also answers 500, its
+      error saying to put the directory right and re-send `offline` before any restart (a
+      start while the directory stays refused is offline anyway, but one after it is put
+      right reads whatever file is there, which may be the old one). In test mode only the
+      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked
+      by the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
       runs in from S4a-5;
@@ -917,11 +937,26 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         the flush were one call, so the sidecar decides which side of the rename it is on by
         checking whether the temporary file still exists.
     - **A failure before the rename** gets 500 `INTERNAL`. Neither the file nor memory
-      changes, and the temporary file is removed.
+      changes, and the temporary file is removed, except for an `offline` whose directory
+      the ownership check now refuses: that `offline` takes effect in memory only (below).
     - **A failure after the rename** (the directory fsync) gets 500 `INTERNAL` too. The
       file may already hold the new state, so memory takes the new state as well, and an
       `ERROR` says the change may not survive a power loss. Re-sending the same call is
-      safe, because it is idempotent.
+      safe, because it is idempotent. An `offline` the ownership check refuses (above) is
+      answered the same way, and its `ERROR` says the change is in memory only: refused
+      before the write, or after a write that failed before the rename, nothing was
+      written; refused by the check after the rename, the
+      file may hold the offline, but a refused directory is no record to rely on, so it
+      counts as not persisted and the next call writes again. Held in memory only, that
+      `offline` begins a **new epoch** with `revision: 0`, as a fail-closed start does, so
+      the file an ordinary restart reads once the directory is put right is a different
+      epoch, which the gateway reconciles (REQ-42a), never a lower revision it would
+      ignore. An `online` refused after the rename leaves memory as it was, though the
+      file may now say online. After the write, the check also confirms that the state
+      file's name still holds the file it read back (the same inode, size and timestamps),
+      so a file restored, removed, or rewritten in a way that changes its size or
+      timestamps meanwhile refuses the call too. A same-size rewrite within one timestamp
+      tick is not seen: that residual window is accepted, as for any change after the check.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:
@@ -935,11 +970,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (`revision: 1`), and the node returns to service. The gateway accepts it, because the
       epoch is new (REQ-42a), whatever revision it held before. An explicit `offline` call
       also writes a fresh file (`revision: 1`), keeping the node offline with the
-      operator's reason.
+      operator's reason. Either needs a directory the ownership check accepts: into one it
+      refuses, `online` answers 500 and the node stays offline (above).
     - **A missing state directory is the install step's to recreate** (TD-slice-4c §2.1).
       Its parent is an administrator's, so the service account cannot create it there. In
       production a write to a missing directory fails before the rename (500 `INTERNAL`,
-      "state directory missing: re-run the install step"), and the node stays offline. The
+      "state directory missing: re-run the install step") and changes nothing: the node
+      keeps the state it had, so one that started offline stays offline, while an online
+      node whose directory was removed stays online after an `offline` that fails with
+      that error, whichever
+      lookup before the rename finds it gone. A start
+      with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
       `init-state` as the service account (REQ-57, REQ-58). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
@@ -954,11 +995,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
       node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
-      where the lock directory is on a tmpfs. There are two exceptions, both on a power
-      loss: after a write that failed after the rename (above: the call got 500 and an
-      `ERROR` was logged), and on a macOS file system that refuses `F_FULLFSYNC` (above). In
-      both the last change may be lost, so the node may come back in the state before it
-      (online, if that was it).
+      where the lock directory is on a tmpfs, provided the last call succeeded. There are
+      three exceptions. Two are on a power loss: after a write that failed after the rename
+      (above: the call got 500 and an `ERROR` was logged), and on a macOS file system that
+      refuses `F_FULLFSYNC` (above). In both the last change may be lost, so the node may
+      come back in the state before it (online, if that was it). The third is a call
+      refused by the ownership check (above, 500): if the directory is put right and the
+      node restarts before the call is re-sent, it reads the file that is there, which may
+      be online. Re-send `offline` before any restart.
 
   *Tests:* AS1–AS20:
   - offline refuses new gated work with `NODE_OFFLINE`, while a request already admitted
@@ -985,8 +1029,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **sidecar-side recovery:** after corruption, `online` reports `revision: 1` in a new
     epoch, and so does `offline`, staying offline (the gateway side is GA, in S8); in test
     mode `online` also recreates a missing directory, while in production a write to a
-    missing directory fails (500 `INTERNAL`, the node stays offline) until the install
-    step and `init-state` recreate it;
+    missing directory fails (500 `INTERNAL`, the node keeps the state it had) until the
+    install step and `init-state` recreate it;
   - a repeated `online` on an online node writes nothing and keeps `revision`;
   - gated admin requests (`/api/create`, an unknown endpoint) get `NODE_OFFLINE`, while
     ungated admin requests are served;
@@ -1562,10 +1606,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
            the held observation (any revision is accepted, because the epoch is new) and the
            node leaves reconciling. If it shows yet another epoch, or fails, the read is
            retried up to 3 times, 1 s apart.
-        4. **Not yet routable.** A new epoch means the sidecar restarted or recovered, so its
-           models may have changed. On leaving reconciling, its `lists_model` becomes
-           `unknown` and it is routed to only after its `/api/tags` is refreshed (below),
-           whatever its state was before.
+        4. **Not yet routable.** A new epoch means the sidecar restarted, recovered or held
+           an `offline` in memory only, so its models may have changed. On leaving
+           reconciling, its `lists_model` becomes `unknown` and it is routed to only after
+           its `/api/tags` is refreshed (below), whatever its state was before.
         5. **Bounded.** After those retries the node stays reconciling, out of routing, and
            the regular 15 s status read tries again. No answer from before the new epoch can
            end reconciliation, because every read in it was started after the epoch was
@@ -2618,8 +2662,27 @@ command output, and never just says "tests pass".
 ### 8.2 Mutation testing
 
 - **REQ-61. Mutation score.**
-  - mutmut, pinned to one major version (`mutmut>=3.3,<4`), runs on the Python files a PR
-    changes under `node/` and `gateway/`.
+  - mutmut, pinned to one major version (`mutmut>=3.3,<4`), runs on the Python code a
+    change touches under `node/` and `gateway/`.
+  - **Scope** (ruled, #240). **A pull request** mutates only the functions and methods
+    whose lines its diff touches (decorators included). A function counts when its new
+    lines hold an added or changed line, or its lines at the merge base held a removed or
+    changed one, or an insertion landed between two of its lines there, or one of its
+    unchanged lines was outside every span of the same function or method (class and name)
+    there (so a method
+    moved to another class, or whose class was renamed, counts though none of its own lines
+    changed); a deletion also
+    touches the lines either side of it. Every mutant of a file
+    the PR adds counts. A moved or renamed file counts as
+    added. A mutant the gate can't attribute to a function or method of its file, such as
+    module-level code, always counts. A file whose diff the gate can't map to lines (no
+    hunk, a lone carriage return on either side, or a merge-base version that doesn't
+    parse) counts whole. **A push to main** mutates its changed files whole, as the
+    backstop: the mutants of an untouched function in a file the PR changed, whose tests
+    the PR weakened, are scored in main's run after the merge. That run fails only if the
+    package's score falls below 75 %, so a weakened test can still pass it. A PR that
+    weakens tests only (no file under `node/` or `gateway/`) is not scored by either run.
+    The score, the threshold and every fail-closed rule are the same for both.
   - **Score** = (killed + per-mutant timeouts) ÷ (all mutants − skipped). Survivors, mutants
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
@@ -2630,12 +2693,26 @@ command output, and never just says "tests pass".
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
     mutants).
-  - **Nothing to score.** A PR that changes no Python file under `node/` or `gateway/`, or
-    whose changed files have no mutable code (mutmut generates no mutants, such as for a
-    version-only change), passes with a visible notice. It never computes a score from zero
-    mutants. mutmut then exits non-zero and writes no export, so the gate decides "no
-    mutants" from mutmut's own per-file records; a failed run that did generate mutants,
-    or a missing export after a successful run, still fails.
+  - **CI may shard the run** (#239). Each shard counts its own mutants in the export's
+    format, from mutmut's records, and the gate scores the sum per package. A missing,
+    failed, duplicated or foreign shard fails the job, and so do counts that don't add up to
+    the planned mutants.
+  - **Nothing to score.** Four cases pass with a visible notice, and none computes a
+    score from zero mutants:
+    - the change adds or modifies no Python file under `node/` or `gateway/` (a moved file
+      counts at its destination; a change that only deletes files has none);
+    - its changed files have no mutable code (mutmut generates no mutants, such as for a
+      version-only change);
+    - on a PR, its changed files generate mutants but none is in scope (the diff touches no
+      function or method, such as a constant only);
+    - mutants are run, but every one is skipped, so the score's denominator is zero.
+
+    In sharded CI the plan decides the first from the changed-file list and the next two
+    from its own generation of the mutants, and no shard runs. The fourth is decided after
+    the run: shards run, and the merge finds no mutant left to score once the skipped ones
+    are removed. In the one-machine run, mutmut exits non-zero and writes no export when it
+    generates no mutants, so the gate decides from mutmut's own per-file records. A failed
+    run that did generate mutants, or a missing export after a successful run, still fails.
   - **How it runs** (TD-slice-1 Appendix B): from each package directory, with `only_mutate`
     set to the changed files, and with `tests/` and `contract/` staged beside the mutated
     code, so every test result really comes from a mutant.
@@ -2857,8 +2934,12 @@ command output, and never just says "tests pass".
         the PR body has a line `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
 
       The separator may be ` - ` or ` — `. The human-proxy confirms each waiver at review.
-      The PR body reaches the script only through `env:`. `ci.yml` also runs on the
-      `edited` event, so adding a waiver line re-runs the check. A base TD written before
+      The PR body reaches the script only through `env:`. The job reads the pull
+      request's current body from the API when it runs, not the event's copy, so after
+      adding a waiver line, re-running the failed jobs of the head's run re-checks it
+      (`ci.yml` doesn't run on `edited`, so a body edit never starts a second run; #239).
+      Deleting a waiver line re-runs nothing; the human-proxy's review covers that.
+      A base TD written before
       this check existed has no `Enforced:` line and counts as `no`.
     - **On a push to `main`** the removal and enforcement checks are skipped, with a
       visible notice. `main` changes only by pull request, whose run enforced them, and a
@@ -3056,7 +3137,16 @@ command output, and never just says "tests pass".
   (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
-  CI runs on every pull request and on every push to `main`. The security
+  **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
+  `mutation`; `ci` doesn't list them, because `mutation` always runs and fails unless
+  `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
+  no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
+  its notice.
+
+  CI runs on every pull request (`opened`, `synchronize`, `reopened`) and on every push to
+  `main`, with one run per head: a newer push to the same pull request cancels its run in
+  progress, and a body edit starts no run (the waiver rule above). Nor does a retarget to
+  another base: push, or close and reopen the PR, to run CI against the new base. The security
   scanners also run weekly on a schedule, to catch newly disclosed vulnerabilities in pinned
   dependencies. Actions are pinned by commit SHA, and dependencies are locked (`uv.lock`).
 

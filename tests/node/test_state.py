@@ -308,8 +308,17 @@ def test_directory_problem_is_none_on_windows(tmp_path):
 
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
 def test_directory_problem_names_a_directory_it_cannot_check(tmp_path):
-    problem = state.directory_problem(tmp_path / "gone", True, platform="linux")
-    assert problem is not None and problem.startswith("cannot check ")
+    def denied(path):
+        raise PermissionError(13, "Permission denied")
+
+    problem = state.directory_problem(tmp_path, True, platform="linux", lstat=denied)
+    assert isinstance(problem, str) and problem.startswith("cannot check ")
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_directory_problem_takes_a_gone_directory_for_absent_not_a_problem(tmp_path):
+    """#243 F17, round 10: absence at the ownership lookup is `GONE`, never a refusal."""
+    assert state.directory_problem(tmp_path / "gone", True, platform="linux") is state.GONE
 
 
 @pytest.mark.td("AS11")
@@ -591,6 +600,21 @@ def test_ownership_check_error_is_unreadable(sdir):
 
     result = state.load(sdir, test_mode=True, platform="linux", lstat=boom, euid=1000)
     assert isinstance(result, Lost) and result.reason == "state file unreadable"
+
+
+def test_a_parent_gone_at_the_ownership_lookup_is_missing(sdir):
+    """#243 F17, round 10 (self-review): in production the parents are looked up too, and
+    one not found means the directory is gone at its path: `GONE`, so `MISSING`."""
+
+    def parent_gone(path: Path) -> os.stat_result:
+        if path == sdir:
+            return os.stat_result((D | 0o700, 0, 0, 1, 1000, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(2, "No such file or directory")
+
+    seams = {"platform": "linux", "lstat": parent_gone, "euid": 1000}
+    assert state.directory_problem(sdir, False, **seams) is state.GONE
+    result = state.load(sdir, test_mode=False, **seams)
+    assert isinstance(result, Lost) and result.reason == state.MISSING
 
 
 def test_init_state_fails_on_a_directory_the_sidecar_would_refuse(sdir, monkeypatch):

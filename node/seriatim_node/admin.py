@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import sys
 import time
 from collections.abc import Callable, Coroutine
@@ -64,7 +63,11 @@ async def _to_completion[T](work: Coroutine[Any, Any, T]) -> T:
 @dataclass(frozen=True)
 class Result:
     """A call's outcome. `error` is set for a failed write (500 `INTERNAL`); `state` is then
-    what memory holds afterwards: unchanged before the rename, the new state after it."""
+    what memory holds afterwards. That follows the write result, not the side of the rename:
+    `FailedBefore` leaves memory unchanged (for a refused `online`, even after the rename,
+    when the file may say online); `FailedAfter` publishes the new state, including an
+    `offline` the ownership check refused before or after the rename (in memory only, in a
+    new epoch at revision 0, #243 F9)."""
 
     state: st.AdminState
     changed: bool
@@ -199,15 +202,24 @@ class AdminSwitch:
     async def _persist_and_publish(self, cur: st.AdminState, new: st.AdminState) -> Result:
         written = await anyio.to_thread.run_sync(self._write, new)
         if isinstance(written, st.FailedBefore):
+            if written.disk_changed:
+                self._persisted = False  # the file may no longer match memory: a call rewrites
             log.error("admin state not changed: %s", written.error)
             return Result(cur, changed=False, error=written.error)
+        if isinstance(written, st.FailedAfter) and not written.written:
+            # In memory only, so a new epoch at revision 0, as a fail-closed start has
+            # (#243 F9): kept in the file's epoch, the next start could read a lower revision
+            # of that epoch, which the gateway ignores (REQ-42a), and keep the stale offline.
+            # A new epoch makes whatever the next start reads a different epoch, which the
+            # gateway reconciles. Decided (#243 F9); reply to overrule.
+            new = replace(new, epoch=st.new_epoch(), revision=0)
         # The commit point: one synchronous step, no await between it and the return.
         self._state = new
         self._persisted = isinstance(written, st.Written)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
-            "epoch %s revision %d)",
+            "epoch %s revision %d, was epoch %s revision %d)",
             new.offline,
             new.reason,
             new.changed_by,
@@ -216,7 +228,16 @@ class AdminSwitch:
             cur.changed_by,
             new.epoch,
             new.revision,
+            cur.epoch,
+            cur.revision,
         )
+        if isinstance(written, st.FailedAfter) and not written.written:
+            log.error(
+                "admin state changed to offline=%s in memory only, not persisted: %s",
+                new.offline,
+                written.error,
+            )
+            return Result(new, changed=True, error=written.error)
         if isinstance(written, st.FailedAfter):
             log.error(
                 "admin state changed to offline=%s but may not survive a power loss: %s",
@@ -230,15 +251,95 @@ class AdminSwitch:
         # The startup's ownership check again (#237 F1): a directory it refuses is never
         # written. `online` fails (500) and the node stays as it is, so the switch never
         # reports a recovery the next start would undo. `offline` is published in memory,
-        # not persisted, and still answers 500, as a `FailedAfter` is: the next start reads
-        # that directory as unreadable and starts offline anyway, so an emergency `offline`
-        # takes effect. Decided (#237); reply to overrule. A missing directory is
-        # `write_atomic`'s to report or (test mode) create.
-        if os.path.lexists(self._dir):
-            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
-            if problem is not None:
-                error = f"state directory refused: {problem}"
-                return st.FailedAfter(error) if new.offline else st.FailedBefore(error)
-        return st.write_atomic(
+        # not persisted, and still answers 500, so an emergency `offline` takes effect. A
+        # start while the directory stays refused is offline anyway; once it is put right,
+        # whatever file is there is read, which may be the old one, so the error tells the
+        # operator to re-send `offline` before any restart. Decided (#237); reply to overrule.
+        #
+        # The check runs before the write and again after it (#243 F1), so a directory whose
+        # owner or mode changes while the write is under way is caught too: what is reported
+        # as written was written into a directory that passed once the file was in place. On
+        # POSIX the second check opens the directory once and judges it, and the file in it,
+        # through that handle (`landed_problem`), so a directory replaced by another valid
+        # one during the write is refused too: the file the next start reads must hold
+        # exactly what was written. A change after that is one the next start meets, as
+        # any later change is. A missing
+        # directory is never looked up twice: production reports it here (the install step
+        # recreates it), and test mode's `write_atomic` creates it (0700), which the second
+        # check then covers. A directory found and then gone before the rename (between
+        # this lookup and the next, or after a failed write) is absence too, in either
+        # mode: `NO_DIRECTORY`, live state unchanged (#243 F17). A directory that can't be
+        # looked up at all (a parent denying traversal) is refused, not taken for a missing
+        # one (#243 F2).
+        missing = st.directory_missing(self._dir)
+        if missing is True and not self._test_mode:
+            return st.FailedBefore(st.NO_DIRECTORY)
+        if missing is False:
+            refused = self._refused(new, written=False)
+            if refused is not None:
+                return refused
+        elif missing is not True:
+            return self._refusal(new, missing, written=False)
+        result = st.write_atomic(
             self._dir, new, create_dir=self._test_mode, fs=self._fs, platform=self._platform
+        )
+        if isinstance(result, st.FailedBefore):
+            # A write that failed before the rename, into a directory refused since the
+            # first check, is the refusal (#243 F4): an emergency `offline` is still
+            # published in memory. A directory gone by then answers `NO_DIRECTORY` with the
+            # write's error kept (#243 F17), and live state stays as it was; an ordinary
+            # failure in a directory that passes keeps the write's own error.
+            return self._refused(new, written=False, cause=result.error) or result
+        # A late refusal keeps a failed directory fsync's own error too (#243 F12).
+        cause = result.error if isinstance(result, st.FailedAfter) else None
+        return self._refused(new, written=True, cause=cause) or result
+
+    def _refused(
+        self, new: st.AdminState, *, written: bool, cause: str | None = None
+    ) -> st.FailedBefore | st.FailedAfter | None:
+        """The refusal if the directory is refused now, else None. `cause` is a failed
+        write's own error, kept in the refusal so it isn't lost (#243 F4, F12)."""
+        refused = self._refused_now(new, written=written)
+        if refused is None or cause is None:
+            return refused
+        return replace(refused, error=f"{refused.error} (the write also failed: {cause})")
+
+    def _refused_now(
+        self, new: st.AdminState, *, written: bool
+    ) -> st.FailedBefore | st.FailedAfter | None:
+        missing = st.directory_missing(self._dir)
+        problem: str | st.Absent | None
+        if isinstance(missing, str):
+            problem = missing
+        elif missing:
+            problem = st.GONE
+        elif written and self._platform != "win32":
+            # After the write, judge the directory the path names now, and the file in it,
+            # through one handle (#243 F1): a replaced directory passes a path check alone.
+            problem = st.landed_problem(self._dir, st.encode(new), self._test_mode)
+        else:
+            # Gone by the ownership lookup is `GONE` too (#243 F17, round 10).
+            problem = st.directory_problem(self._dir, self._test_mode, platform=self._platform)
+        if problem is st.GONE:
+            if not written:
+                # Gone before the rename (#243 F17): absence, not a refusal, as at the first
+                # lookup, so the live state stays as it was whichever lookup saw it go.
+                return st.FailedBefore(st.NO_DIRECTORY)
+            problem = "the directory is gone"
+        return None if problem is None else self._refusal(new, problem, written=written)
+
+    def _refusal(
+        self, new: st.AdminState, problem: str, *, written: bool
+    ) -> st.FailedBefore | st.FailedAfter:
+        error = f"state directory refused: {problem}"
+        if not new.offline:
+            if written:
+                error += "; the file there may now say online, but the node stays as it was"
+            return st.FailedBefore(error, disk_changed=written)
+        # After the write the file may hold the offline too, but a refused directory is no
+        # record to rely on: it counts as in memory only, and the next call writes again.
+        return st.FailedAfter(
+            f"{error}; offline is in memory only: put the directory right, then re-send "
+            "offline before any restart",
+            written=False,
         )
