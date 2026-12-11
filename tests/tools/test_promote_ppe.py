@@ -74,9 +74,34 @@ def test_call_returns_the_json_body(fake):
     assert h.seen == [(url, f"Bearer {TOKEN}")]
 
 
-def test_call_returns_none_for_an_empty_body(fake):
-    fake({f"{pp.API}/x": (200, b"", None)})
-    assert pp.call(TOKEN, "GET", "/x") is None
+@pytest.mark.parametrize("body", [b"", b" \r\n"], ids=["empty", "blank"])
+def test_an_empty_body_is_a_named_failure(fake, body):
+    fake({f"{pp.API}/x": (200, body, None)})
+    with pytest.raises(pp.Fail, match=r"^GET /x: the response is empty$"):
+        pp.call(TOKEN, "GET", "/x")
+
+
+def test_main_exits_1_when_the_first_lookup_returns_an_empty_body(fake, monkeypatch, capsys):
+    """Overseer F1 on #273: an empty 200 from the source-branch lookup reached main as None
+    and escaped as a TypeError."""
+    fake({f"{pp.API}/repos/o/r/branches/feat": (200, b"", None)})
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == "error: GET /repos/o/r/branches/feat: the response is empty\n"
+    assert TOKEN not in err
+
+
+@pytest.mark.parametrize("body", [b"null", b"{}", b"[]"], ids=["null", "object", "list"])
+def test_main_exits_1_when_the_first_lookup_has_the_wrong_shape(fake, monkeypatch, capsys, body):
+    """Self-review on #273's fix round: valid JSON of the wrong shape escaped main."""
+    fake({f"{pp.API}/repos/o/r/branches/feat": (200, body, None)})
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == "error: an API response did not have the expected shape\n"
 
 
 @pytest.mark.parametrize(
@@ -95,10 +120,51 @@ def test_a_redirect_is_refused_and_the_token_never_follows_it(fake, code, target
     assert [u for u, _ in h.seen] == [start]
 
 
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_redirect_without_a_location_is_refused_too(fake, code):
+    """Overseer F3 on #273: urllib turns a 3xx with no Location into a plain HTTPError
+    before redirect_request runs, so the refusal must sit in the status handlers."""
+    start = f"{pp.API}/repos/o/r/branches/main"
+    h = fake({start: (code, b"", None)})
+    with pytest.raises(pp.Fail, match=rf"GET /repos/o/r/branches/main: refused an HTTP {code}"):
+        pp.call(TOKEN, "GET", "/repos/o/r/branches/main")
+    assert [u for u, _ in h.seen] == [start]
+
+
 def test_an_http_error_keeps_its_status_and_detail(fake):
     fake({f"{pp.API}/x": (404, b"Not Found", None)})
     with pytest.raises(pp.Fail, match=r"^GET /x: HTTP 404: Not Found$"):
         pp.call(TOKEN, "GET", "/x")
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        (
+            b"<html>\r\n<h1>Bad gateway</h1>\n\tupstream\n</html>\n",
+            "<html> <h1>Bad gateway</h1> upstream </html>",
+        ),
+        (b"", "(empty body)"),
+    ],
+    ids=["multiline", "empty"],
+)
+def test_an_http_error_detail_is_one_line(fake, body, detail):
+    """Overseer F2 on #273: a multiline error body made a multiline diagnostic."""
+    fake({f"{pp.API}/x": (502, body, None)})
+    with pytest.raises(pp.Fail) as e:
+        pp.call(TOKEN, "GET", "/x")
+    assert str(e.value) == f"GET /x: HTTP 502: {detail}"
+
+
+def test_a_multiline_transport_reason_is_one_line(monkeypatch):
+    class Boom:
+        def open(self, req, timeout=None):
+            raise urllib.error.URLError("name lookup\nfailed")
+
+    monkeypatch.setattr(pp, "_OPENER", Boom())
+    with pytest.raises(pp.Fail) as e:
+        pp.call(TOKEN, "GET", "/x")
+    assert str(e.value) == "GET /x: request failed: name lookup failed"
 
 
 @pytest.mark.parametrize(
@@ -170,18 +236,22 @@ def _no_redirect_class(workflow: str):
     return text, ns["NoRedirect"]
 
 
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("location", [True, False], ids=["with-location", "no-location"])
 @pytest.mark.parametrize("workflow", WORKFLOWS)
-def test_each_token_workflow_refuses_redirects(workflow):
+def test_each_token_workflow_refuses_redirects(workflow, location, code):
+    """A redirect exits at once, before the retry loop's URLError handler can retry it;
+    without a Location urllib would otherwise raise a plain HTTPError (overseer F3, #273)."""
     text, cls = _no_redirect_class(workflow)
     assert "urlopen(" not in text
     assert "build_opener(NoRedirect)" in text
     assert text.count("opener.open(req, timeout=30)") == 1
 
     start, target = "https://api.github.com/a", "https://elsewhere.example/b"
-    h = FakeHTTPS({start: (302, b"", target), target: (200, b"{}", None)})
+    h = FakeHTTPS({start: (code, b"", target if location else None), target: (200, b"{}", None)})
     opener = urllib.request.build_opener(cls)
     opener.add_handler(h)
     req = urllib.request.Request(start, headers={"Authorization": f"Bearer {TOKEN}"})
-    with pytest.raises(SystemExit, match="refused an HTTP 302 redirect"):
+    with pytest.raises(SystemExit, match=f"refused an HTTP {code} redirect"):
         opener.open(req, timeout=30)
     assert [u for u, _ in h.seen] == [start]

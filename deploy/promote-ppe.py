@@ -45,11 +45,14 @@ class _Redirect(Exception):
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (#249): urllib's default handler copies the Authorization
-    header into the redirected request, whatever its origin or scheme."""
+    header into the redirected request, whatever its origin or scheme. The status
+    handlers themselves refuse, so a redirect without a Location is refused too."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def http_error_302(self, req, fp, code, msg, headers):
         fp.close()
         raise _Redirect(code)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def _build_opener() -> urllib.request.OpenerDirector:
@@ -57,6 +60,10 @@ def _build_opener() -> urllib.request.OpenerDirector:
 
 
 _OPENER = _build_opener()
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def call(token: str, method: str, path: str, body: dict | None = None):
@@ -77,7 +84,6 @@ def call(token: str, method: str, path: str, body: dict | None = None):
     try:
         with _OPENER.open(req, timeout=30) as r:  # nosec B310 # API is checked https
             raw = r.read()
-            return json.loads(raw) if raw else None
     except _Redirect as e:
         raise Fail(
             f"{method} {path}: refused an HTTP {e.code} redirect "
@@ -85,14 +91,20 @@ def call(token: str, method: str, path: str, body: dict | None = None):
         ) from None
     except urllib.error.HTTPError as e:
         try:
-            detail = e.read().decode(errors="replace")[:300]
+            detail = _one_line(e.read().decode(errors="replace")[:300]) or "(empty body)"
         except (OSError, http.client.HTTPException):  # the error body itself failed
             detail = "(no body)"
         raise Fail(f"{method} {path}: HTTP {e.code}: {detail}") from None
     except urllib.error.URLError as e:
-        raise Fail(f"{method} {path}: request failed: {e.reason}") from None
+        raise Fail(f"{method} {path}: request failed: {_one_line(str(e.reason))}") from None
     except (OSError, http.client.HTTPException) as e:  # timeouts, resets, short reads
         raise Fail(f"{method} {path}: request failed: {type(e).__name__}") from None
+    # Every call here expects a JSON document; an empty 200 would leave the caller
+    # indexing None, so it is a named failure like any other non-JSON response.
+    if not raw.strip():
+        raise Fail(f"{method} {path}: the response is empty")
+    try:
+        return json.loads(raw)
     except ValueError:  # a 200 that isn't JSON, e.g. a proxy's HTML page
         raise Fail(f"{method} {path}: the response is not JSON") from None
 
@@ -226,6 +238,9 @@ def main() -> int:
         return 0
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)
+        return 1
+    except (KeyError, IndexError, TypeError):  # valid JSON of the wrong shape, e.g. null
+        print("error: an API response did not have the expected shape", file=sys.stderr)
         return 1
 
 
