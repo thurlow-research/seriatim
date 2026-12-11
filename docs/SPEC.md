@@ -2808,11 +2808,14 @@ command output, and never just says "tests pass".
     scanner runs on the old dependency set (#252). The `uv run --frozen` and `uv export
     --frozen` steps after it use the lock that step has just checked. A test
     (`tests/tools/test_locked_sync.py`) fails a workflow job that uses the lock without a
-    completed check before it. A check completes only in a step with no `if:` and no
-    `continue-on-error`, in a job without `continue-on-error`; a step that runs even after a
-    failure (`always()`, `failure()`, `cancelled()`) must check the lock itself. The test
-    reads `run:` scripts that call `uv` by that name; it does not follow quoted strings, a
-    `uv` reached through a variable or another script, or a reusable workflow;
+    completed check before it. A check completes for later steps only in a step with no
+    `if:`, no `continue-on-error` and no `|` or `||` that could hide its exit status, in a job
+    without `continue-on-error`; within one step it covers the commands after it. A step that
+    runs even after a failure (`always()`, `failure()`, `cancelled()`) must check the lock in
+    that step. The release scan applies the same rules to `uv build`. The test reads `run:`
+    scripts that call `uv` by that name, as bash runs them; it does not follow quoted strings,
+    a `uv` reached through a variable or another script, a reusable workflow, or a PowerShell
+    step's exit status (only its last command's counts);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
     (#124). Tests aren't type-checked yet;
