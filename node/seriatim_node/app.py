@@ -639,6 +639,9 @@ class _Dispatcher:
             await _send_response(sent, status, headers + (extra_headers or []), body)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(log_fields, type(exc).__name__)
+        except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
+            note_write_failed(log_fields, type(exc).__name__)
+            raise
         finally:
             self.log.emit(
                 level=log_level,
@@ -849,7 +852,7 @@ class _Dispatcher:
         """`POST /seriatim/admin/offline` or `/online` (REQ-19a; TD-slice-4c §2.6). The body
         is read before the admin lock is taken, so a slow client never holds it: at most
         `SWITCH_BODY_LIMIT` bytes (413) within the body timeout (408). Its refusals are
-        `rejected` lines at `INFO`, a failed write `internal_error` at `ERROR`, and a 200 an
+        `rejected` lines at `INFO`, a failed state write `internal_error` at `ERROR`, and a 200 an
         `ok` line at `INFO` (the committed change has its own `WARNING`, §2.2). The 200's
         `reason` and `changed_by` are redacted as status's are (§2.4)."""
         from seriatim_node import status as status_doc  # it imports this module
@@ -980,6 +983,9 @@ class _Dispatcher:
             await _send_response(sent, 200, response_headers, payload)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(fields, type(exc).__name__)
+        except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
+            note_write_failed(fields, type(exc).__name__)
+            raise
         finally:
             self.log.emit(
                 level="INFO",

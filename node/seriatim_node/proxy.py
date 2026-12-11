@@ -559,6 +559,10 @@ class Proxy:
         except Exception as exc:  # the client is gone
             where["client_write_failed"] = True
             where["client_write_failed_reason"] = type(exc).__name__
+        except anyio.get_cancelled_exc_class() as exc:  # the write never finished (#237 F7)
+            where["client_write_failed"] = True
+            where["client_write_failed_reason"] = type(exc).__name__
+            raise
         finally:
             self._emit(where, outcome, result, "INFO", status, "none", None)
 

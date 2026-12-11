@@ -833,3 +833,168 @@ def test_a_switch_request_cancelled_while_its_body_arrives_logs_one_line(tmp_pat
     (line,) = lines
     assert (line["method"], line["outcome"], line["status"]) == ("POST", "cancelled", None)
     assert (line["bytes_in"], line["bytes_out"]) == (10, 0)
+
+
+@pytest.mark.td("AS33")
+@pytest.mark.parametrize(
+    ("body", "outcome", "status", "committed"),
+    [
+        pytest.param(b'{"reason":"maintenance"}', "ok", 200, True, id="the-200"),
+        pytest.param(b'{"reason":', "rejected", 400, False, id="an-error-reply"),
+    ],
+)
+def test_a_switch_request_cancelled_while_its_answer_is_sent_notes_the_failed_write(
+    tmp_path, capsys, body, outcome, status, committed
+):
+    """A shutdown while the answer is being sent (#237 F7): the cancellation still propagates,
+    and the request's one line carries `client_write_failed` (L2, ruled on #60), for the 200
+    and for an error reply through `reply` alike. Nothing was sent, so `bytes_out` is 0."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    switch = AdminSwitch(directory, test_mode=True)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9")
+    app = create_app(
+        settings, gate=ready_gate()[0], exposure=passing_monitor(settings), admin=switch
+    )
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": OFFLINE,
+        "raw_path": OFFLINE.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"x"),
+            (b"content-length", str(len(body)).encode()),
+            (b"x-request-id", b"as33-cancel-send"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [{"type": "http.request", "body": body, "more_body": False}]
+    sending = asyncio.Event()
+    started: list[int] = []
+
+    async def receive():
+        if frames:
+            return frames.pop()
+        await asyncio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        started.append(message["status"])
+        sending.set()
+        await asyncio.sleep(30)  # the client never takes the response start
+
+    async def main():
+        task = asyncio.ensure_future(app(scope, receive, send))
+        await asyncio.wait_for(sending.wait(), WAIT_S)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    capsys.readouterr()
+    asyncio.run(main())
+    assert started == [status]
+    assert switch.offline is committed
+    assert switch.state.revision == (1 if committed else 0)
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-cancel-send"]
+    assert len(lines) == 1
+    (line,) = lines
+    assert (line["method"], line["outcome"], line["status"]) == ("POST", outcome, status)
+    assert (line["client_write_failed"], line["client_write_failed_reason"]) == (
+        True,
+        "CancelledError",
+    )
+    assert (line["bytes_in"], line["bytes_out"]) == (len(body), 0)
+
+
+@pytest.mark.td("AS33")
+def test_a_gated_request_cancelled_while_its_offline_503_is_sent_notes_the_failed_write(
+    tmp_path, capsys
+):
+    """The proxy's refusal before a slot (`_refuse`) sends the switch's `NODE_OFFLINE` 503: a
+    shutdown while it is being sent keeps `outcome: offline` and marks `client_write_failed`
+    on the request's one line (L2; #237 F7), and the cancellation still propagates."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    switch = AdminSwitch(directory, test_mode=True)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9")
+    app = create_app(
+        settings, gate=ready_gate()[0], exposure=passing_monitor(settings), admin=switch
+    )
+    body = b'{"model":"m","messages":[]}'
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/chat",
+        "raw_path": b"/api/chat",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"x"),
+            (b"content-length", str(len(body)).encode()),
+            (b"x-request-id", b"as33-cancel-503"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    sending = asyncio.Event()
+    started: list[int] = []
+
+    async def receive():
+        await asyncio.sleep(30)  # never read: offline refuses before the body
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        started.append(message["status"])
+        sending.set()
+        await asyncio.sleep(30)  # the client never takes the response start
+
+    async def main():
+        stopping = asyncio.Event()
+        ready = asyncio.Event()
+        startup = [{"type": "lifespan.startup"}]
+
+        async def life_receive():
+            if startup:
+                return startup.pop()
+            await stopping.wait()
+            return {"type": "lifespan.shutdown"}
+
+        async def life_send(message):
+            if message["type"] == "lifespan.startup.complete":
+                ready.set()
+
+        life = asyncio.ensure_future(
+            app(
+                {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}},
+                life_receive,
+                life_send,
+            )
+        )
+        await asyncio.wait_for(ready.wait(), WAIT_S)
+        assert (await switch.set_offline("maintenance", None)).error is None
+        task = asyncio.ensure_future(app(scope, receive, send))
+        await asyncio.wait_for(sending.wait(), WAIT_S)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        stopping.set()
+        await asyncio.wait_for(life, WAIT_S)
+
+    capsys.readouterr()
+    asyncio.run(main())
+    assert started == [503]
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-cancel-503"]
+    assert len(lines) == 1
+    (line,) = lines
+    assert (line["outcome"], line["status"], line["bytes_out"]) == ("offline", 503, 0)
+    assert (line["client_write_failed"], line["client_write_failed_reason"]) == (
+        True,
+        "CancelledError",
+    )

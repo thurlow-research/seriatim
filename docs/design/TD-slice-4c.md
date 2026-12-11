@@ -117,8 +117,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   Anything else (a missing or extra key, a wrong type, an epoch that is not 32 lowercase hex
   characters or is the zero epoch, a negative revision, an `offline: false` with a reason,
   a reason the switch's route would refuse, a `since` that is not RFC 3339 in UTC naming a
-  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: what the switch writes, and
-  what the contract's `date-time` accepts, #237 F3), or a string field holding a lone
+  real instant (`2026-12-11T06:45:00Z`, a fraction allowed: the subset of the contract's
+  `date-time` the switch writes, so uppercase `T` and `Z`, at most 9 fraction digits and
+  no leap second, #237 F3), or a string field holding a lone
   surrogate, which status's UTF-8 answer could not encode, #209)
   is unreadable. Decided: strict, because a half-valid file is the case fail-closed exists
   for; reply to overrule.
@@ -387,7 +388,11 @@ silent gap.
   or during the write writes one line too, since the write may still have committed
   (§2.2): `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). A
   cancel scope's cancellation is held off by the shield, so such a call answers and logs
-  as usual. An `infer` key's
+  as usual. A cancellation while the answer (the 200 or an error) is being sent keeps that
+  answer's outcome and status and marks `client_write_failed` on the same line (L2, ruled
+  on #60; #237 F7), and is raised again. The same holds for every ungated reply
+  (`reply`) and every refusal before a slot (the proxy's `_refuse`, which sends the
+  `NODE_OFFLINE` 503). An `infer` key's
   403 is auth's refusal and keeps auth's `forbidden` outcome (TD-slice-2 §2.4). A gated
   request refused by the switch logs `outcome: offline` at `INFO`, as the exposure
   refusals log `exposure` (REQ-22).
@@ -501,7 +506,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
-| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request cancelled during the write (which may have committed) writes one `cancelled` line at `INFO` with the bytes it received (§2.6) | 19a, 22 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request cancelled while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
