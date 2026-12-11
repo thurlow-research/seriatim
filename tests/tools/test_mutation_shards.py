@@ -308,7 +308,7 @@ def test_shard_package(tmp_path, monkeypatch, outcome):
     pdir = tmp_path / "node"
     pdir.mkdir()
     original = '[tool.mutmut]\nonly_mutate = ["seriatim_node/*"]\n'
-    (pdir / "pyproject.toml").write_text(original)
+    (pdir / "pyproject.toml").write_bytes(original.encode())  # LF, as the checkout has it
     ns = ["n.x_f__mutmut_1", "n.x_f__mutmut_2"]
     runs = []
 
@@ -344,7 +344,7 @@ def test_shard_package(tmp_path, monkeypatch, outcome):
     else:
         with pytest.raises(mutation.GateError):
             mutation.shard_package("node", ["seriatim_node/a.py"], ns, [*ns, "n.x_f__mutmut_3"])
-    assert (pdir / "pyproject.toml").read_text() == original
+    assert (pdir / "pyproject.toml").read_bytes() == original.encode()
 
 
 # --- merge ---------------------------------------------------------------------------------
