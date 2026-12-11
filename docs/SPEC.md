@@ -2635,16 +2635,20 @@ command output, and never just says "tests pass".
     format, from mutmut's records, and the gate scores the sum per package. A missing,
     failed, duplicated or foreign shard fails the job, and so do counts that don't add up to
     the planned mutants.
-  - **Nothing to score.** Three cases pass with a visible notice, and none computes a
+  - **Nothing to score.** Four cases pass with a visible notice, and none computes a
     score from zero mutants:
-    - the change touches no Python file under `node/` or `gateway/`;
+    - the change adds or modifies no Python file under `node/` or `gateway/` (a moved file
+      counts at its destination; a change that only deletes files has none);
     - its changed files have no mutable code (mutmut generates no mutants, such as for a
       version-only change);
     - on a PR, its changed files generate mutants but none is in scope (the diff touches no
-      function or method, such as a constant only).
+      function or method, such as a constant only);
+    - mutants are run, but every one is skipped, so the score's denominator is zero.
 
-    In sharded CI the plan decides the first from the changed-file list and the other two
-    from its own generation of the mutants, and no shard runs. In the one-machine run, mutmut exits non-zero and writes no export when it
+    In sharded CI the plan decides the first from the changed-file list and the next two
+    from its own generation of the mutants, and no shard runs. The fourth is decided after
+    the run: shards run, and the merge finds no mutant left to score once the skipped ones
+    are removed. In the one-machine run, mutmut exits non-zero and writes no export when it
     generates no mutants, so the gate decides from mutmut's own per-file records. A failed
     run that did generate mutants, or a missing export after a successful run, still fails.
   - **How it runs** (TD-slice-1 Appendix B): from each package directory, with `only_mutate`

@@ -1809,6 +1809,10 @@ A log line, one per request:
         still binds every report to it.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
+      - **Every mutant skipped.** When shards run but every mutant they report is skipped
+        (`total` equals `skipped`), the score has no denominator. The merge (and `--base`
+        alike) passes that package with the "no mutants to score" notice and computes no
+        score (SPEC REQ-61's fourth nothing-to-score case).
       - Each shard also checks that mutmut's records for the planned files hold exactly the
         mutants the plan saw mutmut generate for them (the plan's `generated` list, in scope
         or not), so a mutant made at run time that the plan never saw can't go unscored.
@@ -1827,9 +1831,8 @@ A log line, one per request:
           span at the merge base, between two of its lines (so extracting a `def` from
           its middle keeps it, overseer F6 on #246), or one of its unchanged lines, mapped
           back through the hunks, lay outside every merge-base span of its own key (so a
-          method moved to another class, whose class was renamed, or whose class header
-          was deleted so it joins a same-named method of the class above, counts though
-          none of its own lines changed, overseer F10 on #246); a pure deletion also
+          method moved to another class or whose class was renamed counts though none of
+          its own lines changed, overseer F10 on #246); a pure deletion also
           touches the new lines on both sides of it. The spans come from `ast`, parsed
           from the file's bytes (so a BOM or a coding line is honoured), for the code
           mutmut mutates: module-level functions and the methods of module-level
@@ -1849,8 +1852,11 @@ A log line, one per request:
           only (nothing in scope); a renamed function; a deleted function; a function's
           deleted last statement; a `def` extracted from inside a function (both kept) and
           one inserted between two functions (only the new one); a method moved to an
-          inserted class, a renamed class and a class header deleted onto a same-named
-          method (each moved method kept); the old-line mapping across an insertion, a
+          inserted class and a renamed class (each moved method kept); a class header
+          deleted onto a same-named method, which checks only the selector's line
+          ownership with a stand-in generator (with pinned mutmut the two methods get the
+          same mutant name, and the plan refuses a repeated name before it selects); the
+          old-line mapping across an insertion, a
           change and a deletion; a new function; a new and
           a moved file (whole); an
           unattributable mutant (kept); a `-diff` attribute, a lone carriage return on
