@@ -52,9 +52,12 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       # The release is built only when uv.lock matches the manifests, so the dependencies CI
-      # tested and audited are the ones the wheel declares (#252; SPEC REQ-68).
+      # tested and audited are the ones the wheel declares (#252; SPEC REQ-68). Offline on
+      # purpose: a current lock needs no network, and a stale one then fails without uv
+      # fetching and running a build backend that no hash pins to read seriatim-node's
+      # metadata.
       - name: uv.lock matches the pyproject manifests
-        run: uv lock --check
+        run: uv lock --check --offline
       # The build backend is installed only from files whose sha256 the committed constraints
       # pin, at the version node/pyproject.toml's [build-system] asks for (#68).
       - name: The build constraints pin node/pyproject.toml's build backend by hash

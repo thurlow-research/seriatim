@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -86,27 +87,139 @@ def test_locked_sync_accepts_a_current_lock(stale: Path) -> None:
     assert done.returncode == 0, done.stderr
 
 
-def _commands(path: Path, verb: str) -> list[str]:
-    """Each `uv <verb>` invocation in a workflow, with its line number."""
+# --- The workflows: every job checks the lock before it uses it -------------------------
+
+_SUBCOMMANDS = {"sync", "run", "export", "lock", "pip", "build", "tool", "venv", "tree"}
+_SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
+
+
+def uv_commands(script: str) -> list[list[str]]:
+    """Each `uv` command in a step's script, as its words from the subcommand on.
+
+    Comments are dropped, backslash continuations joined, and global options before the
+    subcommand (`uv --project x sync`) skipped.
+    """
+    lines = [line.split("#", 1)[0].rstrip() for line in script.splitlines()]
+    joined = "\n".join(lines).replace("\\\n", " ")
     found = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        code = line.split("#", 1)[0]
-        if re.search(rf"\buv {verb}\b", code):
-            found.append(f"{path.name}:{n}: {code.strip()}")
+    for segment in _SEPARATORS.split(joined):
+        words = segment.split()
+        for i, word in enumerate(words):
+            if word != "uv":
+                continue
+            sub = next((j for j in range(i + 1, len(words)) if words[j] in _SUBCOMMANDS), None)
+            if sub is not None:
+                found.append(words[sub:])
     return found
 
 
-def test_every_workflow_sync_is_locked() -> None:
-    syncs = [c for p in sorted(WORKFLOWS.glob("*.yml")) for c in _commands(p, "sync")]
-    assert syncs, "no `uv sync` found: the scan is looking in the wrong place"
-    bad = [c for c in syncs if "--locked" not in c or "--frozen" in c]
-    assert bad == [], f"`uv sync` without --locked: {bad}"
+def lock_problems(workflow: dict, name: str) -> list[str]:
+    """Each place a job uses uv.lock before checking it, or skips the check."""
+    bad = []
+    if "UV_FROZEN" in (workflow.get("env") or {}):
+        bad.append(f"{name}: workflow env sets UV_FROZEN")
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        if "UV_FROZEN" in (job.get("env") or {}):
+            bad.append(f"{name}:{job_id}: job env sets UV_FROZEN")
+        checked = False
+        for n, step in enumerate(job.get("steps") or [], 1):
+            if "UV_FROZEN" in (step.get("env") or {}):
+                bad.append(f"{name}:{job_id} step {n}: env sets UV_FROZEN")
+            for cmd in uv_commands(str(step.get("run") or "")):
+                sub, opts = cmd[0], cmd[1:]
+                where = f"{name}:{job_id} step {n}: uv {' '.join(cmd)}"
+                if sub == "sync" and ("--locked" not in opts or "--frozen" in opts):
+                    bad.append(f"{where}: a sync without --locked")
+                elif "--locked" in opts or (sub == "lock" and "--check" in opts):
+                    checked = True
+                elif (sub in {"run", "export"} or "--frozen" in opts) and not checked:
+                    bad.append(f"{where}: uses uv.lock before the job checks it")
+    return bad
 
 
-def test_the_release_checks_the_lock_before_it_builds() -> None:
-    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-    check = text.find("uv lock --check")
-    build = text.find("uv build")
-    assert check != -1, "release.yml never checks uv.lock"
-    assert build != -1
-    assert check < build, "release.yml checks uv.lock only after it builds"
+def _workflows() -> list[Path]:
+    return sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+
+
+def test_every_workflow_job_checks_the_lock_before_it_uses_it() -> None:
+    bad = []
+    syncs = 0
+    for path in _workflows():
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        bad += lock_problems(workflow, path.name)
+        for job in (workflow.get("jobs") or {}).values():
+            for step in job.get("steps") or []:
+                syncs += sum(c[0] == "sync" for c in uv_commands(str(step.get("run") or "")))
+    assert syncs >= 10, (
+        f"only {syncs} `uv sync` steps found: the scan is looking in the wrong place"
+    )
+    assert bad == []
+
+
+def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
+    job: dict = {"steps": [{"run": r} for r in runs]}
+    if env:
+        job["env"] = env
+    return {"jobs": {"j": job}}
+
+
+@pytest.mark.parametrize(
+    ("workflow", "why"),
+    [
+        (_job("uv sync --frozen", "uv run --frozen pytest"), "a sync without --locked"),
+        (_job("uv sync"), "a sync without --locked"),
+        (_job("uv run --frozen pytest"), "before the job checks it"),
+        (_job("uv export --no-emit-workspace > r.txt"), "before the job checks it"),
+        (_job("uv --project node sync --frozen"), "a sync without --locked"),
+        (_job("echo hi && uv sync --frozen"), "a sync without --locked"),
+        (_job("uv sync \\\n  --frozen"), "a sync without --locked"),
+        (_job("uv run --frozen x", "uv sync --locked"), "before the job checks it"),
+        (_job("uv sync --locked", env={"UV_FROZEN": "1"}), "UV_FROZEN"),
+        ({"env": {"UV_FROZEN": "1"}, "jobs": {}}, "UV_FROZEN"),
+        (
+            {"jobs": {"j": {"steps": [{"run": "uv sync --locked", "env": {"UV_FROZEN": "1"}}]}}},
+            "UV_FROZEN",
+        ),
+    ],
+)
+def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
+    bad = lock_problems(workflow, "w.yml")
+    assert bad, "the scan missed it"
+    assert why in bad[0]
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _job(
+            "uv sync --locked  # comment --frozen", "uv run --frozen pytest", "uv export --frozen"
+        ),
+        _job("uv lock --check --offline", "uv build --package seriatim-node"),
+        _job("uv run --locked pytest"),
+        _job("echo uv --frozen", "python3 -I x.py"),
+        {"jobs": {"j": {"uses": "./other.yml"}}},
+    ],
+)
+def test_the_scan_passes_a_checked_lock(workflow: dict) -> None:
+    assert lock_problems(workflow, "w.yml") == []
+
+
+def test_the_release_checks_the_lock_offline_before_it_builds() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+    builders = []
+    for job_id, job in workflow["jobs"].items():
+        cmds = [
+            (n, c)
+            for n, s in enumerate(job.get("steps") or [])
+            for c in uv_commands(str(s.get("run") or ""))
+        ]
+        builds = [n for n, c in cmds if c[0] == "build"]
+        if not builds:
+            continue
+        builders.append(job_id)
+        checks = [n for n, c in cmds if c[0] == "lock" and "--check" in c and "--offline" in c]
+        assert checks, f"release.yml job {job_id} builds without `uv lock --check --offline`"
+        assert min(checks) < min(builds), (
+            f"release.yml job {job_id} checks uv.lock only after it builds"
+        )
+    assert builders, "release.yml has no `uv build` step"
