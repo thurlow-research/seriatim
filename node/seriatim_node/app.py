@@ -1102,6 +1102,3 @@ def main(argv: Sequence[str] | None = None) -> int:
         date_header=True,
     )
     return 0
-
-
-# #239: a temporary line so CI runs the sharded mutation gate on this file; reverted before submit.
