@@ -599,6 +599,28 @@ def node_status():
 
 
 @pytest.mark.td("ST4")
+@pytest.mark.parametrize(
+    "capacity",
+    [
+        NONE_REPORT,
+        UNAVAILABLE_REPORT,
+        report(Measured("none"), Context(2048, "q8_0", True), MEASURED_AT),
+    ],
+)
+def test_the_capacity_is_the_report_given_for_every_key(capacity):
+    """TD-slice-4b §2.5: the sampler's report, unchanged and unredacted for any key (S4b-R16),
+    and a copy at the top level, so replacing a field in a document never reaches the
+    sampler's cache (`devices` is shared; nothing changes it)."""
+    gate, clock = scenario()
+    kept = copy.deepcopy(capacity)
+    for full in (True, False):
+        doc = document(gate, clock, full=full, capacity=capacity)
+        assert doc["capacity"] == kept
+        doc["capacity"]["source"] = "changed"
+    assert capacity == kept
+
+
+@pytest.mark.td("ST4")
 @pytest.mark.td("AS32")
 def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
     """ST4, as S4c-2c changes it: `admin_state` is the switch's published state, not S4a's

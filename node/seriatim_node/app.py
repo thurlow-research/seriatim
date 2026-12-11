@@ -619,12 +619,14 @@ class _Dispatcher:
         outcome: str = "rejected",
         extra_headers: list[tuple[bytes, bytes]] | None = None,
         envelope: _EnvelopeExtra | None = None,
+        bytes_in: int = 0,
         **log_fields: object,
     ) -> None:
         """Send an ungated error response and log it (`slot_end` is `none`: no slot). The
         dispatcher never reads the body, and no gate was asked. The line is written whatever
         the write does, with the body bytes actually sent (L2). `envelope` holds optional
-        `ErrorEnvelope` fields, such as the 401's `hint`."""
+        `ErrorEnvelope` fields, such as the 401's `hint`. `bytes_in` is the body bytes the
+        caller read before refusing: only the switch reads one (TD-slice-4c §2.6)."""
         status, headers, body = self.errors.response(
             code,
             message,
@@ -647,7 +649,7 @@ class _Dispatcher:
                 status=status,
                 slot_end="none",
                 **_NO_GATE,
-                bytes_in=0,
+                bytes_in=bytes_in,
                 bytes_out=sent.count,
             )
 
@@ -862,11 +864,19 @@ class _Dispatcher:
         method = scope["method"]
         headers = scope["headers"]
         length = declared_length(headers)
+        received = 0
+
+        async def counted() -> MutableMapping[str, Any]:
+            nonlocal received
+            msg = await receive()
+            received += len(msg.get("body", b""))
+            return msg
+
         try:
             if length is not None and length > SWITCH_BODY_LIMIT:
                 raise BodyTooLarge
             body = await read_body(
-                receive, limit=SWITCH_BODY_LIMIT, timeout_s=self.settings.body_timeout_s
+                counted, limit=SWITCH_BODY_LIMIT, timeout_s=self.settings.body_timeout_s
             )
         except BodyTooLarge:
             await self.reply(
@@ -876,6 +886,7 @@ class _Dispatcher:
                 request_id=rid,
                 method=method,
                 extra_headers=[(b"connection", b"close")],
+                bytes_in=received,
                 **where,
             )
             return
@@ -887,6 +898,7 @@ class _Dispatcher:
                 request_id=rid,
                 method=method,
                 extra_headers=[(b"connection", b"close")],
+                bytes_in=received,
                 **where,
             )
             return
@@ -900,14 +912,20 @@ class _Dispatcher:
                 status=None,
                 slot_end="none",
                 **_NO_GATE,
-                bytes_in=0,
+                bytes_in=received,
                 bytes_out=0,
             )
             return
         problem, reason = _switch_body(body, going_offline=going_offline)
         if problem is not None:
             await self.reply(
-                send, ErrorCode.BAD_REQUEST_BODY, problem, request_id=rid, method=method, **where
+                send,
+                ErrorCode.BAD_REQUEST_BODY,
+                problem,
+                request_id=rid,
+                method=method,
+                bytes_in=len(body),
+                **where,
             )
             return
         admin = self.admin
@@ -932,6 +950,7 @@ class _Dispatcher:
                 method=method,
                 log_level="ERROR",
                 outcome="internal_error",
+                bytes_in=len(body),
                 **where,
             )
             return
@@ -1091,6 +1110,17 @@ _SWITCH_PATHS = frozenset({_OFFLINE_PATH, b"/seriatim/admin/online"})
 SWITCH_BODY_LIMIT = 4096  # the switch's body cap, a constant (TD-slice-4c §6)
 
 
+class _RepeatedKey(ValueError):
+    pass
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise _RepeatedKey
+    return doc
+
+
 def _switch_body(body: bytes, *, going_offline: bool) -> tuple[str | None, str | None]:
     """`(problem, reason)` for a switch body (TD-slice-4c §2.6; REQ-19a): `problem` is the
     400's message, or None. `online` takes no body at all. `offline` takes none, or a JSON
@@ -1100,7 +1130,9 @@ def _switch_body(body: bytes, *, going_offline: bool) -> tuple[str | None, str |
     if not going_offline:
         return "online takes no request body", None
     try:
-        doc = json.loads(body.decode("utf-8"))
+        doc = json.loads(body.decode("utf-8"), object_pairs_hook=_no_repeats)
+    except _RepeatedKey:  # as the state file refuses one (TD-slice-4c §2.1)
+        return "the request body repeats a key", None
     except (UnicodeDecodeError, ValueError, RecursionError):
         return "the request body is not valid JSON", None
     if not isinstance(doc, dict):

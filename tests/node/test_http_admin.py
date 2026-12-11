@@ -187,6 +187,7 @@ BAD_BODIES = [
     b"[]",
     b'{"why":"x"}',
     b"\xff\xfe",
+    b'{"reason":"\u0007","reason":"ok"}',  # a repeated key, as the state file refuses
 ]
 GOOD_BODIES = [
     (json.dumps({"reason": "x" * 200}).encode(), "x" * 200),
@@ -219,6 +220,15 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
         assert resp.status_code == 400 and resp.json()["error_code"] == "BAD_REQUEST_BODY", body
     resp = call(car, "POST", OFFLINE, "as20-large", keys.admin, b" " * 4097)
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
+    # chunked, with no declared length: refused once more than 4 KiB has arrived
+    chunks = iter([b" " * 3000, b" " * 3000])
+    resp = httpx.post(
+        car.url + OFFLINE,
+        headers={"x-request-id": "as20-chunked"} | auth(keys.admin),
+        content=chunks,
+        timeout=WAIT_S,
+    )
+    assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
     assert call(car, "POST", ONLINE, "as20-on", keys.admin).status_code == 200
     # AS33's route half: the refusals are at INFO with the request's method; the 400 and 413
     # are `rejected`, and the 403 keeps auth's own `forbidden` (TD-slice-2 §2.4).
@@ -226,14 +236,29 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
         ("as20-infer", "forbidden"),
         ("as20-bad-0", "rejected"),
         ("as20-large", "rejected"),
+        ("as20-chunked", "rejected"),
     ):
         line = log.line(rid)
         assert (line["outcome"], line["level"], line["method"]) == (outcome, "INFO", "POST")
+    # `bytes_in` is the body bytes read: none for the 403, all of a refused body.
+    assert log.line("as20-infer")["bytes_in"] == 0
+    assert log.line("as20-bad-0")["bytes_in"] == len(BAD_BODIES[0])
+    # A 200 is `ok` at INFO with its method (§2.6).
+    for rid, size in (("as20-good-0", len(GOOD_BODIES[0][0] or b"")), ("as20-on", 0)):
+        line = log.line(rid)
+        assert (line["outcome"], line["level"], line["method"], line["status"]) == (
+            "ok",
+            "INFO",
+            "POST",
+            200,
+        )
+        assert line["bytes_in"] == size
 
 
 @pytest.mark.td("AS20")
-def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys):
+def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys, capsys):
     car, _ = started(sidecar, fake_ollama, keys, body_timeout_s=0.5)
+    log = Log(capsys)
     with raw_connect(car.port) as sock:
         sock.sendall(
             b"POST /seriatim/admin/offline HTTP/1.1\r\nHost: x\r\nX-Request-Id: as20-slow\r\n"
@@ -243,6 +268,13 @@ def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys):
         got = read_response(sock)
     assert got.status == 408
     assert json.loads(got.body)["error_code"] == "REQUEST_BODY_TIMEOUT"
+    line = log.line("as20-slow")
+    assert (line["outcome"], line["level"], line["status"], line["bytes_in"]) == (
+        "rejected",
+        "INFO",
+        408,
+        1,
+    )
     assert (
         call(car, "GET", "/seriatim/status", "as20-after", keys.admin).json()["admin_state"][
             "offline"
@@ -384,7 +416,11 @@ def test_offline_comes_first_in_the_refusals(fake_ollama, sidecar, keys):
     assert chat(car, "as5-busy-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
     assert call(car, "POST", ONLINE, "as5-on-3", keys.admin).status_code == 200
     assert chat(car, "as5-busy", keys.infer).json()["error_code"] == "GPU_BUSY"
-    lease.finish(clean=True)
+    lease.finish(clean=False)  # an unclean end: the slot drains (REQ-12a)
+    assert call(car, "POST", OFFLINE, "as5-off-4", keys.admin).status_code == 200
+    assert chat(car, "as5-drain-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert call(car, "POST", ONLINE, "as5-on-4", keys.admin).status_code == 200
+    assert chat(car, "as5-draining", keys.infer).json()["error_code"] == "GPU_BUSY"
 
 
 @pytest.mark.td("AS19")
@@ -502,8 +538,9 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         return result
 
     gate.try_acquire = recording  # type: ignore[method-assign]
-    for i, step in enumerate(STEPS * 2):
-        going_offline = i % 2 == 0
+    # Each step paused once in an `offline` call and once in the `online` call after it.
+    runs = [(step, going_offline) for step in STEPS for going_offline in (True, False)]
+    for i, (step, going_offline) in enumerate(runs):
         before = switch.state.revision
         fs.pause_at, fs.paused, fs.release = step, threading.Event(), threading.Event()
         replies: list[httpx.Response] = []
@@ -519,6 +556,8 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         want_during = "NODE_OFFLINE" if not going_offline else None
         if want_during is None:
             assert during.status_code == 200, step
+            # admitted on the state before the commit: its revision, never the new one
+            assert seen[-1] == (False, before, True), step
         else:
             assert during.json()["error_code"] == want_during, step
         fs.release.set()

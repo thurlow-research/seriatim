@@ -842,7 +842,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     always order what it sees:
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
       every recovery from a lost or unreadable state (below). It is never reused, and a
-      random epoch is never the zero epoch (32 zeros), which only the staged state uses.
+      random epoch is never the zero epoch (32 zeros), which only S4a's staged state used.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
 
@@ -863,8 +863,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Visible.** `/seriatim/status` reports `admin_state` (contract `AdminState`:
     `offline`, `reason`, `since`, `changed_by`, the key id that changed it, `epoch` and
     `revision`), and health reports `offline` (REQ-18).
-    - **Until S4c** (slice S4a), status reports the staged state: online, the zero epoch,
-      revision 0, every other field null (TD-slice-4a §2.2).
+    - **Before S4c-2c** (slices S4a to S4c-2b), status reported a staged state: online, the
+      zero epoch, revision 0, every other field null (TD-slice-4a §2.2). From S4c-2c it
+      reports the switch's published state.
     Health carries no reason text: it is unauthenticated, and the reason is operator
     text (T12). Every change is logged
     at `WARNING`, with the key id, the reason and the previous state.
@@ -1049,8 +1050,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **The admin switch** (slice S4c; TD-slice-4c §2.6): a gated request refused because
     the node is offline has `outcome: offline`, at `INFO`. The switch's own calls are
     logged with their method: a 200 is `ok` and its 400, 408 and 413 `rejected`, at `INFO`;
-    a failed write is `internal_error` at `ERROR`. The change itself is a `WARNING`
-    (REQ-19a).
+    a failed write is `internal_error` at `ERROR`. The change itself is not a request
+    line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
+    the startup's configuration errors are), and it is the one place the operator's reason
+    and the key id appear in the log, since that is the record REQ-19a asks for.
   - **Exposure** (slice S4a; TD-slice-4a §2.1, §2.4):
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal
