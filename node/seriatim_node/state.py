@@ -21,6 +21,8 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -35,6 +37,8 @@ NO_DIRECTORY = "state directory missing: re-run the install step"
 MOVE_RETRIES = 5  # MoveFileExW's retries on a sharing or access-denied error (REQ-19a)
 MOVE_RETRY_S = 0.1
 _EPOCH = re.compile(r"[0-9a-f]{32}")  # fullmatch: no trailing newline
+# RFC 3339 in UTC, as `admin._rfc3339` writes it; a fraction is accepted (fullmatch).
+_SINCE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z", re.ASCII)
 _FIELDS = ("offline", "reason", "since", "changed_by", "epoch", "revision")
 _STALE = re.compile(r"node-state\.json\..+\.tmp")  # fullmatch
 # Windows error codes MoveFileExW's failure is retried on.
@@ -70,17 +74,26 @@ class Written:
 
 @dataclass(frozen=True)
 class FailedBefore:
-    """Failed before the rename: nothing changed, the temporary file is gone."""
+    """Not committed: memory is unchanged, and so is the file unless `disk_changed`. From
+    `write_atomic` it failed before the rename and the temporary file is gone. `disk_changed`
+    is True only for the switch's `online` whose write landed in a directory the ownership
+    check refused afterwards (#243 F1): the file there may now say online."""
 
     error: str
+    disk_changed: bool = False
 
 
 @dataclass(frozen=True)
 class FailedAfter:
-    """Failed after the rename: the file may hold the new state, which may not survive a
-    power loss."""
+    """Failed after the rename, or (`written=False`) published in memory only. After the
+    rename the file may hold the new state, which may not survive a power loss. `written`
+    is False when the change is in memory only: the switch's `offline`
+    into a directory the ownership check refuses (TD §2.1). The file there is then no record
+    to rely on: refused before the rename it is unchanged, refused after it (#243 F3) it may
+    already hold the new state."""
 
     error: str
+    written: bool = True
 
 
 WriteResult = Written | FailedBefore | FailedAfter
@@ -141,6 +154,22 @@ def reason_problem(reason: object) -> str | None:
     return None
 
 
+def since_problem(since: object) -> str | None:
+    """Why `since` is not a timestamp the switch writes, or None: null, or RFC 3339 in UTC
+    naming a real instant (`2026-12-11T06:45:00Z`). This is a strict subset of the
+    contract's `date-time`: uppercase `T` and `Z`, at most 9 fraction digits, no leap
+    second, a year from 0001."""
+    if since is None:
+        return None
+    if not isinstance(since, str) or not _SINCE.fullmatch(since):
+        return "since is not an RFC 3339 UTC timestamp"
+    try:
+        datetime.strptime(since[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return "since is not an RFC 3339 UTC timestamp"
+    return None
+
+
 def decode(data: bytes) -> AdminState:
     """The state in `data`, or `ValueError` naming what is wrong. Strict (TD §2.1): exactly
     the six fields and `format: 1`, each of its type."""
@@ -172,6 +201,8 @@ def decode(data: bytes) -> AdminState:
             except UnicodeEncodeError:
                 raise ValueError(f"{name} has a lone surrogate") from None
     if (problem := reason_problem(doc["reason"])) is not None:
+        raise ValueError(problem)
+    if (problem := since_problem(doc["since"])) is not None:
         raise ValueError(problem)
     epoch = doc["epoch"]
     if not isinstance(epoch, str) or not _EPOCH.fullmatch(epoch) or epoch == ZERO_EPOCH:
@@ -408,6 +439,141 @@ def check_ownership(
     return None
 
 
+class Absent(Enum):
+    """`directory_problem`'s result for a directory gone by the time it is looked up."""
+
+    GONE = "gone"
+
+
+GONE = Absent.GONE
+
+
+def directory_problem(
+    directory: Path,
+    test_mode: bool,
+    *,
+    platform: str = sys.platform,
+    lstat: Callable[[Path], os.stat_result] = os.lstat,
+    euid: int | None = None,
+) -> str | Absent | None:
+    """`check_ownership` on POSIX, with an `OSError` as the problem; None on Windows. Run by
+    the startup read and before every write the switch makes (#237 F1), so a directory the
+    startup refuses is never written to and the switch never reports a recovery the next
+    start would undo.
+
+    A directory (or a parent) gone when the check looks it up is `GONE`, not a problem
+    (#243 F17): absence is absence at whichever lookup sees it, so a directory removed
+    between `directory_missing` and this check is treated as `directory_missing` would."""
+    if platform == "win32":
+        return None
+    try:
+        return check_ownership(directory, test_mode, lstat=lstat, euid=euid)
+    except FileNotFoundError:
+        return GONE
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+
+
+def _read_upto(fd: int, limit: int, read: Callable[[int, int], bytes] | None = None) -> bytes:
+    """Up to `limit` bytes from `fd`, reading until EOF or the limit: one `os.read` may
+    return fewer bytes than asked for without being at the end (#243 F5)."""
+    read = os.read if read is None else read
+    chunks: list[bytes] = []
+    got = 0
+    while got < limit:
+        chunk = read(fd, limit - got)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _identity(s: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What changes when a file is replaced, rewritten in place or has its metadata changed:
+    its inode, size, and modification and change times (#243 F10)."""
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def landed_problem(directory: Path, data: bytes, test_mode: bool) -> str | None:
+    """After a write, on POSIX: None if the directory the path names passes the ownership
+    check and its state file holds exactly `data`, else what is wrong (#243 F1).
+
+    The directory is opened once, without following a symlink, and everything is judged
+    through that handle: its owner and mode come from `fstat`, the file is read relative to
+    it (on to EOF, #243 F5), and the path is then looked up again to confirm it still names
+    the same directory, which must still pass the ownership check as it is then (#243 F1),
+    and the state file's name must still be the file read, unchanged (#243 F10).
+    So a directory replaced while the write was under way (the write landing in the old
+    one, or in the new one and the old one put back) is caught, not just a mode change: what
+    is reported as written is what the next start would read."""
+    # POSIX only (the switch never calls it on Windows), so read the flags with getattr.
+    nofollow = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(directory, flags)
+    except OSError as e:
+        return f"cannot open {directory}: {e}"
+    try:
+        held = os.fstat(dfd)
+        problem = check_ownership(
+            directory, test_mode, lstat=lambda p: held if p == directory else os.lstat(p)
+        )
+        if problem is not None:
+            return problem
+        try:
+            ffd = os.open(FILE_NAME, os.O_RDONLY | nofollow, dir_fd=dfd)
+        except OSError as e:
+            return f"cannot open {directory / FILE_NAME}: {e}"
+        try:
+            read = os.fstat(ffd)
+            if not stat.S_ISREG(read.st_mode):
+                return f"{directory / FILE_NAME} is not a regular file"
+            got = _read_upto(ffd, len(data) + 1)
+        finally:
+            os.close(ffd)
+        if got != data:
+            return f"{directory / FILE_NAME} does not hold what was written"
+        # The final check (#243 F1, second round): the path must still name the directory
+        # read through, and that directory must still pass the ownership check as it is
+        # now, so an owner or mode changed while the file was read is refused too.
+        now = os.lstat(directory)
+        if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
+            return f"{directory} was replaced during the write"
+        # And the name must still be the file read, unchanged (#243 F10): a file restored,
+        # removed, or rewritten so its size or timestamps change, during the read-back, is
+        # what the next start would read. (A same-size rewrite within one timestamp tick
+        # is not seen: the residual window, as for any change after the check.)
+        try:
+            named = os.stat(FILE_NAME, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return f"{directory / FILE_NAME} was removed during the read-back"
+        if _identity(named) != _identity(read):
+            return f"{directory / FILE_NAME} was changed during the read-back"
+        return check_ownership(
+            directory, test_mode, lstat=lambda p: now if p == directory else os.lstat(p)
+        )
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+    finally:
+        os.close(dfd)
+
+
+def directory_missing(directory: Path) -> bool | str:
+    """True if `directory` does not exist, False if it does, else why it can't be looked up
+    (#243 F2). `os.path.lexists` says False for a parent that denies traversal too, which
+    would take a directory that can't be checked for a missing one. Always the real
+    `os.lstat`: `load`'s `lstat` seam is the ownership check's, and existence is looked up
+    on the real disk."""
+    try:
+        os.lstat(directory)
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        return f"cannot check {directory}: {e}"
+    return False
+
+
 def load(
     directory: Path,
     *,
@@ -419,16 +585,19 @@ def load(
     """The persisted state, or `Lost` (REQ-19a: a missing directory or file, or a file that
     can't be read or parsed). A failed ownership check is `state file unreadable`, logged at
     `ERROR` naming the path and the bit (TD §2.1)."""
-    if not os.path.lexists(directory):
+    missing = directory_missing(directory)
+    problem = (
+        missing
+        if isinstance(missing, str)
+        else GONE
+        if missing
+        else directory_problem(directory, test_mode, platform=platform, lstat=lstat, euid=euid)
+    )
+    if problem is GONE:
         return Lost(MISSING, f"{directory} does not exist")
-    if platform != "win32":
-        try:
-            problem = check_ownership(directory, test_mode, lstat=lstat, euid=euid)
-        except OSError as e:
-            problem = f"cannot check {directory}: {e}"
-        if problem:
-            log.error("state directory refused: %s", problem)
-            return Lost(UNREADABLE, problem)
+    if problem:
+        log.error("state directory refused: %s", problem)
+        return Lost(UNREADABLE, problem)
     path = directory / FILE_NAME
     try:
         data = path.read_bytes()

@@ -346,7 +346,10 @@ def test_as22_a_control_key_reaches_no_ollama_route(
     log = Log(capsys)
     for i, (method, path) in enumerate(INFER_PAIRS + NEEDS_ADMIN):
         rid = f"as22-403-{i}"
-        resp = call(car, method, path, rid, [bearer(control)], body_for(method, path))
+        # No body, as A6's and A7's refusals send none: the 403 comes before the body is read,
+        # and on Windows a close with the body unread can reset the connection before the
+        # client reads the refusal (#122, parked). The body plays no part in the scope check.
+        resp = call(car, method, path, rid, [bearer(control)])
         line = log.line(rid)
         doc = assert_refused(
             resp, line, method, "FORBIDDEN_SCOPE", validator=envelope, client="hand"

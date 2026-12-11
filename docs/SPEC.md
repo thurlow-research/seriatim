@@ -837,11 +837,23 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       keeps running, and may still reach Ollama afterwards, because a body is buffered after
       admission (REQ-20). The switch never claims otherwise.
     - **Concurrent calls** are serialised by the admin lock. Once each call has finished,
-      memory and disk hold the state of the last call to commit.
-  - **Epoch and revision.** The state carries two persisted values, so an observer can
-    always order what it sees:
+      memory and disk hold the state of the last call, if it succeeded. If the last call
+      answered 500, memory holds what its error says and the file may not match it: an
+      `offline` refused by the ownership check is in memory only, and an `online` refused
+      after the rename leaves memory as the previous call left it (offline, for instance)
+      while the file may say online. In those two cases `persisted` is false, so the next
+      call writes again; after any other failure before the rename, memory and the file are
+      as the previous call left them.
+  - **Epoch and revision.** The state carries two values, persisted with it, so an
+    observer can always order what it sees. There are two exceptions, and in each the new
+    epoch, at `revision: 0`, is held in memory only until a later call writes it, so status
+    can show an epoch the file does not hold: a fail-closed start from a lost or unreadable
+    state (below), and an `offline` the ownership check refused (below):
     - **`epoch`:** 32 random hex characters. A new epoch is started by `init-state`, and by
-      every recovery from a lost or unreadable state (below). It is never reused, and a
+      every recovery from a lost or unreadable state (below), and by every `offline` held
+      in memory only because the ownership check refused its directory (below), each such
+      call another. A new epoch is never one used before, though a restart after such an
+      `offline` may return to the epoch its file holds; a
       random epoch is never the zero epoch (32 zeros), which only the staged state uses.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
@@ -882,9 +894,21 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the process's effective uid and has no group or other permission bit, and every parent
       up to `/` is owned by uid 0 with no group or other write bit unless it has the sticky
       bit. The group is not checked. A failed check is logged at `ERROR` naming the path and
-      the bit, and the state is treated as unreadable (below). In test mode only the
-      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked by
-      the sidecar;
+      the bit, and the state is treated as unreadable (below). A directory that can't be
+      looked up (a parent denying access) fails the check too; it is not taken for a
+      missing one. The switch runs the same check before every write, and again once the
+      file is in place, so a change made while it writes is caught: it never writes to a
+      directory it refuses before the write, and never reports a write that a refused
+      directory holds. On POSIX the second check judges, through one handle on the
+      directory, both the directory and the file in it, which must hold exactly what was
+      written, so a directory replaced during the write is refused as well. `online` fails
+      (500 `INTERNAL`) with memory unchanged (refused after the rename, the file may now
+      say online: see the failures below), and `offline` takes effect in memory only, not persisted, and also answers 500, its
+      error saying to put the directory right and re-send `offline` before any restart (a
+      start while the directory stays refused is offline anyway, but one after it is put
+      right reads whatever file is there, which may be the old one). In test mode only the
+      directory itself is checked. On Windows the installer's ACL (REQ-57) is not checked
+      by the sidecar;
     - **fixed in production,** like the lock directory. `SERIATIM_NODE_STATE_DIR` can
       change it only in test mode (`ALLOW_UNAUTHENTICATED=true`), which the PPE no longer
       runs in from S4a-5;
@@ -912,11 +936,26 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         the flush were one call, so the sidecar decides which side of the rename it is on by
         checking whether the temporary file still exists.
     - **A failure before the rename** gets 500 `INTERNAL`. Neither the file nor memory
-      changes, and the temporary file is removed.
+      changes, and the temporary file is removed, except for an `offline` whose directory
+      the ownership check now refuses: that `offline` takes effect in memory only (below).
     - **A failure after the rename** (the directory fsync) gets 500 `INTERNAL` too. The
       file may already hold the new state, so memory takes the new state as well, and an
       `ERROR` says the change may not survive a power loss. Re-sending the same call is
-      safe, because it is idempotent.
+      safe, because it is idempotent. An `offline` the ownership check refuses (above) is
+      answered the same way, and its `ERROR` says the change is in memory only: refused
+      before the write, or after a write that failed before the rename, nothing was
+      written; refused by the check after the rename, the
+      file may hold the offline, but a refused directory is no record to rely on, so it
+      counts as not persisted and the next call writes again. Held in memory only, that
+      `offline` begins a **new epoch** with `revision: 0`, as a fail-closed start does, so
+      the file an ordinary restart reads once the directory is put right is a different
+      epoch, which the gateway reconciles (REQ-42a), never a lower revision it would
+      ignore. An `online` refused after the rename leaves memory as it was, though the
+      file may now say online. After the write, the check also confirms that the state
+      file's name still holds the file it read back (the same inode, size and timestamps),
+      so a file restored, removed, or rewritten in a way that changes its size or
+      timestamps meanwhile refuses the call too. A same-size rewrite within one timestamp
+      tick is not seen: that residual window is accepted, as for any change after the check.
     - **At startup** the sidecar reads the file before it admits anything.
     - **Lost or unreadable state fails closed.** A missing directory, a missing file, or a
       file that cannot be read or parsed means **offline**:
@@ -930,11 +969,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (`revision: 1`), and the node returns to service. The gateway accepts it, because the
       epoch is new (REQ-42a), whatever revision it held before. An explicit `offline` call
       also writes a fresh file (`revision: 1`), keeping the node offline with the
-      operator's reason.
+      operator's reason. Either needs a directory the ownership check accepts: into one it
+      refuses, `online` answers 500 and the node stays offline (above).
     - **A missing state directory is the install step's to recreate** (TD-slice-4c §2.1).
       Its parent is an administrator's, so the service account cannot create it there. In
       production a write to a missing directory fails before the rename (500 `INTERNAL`,
-      "state directory missing: re-run the install step"), and the node stays offline. The
+      "state directory missing: re-run the install step") and changes nothing: the node
+      keeps the state it had, so one that started offline stays offline, while an online
+      node whose directory was removed stays online after an `offline` that fails with
+      that error, whichever
+      lookup before the rename finds it gone. A start
+      with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
       `init-state` as the service account (REQ-57, REQ-58). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
@@ -949,11 +994,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
       node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
-      where the lock directory is on a tmpfs. There are two exceptions, both on a power
-      loss: after a write that failed after the rename (above: the call got 500 and an
-      `ERROR` was logged), and on a macOS file system that refuses `F_FULLFSYNC` (above). In
-      both the last change may be lost, so the node may come back in the state before it
-      (online, if that was it).
+      where the lock directory is on a tmpfs, provided the last call succeeded. There are
+      three exceptions. Two are on a power loss: after a write that failed after the rename
+      (above: the call got 500 and an `ERROR` was logged), and on a macOS file system that
+      refuses `F_FULLFSYNC` (above). In both the last change may be lost, so the node may
+      come back in the state before it (online, if that was it). The third is a call
+      refused by the ownership check (above, 500): if the directory is put right and the
+      node restarts before the call is re-sent, it reads the file that is there, which may
+      be online. Re-send `offline` before any restart.
 
   *Tests:* AS1–AS20:
   - offline refuses new gated work with `NODE_OFFLINE`, while a request already admitted
@@ -980,8 +1028,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **sidecar-side recovery:** after corruption, `online` reports `revision: 1` in a new
     epoch, and so does `offline`, staying offline (the gateway side is GA, in S8); in test
     mode `online` also recreates a missing directory, while in production a write to a
-    missing directory fails (500 `INTERNAL`, the node stays offline) until the install
-    step and `init-state` recreate it;
+    missing directory fails (500 `INTERNAL`, the node keeps the state it had) until the
+    install step and `init-state` recreate it;
   - a repeated `online` on an online node writes nothing and keeps `revision`;
   - gated admin requests (`/api/create`, an unknown endpoint) get `NODE_OFFLINE`, while
     ungated admin requests are served;
@@ -1544,10 +1592,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
            the held observation (any revision is accepted, because the epoch is new) and the
            node leaves reconciling. If it shows yet another epoch, or fails, the read is
            retried up to 3 times, 1 s apart.
-        4. **Not yet routable.** A new epoch means the sidecar restarted or recovered, so its
-           models may have changed. On leaving reconciling, its `lists_model` becomes
-           `unknown` and it is routed to only after its `/api/tags` is refreshed (below),
-           whatever its state was before.
+        4. **Not yet routable.** A new epoch means the sidecar restarted, recovered or held
+           an `offline` in memory only, so its models may have changed. On leaving
+           reconciling, its `lists_model` becomes `unknown` and it is routed to only after
+           its `/api/tags` is refreshed (below), whatever its state was before.
         5. **Bounded.** After those retries the node stays reconciling, out of routing, and
            the regular 15 s status read tries again. No answer from before the new epoch can
            end reconciliation, because every read in it was started after the epoch was

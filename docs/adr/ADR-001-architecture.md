@@ -1057,8 +1057,8 @@ components:
       required: [offline, reason, since, changed_by, epoch, revision]
       properties:
         offline: { type: boolean }
-        epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: new on init-state and on every recovery from lost or unreadable state (SPEC REQ-19a) }
-        revision: { type: integer, minimum: 0, description: persisted; starts at 0 in each epoch and increments on every committed change; ordered only within an epoch }
+        epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: new on init-state, on every recovery from lost or unreadable state, and on every offline held in memory only because the ownership check refused the state directory; a restart after such an offline may return to the epoch the file holds (SPEC REQ-19a) }
+        revision: { type: integer, minimum: 0, description: persisted with the state, except that the revision-0 state of a fail-closed start from lost or unreadable state, or of an ownership-refused offline, is held in memory only until the next call writes the epoch; starts at 0 in each epoch and increments on every committed change; ordered only within an epoch }
         reason: { type: [string, 'null'], maxLength: 200, description: null for infer keys (redacted) }
         since: { type: [string, 'null'], format: date-time }
         changed_by: { type: [string, 'null'], description: key id, never the key; null for infer keys (redacted) }

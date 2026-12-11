@@ -110,10 +110,12 @@ POST /seriatim/admin/nodes/node-a/online
 ```
 
 Work already running there finishes, and no new work is admitted; it goes to the other
-machines. The setting is held by the machine's own sidecar, in a state directory on disk, so
-it survives a reboot. If that state is ever lost or damaged, the machine starts offline
-rather than back in service, until someone brings it online. Clients that talk to that
-machine directly are refused too.
+machines. The setting is held by the machine's own sidecar, in a state directory on disk,
+so once a call has succeeded it survives a reboot (on macOS, a power loss on a volume that
+can't flush its drive's cache is the one exception: SPEC REQ-19a). A call that fails (an
+error answer) may not: re-send it before restarting the machine. If that state is ever lost
+or damaged, the machine starts offline rather than back in service, until someone brings it
+online. Clients that talk to that machine directly are refused too.
 
 ## How Seriatim handles it
 
