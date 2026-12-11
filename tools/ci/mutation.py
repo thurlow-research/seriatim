@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Mutation gate (SPEC REQ-61; TD-slice-1 Appendix B). Standard library only.
 
-    mutation.py --base <sha>      run mutmut on the Python files changed since <sha> (one runner)
+    mutation.py --base <sha>      run mutmut on the Python files changed since <sha> (one runner;
+                                  always the files scope, so stricter than a PR's CI run)
     mutation.py --score <file>    only score an existing `mutmut export-cicd-stats` file
 
 CI runs the same gate sharded (#239), in three modes:
@@ -172,8 +173,8 @@ def touched_lines(base: str, path: str) -> set[int]:
     if not SHA_RE.fullmatch(base):
         raise GateError("--base must be a 40-character commit SHA")
     r = subprocess.run(
-        ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
-         f"{base}...HEAD", "--", f":(literal){path}"],
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
+         "--no-renames", "-U0", f"{base}...HEAD", "--", f":(literal){path}"],
         capture_output=True,
         check=False,
     )  # fmt: skip
@@ -365,15 +366,23 @@ def plan_hash(plan: dict[str, object]) -> str:
 
 
 def select(base: str, pkg: str, by_file: dict[str, list[str]], added: set[str]) -> list[str]:
-    """The changed-function scope of one package's mutants."""
+    """The changed-function scope of one package's mutants. A file counts whole when the
+    filter can't map its diff to lines safely: no hunk found for a file git says changed (a
+    mode-only change, or a diff git won't print as text), or a lone CR, where Python and git
+    count lines differently."""
     out: list[str] = []
     for f, names in by_file.items():
         path = f"{pkg}/{f}"
         if path in added:
             out += names
             continue
-        source = Path(pkg, f).read_text(encoding="utf-8")
-        out += in_scope(names, function_spans(source, path), touched_lines(base, path))
+        raw = Path(pkg, f).read_bytes()
+        lines = touched_lines(base, path)
+        if not lines or b"\r" in raw.replace(b"\r\n", b""):
+            print(f"{path}: counted whole (its diff can't be mapped to lines)")
+            out += names
+            continue
+        out += in_scope(names, function_spans(raw.decode("utf-8"), path), lines)
     return sorted(out)
 
 

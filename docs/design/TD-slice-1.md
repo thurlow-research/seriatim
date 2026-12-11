@@ -1783,7 +1783,7 @@ A log line, one per request:
       its total (unchecked mutants), or if the score is below 75 %.
     - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
       threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
-      machine.
+      machine, always in the files scope (below), so a local run is stricter than a PR's.
       - `mutation-plan` lists the changed files' mutants with mutmut's own generator and
         naming (`tools/ci/mutmut_shard.py names`, the only gate code that imports mutmut),
         then keeps those in scope (`--scope`, below). It deals them round-robin, in sorted order, into one shard per 150 mutants, at most 8.
@@ -1822,14 +1822,20 @@ A log line, one per request:
           mutant's key (`x_f`, or `xǁClassǁmethod`) is the part of its name before
           `__mutmut_`, after the last dot;
         - every mutant whose key names no function or method of its file (module-level
-          code, should a mutmut version mutate it), whatever the diff touched.
+          code, should a mutmut version mutate it), whatever the diff touched;
+        - every mutant of a file whose diff it can't map to lines: no hunk header in the
+          diff (run with `--text --no-color`, so a `-diff` attribute or a colour setting
+          can't hide one), or a lone carriage return, where Python and git count lines
+          differently.
         - The plan job prints, per package, how many of the generated mutants are in scope.
           None in scope (a constant-only change): no shards, and the "nothing to score"
           notice.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a new function; a
-          new and a moved file (whole); an unattributable mutant (kept); and that the `ast`
+          new and a moved file (whole); an unattributable mutant (kept); a `-diff`
+          attribute and a lone carriage return (whole); a plan of either wrong scope
+          (refused); and that the `ast`
           keys cover every mutant mutmut names in `gate.py` and `proxy.py`.
       - **One run per head.** `ci.yml` runs on `opened`, `synchronize` and `reopened`, not
         `edited`, so a body edit starts no run. `td-test-ids` reads the PR's current body

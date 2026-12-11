@@ -619,6 +619,12 @@ def test_merge_rejects_a_plan_of_another_scope(two_shards):
     with pytest.raises(mutation.GateError, match="scope is files, not functions"):
         mutation.merge(frags, pf, RUN, OK_NEEDS, "functions")
     assert mutation.main(["--merge", str(frags), "--plan-file", str(pf), "--run", RUN]) == 1
+    pr_plan = {**plan, "scope": "functions"}  # the direction that guards main's backstop
+    pf_pr = write(pf.with_name("pr-plan.json"), pr_plan)
+    for k in (0, 1):
+        put(frags, k, fragment(pr_plan, k))
+    with pytest.raises(mutation.GateError, match="scope is functions, not files"):
+        mutation.merge(frags, pf_pr, RUN, OK_NEEDS, "files")
 
 
 # --- the changed-function scope (#240) ------------------------------------------------------
@@ -825,3 +831,58 @@ def test_touched_lines(repo):
         mutation.touched_lines("b" * 40, "node/seriatim_node/m.py")
     with pytest.raises(mutation.GateError, match="git diff failed"):
         mutation.added_files("b" * 40)
+
+
+def test_a_diff_attribute_or_colour_cannot_hide_the_hunks(repo, monkeypatch):
+    """Self-review F1: `*.py -diff` (or colour) would print no hunk header; with --text and
+    --no-color the hunks are still read, so the changed function stays in scope."""
+    root, base = repo
+    git(root, "config", "color.ui", "always")
+    changed = BEFORE.replace("return x + 1", "return x + 2")
+    commit(root, {".gitattributes": "*.py -diff\n", "node/seriatim_node/m.py": changed})
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {"x_plain"}
+
+
+def test_a_file_whose_diff_has_no_hunk_counts_whole(repo, monkeypatch, capsys):
+    """A file git says changed but whose diff has no hunk (a mode-only change) counts whole."""
+    root, base = repo
+    git(root, "update-index", "--chmod=+x", "node/seriatim_node/m.py")
+    git(root, "commit", "-q", "-m", "mode only")
+    fake_mutmut(monkeypatch)
+    info = mutation.make_plan(base, RUN, "functions")["packages"]["node"]
+    assert info["mutants"] == len(info["generated"]) > 0
+    assert "m.py: counted whole" in capsys.readouterr().out
+
+
+def test_a_file_with_a_lone_cr_counts_whole(repo, monkeypatch):
+    """Self-review F3: Python ends a line at a lone CR and git doesn't, so the spans and the
+    hunks would disagree; such a file counts whole."""
+    root, base = repo
+    text = BEFORE.replace("return x + 1", '"""a\rb"""\n    return x + 2')
+    commit(root, {"node/seriatim_node/m.py": text})
+    fake_mutmut(monkeypatch)
+    info = mutation.make_plan(base, RUN, "functions")["packages"]["node"]
+    assert info["mutants"] == len(info["generated"]) > 0
+
+
+STATIC = """\
+class K:
+    @staticmethod
+    def s(x):
+        return x + 1
+
+    def t(self, x):
+        return x - 1
+"""
+
+
+def test_a_changed_decorator_line_alone_keeps_its_method(repo, monkeypatch):
+    """Self-review F4: mutmut mutates a @staticmethod method; a change to the decorator
+    line alone keeps it in scope."""
+    root, base = repo
+    commit(root, {"node/seriatim_node/k.py": STATIC})
+    base = git(root, "rev-parse", "HEAD")
+    commit(root, {"node/seriatim_node/k.py": STATIC.replace("@staticmethod", "@staticmethod  # x")})
+    fake_mutmut(monkeypatch)
+    assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {f"x{SEP}K{SEP}s"}

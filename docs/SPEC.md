@@ -2606,9 +2606,11 @@ command output, and never just says "tests pass".
     whose lines its diff touches (decorators included; a deletion touches the lines either
     side of it), and every mutant of a file it adds. A moved or renamed file counts as
     added. A mutant the gate can't attribute to a function or method of its file, such as
-    module-level code, always counts. **A push to main** mutates its changed files whole,
-    as the backstop: an untouched function whose tests a PR weakened fails main's run
-    after the merge. The score, the threshold and every fail-closed rule are the same for
+    module-level code, always counts. A file whose diff the gate can't map to lines (no
+    hunk, or a lone carriage return) counts whole. **A push to main** mutates its changed
+    files whole, as the backstop: an untouched function in a file the PR changed, whose
+    tests the PR weakened, fails main's run after the merge. A PR that weakens tests only
+    (no file under `node/` or `gateway/`) is not caught by either run. The score, the threshold and every fail-closed rule are the same for
     both.
   - **Score** = (killed + per-mutant timeouts) ÷ (all mutants − skipped). Survivors, mutants
     with no covering test and suspicious mutants count against the score.
