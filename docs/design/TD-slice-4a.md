@@ -415,8 +415,8 @@ reads, `read` and `read_ollama` ("Fixed by S4a-2").
 
 ```python
 ZERO_EPOCH = "0" * 32
-STAGED_ADMIN_STATE: Mapping[str, object]  # {"offline": False, "reason": None, "since": None,
-#   "changed_by": None, "epoch": ZERO_EPOCH, "revision": 0}
+STAGED_ADMIN_STATE: Mapping[str, object]  # until S4c-2c: {"offline": False, "reason": None,
+#   "since": None, "changed_by": None, "epoch": ZERO_EPOCH, "revision": 0}
 CAPACITY_NOT_BUILT = "capacity probe not built"  # until S4b-4
 
 
@@ -425,7 +425,8 @@ def loaded_models(resp: httpx.Response | None, error: str | None) -> tuple[list[
 async def read(client: httpx.AsyncClient, path: str, limit: int = BODY_LIMIT) -> Read
 async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read, Read]
 def slot_doc(view: SlotView, now: float, *, full: bool) -> dict[str, object]
-def build_status(*, ...) -> dict[str, object]
+def build_status(*, ...) -> dict[str, object]  # from S4c-2c also `admin: AdminState`
+def admin_doc(state: AdminState, *, full: bool) -> dict[str, object]  # from S4c-2c
 ```
 
 - **`staged_capacity`** (until S4b-4, which removes it and `CAPACITY_NOT_BUILT`: from then
@@ -433,9 +434,11 @@ def build_status(*, ...) -> dict[str, object]
   `basis: null`, `devices: []`, `default_num_ctx`, `kv_cache_type` and `flash_attention`
   null, `measured_at` (the request's time) and `error: "capacity probe not built"`. That is
   `Capacity`'s `unavailable` branch exactly (REQ-16: one shape for every failure).
-- **`STAGED_ADMIN_STATE`** (until S4c): online, epoch 32 zeros, revision 0, every other field
-  null, the shape REQ-19a gives a state just after `init-state`. S4c's random epochs are
-  never the zero epoch (§7).
+- **`STAGED_ADMIN_STATE`** (until S4c-2c, which removes it): online, epoch 32 zeros,
+  revision 0, every other field null, the shape REQ-19a gives a state just after
+  `init-state`. S4c's random epochs are never the zero epoch (§7). From S4c-2c
+  `build_status` takes the switch's published `AdminState` as `admin`, and `admin_doc`
+  projects and redacts it (TD-slice-4c §2.4).
 - **`loaded_models`** reads `GET /api/ps` (REQ-17):
   - a JSON object whose `models` is a list of objects → that list, unchanged as JSON values,
     and no error;
@@ -514,8 +517,11 @@ def build_status(*, ...) -> dict[str, object]
   `started_wall`. `build_status` is keyword-only and pure: `node`, `starting` and `slots`
   (read from the gate first), `now` (the gate's monotonic clock, read after the slots, so
   `elapsed_s` is never negative), `wall` (the request's time, for `capacity.measured_at`),
-  the two reads, `exposure` (`monitor.current()`) and `full`. `admin_state` is a fresh copy
-  of `STAGED_ADMIN_STATE`, a read-only mapping.
+  the two reads, `exposure` (`monitor.current()`) and `full`. Until S4c-2c, `admin_state`
+  is a fresh copy of `STAGED_ADMIN_STATE`, a read-only mapping. From S4c-2c `build_status`
+  also requires `admin`, the switch's published `AdminState`, and `admin_state` is
+  `admin_doc(admin, full=full)`: a fresh dict, with `reason` and `changed_by` null unless
+  `full` (TD-slice-4c §2.4).
 - **Rounding.** `elapsed_s` is `round(…, 1)`. `drain_remaining_s` is rounded up to 0.1 s with
   a 1e-9 allowance, so a float such as 0.1 + 0.2 shows as 0.3, not 0.4. Times are RFC 3339
   UTC with milliseconds, rounded to the nearest millisecond (the log's `ts` truncates).

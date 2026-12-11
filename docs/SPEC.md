@@ -1061,7 +1061,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     (L2), as every refusal the node sends does, the gated request's `offline` 503 included. The change itself is not a request
     line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
     the startup's configuration errors are), and it is the one place the operator's reason
-    and the key id appear in the log, since that is the record REQ-19a asks for.
+    appears in the log, since that is the record REQ-19a asks for. The key id appears both
+    there and, for an authenticated switch call, in that call's request line as its
+    `client` (TD-slice-2 §2.5), on its 200 and on its refusals alike.
   - **Exposure** (slice S4a; TD-slice-4a §2.1, §2.4):
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal
