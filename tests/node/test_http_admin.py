@@ -151,6 +151,7 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     )
     line = log.line("as1-nobody")
     assert (line["outcome"], line["status"], line["slot_end"]) == ("offline", 503, "none")
+    assert line["wait_ms"] is None  # no gate was asked (TD-slice-1 §2.3; #237 F20)
     # AS18: gated admin routes and unknown endpoints are refused the same way.
     for i, path in enumerate(("/api/create", "/api/new-feature")):
         resp = call(car, "POST", path, f"as18-{i}", keys.admin, b"{}")
@@ -229,6 +230,9 @@ BAD_BODIES = [
 GOOD_BODIES = [
     (json.dumps({"reason": "x" * 200}).encode(), "x" * 200),
     ('{"reason":"Wartung é ✓ ±"}'.encode(), "Wartung é ✓ ±"),
+    # the limits' edges (#237 F23): 200 characters, not bytes, and a body of exactly 4 KiB
+    (json.dumps({"reason": "é" * 200}, ensure_ascii=False).encode(), "é" * 200),
+    (b'{"reason":"edge"}'.ljust(4096), "edge"),
     (None, None),
     (b"{}", None),
     (b'{"reason":null}', None),

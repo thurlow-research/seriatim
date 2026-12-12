@@ -624,8 +624,8 @@ def test_the_capacity_is_the_report_given_for_every_key(capacity):
 @pytest.mark.td("AS32")
 def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
     """ST4, as S4c-2c changes it: `admin_state` is the switch's published state, not S4a's
-    staged one. AS32's document half: `reason` and `changed_by` are null unless `full`
-    (an `infer` or a `control` key), and the rest is shown to every key."""
+    staged one. AS32's document half: `reason` and `changed_by` are shown only when `full`,
+    and null otherwise (for an `infer` or a `control` key); the rest is shown to every key."""
     gate, clock = scenario()
     shown = {
         "offline": True,

@@ -821,10 +821,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     the gate's lock:
     - **Persist first.** The new state is written and made durable (below) in a worker
       thread (`anyio.to_thread`), holding only the admin lock. Neither the event loop nor
-      the gate's lock is held during that I/O, so admission never waits for a disk. The
-      one change published without being persisted is an `offline` the ownership check
-      refuses: it is held in memory only, in a new epoch, until the directory is put right
-      and the call re-sent (below).
+      the gate's lock is held during that I/O, so admission never waits for a disk. Two
+      changes are published without being confirmed durable, and both answer 500 with
+      `persisted` false (below). A write that **failed after its rename** (the directory
+      fsync) is published at its new revision, in the same epoch: the file may already hold it, but its
+      durability is uncertain. An `offline` the ownership check **refuses** is held in
+      memory only, in a new epoch, until the directory is put right and the call re-sent.
     - **Then publish.** The new state replaces the in-memory one in one synchronous step on
       the event loop. Admission is itself a synchronous check on the event loop (TD-slice-1
       §3.2), so the two never interleave. That step is the **commit point**, and the 200 is

@@ -602,7 +602,7 @@ class Proxy:
             # The admin switch, the exposure refusal, then admission: one synchronous step,
             # with no await between them (TD-slice-4c §3, REQ-19a; TD-slice-4a §2.4).
             if self.admin is not None and self.admin.offline:  # the body is never read
-                outcome.wait_ms = _ms(time.perf_counter() - arrived)
+                # No gate was asked, so wait_ms stays null (TD-slice-1 §2.3, Appendix A).
                 await self._refuse(
                     send,
                     where,
