@@ -18,9 +18,12 @@ refuses to start if any of these holds:
   `devices`, `security_opt`, `cgroup_parent`, `sysctls`, `volumes_from`, `privileged` and the
   rest are refused), or a `deploy` key not on the deploy allowlists;
 - `network_mode` is set to anything but `service:<another service of this project>`;
-- a network or a named volume is external; a network driver is not the default `bridge`,
-  or a network has `driver_opts`; a volume driver is not `local`, or its `driver_opts` are
-  anything but a bind of a device inside ppe/; a mount type is not bind, volume or tmpfs;
+- a network or a named volume is external, or its effective name is not this project's own
+  (`seriatim-ppe_<key>`: an explicit `name:` would reuse, and `down` would remove, another
+  project's resource; `down` and `purge` check this too, before they run); a network driver
+  is not the default `bridge`, or a network has `driver_opts`; a volume driver is not
+  `local`, or its `driver_opts` are anything but a bind of a device inside ppe/; a mount type
+  is not bind, volume or tmpfs;
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
   than 4 CPUs or 6 GiB (a service with no CPU or memory limit is unbounded, so it is refused
   too);
@@ -45,6 +48,14 @@ the named volume `state-a`. When `up` finds no such volume, it creates it with t
 then runs `seriatim-node init-state` in node-a, as a node's install step does, and restarts
 node-a so its startup read finds an online state. An existing volume is left as it is: an
 ordinary start never re-initialises lost state. `purge` deletes the volume.
+
+A first initialisation that is cut short (a failed command, or the guard killed between
+`compose up` and `init-state`) is finished by the next `up`: before `compose up` creates the
+volume, `up` writes `ppe/data/state-a.init-pending`, and removes it only once node-a has
+restarted on the initialised state. While it exists, `up` treats the volume as new: it runs
+`init-state` (which leaves a valid state file as it is) and, if that fails, removes the volume
+again. A volume with no such file was initialised by an earlier `up`, so it is left alone.
+`purge` removes the file with the rest of ppe/data/.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -100,6 +111,7 @@ KEY_IDS = {"infer": "ppe-infer", "admin": "ppe-admin"}  # scope: key id
 PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
 STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
+INIT_PENDING = "state-a.init-pending"  # in DATA_DIR: state-a's first init-state not finished
 INIT_STATE = ("node-a", "python", "-m", "seriatim_node", "init-state")
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
@@ -243,6 +255,7 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
         out.append(f"the CPU limits sum to {cpus:g}, above {MAX_CPUS:g}")
     if memory > MAX_MEMORY:
         out.append(f"the memory limits sum to {memory / 1024**3:.3g} GiB, above 6 GiB")
+    out += namespace_refusals(config)
     for name, net in sorted((config.get("networks") or {}).items()):
         net = net or {}
         if net.get("external"):
@@ -274,6 +287,24 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
             f = (item or {}).get("file")
             if f:
                 out += _host_path(f"{kind[:-1]} {name}: file", str(f), root)
+    return out
+
+
+def namespace_refusals(config: dict) -> list[str]:
+    """A network or named volume whose effective name is not `<project>_<key>`.
+
+    Compose renders each one's `name`. An explicit `name:` outside the project's namespace
+    would make `up` reuse another project's resource and `down` remove it. External ones are
+    refused on their own, and Compose never removes them.
+    """
+    out = []
+    for kind, label in (("networks", "network"), ("volumes", "volume")):
+        for key, item in sorted((config.get(kind) or {}).items()):
+            name = (item or {}).get("name")
+            if name is not None and name != f"{PROJECT}_{key}":
+                out.append(
+                    f"{label} {key}: its name {name} is outside the project's own ({PROJECT}_{key})"
+                )
     return out
 
 
@@ -483,7 +514,12 @@ def up(ci: bool) -> None:
         # Last before `compose up`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
         write_keys(PPE_DIR, DATA_DIR)
-        new_state = not state_volume_exists()
+        pending = DATA_DIR / INIT_PENDING
+        # A volume with the marker beside it is one an earlier `up` made but never finished
+        # initialising (the module's docstring), so it counts as new.
+        new_state = os.path.lexists(pending) or not state_volume_exists()
+        if new_state:
+            _replace(pending, b"", 0o644)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
         try:
@@ -494,11 +530,13 @@ def up(ci: bool) -> None:
                 out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
                 print(f"ppe: {out.strip()}", flush=True)
                 compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
+                pending.unlink()
         except GuardError:
             if new_state:
                 # Not left half-made: the next `up` finds no volume and initialises it.
                 compose("down", "--remove-orphans", file=effective)
                 run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
+                pending.unlink(missing_ok=True)
             raise
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
@@ -510,16 +548,31 @@ def up(ci: bool) -> None:
     print(f"ppe: up, with {', '.join(MODELS)}", flush=True)
 
 
+def checked_down(*flags: str) -> None:
+    """`compose down`, from the rendered configuration once no network or volume it would
+    remove is outside the project's namespace."""
+    config = json.loads(compose("config", "--format", "json", capture=True))
+    problems = namespace_refusals(config)
+    if problems:
+        raise GuardError("refusing to remove:\n  - " + "\n  - ".join(problems))
+    effective, digest = write_checked(config)
+    try:
+        check_unchanged(effective, digest)
+        compose("down", "--remove-orphans", *flags, file=effective)
+    finally:
+        shutil.rmtree(effective.parent, ignore_errors=True)
+
+
 def down(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
-    compose("down", "--remove-orphans")
+    checked_down()
 
 
 def purge(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
-    compose("down", "--remove-orphans", "--volumes")
+    checked_down("--volumes")
     try:
         shutil.rmtree(DATA_DIR)
     except FileNotFoundError:

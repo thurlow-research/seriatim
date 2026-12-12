@@ -2850,7 +2850,10 @@ command output, and never just says "tests pass".
     reservations;
   - a `network_mode` other than `service:<another service of this project>`, such as
     `host` or `container:<name>`;
-  - an external network or an external named volume;
+  - an external network or an external named volume, or a network or named volume whose
+    effective name is not the project's own (`seriatim-ppe_<key>`), since an explicit
+    `name:` would make `up` reuse, and `down` remove, another project's resource. `down`
+    and `purge` render the configuration and check this too, before they remove anything;
   - a network driver other than the default `bridge` (so `host`, `macvlan` and `ipvlan`
     are refused), or any network `driver_opts`;
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
@@ -2914,7 +2917,9 @@ command output, and never just says "tests pass".
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up` runs
       `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
-      `purge` deletes it.
+      `purge` deletes it. A first initialisation that is cut short is finished by the next
+      `up`: `ppe/data/state-a.init-pending` marks the volume as new from just before
+      `compose up` until node-a has restarted on the initialised state.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

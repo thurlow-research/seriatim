@@ -277,6 +277,15 @@ S = "services"
         (lambda c: c.update(configs={"k": {"file": "/etc/passwd"}}), "config k: file /etc/passwd"),
         (lambda c: c.update(secrets={"k": {"file": "/root/.ssh/id"}}), "secret k: file /root"),
         (lambda c: c.update(services={}), "the configuration has no services"),
+        # #250 F27-A: an explicit name outside the project's namespace.
+        (
+            lambda c: c["volumes"].update(cache={"name": "other_data"}),
+            "volume cache: its name other_data is outside the project's own (seriatim-ppe_cache)",
+        ),
+        (
+            lambda c: c["networks"].update(default={"name": "bridge"}),
+            "network default: its name bridge is outside the project's own",
+        ),
     ],
 )
 def test_each_rule_refuses(good, ppe, edit, message):
@@ -437,6 +446,7 @@ class FakeDocker:
         self.started: dict = {}
         self.volumes: set[str] = set()
         self.fail_init = False
+        self.interrupt_init = False
 
     def __call__(self, *cmd: str, capture: bool = False) -> str:
         self.calls.append(cmd)
@@ -446,6 +456,8 @@ class FakeDocker:
             wanted = cmd[cmd.index("--filter") + 1].removeprefix("name=^").removesuffix("$")
             return "".join(f"{v}\n" for v in sorted(self.volumes) if v == wanted)
         if "init-state" in cmd:
+            if self.interrupt_init:  # the guard killed before init-state wrote anything
+                raise KeyboardInterrupt
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
             if self.fail_init:
                 raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
@@ -453,6 +465,7 @@ class FakeDocker:
         if "config" in cmd:
             return json.dumps(self.config)
         if "up" in cmd:
+            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up creates it
             f = Path(cmd[cmd.index("-f") + 1])
             self.started = {
                 "path": f,
@@ -539,6 +552,29 @@ def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypa
     assert docker.calls[-1] == ("docker", "volume", "rm", "-f", "seriatim-ppe_state-a")
     assert not any("pull" in c for c in docker.calls)
     assert "exited 1" in capsys.readouterr().err
+    assert not (isolated / "data" / g.INIT_PENDING).exists()
+
+
+def test_an_interrupted_first_up_is_finished_by_the_next(isolated, good, monkeypatch):
+    """#250 F27-B: `up` killed after `compose up` made the state volume, before init-state
+    ran, leaves a marker; the next `up` runs init-state once, and the one after leaves the
+    volume alone."""
+    docker = FakeDocker(good)
+    docker.interrupt_init = True
+    monkeypatch.setattr(g, "run", docker)
+    with pytest.raises(KeyboardInterrupt):
+        g.main(["up", "--ci"])
+    assert f"{g.PROJECT}_{g.STATE_VOLUME}" in docker.volumes
+    assert (isolated / "data" / g.INIT_PENDING).exists()
+    docker.interrupt_init = False
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert docker.compose_verbs() == ["config", "up", "exec", "up"] + ["exec"] * len(g.MODELS)
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert not (isolated / "data" / g.INIT_PENDING).exists()
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert not any("init-state" in c for c in docker.calls)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
@@ -657,7 +693,7 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert g.main(["down", "--ci"]) == 0
     assert (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0
-    assert docker.compose_verbs() == ["down", "down"]
+    assert docker.compose_verbs() == ["config", "down", "config", "down"]
     assert "--volumes" in docker.calls[-1]
     assert not (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0  # nothing left to delete is fine
@@ -677,13 +713,36 @@ def test_down_and_purge_check_where_they_run(isolated, good, monkeypatch, capsys
     assert (isolated / "data").exists()
     (isolated / ".allowed-host").write_text(g.socket.gethostname())
     assert g.main([command]) == 0
-    assert docker.compose_verbs() == ["down"]
+    assert docker.compose_verbs() == ["config", "down"]
+
+
+@pytest.mark.parametrize("command", ["up", "down", "purge"])
+@pytest.mark.parametrize(
+    ("kind", "key", "name"), [("volumes", "cache", "other_data"), ("networks", "default", "x")]
+)
+def test_a_name_outside_the_namespace_stops_every_command(
+    isolated, good, monkeypatch, capsys, command, kind, key, name
+):
+    """#250 F27-A: up, down and purge refuse before any Compose mutation, so neither
+    `up` reuses nor `down --volumes` deletes another project's volume or network."""
+    good[kind][key] = {"name": name}
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    (isolated / "data" / "ollama").mkdir()
+    assert g.main([command, "--ci"]) == 1
+    assert docker.compose_verbs() == ["config"]
+    assert f"its name {name} is outside the project's own" in capsys.readouterr().err
+    assert (isolated / "data" / "ollama").exists()
 
 
 def test_purge_explains_root_owned_files(isolated, good, monkeypatch, capsys):
     monkeypatch.setattr(g, "run", FakeDocker(good))
 
-    def denied(path):
+    rmtree = g.shutil.rmtree
+
+    def denied(path, **kwargs):
+        if Path(path) != isolated / "data":  # down's private temporary directory
+            return rmtree(path, **kwargs)
         raise PermissionError(path)
 
     monkeypatch.setattr(g.shutil, "rmtree", denied)
