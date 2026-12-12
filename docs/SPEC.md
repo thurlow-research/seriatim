@@ -2827,15 +2827,24 @@ command output, and never just says "tests pass".
     `UV_NO_PROJECT`, `UV_PROJECT`, `UV_WORKING_DIRECTORY` or its alias `UV_WORKING_DIR`, in
     any letter case (Windows reads environment names that way), in any workflow, job or
     step `env` fails the scan.
-    A `uv run --locked` or `uv export --locked` without those checks the lock itself. The
-    release scan applies the same rules to `uv build`. To find lock users, the test reads
+    A `uv run --locked` or `uv export --locked` without those checks the lock itself. Each
+    check must be made on the lock the commit brought: before a job's first completed
+    check, a `uv lock` without `--check`, `--locked` or `--dry-run`, a `uv sync`,
+    `uv run`, `uv export`, `uv tree`, `uv add`, `uv remove` or `uv version` without
+    `--locked` or `--frozen`, or a script that names `uv.lock` in any letter case before
+    its own first check (`git checkout -- uv.lock`, `cp`, a redirect, and also a read such
+    as `cat` or `hashFiles`) fails the scan when a lock check follows it. Since quotes are
+    read through, a `uv` in a quoted string counts as such a command too. The
+    release scan applies the same rules to `uv build`, and the same rewrite rule before
+    its `uv lock --check --offline`. To find lock users, the test reads
     `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
     inside quotes starts no comment), and sees uv invoked as `uv` or `uv.exe` in any
     letter case, bare or by a path; a check is credited only when written as a bare `uv`.
     It does not follow a `uv` reached through a variable, an alias or another script, or a
     reusable workflow or composite action; it doesn't see environment set by a script
-    through `$GITHUB_ENV`; and it doesn't notice a lock rewritten after the check (`uv
-    lock`, `uv add`);
+    through `$GITHUB_ENV`; it doesn't notice a lock rewritten after the job's first
+    completed check, nor at any point by an action a `uses:` step runs or by a command
+    that replaces it without naming it (a whole-tree or glob checkout, a reset, `cp uv.*`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
     (#124). Tests aren't type-checked yet;

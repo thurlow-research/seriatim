@@ -89,7 +89,24 @@ def test_locked_sync_accepts_a_current_lock(stale: Path) -> None:
 
 # --- The workflows: every job checks the lock before it uses it -------------------------
 
-_SUBCOMMANDS = {"sync", "run", "export", "lock", "pip", "build", "tool", "venv", "tree"}
+_SUBCOMMANDS = {
+    "sync",
+    "run",
+    "export",
+    "lock",
+    "pip",
+    "build",
+    "tool",
+    "venv",
+    "tree",
+    "add",
+    "remove",
+    "version",
+}
+# Project commands that resolve the project and may rewrite uv.lock unless told not to.
+_RESOLVES = {"sync", "run", "export", "tree", "add", "remove", "version"}
+# A word naming the lock file: a non-uv command that may replace it (`git checkout`, `cp`).
+_NAMES_LOCK = re.compile(r"(?<![\w.-])uv\.lock\b", re.IGNORECASE)
 _SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
 # A shell comment starts at an unquoted `#` that begins a word; `a#b` and `${#x}` don't.
 _WORD_START = " \t\n;&|()"
@@ -232,6 +249,33 @@ def _is_check(cmd: list[str]) -> bool:
     return "--locked" in opts or (sub == "lock" and "--check" in opts)
 
 
+def _refreshes(cmd: list[str]) -> bool:
+    """uv may rewrite uv.lock: a `uv lock` that isn't a check, or a project command run
+    without `--locked` or `--frozen` (overseer F8, #274). After such a command a lock check
+    passes on the regenerated lock, not on the one the commit brought.
+    """
+    sub, opts = cmd[0], _uv_options(cmd)
+    if _is_check(cmd) or any(
+        o.split("=")[0] in _PRINTS_ONLY or _PRINTS_BUNDLED.fullmatch(o) for o in opts
+    ):
+        return False
+    if sub == "lock":
+        return not {"--check", "--locked", "--dry-run"}.intersection(opts)
+    return sub in _RESOLVES and not {"--locked", "--frozen"}.intersection(opts)
+
+
+def _names_lock(step: dict) -> bool:
+    """The step's script names uv.lock, in any case and outside a comment, before its first
+    lock check, so it may replace the file. A naming after that check (`uv lock --check &&
+    git diff --exit-code uv.lock`) comes after the committed lock was checked."""
+    for segment in _SEPARATORS.split(_code(str(step.get("run") or ""))):
+        if any(_is_check(c) for c in uv_commands(segment)):
+            return False
+        if _NAMES_LOCK.search(segment):
+            return True
+    return False
+
+
 def _completes(step: dict, defaults: dict) -> bool:
     """The step's script is one `&&` list of plain `uv` commands, on one line, in a known shell.
 
@@ -277,6 +321,10 @@ def _env_problems(env: dict | None, where: str) -> list[str]:
     return [f"{where}: env sets {names[k]}" for k in _SKIPS_CHECK_ENV if k in names]
 
 
+_REWRITES = "may rewrite uv.lock before a completed lock check"
+_TOUCHES = "names uv.lock before a completed lock check, so it may replace it"
+
+
 def lock_problems(workflow: dict, name: str) -> list[str]:
     """Each place a job uses uv.lock without a completed check before it.
 
@@ -285,7 +333,11 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
     `_completes` script covers the commands after it. A step that can run after a failure
     (`_after_failure`: any status function but exactly `success()`) must check the lock
     itself. A `uv run --locked`
-    or `uv export --locked` checks the lock itself before it uses it.
+    or `uv export --locked` checks the lock itself before it uses it. Nothing before the
+    first completed check may rewrite the lock (`_refreshes`) or name the file
+    (`_names_lock`), so each check is made on the lock the commit brought (overseer F8).
+    Such a command is reported when a check follows it: in a job that never checks the
+    lock, a `uv` in a quoted string is not taken for a rewrite.
     """
     bad = _env_problems(workflow.get("env"), f"{name}: workflow")
     for job_id, job in (workflow.get("jobs") or {}).items():
@@ -298,16 +350,23 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
             bad.append(f"{name}:{job_id}: a job that uses uv sets continue-on-error")
         checked = False
         uncredited = False  # an earlier check the scan can't establish
+        rewrites: list[str] = []  # before the first completed check, reported at a check
         for n, step in enumerate(steps, 1):
             bad += _env_problems(step.get("env"), f"{name}:{job_id} step {n}:")
             after_failure = _after_failure(step.get("if"))
             here = False  # an established check earlier in this step
+            if not checked and _names_lock(step):
+                rewrites.append(f"{name}:{job_id} step {n}: {_TOUCHES}")
             for cmd in uv_commands(str(step.get("run") or "")):
                 sub, opts = cmd[0], cmd[1:]
                 where = f"{name}:{job_id} step {n}: uv {' '.join(cmd)}"
+                if _refreshes(cmd) and not checked and not here:
+                    rewrites.append(f"{where}: {_REWRITES}")
                 if sub == "sync" and ("--locked" not in opts or "--frozen" in opts):
                     bad.append(f"{where}: a sync without --locked")
                 elif _is_check(cmd):
+                    bad += rewrites
+                    rewrites = []
                     here = here or _completes(step, defaults)
                     checked = checked or _always_reached(step, defaults)
                     uncredited = uncredited or not _always_reached(step, defaults)
@@ -560,6 +619,45 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
     assert why in bad[0]
 
 
+# Overseer F8 (#274): the lock is regenerated, or the file named, before its first check.
+# Reported alongside any other problem the command causes, so not necessarily first.
+@pytest.mark.parametrize(
+    ("workflow", "why"),
+    [
+        (_job("uv lock", "uv sync --locked", "uv run --frozen x"), "may rewrite uv.lock"),
+        (_job("uv lock --upgrade && uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv --offline lock", "uv lock --check"), "may rewrite uv.lock"),
+        (_job("uv add httpx", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv remove httpx", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv version --bump patch", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv tree", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv run python -V", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv export -o r.txt", "uv sync --locked"), "may rewrite uv.lock"),
+        (
+            _steps(
+                {"run": "uv sync --locked", "if": "matrix.a == 1"},
+                {"run": "uv lock"},
+                {"run": "uv sync --locked"},
+            ),
+            "may rewrite uv.lock",
+        ),
+        (_job("git checkout origin/main -- uv.lock", "uv sync --locked"), "names uv.lock"),
+        (_job("cp ci/uv.lock .", "uv sync --locked"), "names uv.lock"),
+        (_job('curl -o "uv.lock" https://example.invalid', "uv sync --locked"), "names uv.lock"),
+        (_job("echo x >uv.lock", "uv sync --locked"), "names uv.lock"),
+        (_job("git show HEAD~1:uv.lock > l", "uv sync --locked"), "names uv.lock"),
+        (_job("git checkout v1 -- UV.LOCK", "uv sync --locked"), "names uv.lock"),
+        (
+            _job("echo \"k=${{ hashFiles('**/uv.lock') }}\" >> o", "uv sync --locked"),
+            "names uv.lock",
+        ),
+        (_job("cat uv.lock && uv lock --check"), "names uv.lock"),
+    ],
+)
+def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: str) -> None:
+    assert any(why in b for b in lock_problems(workflow, "w.yml"))
+
+
 @pytest.mark.parametrize(
     "workflow",
     [
@@ -591,6 +689,18 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
         _job("uv sync --locked", env={"UV_CACHE_DIR": "c"}),
         _job("uvicorn app:x", "uvx ruff check"),
         _job("uv sync --locked -q", "uv run --frozen -v x"),
+        # Overseer F8 (#274): after the first completed check, and what isn't a rewrite.
+        _job("uv sync --locked", "uv lock", "uv run --frozen x"),
+        _job("uv lock --check", "sha256sum uv.lock"),
+        _job("uv lock --dry-run", "uv sync --locked"),
+        _job("uv version --help", "uv lock --help", "uv sync --locked"),
+        _job("echo myuv.lock uv.locks", "uv sync --locked"),
+        _job("ls  # uv.lock", "uv sync --locked"),
+        _job("uv tool run x", "uv pip list", "uv sync --locked"),
+        _job("python3 -c 'print(f\"uv {version} ok\")'"),
+        _job("uv lock", "git diff --exit-code uv.lock"),
+        _job("uv lock --check && git diff --exit-code uv.lock"),
+        _job("uv sync --locked\ncp uv.lock out/"),
     ],
 )
 def test_the_scan_passes_a_checked_lock(workflow: dict) -> None:
@@ -613,18 +723,25 @@ def release_problems(workflow: dict) -> list[str]:
         if job.get("continue-on-error"):
             bad.append(f"job {job_id} sets continue-on-error")
         checked = False
+        rewrites: list[str] = []
         for n, step in enumerate(steps, 1):
             bad += _env_problems(step.get("env"), f"job {job_id} step {n}")
             after_failure = _after_failure(step.get("if"))
             here = False
+            if not checked and _names_lock(step):
+                rewrites.append(f"job {job_id} step {n} {_TOUCHES}")
             for cmd in uv_commands(str(step.get("run") or "")):
                 opts = _uv_options(cmd)
+                if _refreshes(cmd) and not checked and not here:
+                    rewrites.append(f"job {job_id} step {n}: uv {' '.join(cmd)} {_REWRITES}")
                 if (
                     _is_check(cmd)
                     and cmd[0] == "lock"
                     and "--check" in opts
                     and "--offline" in opts
                 ):
+                    bad += rewrites
+                    rewrites = []
                     here = here or _completes(step, defaults)
                     checked = checked or _always_reached(step, defaults)
                 elif cmd[0] == "build" and not here:
@@ -707,10 +824,31 @@ def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("workflow", "why"),
+    [
+        (_steps({"run": "uv lock"}, _CHECK, _BUILD), "may rewrite uv.lock"),
+        (_steps({"run": "uv lock && uv lock --check --offline && uv build"}), "may rewrite"),
+        (_steps({"run": "uv sync"}, _CHECK, _BUILD), "may rewrite uv.lock"),
+        (_steps({"run": "uv version --bump minor"}, _CHECK, _BUILD), "may rewrite uv.lock"),
+        (_steps({"run": "git checkout v1 -- uv.lock"}, _CHECK, _BUILD), "names uv.lock"),
+        (_steps({"run": "uv lock --check"}, {"run": "uv lock"}, _CHECK, _BUILD), "may rewrite"),
+    ],
+)
+def test_the_release_scan_finds_a_rewrite_before_the_check(workflow: dict, why: str) -> None:
+    assert any(why in b for b in release_problems(workflow))
+
+
+@pytest.mark.parametrize(
     "workflow",
     [
         _steps(_CHECK, {**_BUILD, "if": "success()"}),
         _steps({"run": "uv lock --check --offline && uv build", "if": "always()"}),
+        _steps(_CHECK, {"run": "uv lock"}, _BUILD),
+        _steps(_CHECK, {"run": "sha256sum uv.lock"}, _BUILD),
+        _steps(
+            {"run": "uv lock --check --offline && git diff --exit-code uv.lock"}, _CHECK, _BUILD
+        ),
+        _steps({"run": "uv sync --locked"}, _CHECK, _BUILD),
     ],
 )
 def test_the_release_scan_passes_a_checked_build(workflow: dict) -> None:
