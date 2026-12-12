@@ -2388,15 +2388,21 @@ before S12. It is temporary.
         workflows that call the API with a token (`deploy.yml`, `promotion-source.yml`) fail
         at once on a redirect, without retrying. A 301, 302, 303, 307 or 308 counts as a
         redirect whether or not it carries a `Location`. A redirect, an HTTP error, a
-        transport failure (DNS, timeout, reset), or a response that is empty or isn't JSON
-        ends the builder with exit 1 and one line naming the request. Upstream text in that
+        transport failure (DNS, timeout, reset), or a response that is empty, isn't JSON or
+        is nested past the decoder's limit ends the builder with exit 1 and one line naming
+        the request. A promotion ref counts as absent only on an HTTP 404 status, never from
+        the error's text. Upstream text in that
         line (an error body, a transport reason) has the token replaced by `[redacted]`
         before its line breaks are collapsed and it is cut to 300 characters. Each response
         must be the JSON type its operation reads (an object, or an array for the open pull
         request search), and a wrong type names the request. Every lookup is checked before
-        the builder writes anything: both commit SHAs are 40 hex digits and each pull
-        request in the search has an `html_url`. Each write's response is checked when it
-        arrives. A nested field of the wrong shape ends it with exit 1 and a one-line error.
+        the builder writes anything: the source commit and tree, the ppe tip, both
+        `.github` trees, an existing promotion ref and its parents are each a 40-hex-digit
+        SHA, and each pull request in the search has an `https://` `html_url`. Each write's
+        response is checked when it arrives (the new commit's SHA, the ref write reporting
+        that commit, the new pull request's `https://` `html_url`), and a bad one names the
+        write, which has already been applied. Any of these ends it with exit 1 and a
+        one-line error.
         A `GH_TOKEN` with whitespace or a non-printable character is refused with exit 2
         before any request. Neither ever prints a traceback or the token.
 

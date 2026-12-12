@@ -47,9 +47,11 @@ class FakeHTTPS(urllib.request.BaseHandler):
     def __init__(self, table: dict):
         self.table = table
         self.seen: list[tuple[str, str | None]] = []
+        self.bodies: list[tuple[str, str, bytes | None]] = []
 
     def https_open(self, req):
         self.seen.append((req.full_url, req.get_header("Authorization")))
+        self.bodies.append((req.get_method(), req.full_url, req.data))
         code, body, location = self.table[req.full_url]
         return _response(req.full_url, code, body, location)
 
@@ -99,7 +101,7 @@ def test_main_exits_1_when_the_first_lookup_returns_an_empty_body(fake, monkeypa
     [
         (b"null", "GET /repos/o/r/branches/feat: the response is not a JSON object"),
         (b"[]", "GET /repos/o/r/branches/feat: the response is not a JSON object"),
-        (b"{}", "an API response did not have the expected shape"),
+        (b"{}", "the commit of branch feat is not a 40-hex-digit SHA"),
     ],
     ids=["null", "list", "object"],
 )
@@ -124,17 +126,20 @@ def test_call_accepts_the_shape_it_expects(fake):
 
 S_SHA = "1" * 40
 T_SHA = "2" * 40
+TREE_SHA = "3" * 40
+G_SHA = "6" * 40
 
 
 def _promotion(tree_main: bytes, prs: bytes = b"[]") -> dict:
     """Lookups up to the open-PR search, with no write URL in the table. The fake records
     each URL before looking it up, so a test's `seen` check catches any write attempt."""
     a = pp.API
-    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "g"}]}'
+    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "%s"}]}' % G_SHA.encode()
     return {
         f"{a}/repos/o/r/branches/feat": (
             200,
-            b'{"commit": {"sha": "%s", "commit": {"tree": {"sha": "t"}}}}' % S_SHA.encode(),
+            b'{"commit": {"sha": "%s", "commit": {"tree": {"sha": "%s"}}}}'
+            % (S_SHA.encode(), TREE_SHA.encode()),
             None,
         ),
         f"{a}/repos/o/r/branches/ppe": (200, b'{"commit": {"sha": "%s"}}' % T_SHA.encode(), None),
@@ -175,16 +180,16 @@ def test_a_wrong_shaped_tree_lookup_is_a_one_line_exit(fake, monkeypatch, capsys
         (b"[{}]", "the open pull request search returned an entry without an html_url"),
         (b"[null]", "the open pull request search returned an entry without an html_url"),
         (
-            b'[{"html_url": 1}]',
+            b'[{"html_url": ""}]',
             "the open pull request search returned an entry without an html_url",
         ),
     ],
-    ids=["object", "null", "string", "item-empty", "item-null", "item-url-not-text"],
+    ids=["object", "null", "string", "item-empty", "item-null", "item-url-empty"],
 )
 def test_a_wrong_shaped_pr_search_stops_before_any_write(fake, monkeypatch, capsys, prs, expect):
     """Overseer F5 on #273: an open-PR search returning {} read as "no PRs", and the
     builder went on to write the promotion."""
-    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "g"}]}'
+    tree_ok = b'{"tree": [{"path": ".github", "type": "tree", "sha": "%s"}]}' % G_SHA.encode()
     h = fake(_promotion(tree_ok, prs))
     monkeypatch.setenv("GH_TOKEN", TOKEN)
     monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
@@ -407,7 +412,7 @@ def test_a_branch_sha_that_is_not_40_hex_stops_the_builder(fake, monkeypatch, ca
     src = f"{pp.API}/repos/o/r/branches/feat"
     table[src] = (
         200,
-        json.dumps({"commit": {"sha": sha, "commit": {"tree": {"sha": "t"}}}}).encode(),
+        json.dumps({"commit": {"sha": sha, "commit": {"tree": {"sha": TREE_SHA}}}}).encode(),
         None,
     )
     h = fake(table)
@@ -415,5 +420,251 @@ def test_a_branch_sha_that_is_not_40_hex_stops_the_builder(fake, monkeypatch, ca
     monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
     assert pp.main() == 1
     err = capsys.readouterr().err
-    assert err == "error: a branch lookup returned a commit SHA that is not 40 hex digits\n"
-    assert [u for u, _ in h.seen] == [src, f"{pp.API}/repos/o/r/branches/ppe"]
+    assert err == "error: the commit of branch feat is not a 40-hex-digit SHA\n"
+    assert [u for u, _ in h.seen] == [src]
+
+
+def _argv(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
+
+
+TREE_OK = b'{"tree": [{"path": ".github", "type": "tree", "sha": "%s"}]}' % G_SHA.encode()
+REF_URL = f"{pp.API}/repos/o/r/git/ref/heads/promote/ppe-{S_SHA[:12]}"
+COMMITS_URL = f"{pp.API}/repos/o/r/git/commits"
+REFS_URL = f"{pp.API}/repos/o/r/git/refs"
+PULLS_URL = f"{pp.API}/repos/o/r/pulls"
+PATCH_URL = f"{REFS_URL}/heads/promote/ppe-{S_SHA[:12]}"
+WRITES = (COMMITS_URL, REFS_URL, PATCH_URL, PULLS_URL)
+P_SHA = "5" * 40
+REF_OK = json.dumps({"object": {"sha": P_SHA}}).encode()
+
+
+@pytest.mark.parametrize(
+    ("branch", "body", "expect"),
+    [
+        (
+            "feat",
+            {"commit": {"sha": S_SHA, "commit": {"tree": {"sha": None}}}},
+            "the tree of feat is not a 40-hex-digit SHA",
+        ),
+        (
+            "feat",
+            {"commit": {"sha": S_SHA, "commit": {"tree": "x"}}},
+            "the tree of feat is not a 40-hex-digit SHA",
+        ),
+        ("ppe", {"commit": {"sha": 7}}, "the commit of branch ppe is not a 40-hex-digit SHA"),
+        ("ppe", {"commit": None}, "the commit of branch ppe is not a 40-hex-digit SHA"),
+    ],
+    ids=["tree-null", "tree-not-object", "ppe-sha-number", "ppe-commit-null"],
+)
+def test_a_malformed_lookup_value_stops_before_any_write(
+    fake, monkeypatch, capsys, branch, body, expect
+):
+    """Overseer F7 on #273: a source tree SHA of null reached the first POST."""
+    table = _promotion(TREE_OK)
+    table[f"{pp.API}/repos/o/r/branches/{branch}"] = (200, json.dumps(body).encode(), None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    assert capsys.readouterr().err == f"error: {expect}\n"
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+@pytest.mark.parametrize(
+    ("ref", "expect"),
+    [
+        (b'{"object": {"sha": null}}', "the ref lookup for promote/ppe-{s} is not"),
+        (b'{"object": "x"}', "the ref lookup for promote/ppe-{s} is not"),
+        (b"{}", "the ref lookup for promote/ppe-{s} is not"),
+    ],
+    ids=["sha-null", "object-string", "empty"],
+)
+def test_a_malformed_existing_ref_stops_before_any_write(fake, monkeypatch, capsys, ref, expect):
+    """Overseer F7 on #273: the existing ref's SHA went unchecked into a lookup path."""
+    table = _promotion(TREE_OK)
+    table[REF_URL] = (200, ref, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    assert capsys.readouterr().err.startswith("error: " + expect.format(s=S_SHA[:12]))
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+@pytest.mark.parametrize(
+    "commit",
+    [b'{"parents": null}', b'{"parents": [{"sha": 1}]}', b'{"parents": [null]}'],
+    ids=["parents-null", "parent-sha-number", "parent-null"],
+)
+def test_a_malformed_parent_list_stops_before_any_write(fake, monkeypatch, capsys, commit):
+    """Overseer F7 on #273: the existing promotion's parents are a lookup a write follows."""
+    existing = "4" * 40
+    table = _promotion(TREE_OK, b'[{"html_url": "https://example.invalid/pr/1"}]')
+    table[REF_URL] = (200, json.dumps({"object": {"sha": existing}}).encode(), None)
+    table[f"{COMMITS_URL}/{existing}"] = (200, commit, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    assert "promote/ppe-" in capsys.readouterr().err
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+def test_a_commit_write_without_a_sha_names_the_write(fake, monkeypatch, capsys):
+    """Overseer F7 on #273: a write result is checked as it arrives, naming the write."""
+    table = _promotion(TREE_OK)
+    table[REF_URL] = (404, b"Not Found", None)
+    table[COMMITS_URL] = (201, b'{"sha": null}', None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == (
+        "error: the commit POST /repos/o/r/git/commits created is not a 40-hex-digit SHA\n"
+    )
+    assert [u for u, _ in h.seen if u in WRITES] == [COMMITS_URL]
+
+
+@pytest.mark.parametrize("url", [b"null", b'""', b'"http://example.invalid/pr/9"'])
+def test_a_pull_request_write_without_a_url_names_the_write(fake, monkeypatch, capsys, url):
+    table = _promotion(TREE_OK)
+    table[REF_URL] = (404, b"Not Found", None)
+    table[COMMITS_URL] = (201, json.dumps({"sha": P_SHA}).encode(), None)
+    table[REFS_URL] = (201, REF_OK, None)
+    table[PULLS_URL] = (201, b'{"html_url": %s}' % url, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == ("error: POST /repos/o/r/pulls opened a pull request but returned no html_url\n")
+    assert [u for u, _ in h.seen if u in WRITES] == [COMMITS_URL, REFS_URL, PULLS_URL]
+
+
+@pytest.mark.parametrize(
+    "ref", [b"{}", b'{"object": {"sha": "%s"}}' % ("7" * 40).encode()], ids=["empty", "other"]
+)
+def test_a_ref_write_that_does_not_report_the_new_commit_names_the_write(
+    fake, monkeypatch, capsys, ref
+):
+    """Self-review on #273's F7 round: the ref writes' responses went unchecked."""
+    table = _promotion(TREE_OK)
+    table[REF_URL] = (404, b"Not Found", None)
+    table[COMMITS_URL] = (201, json.dumps({"sha": P_SHA}).encode(), None)
+    table[REFS_URL] = (201, ref, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: POST /repos/o/r/git/refs did not report promote/ppe-{S_SHA[:12]} "
+        "at the new commit\n"
+    )
+    assert [u for u, _ in h.seen if u in WRITES] == [COMMITS_URL, REFS_URL]
+
+
+def test_a_full_promotion_opens_a_pull_request(fake, monkeypatch, capsys):
+    table = _promotion(TREE_OK)
+    table[REF_URL] = (404, b"Not Found", None)
+    table[COMMITS_URL] = (201, json.dumps({"sha": P_SHA}).encode(), None)
+    table[REFS_URL] = (201, REF_OK, None)
+    table[PULLS_URL] = (201, b'{"html_url": "https://example.invalid/pr/9"}', None)
+    fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 0
+    assert capsys.readouterr().out.endswith("opened https://example.invalid/pr/9\n")
+
+
+OPEN_PR = b'[{"html_url": "https://example.invalid/pr/1"}]'
+EXISTING = "4" * 40
+
+
+def _existing(parent0: str) -> dict:
+    table = _promotion(TREE_OK, OPEN_PR)
+    table[REF_URL] = (200, json.dumps({"object": {"sha": EXISTING}}).encode(), None)
+    table[f"{COMMITS_URL}/{EXISTING}"] = (
+        200,
+        json.dumps({"parents": [{"sha": parent0}, {"sha": S_SHA}]}).encode(),
+        None,
+    )
+    return table
+
+
+def test_an_open_current_promotion_is_left_alone(fake, monkeypatch, capsys):
+    h = fake(_existing(T_SHA))
+    _argv(monkeypatch)
+    assert pp.main() == 0
+    out = capsys.readouterr().out
+    assert out.endswith("already open and current: https://example.invalid/pr/1\n")
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+def test_a_stale_promotion_is_rebuilt_on_the_ppe_tip(fake, monkeypatch, capsys):
+    table = _existing("8" * 40)
+    table[COMMITS_URL] = (201, json.dumps({"sha": P_SHA}).encode(), None)
+    table[PATCH_URL] = (200, REF_OK, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 0
+    assert capsys.readouterr().out.endswith(
+        f"rebuilt on ppe {T_SHA[:12]}: https://example.invalid/pr/1\n"
+    )
+    writes = [(m, u, json.loads(d)) for m, u, d in h.bodies if u in WRITES]
+    assert writes == [
+        (
+            "POST",
+            COMMITS_URL,
+            {
+                "message": f"Promote feat ({S_SHA[:12]}) to ppe\n\nSource: {S_SHA}\n",
+                "tree": TREE_SHA,
+                "parents": [T_SHA, S_SHA],
+            },
+        ),
+        ("PATCH", PATCH_URL, {"sha": P_SHA, "force": True}),
+    ]
+
+
+@pytest.mark.parametrize("sha", ["", None, "g"], ids=["empty", "null", "short"])
+def test_a_malformed_github_tree_sha_stops_before_any_write(fake, monkeypatch, capsys, sha):
+    """Self-review on #273's F7 round: the .github tree SHAs gate the writes."""
+    tree = json.dumps({"tree": [{"path": ".github", "type": "tree", "sha": sha}]}).encode()
+    h = fake(_promotion(tree))
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    assert capsys.readouterr().err == "error: the .github tree of main is not a 40-hex-digit SHA\n"
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+def test_a_decoder_recursion_error_is_a_named_failure(fake, monkeypatch):
+    """Overseer F8 on #273: RecursionError from the decoder escaped as a traceback."""
+    fake({f"{pp.API}/x": (200, b"[[]]", None)})
+
+    def deep(_raw):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(pp.json, "loads", deep)
+    with pytest.raises(pp.Fail, match=r"^GET /x: the response is nested too deeply$"):
+        pp.call(TOKEN, "GET", "/x")
+
+
+def test_main_exits_1_on_a_deeply_nested_response(fake, monkeypatch, capsys):
+    deep = b"[" * 200_000 + b"]" * 200_000
+    fake({f"{pp.API}/repos/o/r/branches/feat": (200, deep, None)})
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    err = capsys.readouterr().err
+    assert err == "error: GET /repos/o/r/branches/feat: the response is nested too deeply\n"
+
+
+@pytest.mark.parametrize("code", [503, 500, 403])
+def test_only_a_real_404_means_the_ref_is_absent(fake, code):
+    """Overseer F9 on #273: a 503 whose diagnostic read "HTTP 404" made ref_sha None."""
+    body = b"upstream said\nHTTP\n404 earlier"
+    fake({REF_URL: (code, body, None)})
+    with pytest.raises(pp.Fail) as e:
+        pp.ref_sha(TOKEN, "o/r", f"promote/ppe-{S_SHA[:12]}")
+    assert e.value.status == code
+    assert "HTTP 404" in str(e.value)  # the text alone would have passed the old check
+
+
+def test_a_404_ref_lookup_is_absent(fake):
+    fake({REF_URL: (404, b"Not Found", None)})
+    assert pp.ref_sha(TOKEN, "o/r", f"promote/ppe-{S_SHA[:12]}") is None
