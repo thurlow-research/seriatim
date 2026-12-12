@@ -297,13 +297,15 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
 
 
 @pytest.mark.td("AS20")
-def test_a_lower_configured_body_limit_caps_the_switch(fake_ollama, sidecar, keys):
+def test_a_lower_configured_body_limit_caps_the_switch(fake_ollama, sidecar, keys, capsys):
     # Both caps apply (#237 F24): with REQ-20's limit at 1024, a 2048-byte body is refused
     # in both forms and the switch is not changed; a body of exactly 1024 bytes is accepted.
     car, _ = started(sidecar, fake_ollama, keys, max_body_bytes=1024)
+    log = Log(capsys)
     body = b'{"reason":"too big"}'.ljust(2048)
     resp = call(car, "POST", OFFLINE, "as20-cfg-declared", keys.admin, body)
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
+    assert log.line("as20-cfg-declared")["bytes_in"] == 0  # refused from its declared length
     resp = httpx.post(
         car.url + OFFLINE,
         headers={"x-request-id": "as20-cfg-chunked"} | auth(keys.admin),

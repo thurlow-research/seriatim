@@ -516,7 +516,8 @@ not yet read.
 
 These are node settings, so they are REQ-23's rows. `QUIET_POLL_S` (1 s),
 `UNLOAD_CONFIRM_S` (15 s), the unload timeout (10 s) and the switch body cap (4 KiB) are
-constants, not settings.
+constants, not settings. The switch's effective cap is the smaller of 4 KiB and REQ-20's
+limit (§2.6).
 
 ## 7. SPEC and ADR changes (with the code)
 
