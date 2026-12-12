@@ -48,6 +48,7 @@ from seriatim_node.app import (
     SWITCH_MEMORY_ONLY,
     SWITCH_NOT_DURABLE,
     SWITCH_NOT_WRITTEN,
+    SWITCH_SAVED_UNCERTAIN,
     create_app,
 )
 from seriatim_node.auth import new_key
@@ -434,7 +435,8 @@ def test_a_refused_directory_tells_the_caller_to_repair_and_re_send_offline(
     """#237 F12: an online node whose directory the switch refuses. `offline` takes effect
     in memory only, and its 500 says to put the directory right and re-send `offline` before
     any restart, because a start after the repair reads the old, online file. `online` there
-    gives the stays-as-it-was message. Neither names the path."""
+    then says the node stays as it was but its saved state may not match (#237 F15): the
+    file says online while the node is offline. Neither names the path."""
     directory = tmp_path / "state"
     assert state.init_state(directory, test_mode=True).outcome == "created"
     car, _ = started(sidecar, fake_ollama, keys, admin=switch_over(directory))
@@ -446,12 +448,58 @@ def test_a_refused_directory_tells_the_caller_to_repair_and_re_send_offline(
         assert str(tmp_path) not in resp.text
         assert car.app.admin.offline is True and car.app.admin.persisted is False
         resp = call(car, "POST", ONLINE, "as16-refused-online", keys.admin)
-        assert resp.status_code == 500 and resp.json()["error"] == SWITCH_NOT_WRITTEN
+        assert resp.status_code == 500 and resp.json()["error"] == SWITCH_SAVED_UNCERTAIN
         assert car.app.admin.offline is True
     finally:
         os.chmod(directory, 0o700)
     assert state.load(directory, test_mode=True).offline is False  # hence the re-send
     resp = call(car, "POST", OFFLINE, "as16-resent", keys.admin)
+    assert resp.status_code == 200
+    assert state.load(directory, test_mode=True).offline is True
+
+
+class ChmodDuringWrite(state.RealFs):
+    """Gives the directory group bits as the temporary file is opened, so the second check
+    refuses it after the rename (#243 F1; as `test_admin.py`'s, kept here for pr-size)."""
+
+    def __init__(self, sdir) -> None:
+        self.sdir, self.armed = sdir, False
+
+    def open_excl(self, path, mode):
+        fd = super().open_excl(path, mode)
+        if self.armed:
+            self.armed = False
+            os.chmod(self.sdir, 0o770)  # nosec B103 # the change the second check must catch
+        return fd
+
+
+@pytest.mark.td("AS16")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX ownership")
+def test_a_late_online_refusal_says_the_saved_state_may_not_match(
+    fake_ollama, sidecar, keys, tmp_path
+):
+    """#237 F15: `online` refused after the rename leaves the node offline while the file
+    may say online. The 500 must not say the node simply stays as it was: it says the saved
+    state may not match and a restart may not keep the node as it is, to put the directory
+    right and re-send before any restart, and names no path. The re-send of `offline` then
+    writes over the online file."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    fs = ChmodDuringWrite(directory)
+    car, _ = started(sidecar, fake_ollama, keys, admin=switch_over(directory, fs))
+    assert call(car, "POST", OFFLINE, "as16-late-off", keys.admin).status_code == 200
+    assert car.app.admin.persisted is True  # a persisted offline to start from
+    fs.armed = True
+    try:
+        resp = call(car, "POST", ONLINE, "as16-late-on", keys.admin)
+        assert resp.status_code == 500 and resp.json()["error_code"] == "INTERNAL"
+        assert resp.json()["error"] == SWITCH_SAVED_UNCERTAIN
+        assert str(tmp_path) not in resp.text
+        assert car.app.admin.offline is True and car.app.admin.persisted is False
+    finally:
+        os.chmod(directory, 0o700)
+    assert state.load(directory, test_mode=True).offline is False  # the file says online
+    resp = call(car, "POST", OFFLINE, "as16-late-resent", keys.admin)
     assert resp.status_code == 200
     assert state.load(directory, test_mode=True).offline is True
 

@@ -952,7 +952,8 @@ class _Dispatcher:
             await self.reply(
                 send,
                 ErrorCode.INTERNAL,
-                switch_error(result),
+                # Read with no await since the call returned, so it is this call's flag.
+                switch_error(result, persisted=admin.persisted),
                 request_id=rid,
                 method=method,
                 log_level="ERROR",
@@ -1159,18 +1160,28 @@ SWITCH_NOT_DURABLE = (
 SWITCH_NOT_WRITTEN = (
     "the admin state could not be written and the node stays as it was; see the node's log"
 )
+SWITCH_SAVED_UNCERTAIN = (
+    "the change was not applied and the node stays as it was, but the saved state may not "
+    "match it, so a restart may not keep it: put the state directory right, then re-send "
+    "online or offline, whichever the node should be, before any restart; see the node's log"
+)
 
 
-def switch_error(result: Result) -> str:
+def switch_error(result: Result, *, persisted: bool) -> str:
     """The 500's message for a failed switch write. A missing directory keeps
-    `NO_DIRECTORY`'s install instruction, even when a failed write's cause follows it."""
+    `NO_DIRECTORY`'s install instruction, even when a failed write's cause follows it.
+    `persisted` is the switch's flag read straight after the call (#237 F15): a change
+    not applied while it is False leaves a saved state that may differ from the live one,
+    as an `online` refused after the rename does (the file may say online)."""
     if result.error is not None and result.error.startswith(state.NO_DIRECTORY):
         return state.NO_DIRECTORY
     if result.changed and result.state.revision == 0:
         # Only an `offline` held in memory only is published at revision 0, in a new epoch
         # (#243 F9): every written change is the previous revision plus one, at least 1.
         return SWITCH_MEMORY_ONLY
-    return SWITCH_NOT_DURABLE if result.changed else SWITCH_NOT_WRITTEN
+    if result.changed:
+        return SWITCH_NOT_DURABLE
+    return SWITCH_NOT_WRITTEN if persisted else SWITCH_SAVED_UNCERTAIN
 
 
 def _switch_body(body: bytes, *, going_offline: bool) -> tuple[str | None, str | None]:
