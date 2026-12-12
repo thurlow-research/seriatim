@@ -86,7 +86,9 @@ SERIATIM_405 = [
 # §4's exact-matching cases that are unknown pairs (rule 5), so gated `admin`
 UNLISTED = [("GET", "/SERIATIM/HEALTH"), ("GET", "/api/tags/"), ("POST", "/API/chat")]
 NEEDS_ADMIN = ADMIN_PAIRS + SERIATIM_404 + SERIATIM_405 + UNLISTED
-EVERY_PAIR = INFER_PAIRS + NEEDS_ADMIN
+# The switch's two `POST`s, the only `control` pairs (TD-slice-4c §2.4): in A6's 401 matrix
+SWITCH_PAIRS = [("POST", "/seriatim/admin/offline"), ("POST", "/seriatim/admin/online")]
+EVERY_PAIR = INFER_PAIRS + NEEDS_ADMIN + SWITCH_PAIRS
 
 
 @dataclass(frozen=True)
@@ -239,7 +241,7 @@ def body_for(method: str, path: str) -> bytes | None:
 
 def script_every_pair(fake) -> None:
     """Ollama answers every pair a key may pass: 200 with a small body (none to a HEAD)."""
-    for method, path in [*EVERY_PAIR]:
+    for method, path in INFER_PAIRS + NEEDS_ADMIN:
         fake.script(method, path, status(200) if method == "HEAD" else status(200, OK))
 
 
@@ -256,6 +258,7 @@ def test_a6_no_key_or_a_wrong_key_gets_401_on_every_route_class(
     log = Log(capsys)
     sent = [] if credential == "none" else [bearer(new_key())]
     code = "AUTH_MISSING" if credential == "none" else "AUTH_INVALID"
+    before = car.app.admin.state
     for i, (method, path) in enumerate(EVERY_PAIR):
         rid = f"a6-{i}"
         resp = call(car, method, path, rid, sent)
@@ -266,6 +269,7 @@ def test_a6_no_key_or_a_wrong_key_gets_401_on_every_route_class(
                 "a Bearer key is required" if credential == "none" else "the key is not valid"
             )
     assert fake_ollama.requests == []
+    assert car.app.admin.state == before  # neither switch POST changed the switch
     assert all_free(gate)
 
 
