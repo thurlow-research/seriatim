@@ -448,7 +448,11 @@ class FakeDocker:
         self.fail_init = False  # init-state writes the state, then exits 1 (#250 F2)
         self.written = False  # the state volume holds a state file
         self.recorded = False  # the state volume holds .ppe-initialised (#250 F12, F13)
-        self.record_answer: str | None = None  # what the record check prints, if not the truth
+        self.labelled = False  # the state volume has FIRST_INIT_LABEL: `up` made it (#250 F14)
+        self.generation = 0  # counts state volumes made: a purge and new `up` make another
+        self.malformed = False  # .ppe-initialised is a directory or a symlink (#250 F16)
+        self.during_first_init = None  # called inside the first-init exec, as a race would
+        self.record_answer: str | None = None  # what the first-init step prints, if not this
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
         self.fail_at: str | None = None  # "up" or "restart": that Compose command fails
@@ -461,8 +465,20 @@ class FakeDocker:
             return self.context + "\n"
         if cmd[:3] == ("docker", "volume", "rm"):
             self.volumes.discard(cmd[-1])
-            self.written = self.recorded = False
+            self.written = self.recorded = self.labelled = False
             return ""
+        if cmd[:3] == ("docker", "volume", "create"):
+            assert cmd[-1] == f"{g.PROJECT}_{g.STATE_VOLUME}" and cmd[-1] not in self.volumes
+            self.volumes.add(cmd[-1])
+            self.generation += 1
+            self.labelled = f"{g.FIRST_INIT_LABEL}=1" in cmd
+            return cmd[-1] + "\n"
+        if cmd[:3] == ("docker", "volume", "inspect"):
+            assert cmd[-1] in self.volumes
+            labels = {g.OWNER_LABEL: g.PROJECT}
+            if self.labelled:
+                labels[g.FIRST_INIT_LABEL] = "1"
+            return json.dumps(labels) + "\n"
         if cmd[:2] == ("docker", "volume") or cmd[:2] == ("docker", "network"):
             assert cmd[2:4] == ("ls", "--format") and g.OWNER_LABEL in cmd[4]
             mine = sorted(self.volumes) if cmd[1] == "volume" else [f"{g.PROJECT}_default"]
@@ -470,32 +486,46 @@ class FakeDocker:
                 (n.partition(" ")[2], o) for n, o in self.foreign.items() if n.startswith(cmd[1])
             ]
             return "".join(f"{n}\t{o}\n" for n, o in [(v, g.PROJECT) for v in mine] + theirs)
-        if g.INITIALISED_CHECK[-1] in cmd:
+        if g.FIRST_INIT[-1] in cmd:
+            generation = self.generation
+            hook, self.during_first_init = self.during_first_init, None
+            if hook:
+                hook()
+            if self.generation != generation:  # node-a went with its volume, and the exec too
+                raise g.GuardError("docker compose -p seriatim-ppe ... exited 137")
             if self.interrupt_at == "check":
                 raise KeyboardInterrupt
-            return f"{self.recorded}\n" if self.record_answer is None else self.record_answer
-        if g.INITIALISED_WRITE[-1] in cmd:
-            if self.interrupt_at == "record":
-                raise KeyboardInterrupt
-            self.recorded = True
-            return ""
-        if "init-state" in cmd:
+            if self.record_answer is not None:
+                return self.record_answer
+            if self.malformed:
+                raise g.GuardError("docker compose ... exited 1: ... is not a regular file")
+            if self.recorded:
+                return "kept\n"
+            if cmd[-1] != "new" and not self.written:
+                raise g.GuardError("docker compose ... exited 1: ... it stays offline ...")
             if self.interrupt_at == "init-state":  # killed before init-state wrote anything
                 raise KeyboardInterrupt
-            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+            self.calls.append(("init-state",))  # counted by the tests' "init-state" checks
             already, self.written = self.written, True
             if self.fail_init:  # e.g. the directory fsync failed after the rename
                 raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
+            if self.interrupt_at == "record":
+                raise KeyboardInterrupt
+            self.recorded = True
             if already:
-                return "seriatim-node: init-state: already initialised, left unchanged: ...\n"
-            return "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
+                out = "seriatim-node: init-state: already initialised, left unchanged: ...\n"
+            else:
+                out = "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
+            return out + "initialised\n"
         if "config" in cmd:
             return json.dumps(self.config)
         if "--volumes" in cmd and not self.in_use:
             self.volumes.clear()
-            self.written = self.recorded = False
+            self.written = self.recorded = self.labelled = False
+        if "up" in cmd and f"{g.PROJECT}_{g.STATE_VOLUME}" not in self.volumes:
+            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up makes it, unlabelled
+            self.generation += 1
         if "up" in cmd:
-            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up creates it
             where = "restart" if "node-a" in cmd else "up"
             if self.interrupt_at == where:
                 raise KeyboardInterrupt
@@ -538,23 +568,19 @@ def written_keys(data: Path) -> tuple[dict, dict]:
     return keys, config
 
 
-def is_record(cmd: tuple[str, ...], which: tuple[str, ...]) -> bool:
-    return cmd[6:] == ("exec", "-T", *which)
-
-
 def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, monkeypatch):
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
-    # A first up: the volume has no record, so init-state runs, the record is written, and
-    # node-a restarts to read the state.
-    first = ["config", "up", "exec", "exec", "exec", "up"]
+    # A first up: `up` makes the state volume, labelled; it has no record, so one exec runs
+    # init-state and writes the record, and node-a restarts to read the state.
+    first = ["config", "up", "exec", "up"]
     assert docker.compose_verbs() == first + ["exec"] * len(g.MODELS)
+    made = next(c for c in docker.calls if c[:3] == ("docker", "volume", "create"))
+    assert docker.calls.index(made) < docker.calls.index(next(c for c in docker.calls if "up" in c))
     execs = [c for c in docker.calls if c[6:7] == ("exec",)]
-    assert is_record(execs[0], g.INITIALISED_CHECK)
-    assert execs[1][6:] == ("exec", "-T", *g.INIT_STATE)
-    assert is_record(execs[2], g.INITIALISED_WRITE)
-    assert docker.recorded and docker.written
+    assert execs[0][6:] == ("exec", "-T", *g.FIRST_INIT, "new")
+    assert docker.recorded and docker.written and docker.labelled
     restart = [c for c in docker.calls if c[6:7] == ("up",)][1]
     assert restart[7:] == ("-d", "--wait", "--force-recreate", "node-a")
     up = next(c for c in docker.calls if c[6:7] == ("up",))
@@ -575,32 +601,62 @@ def test_the_record_is_in_the_state_volume():
     mounts from the state volume, so it goes with the volume."""
     node_a = yaml.safe_load(g.COMPOSE_FILE.read_text(encoding="utf-8"))["services"]["node-a"]
     target = next(v["target"] for v in node_a["volumes"] if v.get("source") == g.STATE_VOLUME)
-    assert str(PurePosixPath(g.INITIALISED).parent) == target
-    assert g.INITIALISED_CHECK[:3] == g.INITIALISED_WRITE[:3] == ("node-a", "python", "-c")
+    assert str(PurePosixPath(g.INITIALISED).parent) == g.STATE_DIR == target
+    assert g.FIRST_INIT[:3] == ("node-a", "python", "-c")
+    assert repr(g.STATE_DIR) in g.FIRST_INIT[-1]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW and symlinks are POSIX; node-a is Linux")
-def test_the_record_commands_check_and_write_it(tmp_path):
-    """The commands `up` runs in node-a do what they say: the check prints False, then True
-    once the write has run; a second write is fine; a symlink is never followed."""
-    record = str(tmp_path / ".ppe-initialised")
+def test_the_first_init_program_does_what_it_says(tmp_path):
+    """The program `up` runs in node-a, run here with a stand-in init-state that writes the
+    state file: a new volume is initialised and recorded once; a record that is a directory
+    or a dangling symlink stops it (#250 F16); an older volume with no state stays offline
+    and one with a state is rechecked (#250 F14); a failed init-state writes no record."""
+    state = tmp_path / "state"
+    state.mkdir()
+    record = state / ".ppe-initialised"
+    runs = tmp_path / "runs"
+    stand_in = (
+        "import pathlib, sys; "
+        f"pathlib.Path({str(runs)!r}).open('a').write('x'); "
+        f"pathlib.Path({str(state / 'node-state.json')!r}).write_text('{{}}'); "
+        "sys.exit(int(sys.argv[1]))"
+    )
 
-    def py(cmd: tuple[str, ...]) -> str:
-        code = cmd[-1].replace(repr(g.INITIALISED), repr(record))
-        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr
-        return r.stdout
+    def py(arg: str, init_exit: int = 0) -> subprocess.CompletedProcess:
+        code = g.first_init_script(str(state), ("-c", stand_in, str(init_exit)))
+        return subprocess.run([sys.executable, "-c", code, arg], capture_output=True, text=True)
 
-    assert py(g.INITIALISED_CHECK) == "False\n"
-    py(g.INITIALISED_WRITE)
-    assert py(g.INITIALISED_CHECK) == "True\n"
-    py(g.INITIALISED_WRITE)  # again: already there is fine
-    os.remove(record)
-    os.symlink(tmp_path / "elsewhere", record)
-    code = g.INITIALISED_WRITE[-1].replace(repr(g.INITIALISED), repr(record))
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert r.returncode != 0  # a symlink is never followed
-    assert not (tmp_path / "elsewhere").exists()
+    def inits() -> int:
+        return len(runs.read_text()) if runs.exists() else 0
+
+    # A failed init-state: no record, so the next run finishes it.
+    r = py("new", init_exit=1)
+    assert r.returncode != 0 and "init-state exited 1" in r.stderr
+    assert not record.exists() and inits() == 1
+    r = py("new")
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "initialised", r.stderr
+    assert record.is_file() and not record.is_symlink() and inits() == 2
+    r = py("existing")
+    assert (r.returncode, r.stdout, inits()) == (0, "kept\n", 2)
+    # A malformed record: anything but a regular file stops it, and init-state is not run.
+    for make in (record.mkdir, lambda: record.symlink_to(tmp_path / "elsewhere")):
+        record.unlink() if record.is_symlink() or record.is_file() else record.rmdir()
+        make()
+        r = py("new")
+        assert r.returncode != 0 and "not a regular file" in r.stderr, r.stdout
+        assert inits() == 2 and not (tmp_path / "elsewhere").exists()
+    record.unlink()
+    # An older volume (no label): with its state lost, it is left offline; with a state, it is
+    # rechecked and recorded.
+    (state / "node-state.json").unlink()
+    r = py("existing")
+    assert r.returncode != 0 and "stays offline" in r.stderr
+    assert inits() == 2 and not record.exists() and not (state / "node-state.json").exists()
+    (state / "node-state.json").write_text("{}")
+    r = py("existing")
+    assert r.returncode == 0 and r.stdout.splitlines()[-1] == "initialised"
+    assert record.is_file() and inits() == 3
 
 
 def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch, capsys):
@@ -616,21 +672,22 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert not any("init-state" in c for c in docker.calls)
     assert not docker.written
     assert docker.compose_verbs() == ["config", "up", "exec"] + ["exec"] * len(g.MODELS)
+    assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
     assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
     assert not docker.recorded
 
 
-@pytest.mark.parametrize("answer", ["", "true\n", "Traceback ...\n"])
+@pytest.mark.parametrize("answer", ["", "True\n", "kept and more\n", "initialised\nxyz\n"])
 def test_an_unexpected_record_check_answer_stops_up(isolated, good, monkeypatch, capsys, answer):
-    """Only `True` or `False` is taken from the record check; anything else is an error, not
-    a reason to initialise."""
+    """Only a last line of `kept` or `initialised` is taken from the first-init step;
+    anything else is an error, and node-a is not restarted."""
     docker = FakeDocker(good)
     docker.record_answer = answer
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert "the state volume's record check printed" in capsys.readouterr().err
-    assert not any("init-state" in c for c in docker.calls)
+    assert "the state volume's first-init step printed" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config", "up", "exec"]
 
 
 @pytest.mark.parametrize(
@@ -670,6 +727,7 @@ def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earli
     docker = FakeDocker(good)
     if earlier:  # an earlier `up` made the volume and was cut short
         docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+        docker.labelled = True
     docker.fail_init = fail == "init-state"
     docker.fail_at = None if docker.fail_init else fail
     monkeypatch.setattr(g, "run", docker)
@@ -699,6 +757,94 @@ def test_a_volume_from_before_the_record_is_rechecked_once(isolated, good, monke
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
     assert not any("init-state" in c for c in docker.calls)
+
+
+def test_an_older_volume_with_lost_state_stays_offline(isolated, good, monkeypatch, capsys):
+    """#250 F14: a state volume an older `up` made and initialised has neither the label nor
+    the record. With its state lost, `up` stops and init-state is not run, every time, as a
+    lost state is never re-initialised (SPEC REQ-19a); a purge starts it afresh."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    monkeypatch.setattr(g, "run", docker)
+    for _ in range(2):
+        assert g.main(["up", "--ci"]) == 1
+        assert "stays offline" in capsys.readouterr().err
+        assert not any("init-state" in c for c in docker.calls)
+        assert not docker.written and not docker.recorded
+    assert g.main(["purge", "--ci"]) == 0
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.labelled and docker.recorded and docker.written
+
+
+def test_a_malformed_record_stops_up(isolated, good, monkeypatch, capsys):
+    """#250 F16: a record that is not a regular file stops `up`; node-a is not restarted."""
+    docker = FakeDocker(good)
+    docker.malformed = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert "not a regular file" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config", "up", "exec"]
+    assert not docker.written
+
+
+def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, monkeypatch):
+    """#250 F15: `up` A's first init is under way when a purge removes the volume and `up` B
+    makes a new one and is cut short before init-state. The record is written by the exec
+    that ran init-state, in node-a, which went with A's volume, so B's volume is left with
+    no record and the next `up` initialises it."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+
+    def purge_then_cut_short_up():
+        assert g.main(["purge", "--ci"]) == 0
+        docker.interrupt_at = "init-state"
+        with pytest.raises(KeyboardInterrupt):
+            g.main(["up", "--ci"])
+        docker.interrupt_at = None
+
+    docker.during_first_init = purge_then_cut_short_up
+    assert g.main(["up", "--ci"]) == 1
+    assert docker.labelled and not docker.recorded and not docker.written
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.recorded and docker.written
+
+
+@pytest.mark.parametrize("answer", ["", "[]", "not json"])
+def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, answer):
+    docker = FakeDocker(good)
+    real = docker.__call__
+
+    def labels(*cmd, capture=False):
+        if cmd[:3] == ("docker", "volume", "inspect"):
+            docker.calls.append(cmd)
+            return answer
+        return real(*cmd, capture=capture)
+
+    monkeypatch.setattr(g, "run", labels)
+    assert g.main(["up", "--ci"]) == 1
+    assert "labels came back as" in capsys.readouterr().err
+    assert "up" not in docker.compose_verbs()
+
+
+def test_a_volume_without_labels_is_an_older_one(isolated, good, monkeypatch):
+    """`docker volume inspect` prints `null` for a volume with no labels at all."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    docker.written = True
+    real = docker.__call__
+
+    def labels(*cmd, capture=False):
+        if cmd[:3] == ("docker", "volume", "inspect"):
+            return "null\n"
+        return real(*cmd, capture=capture)
+
+    monkeypatch.setattr(g, "run", labels)
+    assert g.main(["up", "--ci"]) == 0
+    assert any(c[-1] == "existing" for c in docker.calls)
 
 
 def test_a_failed_first_init_keeps_what_it_wrote(isolated, good, monkeypatch, capsys):

@@ -929,10 +929,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when a node's
-        state volume has no record of a finished first initialisation: a new volume, or one an
-        interrupted or failed `up` left (§8.3). There it may run on a volume whose
-        `init-state` succeeded before the record was written, and only rechecks the valid file.
-        An ordinary service start, and an `up` that finds the record, never runs it, so lost
+        state volume, one `up` made, has no record of a finished first initialisation: a new
+        volume, or one an interrupted or failed `up` left (§8.3). There it may run on a volume
+        whose `init-state` succeeded before the record was written, and only rechecks the
+        valid file. An ordinary service start, an `up` that finds the record, and an `up` on
+        a volume made before the record existed whose state file is gone never run it, so lost
         state is never re-initialised automatically.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
@@ -2923,11 +2924,14 @@ command output, and never just says "tests pass".
       mounts read-only. Both are under the gitignored `ppe/data/`; no key is ever committed.
       `up` recreates the containers, so the sidecar always starts with the keys just written.
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
-      volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up` runs
-      `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
-      `purge` deletes it. The record that the first initialisation finished is
-      `.ppe-initialised` in the volume itself, which `up` writes once `init-state` has
-      succeeded. It is created and removed with the volume, so a `purge` that overlaps an `up`,
+      volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
+      creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
+      and runs `seriatim-node init-state` in it, so the sidecar starts online; `purge`
+      deletes it. The record that the first initialisation finished is `.ppe-initialised`, a
+      regular file in the volume itself (anything else there stops `up`). One exec in the
+      sidecar checks for it and, with none, runs `init-state` and then writes it, so the
+      record always lands in the volume `init-state` initialised, even if a `purge` and
+      another `up` replace the volume meanwhile. It is created and removed with the volume, so a `purge` that overlaps an `up`,
       or an `up` from another checkout on the same Docker daemon, sees the same record as the
       volume. After `compose up`, `up` runs `init-state` only on a volume without the record,
       so a first initialisation that is cut short is finished by the next `up`; nothing is
@@ -2935,8 +2939,8 @@ command output, and never just says "tests pass".
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves
       the state; the next `up` recreates the sidecar. A volume made before the record existed
-      has none, so its next `up` treats it as new: a valid state is rechecked and kept, a lost
-      one is re-initialised that once, and an unreadable one stops `up` until a `purge`.
+      has neither the label nor the record: a valid state is rechecked and kept, and a lost or
+      unreadable one stops `up` until a `purge`, rather than being re-initialised.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

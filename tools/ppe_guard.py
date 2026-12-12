@@ -45,11 +45,13 @@ refuses to start if any of these holds:
 checked, not paths a symlink could redirect after the check.
 
 **The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
-the named volume `state-a`. After `compose up`, `up` looks in it for `.ppe-initialised`. With
-none (a new volume, or one whose first initialisation was cut short), it runs
-`seriatim-node init-state` in node-a, as a node's install step does, then writes the file and
-restarts node-a so its startup read finds an online state. With the file there, the volume is
-left as it is: an ordinary start never re-initialises lost state. `purge` deletes the volume.
+the named volume `state-a`. `up` creates it, if it is missing, with the label
+`org.seriatim.ppe.first-init`. After `compose up`, one exec in node-a looks in the volume for
+`.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
+or one whose first initialisation was cut short), it runs `seriatim-node init-state`, as a
+node's install step does, then writes the file, and `up` restarts node-a so its startup read
+finds an online state. With the file there, the volume is left as it is: an ordinary start
+never re-initialises lost state. `purge` deletes the volume.
 
 The record lives in the volume, not in ppe/data/, so it is created and removed with the
 volume: a purge that overlaps an `up`, or an `up` from another checkout using the same
@@ -58,10 +60,11 @@ short (a failed command, or the guard killed anywhere before the file is written
 volume without it, so the next `up` finishes it; nothing is rolled back. init-state leaves a
 valid state file as it is, so an `up` killed after init-state succeeded, before the file was
 written, makes the next `up` only recheck the state. A failed restart of node-a after the
-file was written leaves the state; the next `up`'s forced recreate restarts node-a. A volume
-made before the record existed has none, so its next `up` treats it as new: a valid state is
-rechecked and kept, a lost one is re-initialised that once, and an unreadable one stops `up`
-until a `purge`.
+file was written leaves the state; the next `up`'s forced recreate restarts node-a. The check,
+init-state and the write are one exec, so a purge and a new `up` overlapping it cannot get
+the record written into the new volume (#250 F15). A volume made before the record existed
+has neither the label nor the record: a valid state is rechecked and kept, and a lost or
+unreadable one stops `up` until a `purge`, as a lost state is never re-initialised (#250 F14).
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -118,23 +121,56 @@ PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
 OWNER_LABEL = "com.docker.compose.project"
 STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
-INIT_STATE = ("node-a", "python", "-m", "seriatim_node", "init-state")
-# In the state volume (compose.yaml mounts it at /var/lib/seriatim): written once init-state
-# has succeeded, so a volume without it has not finished its first initialisation (#250).
-INITIALISED = "/var/lib/seriatim/.ppe-initialised"
-INITIALISED_CHECK = (
-    "node-a",
-    "python",
-    "-c",
-    f"import os; print(os.path.lexists({INITIALISED!r}))",
-)
-INITIALISED_WRITE = (
-    "node-a",
-    "python",
-    "-c",
-    "import os; os.close(os.open("
-    f"{INITIALISED!r}, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))",
-)
+STATE_DIR = "/var/lib/seriatim"  # where compose.yaml mounts the state volume in node-a
+# The record of a finished first initialisation: a regular file in the state volume, written
+# once init-state has succeeded, so it goes with the volume (#250 F12, F13).
+INITIALISED = f"{STATE_DIR}/.ppe-initialised"
+# On a state volume `up` created itself: such a volume without the record has not finished
+# its first initialisation. One without the label predates the record (#250 F14).
+FIRST_INIT_LABEL = "org.seriatim.ppe.first-init"
+INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
+
+
+def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
+    """The program `up` runs in node-a, in one exec, so the record lands in the volume
+    init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
+    created. It prints `kept` (the record is there) or `initialised` last; it exits nonzero,
+    with the reason, on a record that is not a regular file (#250 F16), on an older volume
+    with no state (#250 F14), or when init-state fails."""
+    return f"""\
+import os, stat, subprocess, sys
+d = {state_dir!r}
+record = os.path.join(d, ".ppe-initialised")
+def kind(p):
+    try:
+        mode = os.lstat(p).st_mode
+    except FileNotFoundError:
+        return "absent"
+    return "file" if stat.S_ISREG(mode) else "other"
+k = kind(record)
+if k == "other":
+    sys.exit(record + " is not a regular file; purge the PPE to start it afresh")
+if k == "file":
+    print("kept")
+    sys.exit(0)
+if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent":
+    sys.exit("the state volume predates the first-init record and has no state; it stays "
+             "offline (SPEC REQ-19a): purge the PPE to start it afresh")
+sys.stdout.flush()
+done = subprocess.run([sys.executable, *{init_args!r}])
+if done.returncode:
+    sys.exit("init-state exited %d" % done.returncode)
+fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+os.fsync(fd)
+os.close(fd)
+fd = os.open(d, os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+print("initialised")
+"""
+
+
+FIRST_INIT = ("node-a", "python", "-c", first_init_script(STATE_DIR, INIT_STATE_ARGS))
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
 MAX_MEMORY = 6 * 1024**3
@@ -520,6 +556,31 @@ def ownership_refusals(config: dict) -> list[str]:
     return out
 
 
+def create_state_volume() -> bool:
+    """Whether node-a's state volume is one `up` made: it has FIRST_INIT_LABEL.
+
+    One that does not exist yet is created here, with Compose's labels (so Compose takes it
+    as the project's own) and FIRST_INIT_LABEL, which marks it from its creation on, so an
+    `up` cut short anywhere before the record leaves a volume the next `up` finishes. One
+    without the label was made before the record existed (#250 F14)."""
+    name = f"{PROJECT}_{STATE_VOLUME}"
+    if name not in existing("volume"):
+        labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
+        labels[FIRST_INIT_LABEL] = "1"
+        flags = [arg for k, v in labels.items() for arg in ("--label", f"{k}={v}")]
+        run("docker", "volume", "create", *flags, name, capture=True)
+    out = run("docker", "volume", "inspect", "--format", "{{json .Labels}}", name, capture=True)
+    try:
+        labels = json.loads(out)
+    except ValueError:
+        labels = ()
+    if labels is None:  # what Docker prints for a volume with no labels
+        labels = {}
+    if not isinstance(labels, dict):
+        raise GuardError(f"{name}'s labels came back as {out!r}")
+    return labels.get(FIRST_INIT_LABEL) == "1"
+
+
 def endpoint_ok() -> None:
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
@@ -570,23 +631,22 @@ def up(ci: bool) -> None:
         write_keys(PPE_DIR, DATA_DIR)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
+        new = create_state_volume()
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
-        # The record of a finished first initialisation lives in the volume itself, so it goes
-        # with the volume and every checkout using this daemon sees it (#250 F12, F13).
-        record = compose("exec", "-T", *INITIALISED_CHECK, file=effective, capture=True).strip()
-        if record not in ("True", "False"):
-            raise GuardError(f"the state volume's record check printed {record!r}")
-        if record == "False":
-            # A new state volume, or one whose first initialisation was cut short, gets an
-            # online state, as an install step does (SPEC REQ-19a; TD-slice-4c §9).
-            # init-state leaves a valid state file as it is, so a state written by an `up`
-            # killed before the record is only rechecked. Nothing is rolled back on a failure:
-            # the volume has no record, so the next `up` finishes it (#250 F2).
-            out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
-            print(f"ppe: {out.strip()}", flush=True)
-            # Written only once init-state has succeeded: from here a later `up` leaves the
-            # volume alone, even if its state is later lost.
-            compose("exec", "-T", *INITIALISED_WRITE, file=effective)
+        # One exec checks the record and, with none, runs init-state and writes the record, so
+        # the record lands in the volume init-state initialised (#250 F15). A new volume, or
+        # one whose first initialisation was cut short, gets an online state, as an install
+        # step does (SPEC REQ-19a; TD-slice-4c §9). init-state leaves a valid state file as it
+        # is, so a state written by an `up` cut short before the record is only rechecked.
+        # Nothing is rolled back on a failure: the next `up` finishes it (#250 F2).
+        args = ("new" if new else "existing",)
+        out = compose("exec", "-T", *FIRST_INIT, *args, file=effective, capture=True)
+        lines = out.strip().splitlines()
+        if not lines or lines[-1] not in ("kept", "initialised"):
+            raise GuardError(f"the state volume's first-init step printed {out!r}")
+        for line in lines[:-1]:
+            print(f"ppe: {line}", flush=True)
+        if lines[-1] == "initialised":
             # node-a restarts, so its startup read finds the state. If this is cut short, the
             # next `up`'s forced recreate restarts it.
             compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)

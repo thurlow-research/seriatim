@@ -125,9 +125,9 @@ services:
         target: /run/seriatim
       # The persistent state directory, Linux's default (SPEC REQ-19a; TD-slice-4c §9,
       # S4c-1), apart from the tmpfs lock directory above. A named volume, so it outlives
-      # `down` and a recreate; `ppe/ppe up` runs `seriatim-node init-state` in it when it
-      # finds no `.ppe-initialised` in it (a new volume, or an interrupted first `up`: SPEC
-      # §8.3), and `ppe/ppe purge` deletes it.
+      # `down` and a recreate; `ppe/ppe up` creates it, labelled, and runs
+      # `seriatim-node init-state` in it when it finds no `.ppe-initialised` in it (a new
+      # volume, or an interrupted first `up`: SPEC §8.3), and `ppe/ppe purge` deletes it.
       - type: volume
         source: state-a
         target: /var/lib/seriatim
