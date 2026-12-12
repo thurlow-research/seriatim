@@ -154,8 +154,9 @@ if k == "file":
     print("kept")
     sys.exit(0)
 if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent":
-    sys.exit("the state volume predates the first-init record and has no state; it stays "
-             "offline (SPEC REQ-19a): purge the PPE to start it afresh")
+    sys.exit("the state volume has no first-init label (it predates the record, or a purge "
+             "replaced it during an up) and no state; it stays offline (SPEC REQ-19a): "
+             "purge the PPE to start it afresh")
 sys.stdout.flush()
 done = subprocess.run([sys.executable, *{init_args!r}])
 if done.returncode:
@@ -556,19 +557,25 @@ def ownership_refusals(config: dict) -> list[str]:
     return out
 
 
-def create_state_volume() -> bool:
-    """Whether node-a's state volume is one `up` made: it has FIRST_INIT_LABEL.
-
-    One that does not exist yet is created here, with Compose's labels (so Compose takes it
-    as the project's own) and FIRST_INIT_LABEL, which marks it from its creation on, so an
-    `up` cut short anywhere before the record leaves a volume the next `up` finishes. One
-    without the label was made before the record existed (#250 F14)."""
+def create_state_volume() -> None:
+    """Create node-a's state volume if it does not exist yet, with Compose's labels (so
+    Compose takes it as the project's own) and FIRST_INIT_LABEL, which marks it from its
+    creation on, so an `up` cut short anywhere before the record leaves a volume the next
+    `up` finishes (#250 F14). The name is the project's own: `namespace_refusals` refuses
+    any other."""
     name = f"{PROJECT}_{STATE_VOLUME}"
     if name not in existing("volume"):
         labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
         labels[FIRST_INIT_LABEL] = "1"
         flags = [arg for k, v in labels.items() for arg in ("--label", f"{k}={v}")]
         run("docker", "volume", "create", *flags, name, capture=True)
+
+
+def state_volume_is_ups() -> bool:
+    """Whether node-a's state volume has FIRST_INIT_LABEL. Read after `compose up`, so it
+    describes the volume node-a mounted, even if a purge replaced it meanwhile. One without
+    the label was made before the record existed, or by Compose after such a purge."""
+    name = f"{PROJECT}_{STATE_VOLUME}"
     out = run("docker", "volume", "inspect", "--format", "{{json .Labels}}", name, capture=True)
     try:
         labels = json.loads(out)
@@ -631,8 +638,9 @@ def up(ci: bool) -> None:
         write_keys(PPE_DIR, DATA_DIR)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        new = create_state_volume()
+        create_state_volume()
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+        new = state_volume_is_ups()
         # One exec checks the record and, with none, runs init-state and writes the record, so
         # the record lands in the volume init-state initialised (#250 F15). A new volume, or
         # one whose first initialisation was cut short, gets an online state, as an install

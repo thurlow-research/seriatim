@@ -932,9 +932,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         state volume, one `up` made, has no record of a finished first initialisation: a new
         volume, or one an interrupted or failed `up` left (§8.3). There it may run on a volume
         whose `init-state` succeeded before the record was written, and only rechecks the
-        valid file. An ordinary service start, an `up` that finds the record, and an `up` on
-        a volume made before the record existed whose state file is gone never run it, so lost
-        state is never re-initialised automatically.
+        valid file, as it does on a volume made before the record whose state file is there.
+        An ordinary service start, an `up` that finds the record, and an `up` on a volume
+        made before the record existed whose state file is gone never run it, so lost state is
+        never re-initialised automatically.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -2931,10 +2932,11 @@ command output, and never just says "tests pass".
       regular file in the volume itself (anything else there stops `up`). One exec in the
       sidecar checks for it and, with none, runs `init-state` and then writes it, so the
       record always lands in the volume `init-state` initialised, even if a `purge` and
-      another `up` replace the volume meanwhile. It is created and removed with the volume, so a `purge` that overlaps an `up`,
-      or an `up` from another checkout on the same Docker daemon, sees the same record as the
-      volume. After `compose up`, `up` runs `init-state` only on a volume without the record,
-      so a first initialisation that is cut short is finished by the next `up`; nothing is
+      another `up` replace the volume meanwhile. It is created and removed with the volume,
+      so a `purge` that overlaps an `up`, or an `up` from another checkout on the same
+      Docker daemon, sees the same record as the volume. After `compose up`, `up` runs
+      `init-state` only on a volume without the record, so a first initialisation that is
+      cut short is finished by the next `up`; nothing is
       rolled back, because `init-state` may have written state even if it reported a failure.
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves

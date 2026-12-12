@@ -793,7 +793,9 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     """#250 F15: `up` A's first init is under way when a purge removes the volume and `up` B
     makes a new one and is cut short before init-state. The record is written by the exec
     that ran init-state, in node-a, which went with A's volume, so B's volume is left with
-    no record and the next `up` initialises it."""
+    no record and the next `up` initialises it. The double models Docker's part (`down`
+    stops node-a, ending the exec, before removing the volume); what this tests is that
+    `up` writes the record in no separate step."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
 
@@ -827,7 +829,7 @@ def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, a
     monkeypatch.setattr(g, "run", labels)
     assert g.main(["up", "--ci"]) == 1
     assert "labels came back as" in capsys.readouterr().err
-    assert "up" not in docker.compose_verbs()
+    assert docker.compose_verbs() == ["config", "up"]  # read after, of the volume mounted
 
 
 def test_a_volume_without_labels_is_an_older_one(isolated, good, monkeypatch):
