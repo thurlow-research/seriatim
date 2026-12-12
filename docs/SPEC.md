@@ -2398,13 +2398,14 @@ before S12. It is temporary.
         request search), and a wrong type names the request. Every lookup is checked before
         the builder writes anything: the source commit and tree, the ppe tip, both
         `.github` trees, an existing promotion ref and its parents are each a 40-hex-digit
-        SHA, and each pull request in the search has an `https://` `html_url`. Each write's
-        response is checked when it arrives (the new commit's SHA, the ref write reporting
-        that commit, the new pull request's `https://` `html_url`), and a bad one names the
+        SHA, and each pull request in the search has a usable `https` `html_url` (one with
+        a host and a valid port, and no space or control character). Each write's response
+        is checked when it arrives (the new commit's SHA, the ref write reporting that
+        commit, the new pull request's usable `https` `html_url`), and a bad one names the
         write, which has already been applied. Any of these ends it with exit 1 and a
         one-line error.
-        A `GH_TOKEN` with whitespace or a non-printable character is refused with exit 2
-        before any request. Neither ever prints a traceback or the token.
+        A `GH_TOKEN` that is not all visible ASCII (a space, control or non-ASCII
+        character) is refused with exit 2 before any request. Neither ever prints a traceback or the token.
 
       While `T` is still the `ppe` tip, `T` is the merge base, so the merge's tree equals
       `S`'s tree. If `ppe` has moved, the promotion is out of date: the ruleset blocks its

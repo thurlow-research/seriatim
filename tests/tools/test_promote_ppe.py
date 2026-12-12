@@ -171,20 +171,39 @@ def test_a_wrong_shaped_tree_lookup_is_a_one_line_exit(fake, monkeypatch, capsys
     assert capsys.readouterr().err == f"error: {expect}\n"
 
 
+SEARCH_BAD_URL = "the open pull request search returned an entry without a usable https html_url"
+
+
 @pytest.mark.parametrize(
     ("prs", "expect"),
     [
         (b"{}", "{url}: the response is not a JSON array"),
         (b"null", "{url}: the response is not a JSON array"),
         (b'"x"', "{url}: the response is not a JSON array"),
-        (b"[{}]", "the open pull request search returned an entry without an html_url"),
-        (b"[null]", "the open pull request search returned an entry without an html_url"),
-        (
-            b'[{"html_url": ""}]',
-            "the open pull request search returned an entry without an html_url",
-        ),
+        (b"[{}]", SEARCH_BAD_URL),
+        (b"[null]", SEARCH_BAD_URL),
+        (b'[{"html_url": ""}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https:///pr/1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://[example/pr/1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://example.invalid:x/pr/1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://example.invalid/pr 1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "http://example.invalid/pr/1"}]', SEARCH_BAD_URL),
     ],
-    ids=["object", "null", "string", "item-empty", "item-null", "item-url-empty"],
+    ids=[
+        "object",
+        "null",
+        "string",
+        "item-empty",
+        "item-null",
+        "item-url-empty",
+        "item-url-bare-scheme",
+        "item-url-no-host",
+        "item-url-bad-bracket",
+        "item-url-bad-port",
+        "item-url-space",
+        "item-url-http",
+    ],
 )
 def test_a_wrong_shaped_pr_search_stops_before_any_write(fake, monkeypatch, capsys, prs, expect):
     """Overseer F5 on #273: an open-PR search returning {} read as "no PRs", and the
@@ -387,7 +406,7 @@ def test_each_token_workflow_refuses_redirects(workflow, location, code):
     assert [u for u, _ in h.seen] == [start]
 
 
-@pytest.mark.parametrize("token", [f"{TOKEN}\n", f"{TOKEN} x", f"{TOKEN}\x7f"])
+@pytest.mark.parametrize("token", [f"{TOKEN}\n", f"{TOKEN} x", f"{TOKEN}\x7f", f"{TOKEN}\u00e9"])
 def test_a_token_that_is_not_a_header_value_is_refused_before_any_request(
     monkeypatch, capsys, token
 ):
@@ -402,7 +421,9 @@ def test_a_token_that_is_not_a_header_value_is_refused_before_any_request(
     monkeypatch.setenv("GH_TOKEN", token)
     monkeypatch.setattr(sys, "argv", ["promote-ppe.py", "--repo", "o/r", "--source", "feat"])
     assert pp.main() == 2
-    assert capsys.readouterr().err == "GH_TOKEN has whitespace or a non-printable character\n"
+    assert capsys.readouterr().err == (
+        "GH_TOKEN must be visible ASCII: no space, control or non-ASCII character\n"
+    )
 
 
 @pytest.mark.parametrize("sha", ["abc", "G" * 40, None], ids=["short", "not-hex", "null"])
@@ -524,7 +545,18 @@ def test_a_commit_write_without_a_sha_names_the_write(fake, monkeypatch, capsys)
     assert [u for u, _ in h.seen if u in WRITES] == [COMMITS_URL]
 
 
-@pytest.mark.parametrize("url", [b"null", b'""', b'"http://example.invalid/pr/9"'])
+@pytest.mark.parametrize(
+    "url",
+    [
+        b"null",
+        b'""',
+        b'"http://example.invalid/pr/9"',
+        b'"https://"',
+        b'"https:///pr/9"',
+        b'"https://example.invalid:x/pr/9"',
+    ],
+    ids=["null", "empty", "http", "bare-scheme", "no-host", "bad-port"],
+)
 def test_a_pull_request_write_without_a_url_names_the_write(fake, monkeypatch, capsys, url):
     table = _promotion(TREE_OK)
     table[REF_URL] = (404, b"Not Found", None)
@@ -535,7 +567,9 @@ def test_a_pull_request_write_without_a_url_names_the_write(fake, monkeypatch, c
     _argv(monkeypatch)
     assert pp.main() == 1
     err = capsys.readouterr().err
-    assert err == ("error: POST /repos/o/r/pulls opened a pull request but returned no html_url\n")
+    assert err == (
+        "error: POST /repos/o/r/pulls opened a pull request but returned no usable https html_url\n"
+    )
     assert [u for u, _ in h.seen if u in WRITES] == [COMMITS_URL, REFS_URL, PULLS_URL]
 
 
@@ -594,6 +628,25 @@ def test_an_open_current_promotion_is_left_alone(fake, monkeypatch, capsys):
     assert pp.main() == 0
     out = capsys.readouterr().out
     assert out.endswith("already open and current: https://example.invalid/pr/1\n")
+    assert not [u for u, _ in h.seen if u in WRITES]
+
+
+@pytest.mark.parametrize("url", ["https://", "https:///pr/1"], ids=["bare-scheme", "no-host"])
+def test_a_stale_promotion_with_an_unusable_pr_url_is_not_rebuilt(fake, monkeypatch, capsys, url):
+    """Overseer F10 on #273: `https://` passed the check, and a stale promotion was
+    rebuilt (commit POST, ref PATCH) and reported with it as the link, exit 0."""
+    table = _existing("8" * 40)
+    table[f"{PULLS_URL}?state=open&base=ppe&head=o%3Apromote%2Fppe-{S_SHA[:12]}"] = (
+        200,
+        json.dumps([{"html_url": url}]).encode(),
+        None,
+    )
+    table[COMMITS_URL] = (201, json.dumps({"sha": P_SHA}).encode(), None)
+    table[PATCH_URL] = (200, REF_OK, None)
+    h = fake(table)
+    _argv(monkeypatch)
+    assert pp.main() == 1
+    assert capsys.readouterr().err == f"error: {SEARCH_BAD_URL}\n"
     assert not [u for u, _ in h.seen if u in WRITES]
 
 

@@ -33,6 +33,7 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 TOKEN_RE = re.compile(r"^[!-~]+$")  # visible ASCII: a header-safe value, redactable as is
+URL_RE = re.compile(r"^https://[!-~]+$")
 
 
 class Fail(Exception):
@@ -162,7 +163,16 @@ def github_tree(token: str, repo: str, ref: str) -> str | None:
 
 
 def _is_url(value: object) -> bool:
-    return isinstance(value, str) and value.startswith("https://")
+    """A usable https link (#273 F10): a host and no whitespace or control character, so
+    `https://` alone, or `https:///x`, is not one."""
+    if not isinstance(value, str) or not URL_RE.fullmatch(value):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port  # noqa: B018 - raises ValueError on a port that is not a number in range
+        return parts.scheme == "https" and bool(parts.hostname)
+    except ValueError:  # a malformed authority, such as an unclosed [ or a bad port
+        return False
 
 
 def ref_sha(token: str, repo: str, branch: str) -> str | None:
@@ -191,7 +201,10 @@ def main() -> int:
         print("GH_TOKEN is empty", file=sys.stderr)
         return 2
     if not TOKEN_RE.fullmatch(token):  # http.client would raise with the token in its message
-        print("GH_TOKEN has whitespace or a non-printable character", file=sys.stderr)
+        print(
+            "GH_TOKEN must be visible ASCII: no space, control or non-ASCII character",
+            file=sys.stderr,
+        )
         return 2
     if not REPO_RE.fullmatch(a.repo) or not BRANCH_RE.fullmatch(a.source) or ".." in a.source:
         print("bad --repo or --source", file=sys.stderr)
@@ -234,7 +247,9 @@ def main() -> int:
         )
         # Checked here, before any write, though html_url is only read after them.
         if not all(isinstance(x, dict) and _is_url(x.get("html_url")) for x in open_prs):
-            raise Fail("the open pull request search returned an entry without an html_url")
+            raise Fail(
+                "the open pull request search returned an entry without a usable https html_url"
+            )
         existing = ref_sha(token, repo, branch)
         if existing and open_prs:
             parents = call(token, "GET", f"/repos/{repo}/git/commits/{existing}").get("parents")
@@ -290,7 +305,10 @@ def main() -> int:
         )
         url = pr.get("html_url")
         if not _is_url(url):
-            raise Fail(f"POST /repos/{repo}/pulls opened a pull request but returned no html_url")
+            raise Fail(
+                f"POST /repos/{repo}/pulls opened a pull request but returned no usable https "
+                f"html_url"
+            )
         print(f"opened {url}")
         return 0
     except Fail as e:
