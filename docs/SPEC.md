@@ -2827,13 +2827,15 @@ command output, and never just says "tests pass".
     `UV_NO_PROJECT`, `UV_PROJECT`, `UV_WORKING_DIRECTORY` or its alias `UV_WORKING_DIR`, in
     any letter case (Windows reads environment names that way), in any workflow, job,
     job container or step `env` fails the scan. uv's global options before the subcommand
-    are read with their values (`uv --cache-dir sync lock` is a `uv lock`), and a `uv`
-    command with an option the scan doesn't know before a subcommand name fails the scan,
-    since it can't tell which word is the command.
+    are read with their values (`uv --cache-dir sync lock` is a `uv lock`). A `uv`
+    command whose subcommand the scan can't read, but which has a subcommand name after it,
+    fails the scan: an option the scan doesn't know, or a value that quotes, `$(...)` or
+    `${{ }}` break up (`uv --cache-dir "" lock`).
     A `uv run --locked` or `uv export --locked` without those checks the lock itself. Each
     check must be made on the lock the commit brought: before a job's first completed
     check, a `uv lock` without `--check`, `--locked` or `--dry-run`, a `uv sync`,
-    `uv run`, `uv export`, `uv tree`, `uv add`, `uv remove` or `uv version` without
+    `uv run`, `uv export`, `uv tree`, `uv add`, `uv remove`, `uv version`, `uv check` or
+    `uv audit` without
     `--locked` or `--frozen`, or a script that names `uv.lock` in any letter case before
     its own first check (`git checkout -- uv.lock`, `cp`, a redirect, and also a read such
     as `cat` or `hashFiles`) fails the scan when a lock check follows it. Since quotes are

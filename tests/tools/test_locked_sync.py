@@ -102,9 +102,11 @@ _SUBCOMMANDS = {
     "add",
     "remove",
     "version",
+    "audit",  # self-review (#274): these two lock the project too
+    "check",
 }
 # Project commands that resolve the project and may rewrite uv.lock unless told not to.
-_RESOLVES = {"sync", "run", "export", "tree", "add", "remove", "version"}
+_RESOLVES = {"sync", "run", "export", "tree", "add", "remove", "version", "audit", "check"}
 # A word naming the lock file: a non-uv command that may replace it (`git checkout`, `cp`).
 _NAMES_LOCK = re.compile(r"(?<![\w.-])uv\.lock\b", re.IGNORECASE)
 _SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
@@ -134,6 +136,8 @@ _GLOBAL_VALUE = {
     "--config-file",
     "--preview-features",
     "--python-preference",
+    "--python-fetch",
+    "--trusted-host",
 }
 _GLOBAL_FLAGS = {
     "--quiet",
@@ -149,6 +153,13 @@ _GLOBAL_FLAGS = {
     "--no-config",
     "--preview",
     "--no-preview",
+    "--isolated",
+    "--show-settings",
+    "--no-offline",
+    "--allow-python-downloads",
+    "--no-native-tls",
+    "--no-system-certs",
+    "--no-installer-metadata",
     "--help",
     "--version",
 }
@@ -243,12 +254,12 @@ def uv_commands(script: str) -> list[list[str]]:
             if not _is_uv(word):
                 continue
             sub = _subcommand(words, i + 1)
-            if sub is None:
-                continue
-            if sub < 0:  # an option the scan can't read hides which word is the command
-                found.append([_UNREAD, *words[i + 1 :]])
-            elif words[sub] in _SUBCOMMANDS:  # global options move after the subcommand
+            if sub is not None and words[sub] in _SUBCOMMANDS:  # options move after it
                 found.append([words[sub], *words[i + 1 : sub], *words[sub + 1 :]])
+            elif any(w in _SUBCOMMANDS for w in words[(i if sub is None else sub) + 1 :]):
+                # The scan can't tell which word is the command (an unknown option, or a
+                # value the word split broke up), but a subcommand name follows: no credit.
+                found.append([_UNREAD, *words[i + 1 :]])
     return found
 
 
@@ -256,9 +267,8 @@ def _subcommand(words: list[str], start: int) -> int | None:
     """The index of uv's subcommand in `words`, read from `start` past uv's global options.
 
     A global option that takes a value (`--cache-dir sync`) skips its value, so a value
-    named like a subcommand isn't taken for one (overseer F9, #274). An option the scan
-    doesn't know, followed later by a subcommand name, gives -1: the command can't be read.
-    None means no subcommand follows (`echo uv --frozen`).
+    named like a subcommand isn't taken for one (overseer F9, #274). None means the words
+    run out, or an option the scan doesn't know comes first, so the command can't be read.
     """
     j = start
     while j < len(words):
@@ -271,7 +281,7 @@ def _subcommand(words: list[str], start: int) -> int | None:
         elif name in _GLOBAL_VALUE or name in _GLOBAL_FLAGS or _GLOBAL_BUNDLED.fullmatch(word):
             j += 1
         else:
-            return -1 if any(w in _SUBCOMMANDS for w in words[j + 1 :]) else None
+            return None
     return None
 
 
@@ -689,6 +699,12 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
         (_job("uv --cache-dir lock sync --frozen"), "a sync without --locked"),
         (_job("uv --color always run --frozen x"), "before a completed lock check"),
         (_job("uv --bogus sync lock", "uv sync --locked"), "can't read this uv command"),
+        # Self-review (#274): a value the word split breaks up, so the command can't be read.
+        (_job("uv --cache-dir ${{ runner.temp }}/c lock"), "can't read this uv command"),
+        (_job("uv --cache-dir $(pwd)/c sync"), "can't read this uv command"),
+        (_job('uv --cache-dir "my cache" lock'), "can't read this uv command"),
+        (_job('uv --cache-dir "" lock'), "can't read this uv command"),
+        (_job('uv --project "a b" sync --frozen'), "can't read this uv command"),
         # Overseer F10 (#274): the job container's environment.
         (
             {
@@ -745,6 +761,9 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
         # Overseer F9 (#274): `sync` here is the cache directory; the command is `uv lock`.
         (_job("uv --cache-dir sync lock", "uv sync --locked"), "may rewrite uv.lock"),
         (_job("uv --project . --cache-dir run lock", "uv lock --check"), "may rewrite uv.lock"),
+        # Self-review (#274): `uv check` and `uv audit` lock the project by default.
+        (_job("uv check", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv --python-fetch manual audit", "uv sync --locked"), "may rewrite uv.lock"),
     ],
 )
 def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: str) -> None:
@@ -797,6 +816,7 @@ def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: st
         # Overseer F9-F10 (#274): global option values, and a container without env.
         _job("uv --cache-dir lock sync --locked", "uv run --frozen x"),
         _job("uv --color=never -qq sync --locked", "uv run --frozen x"),
+        _job("uv --isolated --no-system-certs sync --locked", "uv check --frozen"),
         {"jobs": {"j": {"container": "python:3.12", "steps": [{"run": "uv sync --locked"}]}}},
         {
             "jobs": {
