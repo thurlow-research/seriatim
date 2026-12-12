@@ -447,14 +447,24 @@ class FakeDocker:
         self.volumes: set[str] = set()
         self.fail_init = False
         self.interrupt_at: str | None = None  # "up", "init-state" or "restart": killed there
+        self.fail_at: str | None = None  # "up" or "restart": that Compose command fails
+        self.foreign: dict[str, str] = {}  # "volume|network name": owner, another's resources
+        self.in_use = False  # `down --volumes` warns, exits 0 and leaves the volumes
 
     def __call__(self, *cmd: str, capture: bool = False) -> str:
         self.calls.append(cmd)
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
-        if cmd[:3] == ("docker", "volume", "ls"):
-            wanted = cmd[cmd.index("--filter") + 1].removeprefix("name=^").removesuffix("$")
-            return "".join(f"{v}\n" for v in sorted(self.volumes) if v == wanted)
+        if cmd[:3] == ("docker", "volume", "rm"):
+            self.volumes.discard(cmd[-1])
+            return ""
+        if cmd[:2] == ("docker", "volume") or cmd[:2] == ("docker", "network"):
+            assert cmd[2:4] == ("ls", "--format") and g.OWNER_LABEL in cmd[4]
+            mine = sorted(self.volumes) if cmd[1] == "volume" else []
+            theirs = [
+                (n.partition(" ")[2], o) for n, o in self.foreign.items() if n.startswith(cmd[1])
+            ]
+            return "".join(f"{n}\t{o}\n" for n, o in [(v, g.PROJECT) for v in mine] + theirs)
         if "init-state" in cmd:
             if self.interrupt_at == "init-state":  # killed before init-state wrote anything
                 raise KeyboardInterrupt
@@ -464,11 +474,15 @@ class FakeDocker:
             return "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
         if "config" in cmd:
             return json.dumps(self.config)
+        if "--volumes" in cmd and not self.in_use:
+            self.volumes.clear()
         if "up" in cmd:
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up creates it
             where = "restart" if "node-a" in cmd else "up"
             if self.interrupt_at == where:
                 raise KeyboardInterrupt
+            if self.fail_at == where:
+                raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
             f = Path(cmd[cmd.index("-f") + 1])
             self.started = {
                 "path": f,
@@ -541,7 +555,7 @@ def test_up_leaves_an_existing_state_volume_alone(isolated, good, monkeypatch, c
     assert not any("init-state" in c for c in docker.calls)
     assert docker.compose_verbs() == ["config", "up"] + ["exec"] * len(g.MODELS)
     assert g.main(["purge", "--ci"]) == 0
-    assert "--volumes" in docker.calls[-1]
+    assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
 
 
 def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys):
@@ -584,17 +598,94 @@ def test_an_interrupted_first_up_is_finished_by_the_next(
     assert not any("init-state" in c for c in docker.calls)
 
 
-def test_a_failed_resumed_init_removes_the_volume_and_the_marker(isolated, good, monkeypatch):
-    """#250 F27-B: the marker makes an existing volume new, so a failed init-state on the
-    retry rolls it back as on a first `up`."""
+@pytest.mark.parametrize(("fail", "last"), [("init-state", "exec"), ("up", "up")])
+def test_a_failed_resumed_up_keeps_the_volume_and_the_marker(
+    isolated, good, monkeypatch, fail, last
+):
+    """#250 F2: an earlier `up` made the volume and may have been killed after init-state
+    wrote its state, so a failed retry (init-state, or Compose before it) removes nothing:
+    the marker stays and the next `up` finishes it."""
     docker = FakeDocker(good)
     docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
     (isolated / "data" / g.INIT_PENDING).write_bytes(b"")
-    docker.fail_init = True
+    docker.fail_init = fail == "init-state"
+    docker.fail_at = None if docker.fail_init else fail
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert docker.calls[-1] == ("docker", "volume", "rm", "-f", "seriatim-ppe_state-a")
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert docker.compose_verbs()[-1] == last
+    assert f"{g.PROJECT}_{g.STATE_VOLUME}" in docker.volumes
+    assert (isolated / "data" / g.INIT_PENDING).exists()
+    docker.fail_init, docker.fail_at = False, None
+    assert g.main(["up", "--ci"]) == 0
     assert not (isolated / "data" / g.INIT_PENDING).exists()
+
+
+def test_a_failed_restart_after_init_keeps_the_state(isolated, good, monkeypatch):
+    """#250 F2: once init-state has succeeded the volume holds state, so a failed restart of
+    node-a rolls nothing back; the next `up` leaves the volume alone."""
+    docker = FakeDocker(good)
+    docker.fail_at = "restart"
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert docker.compose_verbs()[-1] == "up"
+    assert not (isolated / "data" / g.INIT_PENDING).exists()
+    docker.fail_at = None
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert not any("init-state" in c for c in docker.calls)
+
+
+@pytest.mark.parametrize("command", ["up", "down", "purge"])
+@pytest.mark.parametrize(("kind", "key"), [("volume", "state-a"), ("network", "default")])
+@pytest.mark.parametrize("owner", ["other", ""])
+def test_a_resource_of_another_project_stops_every_command(
+    isolated, good, monkeypatch, capsys, command, kind, key, owner
+):
+    """#250 F1: a volume or network with this project's name but another owner (or none) is
+    neither reused by `up` nor removed by `down` or `purge`."""
+    good.setdefault(kind + "s", {}).setdefault(key, {})
+    docker = FakeDocker(good)
+    docker.foreign[f"{kind} {g.PROJECT}_{key}"] = owner
+    monkeypatch.setattr(g, "run", docker)
+    (isolated / "data" / "ollama").mkdir(parents=True)
+    assert g.main([command, "--ci"]) == 1
+    assert docker.compose_verbs() == ["config"]
+    err = capsys.readouterr().err
+    assert f"{kind} {key}: {g.PROJECT}_{key} exists already and belongs to" in err
+    assert (owner or "no Compose project") in err
+    assert (isolated / "data" / "ollama").exists()
+
+
+def test_purge_keeps_the_data_while_a_volume_survives(isolated, good, monkeypatch, capsys):
+    """#250 F3: Compose only warns about a volume in use. ppe/data/ holds the volume's
+    init-pending marker, so it stays until the volume has gone."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    (isolated / "data" / g.INIT_PENDING).write_bytes(b"")
+    docker.in_use = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["purge", "--ci"]) == 1
+    assert "seriatim-ppe_state-a still exist (in use?)" in capsys.readouterr().err
+    assert (isolated / "data" / g.INIT_PENDING).exists()
+    docker.in_use = False
+    assert g.main(["purge", "--ci"]) == 0
+    assert not (isolated / "data").exists()
+
+
+def test_a_failed_checked_write_leaves_no_directory(ppe, monkeypatch):
+    """#250 F7: the private directory goes if the write fails."""
+    monkeypatch.setattr(g.tempfile, "tempdir", str(ppe.parent))
+    before = set(ppe.parent.iterdir())
+
+    def refused(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(g.os, "fdopen", refused)
+    with pytest.raises(OSError, match="disk full"):
+        g.write_checked({})
+    assert set(ppe.parent.iterdir()) == before
 
 
 def test_an_external_network_or_volume_is_not_a_namespace_refusal():
@@ -724,7 +815,7 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "down", "config", "down"]
-    assert "--volumes" in docker.calls[-1]
+    assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
     for c in docker.calls:  # #250: down runs from the checked file, then removes it
         if c[6:7] == ("down",):
             f = Path(c[c.index("-f") + 1])

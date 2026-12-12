@@ -576,17 +576,22 @@ def exposed(settings: Settings) -> ExposureMonitor:
 
 
 def chat(car, rid: str, key: str) -> httpx.Response:
-    """A refusal sent before the body is read can reach a Windows client as a reset instead
-    (#122). An admitted request reads its body, so a reset only follows a refusal: it is
-    retried, as #114's ruling A does for R1, and never counts as a reply. Not a raw one-write
-    request as in `test_http_num_ctx`: callers need the `httpx.Response` (its JSON, and AS3's
-    `recording` of `call`). A swallowed reset is printed, so a failing test still shows it."""
+    """One attempt: a request that should be admitted must not lose its reply."""
+    return call(car, "POST", "/api/chat", rid, key, CHAT)
+
+
+def refused_chat(car, rid: str, key: str) -> httpx.Response:
+    """For a request that should be refused. A refusal sent before the body is read can
+    reach a Windows client as a reset instead (#122): it is retried, as #114's ruling A does
+    for R1, and never counts as a reply. Only refusal probes use this, so an admitted request
+    that loses its reply still fails (`chat`). Not a raw one-write request as in
+    `test_http_num_ctx`: callers need the `httpx.Response`. A swallowed reset is printed."""
     for _ in range(2):
         try:
-            return call(car, "POST", "/api/chat", rid, key, CHAT)
+            return chat(car, rid, key)
         except (httpx.ReadError, httpx.WriteError) as exc:
             print(f"chat {rid}: retried after a reset: {exc!r}")
-    return call(car, "POST", "/api/chat", rid, key, CHAT)
+    return chat(car, rid, key)
 
 
 @pytest.mark.td("AS5")
@@ -594,31 +599,31 @@ def test_offline_comes_first_in_the_refusals(fake_ollama, sidecar, keys):
     """Offline beats exposure, `NODE_STARTING` (during the startup quarantine) and busy; and
     `online` during the quarantine or with a slot held shortens neither."""
     car = sidecar(fake_ollama.url, gate=ready_gate()[0], keys=keys.tables, exposure=exposed)
-    assert chat(car, "as5-exposed", keys.infer).json()["error_code"] == "OLLAMA_EXPOSED"
+    assert refused_chat(car, "as5-exposed", keys.infer).json()["error_code"] == "OLLAMA_EXPOSED"
     assert call(car, "POST", OFFLINE, "as5-off-1", keys.admin).status_code == 200
-    assert chat(car, "as5-exposed-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert refused_chat(car, "as5-exposed-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
 
     clock = FakeClock()
     starting = Gate(1, 15, 10, 1800, clock=clock, wall=lambda: 1.7e9)
     car = sidecar(fake_ollama.url, gate=starting, keys=keys.tables)
     assert call(car, "POST", OFFLINE, "as5-off-2", keys.admin).status_code == 200
-    assert chat(car, "as5-starting-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert refused_chat(car, "as5-starting-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
     assert call(car, "POST", ONLINE, "as5-on-2", keys.admin).status_code == 200
-    assert chat(car, "as5-starting", keys.infer).json()["error_code"] == "NODE_STARTING"
+    assert refused_chat(car, "as5-starting", keys.infer).json()["error_code"] == "NODE_STARTING"
 
     gate, _ = ready_gate()
     car = sidecar(fake_ollama.url, gate=gate, keys=keys.tables)
     lease = gate.try_acquire("/api/chat", "as5-holder")
     assert isinstance(lease, Lease)
     assert call(car, "POST", OFFLINE, "as5-off-3", keys.admin).status_code == 200
-    assert chat(car, "as5-busy-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert refused_chat(car, "as5-busy-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
     assert call(car, "POST", ONLINE, "as5-on-3", keys.admin).status_code == 200
-    assert chat(car, "as5-busy", keys.infer).json()["error_code"] == "GPU_BUSY"
+    assert refused_chat(car, "as5-busy", keys.infer).json()["error_code"] == "GPU_BUSY"
     lease.finish(clean=False)  # an unclean end: the slot drains (REQ-12a)
     assert call(car, "POST", OFFLINE, "as5-off-4", keys.admin).status_code == 200
-    assert chat(car, "as5-drain-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
+    assert refused_chat(car, "as5-drain-off", keys.infer).json()["error_code"] == "NODE_OFFLINE"
     assert call(car, "POST", ONLINE, "as5-on-4", keys.admin).status_code == 200
-    assert chat(car, "as5-draining", keys.infer).json()["error_code"] == "GPU_BUSY"
+    assert refused_chat(car, "as5-draining", keys.infer).json()["error_code"] == "GPU_BUSY"
 
 
 @pytest.mark.td("AS19")
@@ -750,8 +755,9 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         )
         worker.start()
         assert fs.paused.wait(WAIT_S), step
-        during = chat(car, f"as3-during-{i}", keys.infer)
         want_during = "NODE_OFFLINE" if not going_offline else None
+        probe = chat if want_during is None else refused_chat
+        during = probe(car, f"as3-during-{i}", keys.infer)
         if want_during is None:
             assert during.status_code == 200, step
             # admitted on the state before the commit: its revision, never the new one
@@ -762,7 +768,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         worker.join(WAIT_S)
         assert replies and replies[0].status_code == 200, step
         assert switch.state.revision == before + 1
-        after = chat(car, f"as3-after-{i}", keys.infer)
+        after = (refused_chat if going_offline else chat)(car, f"as3-after-{i}", keys.infer)
         if going_offline:
             assert after.json()["error_code"] == "NODE_OFFLINE", step
         else:

@@ -929,8 +929,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when it
-        creates a node's state volume. An ordinary service start never runs it, so lost
-        state is never re-initialised automatically.
+        creates a node's state volume or finishes a first initialisation an interrupted
+        `up` left (§8.3). An ordinary service start, and an `up` that finds an initialised
+        volume, never runs it, so lost state is never re-initialised automatically.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -2851,10 +2852,14 @@ command output, and never just says "tests pass".
     reservations;
   - a `network_mode` other than `service:<another service of this project>`, such as
     `host` or `container:<name>`;
-  - an external network or an external named volume, or a network or named volume whose
-    effective name is not the project's own (`seriatim-ppe_<key>`), since an explicit
-    `name:` would make `up` reuse, and `down` remove, another project's resource. `down`
-    and `purge` render the configuration and check this too, before they remove anything;
+  - an external network or an external named volume (refused by `up` only: Compose's
+    `down` never removes an external resource);
+  - a network or named volume whose effective name is not the project's own
+    (`seriatim-ppe_<key>`), or one that exists already with another Compose project's
+    label, or none. Compose reuses a network or volume by name at `up`, removes the
+    project's networks at `down` and its named volumes at `purge` (`down --volumes`),
+    without comparing the label. `down` and `purge` render the configuration and make
+    both checks too, before they remove anything;
   - a network driver other than the default `bridge` (so `host`, `macvlan` and `ipvlan`
     are refused), or any network `driver_opts`;
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
@@ -2920,7 +2925,10 @@ command output, and never just says "tests pass".
       `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
       `purge` deletes it. A first initialisation that is cut short is finished by the next
       `up`: `ppe/data/state-a.init-pending` marks the volume as new from just before
-      `compose up` until `init-state` has succeeded.
+      `compose up` until `init-state` has succeeded. A failure removes the volume only if
+      this `up` created it and its `init-state` has not succeeded; otherwise the volume and
+      its marker stay for the next `up`. `purge` deletes `ppe/data/`, with the marker, only
+      once no volume is left.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.
