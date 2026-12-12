@@ -2825,8 +2825,11 @@ command output, and never just says "tests pass".
     (`-qh`), which make uv print and exit 0 without checking, or with `--project`, `--directory` or `--script` (which
     aim it at another project) isn't credited, and `UV_FROZEN`, `UV_NO_SYNC`,
     `UV_NO_PROJECT`, `UV_PROJECT`, `UV_WORKING_DIRECTORY` or its alias `UV_WORKING_DIR`, in
-    any letter case (Windows reads environment names that way), in any workflow, job or
-    step `env` fails the scan.
+    any letter case (Windows reads environment names that way), in any workflow, job,
+    job container or step `env` fails the scan. uv's global options before the subcommand
+    are read with their values (`uv --cache-dir sync lock` is a `uv lock`), and a `uv`
+    command with an option the scan doesn't know before a subcommand name fails the scan,
+    since it can't tell which word is the command.
     A `uv run --locked` or `uv export --locked` without those checks the lock itself. Each
     check must be made on the lock the commit brought: before a job's first completed
     check, a `uv lock` without `--check`, `--locked` or `--dry-run`, a `uv sync`,

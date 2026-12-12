@@ -123,6 +123,38 @@ _SKIPS_CHECK_ENV = (
 # Options that make uv print and exit without checking anything (overseer F4, #274).
 _PRINTS_ONLY = {"--help", "-h", "--version", "-V"}
 _PRINTS_BUNDLED = re.compile(r"-[A-Za-z]*[hV][A-Za-z]*")  # `-qh`: uv reads it as `-q -h`
+# uv's global options before the subcommand, from `uv help` at the pinned uv (0.11.19),
+# hidden ones included: those that take a value, and flags (overseer F9, #274).
+_GLOBAL_VALUE = {
+    "--cache-dir",
+    "--color",
+    "--allow-insecure-host",
+    "--directory",
+    "--project",
+    "--config-file",
+    "--preview-features",
+    "--python-preference",
+}
+_GLOBAL_FLAGS = {
+    "--quiet",
+    "--verbose",
+    "--no-cache",
+    "--managed-python",
+    "--no-managed-python",
+    "--no-python-downloads",
+    "--system-certs",
+    "--native-tls",
+    "--offline",
+    "--no-progress",
+    "--no-config",
+    "--preview",
+    "--no-preview",
+    "--help",
+    "--version",
+}
+_GLOBAL_BUNDLED = re.compile(r"-[qvnhV]+")  # `-q`, `-qq`, `-qV`
+# The subcommand of a uv command the scan can't read: it's never credited as a check.
+_UNREAD = "<unread>"
 # Shells whose `&&` list stops at the first failure and returns its status.
 _SHELLS = {None, "bash", "sh", "pwsh"}
 # Grouping, subshells, command substitution and quotes, read through to find a `uv` inside.
@@ -210,10 +242,37 @@ def uv_commands(script: str) -> list[list[str]]:
         for i, word in enumerate(words):
             if not _is_uv(word):
                 continue
-            sub = next((j for j in range(i + 1, len(words)) if words[j] in _SUBCOMMANDS), None)
-            if sub is not None:  # global options move after the subcommand, as uv allows
+            sub = _subcommand(words, i + 1)
+            if sub is None:
+                continue
+            if sub < 0:  # an option the scan can't read hides which word is the command
+                found.append([_UNREAD, *words[i + 1 :]])
+            elif words[sub] in _SUBCOMMANDS:  # global options move after the subcommand
                 found.append([words[sub], *words[i + 1 : sub], *words[sub + 1 :]])
     return found
+
+
+def _subcommand(words: list[str], start: int) -> int | None:
+    """The index of uv's subcommand in `words`, read from `start` past uv's global options.
+
+    A global option that takes a value (`--cache-dir sync`) skips its value, so a value
+    named like a subcommand isn't taken for one (overseer F9, #274). An option the scan
+    doesn't know, followed later by a subcommand name, gives -1: the command can't be read.
+    None means no subcommand follows (`echo uv --frozen`).
+    """
+    j = start
+    while j < len(words):
+        word = words[j]
+        if not word.startswith("-") or word == "-":
+            return j
+        name = word.split("=")[0]
+        if name in _GLOBAL_VALUE and "=" not in word:
+            j += 2
+        elif name in _GLOBAL_VALUE or name in _GLOBAL_FLAGS or _GLOBAL_BUNDLED.fullmatch(word):
+            j += 1
+        else:
+            return -1 if any(w in _SUBCOMMANDS for w in words[j + 1 :]) else None
+    return None
 
 
 def _uv_options(cmd: list[str]) -> list[str]:
@@ -321,6 +380,18 @@ def _env_problems(env: dict | None, where: str) -> list[str]:
     return [f"{where}: env sets {names[k]}" for k in _SKIPS_CHECK_ENV if k in names]
 
 
+def _job_env_problems(job: dict, where: str) -> list[str]:
+    """The job's `env`, and its container's, which every step run in it inherits (overseer
+    F10, #274). `container:` may be just an image name, with no environment."""
+    container = job.get("container")
+    return _env_problems(job.get("env"), where) + _env_problems(
+        container.get("env") if isinstance(container, dict) else None, f"{where} container"
+    )
+
+
+_UNREAD_WHY = "the scan can't read this uv command (an unknown option before the subcommand)"
+
+
 _REWRITES = "may rewrite uv.lock before a completed lock check"
 _TOUCHES = "names uv.lock before a completed lock check, so it may replace it"
 
@@ -341,7 +412,7 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
     """
     bad = _env_problems(workflow.get("env"), f"{name}: workflow")
     for job_id, job in (workflow.get("jobs") or {}).items():
-        bad += _env_problems(job.get("env"), f"{name}:{job_id}: job")
+        bad += _job_env_problems(job, f"{name}:{job_id}: job")
         defaults = _run_defaults(workflow, job)
         steps = job.get("steps") or []
         if job.get("continue-on-error") and any(
@@ -360,6 +431,9 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
             for cmd in uv_commands(str(step.get("run") or "")):
                 sub, opts = cmd[0], cmd[1:]
                 where = f"{name}:{job_id} step {n}: uv {' '.join(cmd)}"
+                if sub == _UNREAD:
+                    bad.append(f"{where}: {_UNREAD_WHY}")
+                    continue
                 if _refreshes(cmd) and not checked and not here:
                     rewrites.append(f"{where}: {_REWRITES}")
                 if sub == "sync" and ("--locked" not in opts or "--frozen" in opts):
@@ -611,6 +685,22 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
         (_job("/opt/bin/uv export --frozen"), "before a completed lock check"),
         (_job("C:\\tools\\UV.EXE run --frozen x"), "before a completed lock check"),
         (_job("uv.exe sync --frozen"), "a sync without --locked"),
+        # Overseer F9 (#274): a global option's value named like a subcommand.
+        (_job("uv --cache-dir lock sync --frozen"), "a sync without --locked"),
+        (_job("uv --color always run --frozen x"), "before a completed lock check"),
+        (_job("uv --bogus sync lock", "uv sync --locked"), "can't read this uv command"),
+        # Overseer F10 (#274): the job container's environment.
+        (
+            {
+                "jobs": {
+                    "j": {
+                        "container": {"image": "python:3.12", "env": {"UV_FROZEN": "1"}},
+                        "steps": [{"run": "uv sync --locked"}],
+                    }
+                }
+            },
+            "job container: env sets UV_FROZEN",
+        ),
     ],
 )
 def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
@@ -652,6 +742,9 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
             "names uv.lock",
         ),
         (_job("cat uv.lock && uv lock --check"), "names uv.lock"),
+        # Overseer F9 (#274): `sync` here is the cache directory; the command is `uv lock`.
+        (_job("uv --cache-dir sync lock", "uv sync --locked"), "may rewrite uv.lock"),
+        (_job("uv --project . --cache-dir run lock", "uv lock --check"), "may rewrite uv.lock"),
     ],
 )
 def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: str) -> None:
@@ -701,6 +794,18 @@ def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: st
         _job("uv lock", "git diff --exit-code uv.lock"),
         _job("uv lock --check && git diff --exit-code uv.lock"),
         _job("uv sync --locked\ncp uv.lock out/"),
+        # Overseer F9-F10 (#274): global option values, and a container without env.
+        _job("uv --cache-dir lock sync --locked", "uv run --frozen x"),
+        _job("uv --color=never -qq sync --locked", "uv run --frozen x"),
+        {"jobs": {"j": {"container": "python:3.12", "steps": [{"run": "uv sync --locked"}]}}},
+        {
+            "jobs": {
+                "j": {
+                    "container": {"image": "python:3.12", "env": {"UV_CACHE_DIR": "c"}},
+                    "steps": [{"run": "uv sync --locked"}],
+                }
+            }
+        },
     ],
 )
 def test_the_scan_passes_a_checked_lock(workflow: dict) -> None:
@@ -713,13 +818,17 @@ def release_problems(workflow: dict) -> list[str]:
     builders = 0
     for job_id, job in (workflow.get("jobs") or {}).items():
         steps = job.get("steps") or []
-        if not any(c[0] == "build" for s in steps for c in uv_commands(str(s.get("run") or ""))):
+        if not any(
+            c[0] == "build" or (c[0] == _UNREAD and "build" in c)
+            for s in steps
+            for c in uv_commands(str(s.get("run") or ""))
+        ):
             continue
         builders += 1
         defaults = _run_defaults(workflow, job)
         if builders == 1:  # the workflow's env reaches every build job; report it once
             bad += _env_problems(workflow.get("env"), "workflow")
-        bad += _env_problems(job.get("env"), f"job {job_id}")
+        bad += _job_env_problems(job, f"job {job_id}")
         if job.get("continue-on-error"):
             bad.append(f"job {job_id} sets continue-on-error")
         checked = False
@@ -732,6 +841,9 @@ def release_problems(workflow: dict) -> list[str]:
                 rewrites.append(f"job {job_id} step {n} {_TOUCHES}")
             for cmd in uv_commands(str(step.get("run") or "")):
                 opts = _uv_options(cmd)
+                if cmd[0] == _UNREAD:
+                    bad.append(f"job {job_id} step {n}: uv {' '.join(cmd[1:])}: {_UNREAD_WHY}")
+                    continue
                 if _refreshes(cmd) and not checked and not here:
                     rewrites.append(f"job {job_id} step {n}: uv {' '.join(cmd)} {_REWRITES}")
                 if (
@@ -815,6 +927,20 @@ _CHECK = {"run": "uv lock --check --offline"}
         (_steps(_CHECK, {**_BUILD, "if": "${{ !success() }}"}), "even after the lock check failed"),
         (_steps({"run": "uv.exe build --package seriatim-node"}), "without a completed"),
         (_steps({"run": "/usr/local/bin/uv build"}), "without a completed"),
+        # Overseer F9-F10 (#274): a global option's value, and the job container's env.
+        (_steps({"run": "uv --cache-dir lock build"}), "without a completed"),
+        (_steps(_CHECK, {"run": "uv --bogus x build"}), "can't read this uv command"),
+        (
+            {
+                "jobs": {
+                    "j": {
+                        "container": {"image": "python:3.12", "env": {"UV_FROZEN": "1"}},
+                        "steps": [_CHECK, _BUILD],
+                    }
+                }
+            },
+            "job j container: env sets UV_FROZEN",
+        ),
     ],
 )
 def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> None:
@@ -832,6 +958,8 @@ def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> 
         (_steps({"run": "uv version --bump minor"}, _CHECK, _BUILD), "may rewrite uv.lock"),
         (_steps({"run": "git checkout v1 -- uv.lock"}, _CHECK, _BUILD), "names uv.lock"),
         (_steps({"run": "uv lock --check"}, {"run": "uv lock"}, _CHECK, _BUILD), "may rewrite"),
+        # Overseer F9 (#274): `build` here is the cache directory; the command is `uv lock`.
+        (_steps({"run": "uv --cache-dir build lock"}, _CHECK, _BUILD), "may rewrite uv.lock"),
     ],
 )
 def test_the_release_scan_finds_a_rewrite_before_the_check(workflow: dict, why: str) -> None:
