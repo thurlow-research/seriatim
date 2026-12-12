@@ -446,7 +446,7 @@ class FakeDocker:
         self.started: dict = {}
         self.volumes: set[str] = set()
         self.fail_init = False
-        self.interrupt_init = False
+        self.interrupt_at: str | None = None  # "up", "init-state" or "restart": killed there
 
     def __call__(self, *cmd: str, capture: bool = False) -> str:
         self.calls.append(cmd)
@@ -456,7 +456,7 @@ class FakeDocker:
             wanted = cmd[cmd.index("--filter") + 1].removeprefix("name=^").removesuffix("$")
             return "".join(f"{v}\n" for v in sorted(self.volumes) if v == wanted)
         if "init-state" in cmd:
-            if self.interrupt_init:  # the guard killed before init-state wrote anything
+            if self.interrupt_at == "init-state":  # killed before init-state wrote anything
                 raise KeyboardInterrupt
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
             if self.fail_init:
@@ -466,6 +466,9 @@ class FakeDocker:
             return json.dumps(self.config)
         if "up" in cmd:
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up creates it
+            where = "restart" if "node-a" in cmd else "up"
+            if self.interrupt_at == where:
+                raise KeyboardInterrupt
             f = Path(cmd[cmd.index("-f") + 1])
             self.started = {
                 "path": f,
@@ -555,26 +558,53 @@ def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypa
     assert not (isolated / "data" / g.INIT_PENDING).exists()
 
 
-def test_an_interrupted_first_up_is_finished_by_the_next(isolated, good, monkeypatch):
+@pytest.mark.parametrize(
+    ("where", "resumed"), [("up", True), ("init-state", True), ("restart", False)]
+)
+def test_an_interrupted_first_up_is_finished_by_the_next(
+    isolated, good, monkeypatch, where, resumed
+):
     """#250 F27-B: `up` killed after `compose up` made the state volume, before init-state
-    ran, leaves a marker; the next `up` runs init-state once, and the one after leaves the
-    volume alone."""
+    succeeded, leaves a marker; the next `up` runs init-state once, and the one after leaves
+    the volume alone. Killed after init-state succeeded (in node-a's restart), it leaves none."""
     docker = FakeDocker(good)
-    docker.interrupt_init = True
+    docker.interrupt_at = where
     monkeypatch.setattr(g, "run", docker)
     with pytest.raises(KeyboardInterrupt):
         g.main(["up", "--ci"])
     assert f"{g.PROJECT}_{g.STATE_VOLUME}" in docker.volumes
-    assert (isolated / "data" / g.INIT_PENDING).exists()
-    docker.interrupt_init = False
+    assert (isolated / "data" / g.INIT_PENDING).exists() == resumed
+    docker.interrupt_at = None
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
-    assert docker.compose_verbs() == ["config", "up", "exec", "up"] + ["exec"] * len(g.MODELS)
-    assert sum("init-state" in c for c in docker.calls) == 1
+    assert sum("init-state" in c for c in docker.calls) == int(resumed)
     assert not (isolated / "data" / g.INIT_PENDING).exists()
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
     assert not any("init-state" in c for c in docker.calls)
+
+
+def test_a_failed_resumed_init_removes_the_volume_and_the_marker(isolated, good, monkeypatch):
+    """#250 F27-B: the marker makes an existing volume new, so a failed init-state on the
+    retry rolls it back as on a first `up`."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    (isolated / "data" / g.INIT_PENDING).write_bytes(b"")
+    docker.fail_init = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert docker.calls[-1] == ("docker", "volume", "rm", "-f", "seriatim-ppe_state-a")
+    assert not (isolated / "data" / g.INIT_PENDING).exists()
+
+
+def test_an_external_network_or_volume_is_not_a_namespace_refusal():
+    """External ones are refused by their own rule; Compose never removes them, so down
+    and purge need not refuse them."""
+    config = {
+        "networks": {"x": {"external": True, "name": "x"}},
+        "volumes": {"v": {"external": True, "name": "v"}},
+    }
+    assert g.namespace_refusals(config) == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
@@ -695,6 +725,11 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert g.main(["purge", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "down", "config", "down"]
     assert "--volumes" in docker.calls[-1]
+    for c in docker.calls:  # #250: down runs from the checked file, then removes it
+        if c[6:7] == ("down",):
+            f = Path(c[c.index("-f") + 1])
+            assert f.name == "effective-compose.json"
+            assert not f.parent.exists()
     assert not (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0  # nothing left to delete is fine
 

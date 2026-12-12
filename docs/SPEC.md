@@ -1001,8 +1001,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
-      default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
-      node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
+      default. `ppe/ppe up` runs `init-state` when it creates the volume, or finishes one an
+      interrupted `up` left (§8.3), then restarts node-a; an existing volume is otherwise
+      left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
       where the lock directory is on a tmpfs, provided the last call succeeded. There are
       three exceptions. Two are on a power loss: after a write that failed after the rename
@@ -2919,7 +2920,7 @@ command output, and never just says "tests pass".
       `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
       `purge` deletes it. A first initialisation that is cut short is finished by the next
       `up`: `ppe/data/state-a.init-pending` marks the volume as new from just before
-      `compose up` until node-a has restarted on the initialised state.
+      `compose up` until `init-state` has succeeded.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

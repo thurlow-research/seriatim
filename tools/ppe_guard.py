@@ -51,8 +51,8 @@ ordinary start never re-initialises lost state. `purge` deletes the volume.
 
 A first initialisation that is cut short (a failed command, or the guard killed between
 `compose up` and `init-state`) is finished by the next `up`: before `compose up` creates the
-volume, `up` writes `ppe/data/state-a.init-pending`, and removes it only once node-a has
-restarted on the initialised state. While it exists, `up` treats the volume as new: it runs
+volume, `up` writes `ppe/data/state-a.init-pending`, and removes it as soon as `init-state`
+has succeeded. While it exists, `up` treats the volume as new: it runs
 `init-state` (which leaves a valid state file as it is) and, if that fails, removes the volume
 again. A volume with no such file was initialised by an earlier `up`, so it is left alone.
 `purge` removes the file with the rest of ppe/data/.
@@ -300,8 +300,11 @@ def namespace_refusals(config: dict) -> list[str]:
     out = []
     for kind, label in (("networks", "network"), ("volumes", "volume")):
         for key, item in sorted((config.get(kind) or {}).items()):
-            name = (item or {}).get("name")
-            if name is not None and name != f"{PROJECT}_{key}":
+            item = item or {}
+            name = item.get("name")
+            # Compose v2 renders `name` for every network and named volume; one it leaves out
+            # can only have the default, `<project>_<key>`.
+            if not item.get("external") and name is not None and name != f"{PROJECT}_{key}":
                 out.append(
                     f"{label} {key}: its name {name} is outside the project's own ({PROJECT}_{key})"
                 )
@@ -513,13 +516,14 @@ def up(ci: bool) -> None:
         check_unchanged(effective, digest)
         # Last before `compose up`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
-        write_keys(PPE_DIR, DATA_DIR)
         pending = DATA_DIR / INIT_PENDING
         # A volume with the marker beside it is one an earlier `up` made but never finished
-        # initialising (the module's docstring), so it counts as new.
+        # initialising (the module's docstring), so it counts as new. Written before the
+        # keys, so a failed write leaves a running PPE's keys as they were.
         new_state = os.path.lexists(pending) or not state_volume_exists()
         if new_state:
             _replace(pending, b"", 0o644)
+        write_keys(PPE_DIR, DATA_DIR)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
         try:
@@ -529,8 +533,10 @@ def up(ci: bool) -> None:
                 # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
                 out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
                 print(f"ppe: {out.strip()}", flush=True)
-                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
+                # Initialised: from here a later `up` leaves the volume alone. Its forced
+                # recreate restarts node-a if this restart is cut short.
                 pending.unlink()
+                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
         except GuardError:
             if new_state:
                 # Not left half-made: the next `up` finds no volume and initialises it.
