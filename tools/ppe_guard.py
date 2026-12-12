@@ -54,11 +54,15 @@ A first initialisation that is cut short (a failed command, or the guard killed 
 `compose up` and `init-state`) is finished by the next `up`: before `compose up` creates the
 volume, `up` writes `ppe/data/state-a.init-pending`, and removes it as soon as `init-state`
 has succeeded. While it exists, `up` treats the volume as new: it runs `init-state` (which
-leaves a valid state file as it is). Only a volume this `up` created, and whose `init-state`
-has not succeeded, is removed again on a failure; one an earlier `up` made keeps its marker
-for the next `up` to finish. A volume with no such file was initialised by an earlier `up`,
-so it is left alone. `purge` removes the file with the rest of ppe/data/, but only once
-`compose down --volumes` has really removed every volume.
+leaves a valid state file as it is, so a state written by an `up` killed before the
+removal is only rechecked). Only a volume this `up` created, and on which `init-state` never
+ran, is removed again on a failure: once `init-state` has run it may have written state even
+if it reported a failure, so the volume keeps its marker for the next `up` to finish, as one
+an earlier `up` made does. A failed restart of node-a after the removal leaves the marker
+gone and the state written; the next `up`'s forced recreate restarts node-a. A volume with
+no such file was initialised by an earlier `up`, so it is left alone. `purge` removes the
+file with the rest of ppe/data/, but only once `compose down --volumes` has really removed
+every volume.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -560,7 +564,7 @@ def up(ci: bool) -> None:
         # keys, so a failed write leaves a running PPE's keys as they were.
         created = not state_volume_exists()
         new_state = created or os.path.lexists(pending)
-        initialised = False
+        init_started = False
         if new_state:
             _replace(pending, b"", 0o644)
         write_keys(PPE_DIR, DATA_DIR)
@@ -571,19 +575,24 @@ def up(ci: bool) -> None:
             if new_state:
                 # A new state volume gets an online state, as an install step does (SPEC
                 # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
+                # From the exec on, the volume may hold state even if init-state reports a
+                # failure (a write then a failed directory fsync, or a lost exec result), so
+                # it is never rolled back (#250 F2).
+                init_started = True
                 out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
                 print(f"ppe: {out.strip()}", flush=True)
-                initialised = True
                 # Initialised: from here a later `up` leaves the volume alone. Its forced
-                # recreate restarts node-a if this restart is cut short.
-                pending.unlink()
+                # recreate restarts node-a if this restart is cut short. Already gone is
+                # fine: that is the state this unlink makes (#250 F10).
+                pending.unlink(missing_ok=True)
                 compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
         except GuardError:
-            if created and not initialised:
-                # Made by this `up` and never initialised, so it holds no state: removed, and
-                # the next `up` makes it again. A volume an earlier `up` made may hold state
-                # init-state wrote before that `up` was killed, so it stays, with its marker,
-                # for the next `up` to finish (#250 F2).
+            if created and not init_started:
+                # Made by this `up`, and init-state never ran on it, so it holds no state:
+                # removed, and the next `up` makes it again. Once init-state has run, or on a
+                # volume an earlier `up` made, state may have been written, so the volume
+                # stays, with its marker, for the next `up` to finish: init-state leaves a
+                # valid state file as it is (#250 F2).
                 compose("down", "--remove-orphans", file=effective)
                 run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
                 pending.unlink(missing_ok=True)

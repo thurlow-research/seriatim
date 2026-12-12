@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import anyio
 import anyio.to_thread
+import httpcore
 import httpx
 import pytest
 from harness import (
@@ -580,16 +581,55 @@ def chat(car, rid: str, key: str) -> httpx.Response:
     return call(car, "POST", "/api/chat", rid, key, CHAT)
 
 
+def _windows_reset(exc: BaseException) -> bool:
+    """The tracked Windows reset (#122): a `ConnectionResetError` or `ConnectionAbortedError`
+    (WSAECONNRESET, WSAECONNABORTED) somewhere under httpx's error, on Windows only."""
+    if sys.platform != "win32":
+        return False
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, (ConnectionResetError, ConnectionAbortedError)):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
+
+
+@pytest.mark.parametrize(
+    ("platform", "os_error", "retried"),
+    [
+        ("win32", ConnectionResetError(10054, "reset"), True),
+        ("win32", ConnectionAbortedError(10053, "aborted"), True),
+        ("win32", OSError(5, "other"), False),
+        ("win32", None, False),
+        ("linux", ConnectionResetError(104, "reset"), False),
+    ],
+)
+def test_only_the_tracked_windows_reset_is_retried(monkeypatch, platform, os_error, retried):
+    """#250 F9: a refusal probe retries only #122's reset, on Windows; any other lost reply
+    fails. httpx chains the OS error as httpx error <- httpcore error <- OSError."""
+    monkeypatch.setattr(sys, "platform", platform)
+    exc = httpx.ReadError("lost")
+    if os_error is not None:
+        inner = httpcore.ReadError(str(os_error))
+        inner.__cause__ = os_error
+        exc.__cause__ = inner
+    assert _windows_reset(exc) is retried
+
+
 def refused_chat(car, rid: str, key: str) -> httpx.Response:
     """For a request that should be refused. A refusal sent before the body is read can
-    reach a Windows client as a reset instead (#122): it is retried, as #114's ruling A does
-    for R1, and never counts as a reply. Only refusal probes use this, so an admitted request
-    that loses its reply still fails (`chat`). Not a raw one-write request as in
-    `test_http_num_ctx`: callers need the `httpx.Response`. A swallowed reset is printed."""
+    reach a Windows client as a reset instead (#122): that reset, and only on Windows, is
+    retried, as #114's ruling A does for R1, and never counts as a reply. Any other lost
+    reply, and any lost reply off Windows, fails the test (#250 F9). Only refusal probes use
+    this, so an admitted request that loses its reply still fails (`chat`). Not a raw
+    one-write request as in `test_http_num_ctx`: callers need the `httpx.Response`. A
+    swallowed reset is printed."""
     for _ in range(2):
         try:
             return chat(car, rid, key)
         except (httpx.ReadError, httpx.WriteError) as exc:
+            if not _windows_reset(exc):
+                raise
             print(f"chat {rid}: retried after a reset: {exc!r}")
     return chat(car, rid, key)
 

@@ -445,7 +445,8 @@ class FakeDocker:
         self.config, self.context, self.calls = config, context, []
         self.started: dict = {}
         self.volumes: set[str] = set()
-        self.fail_init = False
+        self.fail_init = False  # init-state writes the state, then exits 1 (#250 F2)
+        self.written = False  # the state volume holds a state file
         self.interrupt_at: str | None = None  # "up", "init-state" or "restart": killed there
         self.fail_at: str | None = None  # "up" or "restart": that Compose command fails
         self.foreign: dict[str, str] = {}  # "volume|network name": owner, another's resources
@@ -457,6 +458,7 @@ class FakeDocker:
             return self.context + "\n"
         if cmd[:3] == ("docker", "volume", "rm"):
             self.volumes.discard(cmd[-1])
+            self.written = False
             return ""
         if cmd[:2] == ("docker", "volume") or cmd[:2] == ("docker", "network"):
             assert cmd[2:4] == ("ls", "--format") and g.OWNER_LABEL in cmd[4]
@@ -469,13 +471,17 @@ class FakeDocker:
             if self.interrupt_at == "init-state":  # killed before init-state wrote anything
                 raise KeyboardInterrupt
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
-            if self.fail_init:
+            already, self.written = self.written, True
+            if self.fail_init:  # e.g. the directory fsync failed after the rename
                 raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
+            if already:
+                return "seriatim-node: init-state: already initialised, left unchanged: ...\n"
             return "seriatim-node: init-state: created /var/lib/seriatim/node-state.json\n"
         if "config" in cmd:
             return json.dumps(self.config)
         if "--volumes" in cmd and not self.in_use:
             self.volumes.clear()
+            self.written = False
         if "up" in cmd:
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up creates it
             where = "restart" if "node-a" in cmd else "up"
@@ -558,14 +564,12 @@ def test_up_leaves_an_existing_state_volume_alone(isolated, good, monkeypatch, c
     assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
 
 
-@pytest.mark.parametrize("fail", ["init-state", "up"])
-def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys, fail):
-    """Self-review finding 4: a first `up` that fails after creating the volume (in
-    init-state, or in `compose up` itself: #250) removes it, so the next `up` initialises it
-    rather than leaving it empty for good."""
+def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys):
+    """Self-review finding 4: a first `up` whose `compose up` fails after creating the volume,
+    before init-state ran (#250), removes it, so the next `up` initialises it rather than
+    leaving it empty for good."""
     docker = FakeDocker(good)
-    docker.fail_init = fail == "init-state"
-    docker.fail_at = None if docker.fail_init else fail
+    docker.fail_at = "up"
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     assert docker.compose_verbs()[-1] == "down"
@@ -622,6 +626,44 @@ def test_a_failed_resumed_up_keeps_the_volume_and_the_marker(
     docker.fail_init, docker.fail_at = False, None
     assert g.main(["up", "--ci"]) == 0
     assert not (isolated / "data" / g.INIT_PENDING).exists()
+
+
+def test_a_failed_first_init_keeps_what_it_wrote(isolated, good, monkeypatch, capsys):
+    """#250 F2 (round 3): init-state on a fresh volume can write the state and still exit
+    nonzero (a failed directory fsync, a lost exec result), so its failure removes nothing:
+    the volume and the marker stay, and the next `up` rechecks the state and keeps it."""
+    docker = FakeDocker(good)
+    docker.fail_init = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert docker.compose_verbs()[-1] == "exec"
+    assert f"{g.PROJECT}_{g.STATE_VOLUME}" in docker.volumes and docker.written
+    assert (isolated / "data" / g.INIT_PENDING).exists()
+    docker.fail_init = False
+    capsys.readouterr()
+    assert g.main(["up", "--ci"]) == 0
+    assert "init-state: already initialised, left unchanged" in capsys.readouterr().out
+    assert docker.written
+    assert not (isolated / "data" / g.INIT_PENDING).exists()
+
+
+def test_a_marker_already_gone_after_init_is_fine(isolated, good, monkeypatch):
+    """#250 F10: the unlink after init-state makes the post-init state, so a marker that is
+    already gone there is not an error."""
+    docker = FakeDocker(good)
+    pending = isolated / "data" / g.INIT_PENDING
+    real = docker.__call__
+
+    def remove_marker_during_init(*cmd: str, capture: bool = False) -> str:
+        out = real(*cmd, capture=capture)
+        if "init-state" in cmd:
+            pending.unlink()
+        return out
+
+    monkeypatch.setattr(g, "run", remove_marker_during_init)
+    assert g.main(["up", "--ci"]) == 0
+    assert docker.written and not pending.exists()
 
 
 def test_a_failed_restart_after_init_keeps_the_state(isolated, good, monkeypatch):
