@@ -169,7 +169,9 @@ def _is_url(value: object) -> bool:
         return False
     try:
         parts = urllib.parse.urlsplit(value)
-        parts.port  # noqa: B018 - raises ValueError on a port that is not a number in range
+        port = parts.port  # raises ValueError on a port that is not a number in range
+        if port == 0 or parts.netloc.endswith(":"):  # urlsplit passes port 0 and an empty one
+            return False
         return parts.scheme == "https" and bool(parts.hostname)
     except ValueError:  # a malformed authority, such as an unclosed [ or a bad port
         return False

@@ -188,6 +188,8 @@ SEARCH_BAD_URL = "the open pull request search returned an entry without a usabl
         (b'[{"html_url": "https://[example/pr/1"}]', SEARCH_BAD_URL),
         (b'[{"html_url": "https://example.invalid:x/pr/1"}]', SEARCH_BAD_URL),
         (b'[{"html_url": "https://example.invalid/pr 1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://example.invalid:0/pr/1"}]', SEARCH_BAD_URL),
+        (b'[{"html_url": "https://example.invalid:/pr/1"}]', SEARCH_BAD_URL),
         (b'[{"html_url": "http://example.invalid/pr/1"}]', SEARCH_BAD_URL),
     ],
     ids=[
@@ -202,6 +204,8 @@ SEARCH_BAD_URL = "the open pull request search returned an entry without a usabl
         "item-url-bad-bracket",
         "item-url-bad-port",
         "item-url-space",
+        "item-url-port-0",
+        "item-url-port-empty",
         "item-url-http",
     ],
 )
