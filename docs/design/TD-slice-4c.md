@@ -585,6 +585,9 @@ from a persisted offline: the node stays offline while the file may say online. 
 other is `online` refused after an `offline` held in memory only. In both, `offline`
 re-sent once the directory is put right gets 200 and writes over the online file.
 
+TD-slice-2's A6 (the 401 matrix) also sends the switch's two `POST`s, with no key and
+with a wrong key, and the switch's state is unchanged after them (#237 F25).
+
 ### 8.1 Quality gates
 
 As every slice: combined and branch coverage at 80% or more, mutation at 75% or more in
