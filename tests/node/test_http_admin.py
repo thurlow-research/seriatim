@@ -576,6 +576,14 @@ def exposed(settings: Settings) -> ExposureMonitor:
 
 
 def chat(car, rid: str, key: str) -> httpx.Response:
+    """A refusal sent before the body is read can reach a Windows client as a reset instead
+    (#122). An admitted request reads its body, so a reset only follows a refusal: it is
+    retried, as #114's ruling A does for R1, and never counts as a reply."""
+    for _ in range(2):
+        try:
+            return call(car, "POST", "/api/chat", rid, key, CHAT)
+        except (httpx.ReadError, httpx.WriteError):
+            pass
     return call(car, "POST", "/api/chat", rid, key, CHAT)
 
 
