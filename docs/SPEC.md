@@ -928,10 +928,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       online state with a new epoch.
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
-      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when it
-        creates a node's state volume or finishes a first initialisation an interrupted or
-        failed `up` left (§8.3). An ordinary service start, and an `up` that finds an initialised
-        volume, never runs it, so lost state is never re-initialised automatically.
+      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when a node's
+        state volume has no record of a finished first initialisation: a new volume, or one an
+        interrupted or failed `up` left (§8.3). There it may run on a volume whose
+        `init-state` succeeded before the record was written, and only rechecks the valid file.
+        An ordinary service start, and an `up` that finds the record, never runs it, so lost
+        state is never re-initialised automatically.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -2923,16 +2925,17 @@ command output, and never just says "tests pass".
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up` runs
       `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
-      `purge` deletes it. A first initialisation that is cut short is finished by the next
-      `up`: `ppe/data/state-a.init-pending` marks the volume as new from just before
-      `compose up` until `init-state` has succeeded. While it exists, `up` runs `init-state`
-      again, which only rechecks a valid state file (an `up` killed between a successful
-      `init-state` and the marker's removal). A failure removes the volume only if this `up`
-      created it and `init-state` never ran on it: once it has run it may have written state
-      even if it reported a failure, so the volume and its marker stay for the next `up`, as
-      they do for a volume an earlier `up` made. A failed restart of the sidecar after a
-      successful `init-state` leaves the state and no marker; the next `up` recreates the
-      sidecar. `purge` deletes `ppe/data/`, with the marker, only once no volume is left.
+      `purge` deletes it. The record that the first initialisation finished is
+      `.ppe-initialised` in the volume itself, which `up` writes once `init-state` has
+      succeeded. It is created and removed with the volume, so a `purge` that overlaps an `up`,
+      or an `up` from another checkout on the same Docker daemon, sees the same record as the
+      volume. After `compose up`, `up` runs `init-state` only on a volume without the record,
+      so a first initialisation that is cut short is finished by the next `up`; nothing is
+      rolled back, because `init-state` may have written state even if it reported a failure.
+      An `up` killed between a successful `init-state` and the record makes the next one only
+      recheck the valid state file. A failed restart of the sidecar after the record leaves
+      the state; the next `up` recreates the sidecar. A volume an older `up` made, with no
+      record, gets one the same way, its valid state rechecked.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

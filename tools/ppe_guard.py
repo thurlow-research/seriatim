@@ -45,24 +45,20 @@ refuses to start if any of these holds:
 checked, not paths a symlink could redirect after the check.
 
 **The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
-the named volume `state-a`. When `up` finds no such volume, it creates it with the rest and
-then runs `seriatim-node init-state` in node-a, as a node's install step does, and restarts
-node-a so its startup read finds an online state. An existing volume is left as it is: an
-ordinary start never re-initialises lost state. `purge` deletes the volume.
+the named volume `state-a`. After `compose up`, `up` looks in it for `.ppe-initialised`. With
+none (a new volume, or one whose first initialisation was cut short), it runs
+`seriatim-node init-state` in node-a, as a node's install step does, then writes the file and
+restarts node-a so its startup read finds an online state. With the file there, the volume is
+left as it is: an ordinary start never re-initialises lost state. `purge` deletes the volume.
 
-A first initialisation that is cut short (a failed command, or the guard killed between
-`compose up` and `init-state`) is finished by the next `up`: before `compose up` creates the
-volume, `up` writes `ppe/data/state-a.init-pending`, and removes it as soon as `init-state`
-has succeeded. While it exists, `up` treats the volume as new: it runs `init-state` (which
-leaves a valid state file as it is, so a state written by an `up` killed before the
-removal is only rechecked). Only a volume this `up` created, and on which `init-state` never
-ran, is removed again on a failure: once `init-state` has run it may have written state even
-if it reported a failure, so the volume keeps its marker for the next `up` to finish, as one
-an earlier `up` made does. A failed restart of node-a after the removal leaves the marker
-gone and the state written; the next `up`'s forced recreate restarts node-a. A volume with
-no such file was initialised by an earlier `up`, so it is left alone. `purge` removes the
-file with the rest of ppe/data/, but only once `compose down --volumes` has really removed
-every volume.
+The record lives in the volume, not in ppe/data/, so it is created and removed with the
+volume: a purge that overlaps an `up`, or an `up` from another checkout using the same
+daemon, sees the same record as the volume (#250 F12, F13). A first initialisation that is cut
+short (a failed command, or the guard killed anywhere before the file is written) leaves a
+volume without it, so the next `up` finishes it; nothing is rolled back. init-state leaves a
+valid state file as it is, so an `up` killed after init-state succeeded, before the file was
+written, makes the next `up` only recheck the state. A failed restart of node-a after the
+file was written leaves the state; the next `up`'s forced recreate restarts node-a.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -119,8 +115,23 @@ PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
 OWNER_LABEL = "com.docker.compose.project"
 STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
-INIT_PENDING = "state-a.init-pending"  # in DATA_DIR: state-a's first init-state not finished
 INIT_STATE = ("node-a", "python", "-m", "seriatim_node", "init-state")
+# In the state volume (compose.yaml mounts it at /var/lib/seriatim): written once init-state
+# has succeeded, so a volume without it has not finished its first initialisation (#250).
+INITIALISED = "/var/lib/seriatim/.ppe-initialised"
+INITIALISED_CHECK = (
+    "node-a",
+    "python",
+    "-c",
+    f"import os; print(os.path.lexists({INITIALISED!r}))",
+)
+INITIALISED_WRITE = (
+    "node-a",
+    "python",
+    "-c",
+    "import os; os.close(os.open("
+    f"{INITIALISED!r}, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))",
+)
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
 MAX_MEMORY = 6 * 1024**3
@@ -506,11 +517,6 @@ def ownership_refusals(config: dict) -> list[str]:
     return out
 
 
-def state_volume_exists() -> bool:
-    """Whether node-a's state volume exists already (compose names it `<project>_state-a`)."""
-    return f"{PROJECT}_{STATE_VOLUME}" in existing("volume")
-
-
 def endpoint_ok() -> None:
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
@@ -558,45 +564,29 @@ def up(ci: bool) -> None:
         check_unchanged(effective, digest)
         # Last before `compose up`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
-        pending = DATA_DIR / INIT_PENDING
-        # A volume with the marker beside it is one an earlier `up` made but never finished
-        # initialising (the module's docstring), so it counts as new. Written before the
-        # keys, so a failed write leaves a running PPE's keys as they were.
-        created = not state_volume_exists()
-        new_state = created or os.path.lexists(pending)
-        init_started = False
-        if new_state:
-            _replace(pending, b"", 0o644)
         write_keys(PPE_DIR, DATA_DIR)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        try:
-            compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
-            if new_state:
-                # A new state volume gets an online state, as an install step does (SPEC
-                # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
-                # From the exec on, the volume may hold state even if init-state reports a
-                # failure (a write then a failed directory fsync, or a lost exec result), so
-                # it is never rolled back (#250 F2).
-                init_started = True
-                out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
-                print(f"ppe: {out.strip()}", flush=True)
-                # Initialised: from here a later `up` leaves the volume alone. Its forced
-                # recreate restarts node-a if this restart is cut short. Already gone is
-                # fine: that is the state this unlink makes (#250 F10).
-                pending.unlink(missing_ok=True)
-                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
-        except GuardError:
-            if created and not init_started:
-                # Made by this `up`, and init-state never ran on it, so it holds no state:
-                # removed, and the next `up` makes it again. Once init-state has run, or on a
-                # volume an earlier `up` made, state may have been written, so the volume
-                # stays, with its marker, for the next `up` to finish: init-state leaves a
-                # valid state file as it is (#250 F2).
-                compose("down", "--remove-orphans", file=effective)
-                run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
-                pending.unlink(missing_ok=True)
-            raise
+        compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+        # The record of a finished first initialisation lives in the volume itself, so it goes
+        # with the volume and every checkout using this daemon sees it (#250 F12, F13).
+        record = compose("exec", "-T", *INITIALISED_CHECK, file=effective, capture=True).strip()
+        if record not in ("True", "False"):
+            raise GuardError(f"the state volume's record check printed {record!r}")
+        if record == "False":
+            # A new state volume, or one whose first initialisation was cut short, gets an
+            # online state, as an install step does (SPEC REQ-19a; TD-slice-4c §9).
+            # init-state leaves a valid state file as it is, so a state written by an `up`
+            # killed before the record is only rechecked. Nothing is rolled back on a failure:
+            # the volume has no record, so the next `up` finishes it (#250 F2).
+            out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
+            print(f"ppe: {out.strip()}", flush=True)
+            # Written only once init-state has succeeded: from here a later `up` leaves the
+            # volume alone, even if its state is later lost.
+            compose("exec", "-T", *INITIALISED_WRITE, file=effective)
+            # node-a restarts, so its startup read finds the state. If this is cut short, the
+            # next `up`'s forced recreate restarts it.
+            compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
@@ -633,8 +623,8 @@ def purge(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
     config = checked_down("--volumes")
-    # Compose only warns about a volume in use, and exits 0. ppe/data/ holds state-a's
-    # init-pending marker, so it goes only once every volume has (#250 F3).
+    # Compose only warns about a volume in use, and exits 0, so a volume left is reported
+    # rather than taken for gone, and ppe/data/ is kept until a purge has removed them (#250 F3).
     names = {name for _, name in _named(config, "volumes")} | {f"{PROJECT}_{STATE_VOLUME}"}
     left = sorted(names & set(existing("volume")))
     if left:
