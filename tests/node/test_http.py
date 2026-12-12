@@ -57,6 +57,7 @@ from harness import (
     exchange_body,
     log_lines,
     make_settings,
+    online_switch,
     passing_monitor,
     raw_connect,
     raw_exchange,
@@ -536,7 +537,7 @@ def _call(app, method: str, raw_path: bytes | None, http_version: str = "1.1") -
 @pytest.mark.td("H23")
 def test_h23_missing_raw_path_is_a_500(fake_ollama, envelope_validator):
     gate, _ = ready_gate()
-    app = create_app(make_settings(fake_ollama.url), gate=gate)
+    app = create_app(make_settings(fake_ollama.url), gate=gate, admin=online_switch())
     sent = _call(app, "POST", None)
     assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
     assert sent[0]["status"] == 500
@@ -577,7 +578,7 @@ def test_dispatcher_refusals_exactly(
     method, raw_path, version, code, message, extra, level, outcome, where, capsys
 ):
     gate, _ = ready_gate()
-    app = create_app(make_settings("http://127.0.0.1:11435"), gate=gate)
+    app = create_app(make_settings("http://127.0.0.1:11435"), gate=gate, admin=online_switch())
     capsys.readouterr()
     sent = _call(app, method, raw_path, version)
     status_, headers, body = ErrorFactory("node-a").response(
@@ -1895,7 +1896,13 @@ def test_create_app_uses_an_injected_shared_client():
     )
     gate, _ = ready_gate()
     settings = make_settings("http://127.0.0.1:1")
-    app = create_app(settings, client=shared, gate=gate, exposure=passing_monitor(settings))
+    app = create_app(
+        settings,
+        client=shared,
+        gate=gate,
+        exposure=passing_monitor(settings),
+        admin=online_switch(),
+    )
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     try:
         resp = httpx.get(f"http://127.0.0.1:{server.port}/api/tags", timeout=WAIT_S)
@@ -3412,7 +3419,13 @@ def test_h26_a_blocked_close_of_the_shared_response_is_bounded(end, fake_ollama,
     shared._transport = _HangingCloses(shared._transport)
     gate, _ = ready_gate()
     acquired = _count_acquires(gate)
-    app = create_app(settings, client=shared, gate=gate, exposure=passing_monitor(settings))
+    app = create_app(
+        settings,
+        client=shared,
+        gate=gate,
+        exposure=passing_monitor(settings),
+        admin=online_switch(),
+    )
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     url = f"http://127.0.0.1:{server.port}/api/tags"
     got = b""
@@ -4402,7 +4415,9 @@ def _starting():
 
 def _dispatcher_reply(version: str, raw_path: bytes, status_: int):
     def make():
-        app = create_app(make_settings("http://127.0.0.1:1"), gate=ready_gate()[0])
+        app = create_app(
+            make_settings("http://127.0.0.1:1"), gate=ready_gate()[0], admin=online_switch()
+        )
         scope = _refusal_scope("GET", raw_path, version=version)
         return lambda send: app(scope, _never_received, send), "rejected", status_
 
@@ -4414,7 +4429,7 @@ def _health_ok():
     settings = make_settings("http://127.0.0.1:1", log_level="DEBUG")  # health logs at DEBUG
     exposure = passing_monitor(settings)  # a pass in force (the lifespan would check first)
     anyio.run(exposure.first_check)
-    app = create_app(settings, gate=ready_gate()[0], exposure=exposure)
+    app = create_app(settings, gate=ready_gate()[0], exposure=exposure, admin=online_switch())
     # Ollama answers the probe (the lifespan, not run here, would build this client)
     mock = httpx.MockTransport(lambda _request: version)
     app.health_client = httpx.AsyncClient(transport=mock, base_url="http://myhost:11434")
@@ -4492,7 +4507,9 @@ def test_a_health_check_that_breaks_still_logs_its_line_and_raises(monkeypatch, 
         raise RuntimeError("bug")
 
     monkeypatch.setattr(_Dispatcher, "_probe", broken)
-    app = create_app(make_settings("http://127.0.0.1:1"), gate=ready_gate()[0])
+    app = create_app(
+        make_settings("http://127.0.0.1:1"), gate=ready_gate()[0], admin=online_switch()
+    )
     capsys.readouterr()
     sent, send = _send_failing_on(None)
     scope = _refusal_scope("GET", b"/seriatim/health", length=0)
@@ -4520,7 +4537,9 @@ def test_a_health_check_that_breaks_and_whose_500_fails_keeps_its_error(
         raise DistinctiveError("the health handler's own bug")
 
     monkeypatch.setattr(_Dispatcher, "_probe", broken)
-    app = create_app(make_settings("http://127.0.0.1:1"), gate=ready_gate()[0])
+    app = create_app(
+        make_settings("http://127.0.0.1:1"), gate=ready_gate()[0], admin=online_switch()
+    )
     capsys.readouterr()
     _sent, send = _send_failing_on(fail_on)
     scope = _refusal_scope("GET", b"/seriatim/health", length=0)

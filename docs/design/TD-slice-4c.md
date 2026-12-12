@@ -429,14 +429,40 @@ silent gap.
 ### 2.6 The switch routes' bodies and log lines
 
 - **The body is read before the admin lock is taken,** so a slow client never holds the
-  lock. It is capped at 4 KiB (413 `BODY_TOO_LARGE`) and read within the timeout the
+  lock. It is capped at the smaller of 4 KiB and REQ-20's configured
+  `SERIATIM_NODE_MAX_BODY_BYTES` (413 `BODY_TOO_LARGE`; #237 F24) and read within the timeout the
   Seriatim routes already use for a body (408), both as the contract lists for these
   routes. Invalid JSON, a non-object, an unknown key, or a non-string, non-null `reason`
   → 400 `BAD_REQUEST_BODY`.
 - **The access line.** `_seriatim_route` (`app.py`) writes `method="GET"` and maps any
-  status but 200 and 503 to `internal_error` at `ERROR`. S4c-2 passes the request's method
-  through and maps 400, 403, 408 and 413 to `rejected` at `INFO`, and 500 to
-  `internal_error` at `ERROR`, as the proxy's refusals are logged.
+  status but 200 and 503 to `internal_error` at `ERROR`. S4c-2c handles the switch in the
+  dispatcher instead, beside the auth refusals, so its lines carry the request's method:
+  400, 408 and 413 are `rejected` at `INFO`, 500 is `internal_error` at `ERROR`, and a
+  200 is `ok` at `INFO` (the change itself has its own `WARNING`, §2.2). A request whose
+  task is cancelled (asyncio's `Task.cancel()`, as a shutdown does) while its body arrives
+  or during the write writes one line too, since the write may still have committed
+  (§2.2): `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). A
+  client that disconnects while its body arrives (`http.disconnect`) gets no answer and
+  changes nothing: the switch is never called, and the line is `client_disconnect` at
+  `INFO`, `status: null`, with the bytes read so far (#237 F19). A
+  cancel scope's cancellation is held off by the shield only while the switch persists
+  and publishes. Still pending when the shield exits, it lands at the task's next real
+  checkpoint (#237 F13). The shield lets the write attempt finish; it does not make it
+  succeed: whatever the attempt publishes (the new state after `Written` or either
+  `FailedAfter`, nothing after `FailedBefore`, §4) is published before the cancellation
+  lands (#237 F16). If the server's `send`
+  yields before sending (a write-paused transport), that is the answer's send: the line
+  is the answer's own (an `ok`/200 or the 500's) with `client_write_failed: true`, though
+  the client may have received no bytes of it, as below. If it doesn't (uvicorn with an
+  unpaused transport), the answer is sent whole and logged as usual, and the cancellation
+  lands after the route. A cancellation while the answer (the 200 or an error) is being sent keeps that
+  answer's outcome and status and marks `client_write_failed` on the same line (L2, ruled
+  on #60; #237 F7), and is raised again. The same holds for every ungated reply
+  (`reply`) and every refusal before a slot (the proxy's `_refuse`, which sends the
+  `NODE_OFFLINE` 503). An `infer` key's
+  403 is auth's refusal and keeps auth's `forbidden` outcome (TD-slice-2 §2.4). A gated
+  request refused by the switch logs `outcome: offline` at `INFO`, as the exposure
+  refusals log `exposure` (REQ-22).
 
 ## 3. Request flow
 
@@ -466,10 +492,10 @@ not yet read.
 | reason too long, empty, non-printable; a body on `online` | 400 `BAD_REQUEST_BODY` |
 | an `infer` key on the switch | 403 `FORBIDDEN_SCOPE` |
 | a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
-| a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
-| `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared |
-| `FailedAfter` (the directory fsync; Windows: the move failed after the rename) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` that it may not survive a power loss |
-| `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written), after a write that failed before the rename (nothing written, #243 F4), or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state in a new epoch at revision 0 (#243 F9), not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted" |
+| a switch body over 4 KiB or the configured REQ-20 limit; not read in time | 413 `BODY_TOO_LARGE`; 408 |
+| `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared. The error is `NO_DIRECTORY`'s install instruction for a missing or vanished directory (also when a failed write's cause follows it); otherwise, while the switch is still `persisted`, that the state could not be written and the node stays as it was; and when it is not (a refusal after the rename, an earlier change held in memory only or after a `FailedAfter`, or a fail-closed start), that the node stays as it was but its saved state may not match, so a restart may not keep it, and to put the directory right and re-send `online` or `offline`, whichever the node should be, before any restart (#237 F15) |
+| `FailedAfter` (the directory fsync; Windows: the move failed after the rename) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` that it may not survive a power loss. The error says the change took effect but may not survive a power loss, and that re-sending is safe |
+| `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written), after a write that failed before the rename (nothing written, #243 F4), or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state in a new epoch at revision 0 (#243 F9), not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted". The error says `offline` took effect in memory only, and to put the state directory right and re-send `offline` before any restart (the route knows it as the one changed result at revision 0; #237 F12) |
 | unload or `/api/ps` failure | no HTTP answer; light yellow with `unload failed: <error>`; `WARNING` when it first appears or changes |
 
 ## 5. Behaviour fixed in this TD
@@ -490,7 +516,8 @@ not yet read.
 
 These are node settings, so they are REQ-23's rows. `QUIET_POLL_S` (1 s),
 `UNLOAD_CONFIRM_S` (15 s), the unload timeout (10 s) and the switch body cap (4 KiB) are
-constants, not settings.
+constants, not settings. The switch's effective cap is the smaller of 4 KiB and REQ-20's
+limit (§2.6).
 
 ## 7. SPEC and ADR changes (with the code)
 
@@ -535,7 +562,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |
-| AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413 | 19a |
+| AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
 | AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |
@@ -548,9 +575,18 @@ Each lands in the PR whose code it describes (docs with code):
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
-| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's 400 and 403 lines are `rejected` at `INFO` with the request's method | 19a, 22 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
+
+AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
+rather than that the node stays as it was. One is `online` refused after the rename,
+from a persisted offline: the node stays offline while the file may say online. The
+other is `online` refused after an `offline` held in memory only. In both, `offline`
+re-sent once the directory is put right gets 200 and writes over the online file.
+
+TD-slice-2's A6 (the 401 matrix) also sends the switch's two `POST`s, with no key and
+with a wrong key, and the switch's state is unchanged after them (#237 F25).
 
 ### 8.1 Quality gates
 
@@ -568,7 +604,8 @@ Each PR branches from `main`; none is stacked.
 | S4c-0 | this TD (docs only) | none |
 | S4c-1 | `state.py`, `init-state`, the state directory setting and ownership check; the PPE's state volume per node, with `ppe up` running `init-state` when it creates one, so that S4c-2's startup read finds an online state and P1–P12 keep passing | AS7–AS13, AS34 (its state-directory part) |
 | S4c-2a | the `control` scope (§2.4): `Scope.CONTROL` and `ANY_KEY`, `allows`, the keyring, `[[keys]]` and `keygen --scope control`, status needing any key, the 403 naming the scope a route needs, the contract's scope values, REQ-5, REQ-14 and §6.1a, §6.2's text; AS21's part that needs no switch route (a `control` key refused on every Ollama route, reading status and health) is tested here under AS22 | AS22 |
-| S4c-2b | `admin.py`'s switch (no unloader yet), the startup read, the routes and their bodies, the refusal step, status and health, redaction, REQ-19a's SPEC text for these | AS1–AS6, AS14–AS21, AS31–AS33 |
+| S4c-2b | `admin.py`'s switch alone (§2.2, no unloader yet), REQ-19a's SPEC text for it | AS4, AS6, AS14, AS15, AS17; the switch's half of AS7, AS8, AS10, AS11, AS16, AS33 |
+| S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
@@ -581,8 +618,11 @@ adds their startup half (the node starts offline, the `ERROR`) to the same tests
 the refusal step (§3), the startup read in the lifespan, status, health and redaction.
 S4c-2b marks AS4, AS6, AS14, AS15 and AS17, and the switch's half of AS7, AS8, AS10, AS11,
 AS16 and AS33. S4c-2c marks AS1–AS3, AS5, AS18–AS21, AS31 and AS32, and completes AS7,
-AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory) and
-AS33 (the route's `rejected` lines). The row above is rewritten when S4c-2c lands.
+AS8 and AS16 (the 500 `INTERNAL`, naming the install step for a missing directory, and a
+directory the ownership check refuses), AS10 and AS11 (the startup half through the app's
+lifespan: a missing file, a bad file and a `since` the contract refuses each start the
+node offline, and status's `admin_state` meets the contract) and AS33 (the route's
+`rejected`, `ok`, `internal_error` and `cancelled` lines). The rows above give the split.
 
 **S4c-2c's prep** (PR #243, split from #237 for `pr-size`; Decided, reply to overrule)
 lands first: the switch's ownership re-check before and after every write (#237 F1, #243
