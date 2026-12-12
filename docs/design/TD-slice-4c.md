@@ -429,7 +429,8 @@ silent gap.
 ### 2.6 The switch routes' bodies and log lines
 
 - **The body is read before the admin lock is taken,** so a slow client never holds the
-  lock. It is capped at 4 KiB (413 `BODY_TOO_LARGE`) and read within the timeout the
+  lock. It is capped at the smaller of 4 KiB and REQ-20's configured
+  `SERIATIM_NODE_MAX_BODY_BYTES` (413 `BODY_TOO_LARGE`; #237 F24) and read within the timeout the
   Seriatim routes already use for a body (408), both as the contract lists for these
   routes. Invalid JSON, a non-object, an unknown key, or a non-string, non-null `reason`
   → 400 `BAD_REQUEST_BODY`.
@@ -491,7 +492,7 @@ not yet read.
 | reason too long, empty, non-printable; a body on `online` | 400 `BAD_REQUEST_BODY` |
 | an `infer` key on the switch | 403 `FORBIDDEN_SCOPE` |
 | a `control` key on any Ollama route | 403 `FORBIDDEN_SCOPE` |
-| a switch body over 4 KiB; not read in time | 413 `BODY_TOO_LARGE`; 408 |
+| a switch body over 4 KiB or the configured REQ-20 limit; not read in time | 413 `BODY_TOO_LARGE`; 408 |
 | `FailedBefore` (including a missing state directory in production, and `online` into a directory the ownership check refuses) | 500 `INTERNAL`; file and memory unchanged, except a directory refused after the write (#243 F1): memory unchanged, the file may say online, `persisted` cleared. The error is `NO_DIRECTORY`'s install instruction for a missing or vanished directory (also when a failed write's cause follows it); otherwise, while the switch is still `persisted`, that the state could not be written and the node stays as it was; and when it is not (a refusal after the rename, an earlier change held in memory only or after a `FailedAfter`, or a fail-closed start), that the node stays as it was but its saved state may not match, so a restart may not keep it, and to put the directory right and re-send `online` or `offline`, whichever the node should be, before any restart (#237 F15) |
 | `FailedAfter` (the directory fsync; Windows: the move failed after the rename) | 500 `INTERNAL`; memory takes the new state, not `persisted`; `ERROR` that it may not survive a power loss. The error says the change took effect but may not survive a power loss, and that re-sending is safe |
 | `FailedAfter(written=False)`: `offline` refused by the ownership check, before the write (nothing written), after a write that failed before the rename (nothing written, #243 F4), or by the second check after the rename (the file may hold the offline, but a refused directory is no record to rely on) | 500 `INTERNAL`; memory takes the new state in a new epoch at revision 0 (#243 F9), not `persisted`, so the next call writes again; `ERROR` "in memory only, not persisted". The error says `offline` took effect in memory only, and to put the state directory right and re-send `offline` before any restart (the route knows it as the one changed result at revision 0; #237 F12) |
@@ -560,7 +561,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS17 | idempotence: a repeated `online` writes nothing and keeps `revision`; a repeated `offline` with another reason replaces `reason` and `changed_by`, keeps `since`, increments `revision`; after a fail-closed start every call writes | 19a |
 | AS18 | gated admin (`/api/create`, an unknown endpoint) → `NODE_OFFLINE`; ungated admin served | 19a, 5 |
 | AS19 | slow fsync (a fake `Fs` blocking 2 s) during `offline`: ungated requests and the admission check keep answering within 500 ms | 19a |
-| AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413 | 19a |
+| AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
 | AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |

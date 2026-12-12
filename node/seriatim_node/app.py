@@ -851,7 +851,8 @@ class _Dispatcher:
     ) -> None:
         """`POST /seriatim/admin/offline` or `/online` (REQ-19a; TD-slice-4c §2.6). The body
         is read before the admin lock is taken, so a slow client never holds it: at most
-        `SWITCH_BODY_LIMIT` bytes (413) within the body timeout (408). Its refusals are
+        the smaller of `SWITCH_BODY_LIMIT` and `max_body_bytes` (413) within the body timeout
+        (408). Its refusals are
         `rejected` lines at `INFO`, a failed state write `internal_error` at `ERROR`, and a 200 an
         `ok` line at `INFO` (the committed change has its own `WARNING`, §2.2). The 200's
         `reason` and `changed_by` are redacted as status's are (§2.4)."""
@@ -868,6 +869,8 @@ class _Dispatcher:
         headers = scope["headers"]
         length = declared_length(headers)
         received = 0
+        # Both caps apply: the switch's own and the node's configured REQ-20 limit.
+        limit = min(SWITCH_BODY_LIMIT, self.settings.max_body_bytes)
 
         async def counted() -> MutableMapping[str, Any]:
             nonlocal received
@@ -876,11 +879,9 @@ class _Dispatcher:
             return msg
 
         try:
-            if length is not None and length > SWITCH_BODY_LIMIT:
+            if length is not None and length > limit:
                 raise BodyTooLarge
-            body = await read_body(
-                counted, limit=SWITCH_BODY_LIMIT, timeout_s=self.settings.body_timeout_s
-            )
+            body = await read_body(counted, limit=limit, timeout_s=self.settings.body_timeout_s)
         except anyio.get_cancelled_exc_class():  # e.g. a shutdown while the body arrives
             self._cancelled(rid, method, where, received)
             raise

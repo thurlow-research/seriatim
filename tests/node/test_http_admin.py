@@ -297,6 +297,27 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
 
 
 @pytest.mark.td("AS20")
+def test_a_lower_configured_body_limit_caps_the_switch(fake_ollama, sidecar, keys):
+    # Both caps apply (#237 F24): with REQ-20's limit at 1024, a 2048-byte body is refused
+    # in both forms and the switch is not changed; a body of exactly 1024 bytes is accepted.
+    car, _ = started(sidecar, fake_ollama, keys, max_body_bytes=1024)
+    body = b'{"reason":"too big"}'.ljust(2048)
+    resp = call(car, "POST", OFFLINE, "as20-cfg-declared", keys.admin, body)
+    assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
+    resp = httpx.post(
+        car.url + OFFLINE,
+        headers={"x-request-id": "as20-cfg-chunked"} | auth(keys.admin),
+        content=iter([body[:1000], body[1000:]]),
+        timeout=WAIT_S,
+    )
+    assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
+    status = call(car, "GET", "/seriatim/status", "as20-cfg-status", keys.admin).json()
+    assert status["admin_state"]["offline"] is False
+    resp = call(car, "POST", OFFLINE, "as20-cfg-edge", keys.admin, b'{"reason":"e"}'.ljust(1024))
+    assert resp.status_code == 200 and resp.json()["reason"] == "e"
+
+
+@pytest.mark.td("AS20")
 @pytest.mark.td("AS33")
 def test_a_switch_body_that_never_finishes_gets_408(fake_ollama, sidecar, keys, capsys):
     car, _ = started(sidecar, fake_ollama, keys, body_timeout_s=0.5)

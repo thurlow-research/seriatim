@@ -785,6 +785,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       what Python's `str.isprintable()` checks. So no control or format characters, line
       breaks, or other spaces such as U+00A0. Contract cases include each of those, and
       an accepted letter, accent and symbol.
+    - **The body limit.** Either route's body is capped at the smaller of 4 KiB and
+      `SERIATIM_NODE_MAX_BODY_BYTES` (REQ-20). Both limits apply, so a node configured
+      below 4 KiB refuses a larger switch body. Above the cap, declared or chunked, the
+      route returns 413 `BODY_TOO_LARGE` and the state is unchanged.
 
     Both return 200 with the resulting state (contract `AdminState`).
     - **Going offline** sets `offline: true`, the reason, `since` (now) and `changed_by`.
