@@ -2845,8 +2845,9 @@ command output, and never just says "tests pass".
     as `cat` or `hashFiles`) fails the scan when a lock check follows it. Since quotes are
     read through, a `uv` in a quoted string counts as such a command too. The
     release scan applies the same rules to `uv build`, and the same rewrite rule before
-    its `uv lock --check --offline`. To find lock users, the test reads
-    `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
+    its `uv lock --check --offline`. uv takes the later of `--offline` and `--no-offline`,
+    so a check that names `--no-offline` anywhere isn't credited, the safe direction
+    (#274 F14). To find lock users, the test reads `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
     inside quotes starts no comment; from an unquoted `$'` on, which bash and dash read
     differently, nothing is dropped as a comment), and sees uv invoked as `uv` or `uv.exe` in any
     letter case, bare or by a path; a check is credited only when written as a bare `uv`.

@@ -887,6 +887,14 @@ def test_the_scan_passes_a_checked_lock(workflow: dict) -> None:
     assert lock_problems(workflow, "w.yml") == []
 
 
+def _offline(opts: list[str]) -> bool:
+    """uv is told to run offline and nothing in the command can turn it back on. uv 0.11.19
+    takes the later of `--offline` and `--no-offline`; the scan ignores the order and
+    refuses credit whenever `--no-offline` appears, the safe direction (overseer F14, #274)."""
+    names = {w.split("=")[0] for w in opts}
+    return "--offline" in names and "--no-offline" not in names
+
+
 def release_problems(workflow: dict) -> list[str]:
     """Each build job that can build without a completed offline lock check before it."""
     bad = []
@@ -921,12 +929,7 @@ def release_problems(workflow: dict) -> list[str]:
                     continue
                 if _refreshes(cmd) and not checked and not here:
                     rewrites.append(f"job {job_id} step {n}: uv {' '.join(cmd)} {_REWRITES}")
-                if (
-                    _is_check(cmd)
-                    and cmd[0] == "lock"
-                    and "--check" in opts
-                    and "--offline" in opts
-                ):
+                if _is_check(cmd) and cmd[0] == "lock" and "--check" in opts and _offline(opts):
                     bad += rewrites
                     rewrites = []
                     here = here or _completes(step, defaults)
@@ -1000,6 +1003,19 @@ _CHECK = {"run": "uv lock --check --offline"}
         ),
         (
             _steps({"run": "uv --show-settings lock --check --offline"}, _BUILD),
+            "without a completed",
+        ),
+        # Overseer F14 (#274): any `--no-offline` voids the credit, in either order.
+        (
+            _steps({"run": "uv lock --check --offline --no-offline"}, _BUILD),
+            "without a completed",
+        ),
+        (
+            _steps({"run": "uv lock --check --no-offline --offline"}, _BUILD),
+            "without a completed",
+        ),
+        (
+            _steps({"run": "uv --no-offline lock --check --offline"}, _BUILD),
             "without a completed",
         ),
         (
