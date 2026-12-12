@@ -58,7 +58,10 @@ short (a failed command, or the guard killed anywhere before the file is written
 volume without it, so the next `up` finishes it; nothing is rolled back. init-state leaves a
 valid state file as it is, so an `up` killed after init-state succeeded, before the file was
 written, makes the next `up` only recheck the state. A failed restart of node-a after the
-file was written leaves the state; the next `up`'s forced recreate restarts node-a.
+file was written leaves the state; the next `up`'s forced recreate restarts node-a. A volume
+made before the record existed has none, so its next `up` treats it as new: a valid state is
+rechecked and kept, a lost one is re-initialised that once, and an unreadable one stops `up`
+until a `purge`.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -624,7 +627,8 @@ def purge(ci: bool) -> None:
     endpoint_ok()
     config = checked_down("--volumes")
     # Compose only warns about a volume in use, and exits 0, so a volume left is reported
-    # rather than taken for gone, and ppe/data/ is kept until a purge has removed them (#250 F3).
+    # rather than taken for gone. A purge that failed stops there: ppe/data/ (the model cache)
+    # goes only with the volumes, so a retried purge removes the lot (#250 F3).
     names = {name for _, name in _named(config, "volumes")} | {f"{PROJECT}_{STATE_VOLUME}"}
     left = sorted(names & set(existing("volume")))
     if left:

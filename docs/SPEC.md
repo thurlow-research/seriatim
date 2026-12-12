@@ -2934,8 +2934,9 @@ command output, and never just says "tests pass".
       rolled back, because `init-state` may have written state even if it reported a failure.
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves
-      the state; the next `up` recreates the sidecar. A volume an older `up` made, with no
-      record, gets one the same way, its valid state rechecked.
+      the state; the next `up` recreates the sidecar. A volume made before the record existed
+      has none, so its next `up` treats it as new: a valid state is rechecked and kept, a lost
+      one is re-initialised that once, and an unreadable one stops `up` until a `purge`.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

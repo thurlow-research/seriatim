@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
@@ -570,14 +570,19 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     assert not started["path"].parent.exists()  # the private directory is removed afterwards
 
 
-def test_the_record_is_in_the_state_volume(tmp_path):
+def test_the_record_is_in_the_state_volume():
     """#250 F12, F13: the record is a file in node-a's state directory, which compose.yaml
-    mounts from the state volume, so it goes with the volume. The commands that check and
-    write it do what they say."""
+    mounts from the state volume, so it goes with the volume."""
     node_a = yaml.safe_load(g.COMPOSE_FILE.read_text(encoding="utf-8"))["services"]["node-a"]
     target = next(v["target"] for v in node_a["volumes"] if v.get("source") == g.STATE_VOLUME)
-    assert str(Path(g.INITIALISED).parent) == target
+    assert str(PurePosixPath(g.INITIALISED).parent) == target
     assert g.INITIALISED_CHECK[:3] == g.INITIALISED_WRITE[:3] == ("node-a", "python", "-c")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW and symlinks are POSIX; node-a is Linux")
+def test_the_record_commands_check_and_write_it(tmp_path):
+    """The commands `up` runs in node-a do what they say: the check prints False, then True
+    once the write has run; a second write is fine; a symlink is never followed."""
     record = str(tmp_path / ".ppe-initialised")
 
     def py(cmd: tuple[str, ...]) -> str:
@@ -679,6 +684,21 @@ def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earli
     assert g.main(["up", "--ci"]) == 0
     assert sum("init-state" in c for c in docker.calls) == 1
     assert docker.recorded and docker.written
+
+
+def test_a_volume_from_before_the_record_is_rechecked_once(isolated, good, monkeypatch, capsys):
+    """A state volume an older `up` made and initialised has no record: the next `up` runs
+    init-state, which keeps its valid state, and writes the record; the one after runs none."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    docker.written = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    assert "init-state: already initialised, left unchanged" in capsys.readouterr().out
+    assert docker.recorded
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert not any("init-state" in c for c in docker.calls)
 
 
 def test_a_failed_first_init_keeps_what_it_wrote(isolated, good, monkeypatch, capsys):
