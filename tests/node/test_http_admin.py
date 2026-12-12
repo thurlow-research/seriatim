@@ -906,6 +906,65 @@ def test_a_cancelled_switch_request_logs_one_line(tmp_path, capsys):
 
 
 @pytest.mark.td("AS33")
+def test_a_switch_client_gone_during_its_body_logs_one_line(tmp_path, capsys):
+    """#237 F19: a client that disconnects while its body arrives gets no answer and no
+    change; the request writes one `client_disconnect` line at `INFO`, `status: null`, with
+    the bytes read so far."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    switch = AdminSwitch(directory, test_mode=True)
+    switch.start()
+    before = switch.state
+    settings = make_settings("http://127.0.0.1:9")
+    app = create_app(
+        settings, gate=ready_gate()[0], exposure=passing_monitor(settings), admin=switch
+    )
+    part = b'{"reason":'
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": OFFLINE,
+        "raw_path": OFFLINE.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"x"),
+            (b"content-length", b"24"),
+            (b"x-request-id", b"as33-gone"),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [
+        {"type": "http.disconnect"},
+        {"type": "http.request", "body": part, "more_body": True},
+    ]
+    sent: list[dict] = []
+
+    async def receive():
+        return frames.pop()
+
+    async def send(message):
+        sent.append(message)
+
+    capsys.readouterr()
+    asyncio.run(app(scope, receive, send))
+    assert sent == []  # no answer can reach it
+    assert switch.state == before  # nothing changed
+    lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-gone"]
+    assert len(lines) == 1
+    (line,) = lines
+    assert (line["method"], line["outcome"], line["status"], line["level"]) == (
+        "POST",
+        "client_disconnect",
+        None,
+        "INFO",
+    )
+    assert (line["bytes_in"], line["bytes_out"]) == (len(part), 0)
+
+
+@pytest.mark.td("AS33")
 def test_a_switch_request_cancelled_while_its_body_arrives_logs_one_line(tmp_path, capsys):
     """A shutdown while the body is still arriving: nothing is committed, and the request
     still writes its one line, with the bytes received so far."""

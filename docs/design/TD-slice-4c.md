@@ -441,6 +441,9 @@ silent gap.
   task is cancelled (asyncio's `Task.cancel()`, as a shutdown does) while its body arrives
   or during the write writes one line too, since the write may still have committed
   (§2.2): `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). A
+  client that disconnects while its body arrives (`http.disconnect`) gets no answer and
+  changes nothing: the switch is never called, and the line is `client_disconnect` at
+  `INFO`, `status: null`, with the bytes read so far (#237 F19). A
   cancel scope's cancellation is held off by the shield only while the switch persists
   and publishes. Still pending when the shield exits, it lands at the task's next real
   checkpoint (#237 F13). The shield lets the write attempt finish; it does not make it
@@ -570,13 +573,15 @@ Each lands in the PR whose code it describes (docs with code):
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
-| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13) (§2.6) | 19a, 22 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
-AS16 also covers #237 F15: a refused `offline` re-sent after a lost write, and a
-refused `online` after an `offline` held in memory only, each get a 500 saying the saved
-state may not match, rather than that the node stays as it was.
+AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
+rather than that the node stays as it was. One is `online` refused after the rename,
+from a persisted offline: the node stays offline while the file may say online. The
+other is `online` refused after an `offline` held in memory only. In both, `offline`
+re-sent once the directory is put right gets 200 and writes over the online file.
 
 ### 8.1 Quality gates
 
