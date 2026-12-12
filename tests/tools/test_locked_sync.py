@@ -125,7 +125,11 @@ _SUBCOMMANDS = {
 _RESOLVES = {"sync", "run", "export", "tree", "add", "remove", "version", "audit", "check"}
 # A word naming the lock file: a non-uv command that may replace it (`git checkout`, `cp`).
 _NAMES_LOCK = re.compile(r"(?<![\w.-])uv\.lock\b", re.IGNORECASE)
-_SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
+# Command boundaries: `&&`, `||`, `;`, a pipe, a newline, and a lone `&` that sends a
+# command to the background (overseer F15, #274). The `&` of a `2>&1` or `>&2` redirect
+# isn't one; `&>f` is split there, since dash (`sh`) reads it as `&` then `>f`
+# (self-review, #274), and splitting only adds findings.
+_SEPARATORS = re.compile(r"&&|\|\||(?<![<>])&|[;|\n]")
 # A shell comment starts at an unquoted `#` that begins a word; `a#b` and `${#x}` don't.
 _WORD_START = " \t\n;&|()"
 # Options and environment that point uv away from the checked root project, or skip the check.
@@ -209,10 +213,16 @@ def _after_failure(condition: object) -> bool:
 def _strip_comments(script: str) -> str:
     """The script without its comments, reading single and double quotes and backslashes.
 
+    A backslash-newline outside single quotes is removed, as the shell removes it, so a
+    word split across lines (`sy\\` then `nc`) stays one word (overseer F16, #274).
+
     From an unquoted `$'` on, the rest of the script is kept whole, comments included
     (overseer F12, #274): bash reads it as an ANSI-C quote, where `\\'` doesn't end it,
     while dash and `$$'` read an ordinary quote, so the scan can't tell where it ends. Kept
-    text can only add a finding, never hide a command.
+    text can only add a finding, never hide a command. Where a backslash-newline is in that
+    tail, the scan can't tell a continuation from the end of a comment or quoted text, so it
+    reads the tail both ways, joined and as written, on separate lines (self-review, #274):
+    a command either reading shows is checked, and the newline denies the step credit.
     """
     out: list[str] = []
     quote: str | None = None
@@ -227,14 +237,23 @@ def _strip_comments(script: str) -> str:
                 out.append(c)
         elif quote:
             out.append(c)
-            if c == "\\" and quote == '"' and i + 1 < len(script):
+            if c == "\\" and quote == '"' and script[i + 1 : i + 2] == "\n":
+                out.pop()  # a continuation inside double quotes is removed as well
+                i += 1
+            elif c == "\\" and quote == '"' and i + 1 < len(script):
                 i += 1
                 out.append(script[i])
             elif c == quote:
                 quote = None
         elif c == "'" and prev == "$":
-            out.append(script[i:])
+            tail = script[i:]
+            if "\\\n" in tail:
+                tail = tail.replace("\\\n", "") + "\n" + tail
+            out.append(tail)
             break
+        elif c == "\\" and script[i + 1 : i + 2] == "\n":
+            i += 2  # a line continuation: the shell joins the lines with nothing between
+            continue
         elif c == "\\" and i + 1 < len(script):
             i += 1
             out += [c, script[i]]
@@ -255,8 +274,7 @@ def _strip_comments(script: str) -> str:
 
 def _code(script: str) -> str:
     """The script with comments dropped and backslash continuations joined."""
-    lines = [line.rstrip() for line in _strip_comments(script).splitlines()]
-    return "\n".join(lines).replace("\\\n", " ")
+    return "\n".join(line.rstrip() for line in _strip_comments(script).splitlines())
 
 
 def _is_uv(word: str) -> bool:
@@ -530,10 +548,32 @@ def test_every_workflow_job_checks_the_lock_before_it_uses_it() -> None:
         ("a # b\necho $'x' # c\n# d", "a\necho $'x' # c\n# d"),
         ("echo \\$'a' # c", "echo \\$'a'"),
         ("echo \"$\"'a' # c", "echo \"$\"'a'"),
+        # Overseer F16 (#274): a continuation is removed, not replaced by a space, except
+        # inside single quotes.
+        ("uv sy\\\nnc --frozen", "uv sync --frozen"),
+        ('echo "a\\\nb"', 'echo "ab"'),
+        ("echo 'a\\\nb'", "echo 'a\\\nb'"),
+        ("a\\\n#b # c", "a#b"),
+        ("echo $'x' uv lo\\\nck", "echo $'x' uv lock\n'x' uv lo\\\nck"),
     ],
 )
 def test_comments_are_dropped_outside_quotes_only(script: str, code: str) -> None:
     assert _code(script) == code
+
+
+@pytest.mark.parametrize(
+    ("script", "commands"),
+    [
+        # Overseer F15 (#274): a background `&` separates; a redirect's `&` doesn't.
+        ("uv sync & uv run --locked x", [["sync"], ["run", "--locked", "x"]]),
+        ("uv sync --locked 2>&1", [["sync", "--locked", "2>&1"]]),
+        ("uv sync &> s.log --locked", [["sync"]]),
+        ("uv sync --locked >&2", [["sync", "--locked", ">&2"]]),
+        ("uv lock |& tee l.log", [["lock"]]),
+    ],
+)
+def test_uv_commands_split_at_command_boundaries(script: str, commands: list) -> None:
+    assert uv_commands(script) == commands
 
 
 def _steps(*steps: dict) -> dict:
@@ -757,6 +797,19 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
         (_job('uv --cache-dir "my cache" lock'), "can't read this uv command"),
         (_job('uv --cache-dir "" lock'), "can't read this uv command"),
         (_job('uv --project "a b" sync --frozen'), "can't read this uv command"),
+        # Overseer F15 (#274): a lone `&` ends a command, so the next one's options aren't its.
+        (_job("uv sync & uv run --locked x"), "a sync without --locked"),
+        (_job("uv sync&uv sync --locked"), "a sync without --locked"),
+        # Overseer F16 (#274): a continuation inside a word.
+        (_job("uv sy\\\nnc --frozen"), "a sync without --locked"),
+        (_job("uv ru\\\nn x"), "before a completed lock check"),
+        # Self-review (#274): in the `$'` tail a comment's trailing backslash ends no line.
+        (_job("echo $'a'\nuv sync # note \\\nuv sync --locked"), "a sync without --locked"),
+        # Self-review (#274): dash reads `&>` as `&` then a redirect.
+        (
+            _steps({"run": "uv sync &>/dev/null --locked", "shell": "sh"}),
+            "a sync without --locked",
+        ),
         # Overseer F10 (#274): the job container's environment.
         (
             {
@@ -1060,6 +1113,10 @@ def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> 
         (_steps({"run": "uv lock --check"}, {"run": "uv lock"}, _CHECK, _BUILD), "may rewrite"),
         # Overseer F9 (#274): `build` here is the cache directory; the command is `uv lock`.
         (_steps({"run": "uv --cache-dir build lock"}, _CHECK, _BUILD), "may rewrite uv.lock"),
+        # Overseer F15 (#274): a background `uv lock` before an offline check in the step.
+        (_steps({"run": "uv lock & uv lock --check --offline"}, _CHECK, _BUILD), "may rewrite"),
+        # Overseer F16 (#274): `lock` split across a continuation.
+        (_steps({"run": "uv lo\\\nck"}, _CHECK, _BUILD), "may rewrite uv.lock"),
     ],
 )
 def test_the_release_scan_finds_a_rewrite_before_the_check(workflow: dict, why: str) -> None:

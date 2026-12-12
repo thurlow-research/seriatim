@@ -2849,7 +2849,12 @@ command output, and never just says "tests pass".
     so a check that names `--no-offline` anywhere isn't credited, the safe direction
     (#274 F14). To find lock users, the test reads `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
     inside quotes starts no comment; from an unquoted `$'` on, which bash and dash read
-    differently, nothing is dropped as a comment), and sees uv invoked as `uv` or `uv.exe` in any
+    differently, nothing is dropped as a comment). It splits commands where the shell does,
+    at a lone `&` too (not a `2>&1` or `>&2` redirect; `&>` is split, as dash reads it),
+    and removes a backslash-newline outside single quotes as the shell does, so a word
+    split across lines stays one word (#274 F15, F16); after an unquoted `$'` it reads the
+    rest both with and without its continuations joined, and credits no check there. It
+    sees uv invoked as `uv` or `uv.exe` in any
     letter case, bare or by a path; a check is credited only when written as a bare `uv`.
     It does not follow a `uv` reached through a variable, an alias or another script, or a
     reusable workflow or composite action; it doesn't see environment set by a script
