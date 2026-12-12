@@ -6,7 +6,8 @@
   fixed strings, never an empty list in place of an error;
 - `slot_doc`: one slot, every `Slot` property present, the holder's `path`, `model` and
   `request_id` null unless `full` (REQ-5);
-- `STAGED_ADMIN_STATE`: the placeholder S4c replaces;
+- `admin_doc`: the admin switch's `AdminState`, `reason` and `changed_by` null unless
+  `full` (REQ-5; TD-slice-4c §2.4);
 - `build_status`: the document, in the contract's order (`NodeStatus`), with the capacity
   report the sampler gives (TD-slice-4b §2.5), never redacted (S4b-R16).
 
@@ -22,7 +23,6 @@ import json
 import math
 import time
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
 from typing import Any
 
 import anyio
@@ -32,24 +32,12 @@ import seriatim_node
 from seriatim_node.auth import Principal
 from seriatim_node.exposure import Exposure
 from seriatim_node.gate import Scope, SlotView
+from seriatim_node.state import AdminState
 
 VERSION_PATH = "/api/version"
 PS_PATH = "/api/ps"
 BODY_LIMIT = 1 << 20  # 1 MiB: a longer body is an error, and is never read past this
 IDENTITY = {"Accept-Encoding": "identity"}  # Ollama on loopback has no need to compress
-
-ZERO_EPOCH = "0" * 32
-# The state REQ-19a gives a node just after `init-state`, until S4c's durable switch.
-STAGED_ADMIN_STATE: Mapping[str, object] = MappingProxyType(
-    {
-        "offline": False,
-        "reason": None,
-        "since": None,
-        "changed_by": None,
-        "epoch": ZERO_EPOCH,
-        "revision": 0,
-    }
-)
 
 # `/api/ps`'s fixed error strings (§2.2). `read` builds the last two from the path it read.
 OLLAMA_UNREACHABLE = "ollama unreachable"
@@ -174,6 +162,20 @@ def full_view(principal: Principal | None) -> bool:
     return principal is None or principal.scope is Scope.ADMIN
 
 
+def admin_doc(state: AdminState, *, full: bool) -> dict[str, object]:
+    """The contract's `AdminState` for the published state. An `infer` or a `control` key
+    sees `reason` and `changed_by` as null (REQ-5; TD-slice-4c §2.4), on status and on the
+    switch's own 200 alike."""
+    return {
+        "offline": state.offline,
+        "reason": state.reason if full else None,
+        "since": state.since,
+        "changed_by": state.changed_by if full else None,
+        "epoch": state.epoch,
+        "revision": state.revision,
+    }
+
+
 def _round_up(seconds: float) -> float:
     """Up to the next 0.1 s. The 1e-9 keeps a float such as 0.1 + 0.2 (0.30000000000000004)
     from rounding up a whole step."""
@@ -209,6 +211,7 @@ def build_status(
     exposure: Exposure,
     full: bool,
     capacity: Mapping[str, object],
+    admin: AdminState,
 ) -> dict[str, object]:
     """The `NodeStatus` document, in the contract's order. `slots` and `starting` come from the
     gate, `now` from its monotonic clock after them, the reads from `read_ollama`, and
@@ -220,7 +223,7 @@ def build_status(
         "node": node,
         "version": seriatim_node.__version__,
         "starting": starting,
-        "admin_state": dict(STAGED_ADMIN_STATE),
+        "admin_state": admin_doc(admin, full=full),
         "slots": [slot_doc(v, now, full=full) for v in slots],
         "capacity": dict(capacity),
         "loaded_models": models,

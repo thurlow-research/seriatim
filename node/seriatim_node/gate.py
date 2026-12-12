@@ -88,6 +88,10 @@ SERIATIM_ROUTES: Mapping[bytes, SeriatimPath] = MappingProxyType(
     {
         b"/seriatim/health": SeriatimPath(frozenset({"GET"}), Scope.NONE),
         b"/seriatim/status": SeriatimPath(frozenset({"GET"}), Scope.ANY_KEY),
+        # The admin switch (REQ-19a; TD-slice-4c §2.4, §2.6, #131). Its GET stays a 405 under
+        # `admin`, the scope of a wrong method on a listed path.
+        b"/seriatim/admin/offline": SeriatimPath(frozenset({"POST"}), Scope.CONTROL),
+        b"/seriatim/admin/online": SeriatimPath(frozenset({"POST"}), Scope.CONTROL),
     }
 )
 UNGATED_INFER: frozenset[tuple[str, bytes]] = frozenset(

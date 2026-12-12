@@ -415,8 +415,8 @@ reads, `read` and `read_ollama` ("Fixed by S4a-2").
 
 ```python
 ZERO_EPOCH = "0" * 32
-STAGED_ADMIN_STATE: Mapping[str, object]  # {"offline": False, "reason": None, "since": None,
-#   "changed_by": None, "epoch": ZERO_EPOCH, "revision": 0}
+STAGED_ADMIN_STATE: Mapping[str, object]  # until S4c-2c: {"offline": False, "reason": None,
+#   "since": None, "changed_by": None, "epoch": ZERO_EPOCH, "revision": 0}
 CAPACITY_NOT_BUILT = "capacity probe not built"  # until S4b-4
 
 
@@ -425,7 +425,8 @@ def loaded_models(resp: httpx.Response | None, error: str | None) -> tuple[list[
 async def read(client: httpx.AsyncClient, path: str, limit: int = BODY_LIMIT) -> Read
 async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read, Read]
 def slot_doc(view: SlotView, now: float, *, full: bool) -> dict[str, object]
-def build_status(*, ...) -> dict[str, object]
+def build_status(*, ...) -> dict[str, object]  # from S4c-2c also `admin: AdminState`
+def admin_doc(state: AdminState, *, full: bool) -> dict[str, object]  # from S4c-2c
 ```
 
 - **`staged_capacity`** (until S4b-4, which removes it and `CAPACITY_NOT_BUILT`: from then
@@ -433,9 +434,11 @@ def build_status(*, ...) -> dict[str, object]
   `basis: null`, `devices: []`, `default_num_ctx`, `kv_cache_type` and `flash_attention`
   null, `measured_at` (the request's time) and `error: "capacity probe not built"`. That is
   `Capacity`'s `unavailable` branch exactly (REQ-16: one shape for every failure).
-- **`STAGED_ADMIN_STATE`** (until S4c): online, epoch 32 zeros, revision 0, every other field
-  null, the shape REQ-19a gives a state just after `init-state`. S4c's random epochs are
-  never the zero epoch (§7).
+- **`STAGED_ADMIN_STATE`** (until S4c-2c, which removes it): online, epoch 32 zeros,
+  revision 0, every other field null, the shape REQ-19a gives a state just after
+  `init-state`. S4c's random epochs are never the zero epoch (§7). From S4c-2c
+  `build_status` takes the switch's published `AdminState` as `admin`, and `admin_doc`
+  projects and redacts it (TD-slice-4c §2.4).
 - **`loaded_models`** reads `GET /api/ps` (REQ-17):
   - a JSON object whose `models` is a list of objects → that list, unchanged as JSON values,
     and no error;
@@ -514,8 +517,11 @@ def build_status(*, ...) -> dict[str, object]
   `started_wall`. `build_status` is keyword-only and pure: `node`, `starting` and `slots`
   (read from the gate first), `now` (the gate's monotonic clock, read after the slots, so
   `elapsed_s` is never negative), `wall` (the request's time, for `capacity.measured_at`),
-  the two reads, `exposure` (`monitor.current()`) and `full`. `admin_state` is a fresh copy
-  of `STAGED_ADMIN_STATE`, a read-only mapping.
+  the two reads, `exposure` (`monitor.current()`) and `full`. Until S4c-2c, `admin_state`
+  is a fresh copy of `STAGED_ADMIN_STATE`, a read-only mapping. From S4c-2c `build_status`
+  also requires `admin`, the switch's published `AdminState`, and `admin_state` is
+  `admin_doc(admin, full=full)`: a fresh dict, with `reason` and `changed_by` null unless
+  `full` (TD-slice-4c §2.4).
 - **Rounding.** `elapsed_s` is `round(…, 1)`. `drain_remaining_s` is rounded up to 0.1 s with
   a 1e-9 allowance, so a float such as 0.1 + 0.2 shows as 0.3, not 0.4. Times are RFC 3339
   UTC with milliseconds, rounded to the nearest millisecond (the log's `ts` truncates).
@@ -827,11 +833,17 @@ Both are `replay_safe: true`; `OLLAMA_EXPOSED` is `retryable: false` and
 `EXPOSURE_UNVERIFIED` `retryable: true` (the contract's table). The messages are fixed text,
 never an address. Health's reasons:
 
-| monitor state | health | `reasons` adds |
+| monitor state | health (switch online) | `reasons` adds |
 |---|---|---|
 | `local_only` | unchanged | nothing |
 | `exposed` | 503 `degraded` | `ollama_exposed` |
 | `unverified` | 503 `degraded` | `exposure_unverified` |
+
+The `degraded` column is S4a's result, and from S4c it holds while the admin switch is
+online. With the switch offline (S4c, REQ-19a), health is 503 `status: offline` whatever
+the monitor's state, and `offline_admin` comes last in `reasons`, after the exposure
+reason, as REQ-18 orders them (TD-slice-4c §2.3; #237 F14). X5's health results are
+with the switch online.
 
 ## 5. Behaviour fixed in this TD
 
@@ -1007,7 +1019,7 @@ issuecomment-7444376370):
 | ST1 | `loaded_models`: the `/api/ps` response captured in `tests/fixtures/ollama-<pin>.json` → its `models` list, equal as JSON; an empty `models` list → `[]` with no error. `(None, error)` for a connect error, a timeout, 500, a body that isn't JSON, a number that overflows a float (`1e999`) or a lone surrogate escape (S4a-3), `[]`, `{}`, `{"models": {}}`, `{"models": [1]}` and a body over 1 MiB, each with its fixed error string; never `[]` | 17 |
 | ST2 | `slot_doc` and `build_status`, with an admin view: a free slot (every holder field null); a held one (`path`, the raw `model`, `request_id`, `started_at` from the injected wall clock, `elapsed_s` from the injected monotonic clock); a draining one (`drain_remaining_s`); a stuck one (the holder kept); slots in the gate's order. `starting` follows the quarantine; `version` is the package's; `ollama.reachable` and `ollama.version` follow `/api/version` (200 with a version; down; 200 `{}`) | 17 |
 | ST3 | Redaction: with an `infer` key, every slot's `path`, `model` and `request_id` are null and present, while `state`, `started_at`, `elapsed_s` and `drain_remaining_s` are not redacted; with an `admin` key and in unauthenticated test mode, everything is shown (Q11). Both documents have the same keys | 5, 17 |
-| ST4 | The staged placeholders: `capacity` (until S4b-4; from S4b-4 the report `build_status` is given, shown as given to every key, and CP2 checks the sampler's through the route, TD-slice-4b Appendix B) is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included (from S4b-4, with a replayed `none` report and an `unavailable` one) | 16, 17, 19a |
+| ST4 | The staged placeholders: `capacity` (until S4b-4; from S4b-4 the report `build_status` is given, shown as given to every key, and CP2 checks the sampler's through the route, TD-slice-4b Appendix B) is `source: unavailable`, `error: "capacity probe not built"`, `usable_bytes` and `basis` null, no devices, `measured_at` set; `admin_state` (until S4c-2c; from S4c-2c the switch's published state, redacted for `infer` and `control` keys, TD-slice-4c AS32) is online, epoch 32 zeros, revision 0, the rest null. Every document of ST1 to ST3, Ollama down included, validates against the contract's `NodeStatus` with `jsonschema`, `Capacity`'s `allOf` branches included (from S4b-4, with a replayed `none` report and an `unavailable` one) | 16, 17, 19a |
 | ST5 | HTTP, `GET /seriatim/status`: no key → 401; a wrong key → 401; ambiguous → 400; `infer` → 200, redacted; `admin` → 200, in full; `POST` → 403 with `infer`, 405 with `admin`; `GET /seriatim/status/` → 404 with `admin`. The 200 has `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, `X-Request-Id`, and the `loaded_models` `fake_ollama` replays from the capture. With `fake_ollama` stalled, status answers before `health_probe_timeout_s` plus `TIMING_BOUND_S`, with `reachable: false` and `loaded_models: null`. Pool exhaustion: with every connection of the shared ungated client held by ungated requests `fake_ollama` keeps open, status still answers 200 within the same bound, with `reachable: true` and the captured `loaded_models` (it reads through `status_client`). The reverse: with status's `/api/ps` stalled by `fake_ollama`, a health probe started while it is stalled gets 200 within `TIMING_BOUND_S` of starting, **before** status's `/api/ps` deadline (asserted as an ordering, health's answer before status's, as HL8 does); this holds because `health_probe_timeout_s` (2 s) exceeds `TIMING_BOUND_S` (0.5 s on CI), and it fails if status shares health's one connection, where health would wait for status's read to time out. With `/api/version` answered and `/api/ps` stalled, status answers within the same bound with `reachable: true`, `loaded_models: null` and `loaded_models_error` set. Served during the quarantine and while exposed. Its line: `scope: infer` (`any` from S4c-2a, TD-slice-4c §2.4), the key's `client`, `model: null`, `outcome: ok`, written at `DEBUG` only (Q12). While a chat whose `model` is a lone surrogate escape (`"m\ud800"`) holds the slot, status answers 200 with the holder's `model` as `m` and U+FFFD, and the chat's body reaches `fake_ollama` unchanged (#209) | 17, 5, 22 |
 | P10 | PPE, first a gated `POST /api/chat` with no key and one with a key in `keygen`'s format that no table holds: 401 `AUTH_MISSING` and `AUTH_INVALID`, each with `WWW-Authenticate: Bearer`, `X-Seriatim-Gate: ungated`, `X-Seriatim-Node`, the request's `X-Request-Id`, and an `ErrorEnvelope` with A6's fixed `error`, `retryable: false`, `replay_safe: true` and no `hint` (S4a-5's review). Then status through the sidecar with the `infer` and the `admin` key: each validates against `NodeStatus`; `loaded_models` equals the `models` of `/api/ps` read straight from Ollama (`DIRECT_URL`) just before; `ollama.version` equals Ollama's `/api/version`; `exposure` is `local_only`. While a streamed generation of its own holds the slot, the `admin` view shows its `path`, `model` and `request_id` and the `infer` view shows them as null | 17, 5, 19, 13 |
 | P11 | PPE, exposure: a `socat` listener on the namespace's own address at Ollama's port, forwarding to `127.0.0.1:11435`, started with `docker compose exec -d` in `dbg-a` (Q17); `node-a` restarted → a gated request gets 503 `OLLAMA_EXPOSED` with `X-Seriatim-Gate: refused`, health 503 with `ollama_exposed`, status `exposure: exposed`. The listener stopped and `node-a` restarted → the gate probe is served once the quarantine ends. The listener is stopped whatever happens | 19, 18 |
@@ -1131,7 +1143,8 @@ The two refusals:
  "source":"sidecar","node":"node-a"}
 ```
 
-Health while exposed: `{"status":"degraded","reasons":["ollama_exposed"]}`.
+Health while exposed, the switch online: `{"status":"degraded","reasons":["ollama_exposed"]}`;
+from S4c, with the switch offline too: `{"status":"offline","reasons":["ollama_exposed","offline_admin"]}` (REQ-18).
 
 An `exposure` line, and a refused request's line:
 

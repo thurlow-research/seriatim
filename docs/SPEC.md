@@ -785,6 +785,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       what Python's `str.isprintable()` checks. So no control or format characters, line
       breaks, or other spaces such as U+00A0. Contract cases include each of those, and
       an accepted letter, accent and symbol.
+    - **The body limit.** Either route's body is capped at the smaller of 4 KiB and
+      `SERIATIM_NODE_MAX_BODY_BYTES` (REQ-20). Both limits apply, so a node configured
+      below 4 KiB refuses a larger switch body. Above the cap, declared or chunked, the
+      route returns 413 `BODY_TOO_LARGE` and the state is unchanged.
 
     Both return 200 with the resulting state (contract `AdminState`).
     - **Going offline** sets `offline: true`, the reason, `since` (now) and `changed_by`.
@@ -821,7 +825,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     the gate's lock:
     - **Persist first.** The new state is written and made durable (below) in a worker
       thread (`anyio.to_thread`), holding only the admin lock. Neither the event loop nor
-      the gate's lock is held during that I/O, so admission never waits for a disk.
+      the gate's lock is held during that I/O, so admission never waits for a disk. Two
+      changes are published without being confirmed durable, and both answer 500 with
+      `persisted` false (below). A write that **failed after its rename** (the directory
+      fsync) is published at its new revision, in the same epoch: the file may already hold it, but its
+      durability is uncertain. An `offline` the ownership check **refuses** is held in
+      memory only, in a new epoch, until the directory is put right and the call re-sent.
     - **Then publish.** The new state replaces the in-memory one in one synchronous step on
       the event loop. Admission is itself a synchronous check on the event loop (TD-slice-1
       §3.2), so the two never interleave. That step is the **commit point**, and the 200 is
@@ -854,7 +863,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       in memory only because the ownership check refused its directory (below), each such
       call another. A new epoch is never one used before, though a restart after such an
       `offline` may return to the epoch its file holds; a
-      random epoch is never the zero epoch (32 zeros), which only the staged state uses.
+      random epoch is never the zero epoch (32 zeros), which only S4a's staged state used.
     - **`revision`:** an integer that starts at 0 in each epoch and increments on every
       committed change within it.
 
@@ -875,8 +884,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Visible.** `/seriatim/status` reports `admin_state` (contract `AdminState`:
     `offline`, `reason`, `since`, `changed_by`, the key id that changed it, `epoch` and
     `revision`), and health reports `offline` (REQ-18).
-    - **Until S4c** (slice S4a), status reports the staged state: online, the zero epoch,
-      revision 0, every other field null (TD-slice-4a §2.2).
+    - **Before S4c-2c** (slices S4a to S4c-2b), status reported a staged state: online, the
+      zero epoch, revision 0, every other field null (TD-slice-4a §2.2). From S4c-2c it
+      reports the switch's published state.
     Health carries no reason text: it is unauthenticated, and the reason is operator
     text (T12). Every change is logged
     at `WARNING`, with the key id, the reason and the previous state.
@@ -1094,6 +1104,29 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - Never a request or response body, beyond that `model` value, never a credential, and
     never query values: the `path` field is the path without its query string, so a key put
     in a URL is not logged (REQ-13; ruling S2-R6).
+  - **The admin switch** (slice S4c; TD-slice-4c §2.6): a gated request refused because
+    the node is offline has `outcome: offline`, at `INFO`. The switch's own calls are
+    logged with their method: a 200 is `ok` and its 400, 408 and 413 `rejected`, at `INFO`;
+    a failed state write is `internal_error` at `ERROR`; a call whose task is cancelled
+    directly (a shutdown, for one) while its body arrives or its write runs is `cancelled`
+    at `INFO` with `status` null, since the change may still have committed; one cancelled
+    while its answer is sent keeps that answer's outcome and status and marks
+    `client_write_failed` (L2), as every refusal the node sends does, the gated request's
+    `offline` 503 included. A cancel scope's cancellation during the write is held until
+    the write attempt finishes and whatever it publishes is published: nothing when the
+    write fails and the node stays as it was, and the new state when the change took
+    effect, persisted or not. That includes an `offline` the ownership check refuses,
+    which takes effect in memory only even when its write failed before the rename
+    (TD-slice-4c §2.6, §4; #237 F16). If the
+    cancellation then reaches the answer's send, it is logged that
+    second way, with `client_write_failed`, though the client may have received nothing;
+    if the answer goes out before it lands, the call is logged as usual (TD-slice-4c
+    §2.6). The change itself is not a request
+    line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
+    the startup's configuration errors are), and it is the one place the operator's reason
+    appears in the log, since that is the record REQ-19a asks for. The key id appears both
+    there and, for an authenticated switch call, in that call's request line as its
+    `client` (TD-slice-2 §2.5), on its 200 and on its refusals alike.
   - **Exposure** (slice S4a; TD-slice-4a §2.1, §2.4):
     - both exposure refusals have `outcome: exposure`, at `INFO` (Q9);
     - status requests, like health's, are logged at `DEBUG`, or `ERROR` for an internal

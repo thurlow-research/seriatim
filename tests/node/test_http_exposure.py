@@ -39,6 +39,7 @@ from harness import (
     log_lines,
     make_settings,
     monitor_for,
+    online_switch,
     raw_connect,
     read_response,
     ready_gate,
@@ -183,7 +184,7 @@ def test_the_lifespan_waits_for_the_first_check():
         return Outcome.REFUSED, ""
 
     monitor = monitor_for(settings, listing, held)
-    app = create_app(settings, gate=ready_gate()[0], exposure=monitor)
+    app = create_app(settings, gate=ready_gate()[0], exposure=monitor, admin=online_switch())
 
     async def during(sent: list[dict]) -> None:
         await until(entered.is_set)
@@ -211,7 +212,12 @@ def test_no_listener_accepts_until_the_first_check_ends(fake_ollama):
         release.wait(WAIT_S)
         return Outcome.CONNECTED, ""
 
-    app = create_app(settings, gate=ready_gate()[0], exposure=monitor_for(settings, listing, held))
+    app = create_app(
+        settings,
+        gate=ready_gate()[0],
+        exposure=monitor_for(settings, listing, held),
+        admin=online_switch(),
+    )
     server = ThreadServer(app, reserve_socket(), lifespan="on")
     server.thread.start()  # not `start()`, which waits for `started`
     try:
@@ -483,7 +489,7 @@ def run_schedule(
         clock=clock,
         sleep=sleep,
     )
-    app = create_app(settings, gate=ready_gate()[0], exposure=monitor)
+    app = create_app(settings, gate=ready_gate()[0], exposure=monitor, admin=online_switch())
     capsys.readouterr()
 
     async def during(sent: list[dict]) -> None:
@@ -544,7 +550,9 @@ def test_the_app_reads_the_fixture_at_each_check(fake_ollama, tmp_path):
     fake_ollama.script("POST", "/api/chat", CHAT_OK)
     path = fixture_file(tmp_path / "exposure.json", "connected")
     settings = make_settings(fake_ollama.url, exposure_fixture=path)
-    app = create_app(settings, gate=ready_gate()[0])  # no monitor given: the app builds it
+    app = create_app(
+        settings, gate=ready_gate()[0], admin=online_switch()
+    )  # no monitor given: the app builds it
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     url = f"http://{LOOPBACK}:{server.port}"
     try:
@@ -586,7 +594,7 @@ def test_without_a_fixture_the_app_checks_the_nodes_own_addresses(monkeypatch):
     monkeypatch.setattr(exposure, "system_addresses", lambda: listed)
     monkeypatch.setattr(exposure, "probe", fake_probe)
     settings = make_settings("http://127.0.0.1:11437", exposure_probe_timeout_s=2.5)
-    app = create_app(settings, gate=ready_gate()[0])
+    app = create_app(settings, gate=ready_gate()[0], admin=online_switch())
     assert app.exposure is None
 
     async def during(sent: list[dict]) -> None:
