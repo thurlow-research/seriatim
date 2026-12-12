@@ -101,15 +101,32 @@ _SKIPS_CHECK_ENV = (
     "UV_NO_PROJECT",
     "UV_PROJECT",
     "UV_WORKING_DIRECTORY",
+    "UV_WORKING_DIR",  # uv's alias for UV_WORKING_DIRECTORY (overseer F5, #274)
 )
+# Options that make uv print and exit without checking anything (overseer F4, #274).
+_PRINTS_ONLY = {"--help", "-h", "--version", "-V"}
+_PRINTS_BUNDLED = re.compile(r"-[A-Za-z]*[hV][A-Za-z]*")  # `-qh`: uv reads it as `-q -h`
 # Shells whose `&&` list stops at the first failure and returns its status.
 _SHELLS = {None, "bash", "sh", "pwsh"}
 # Grouping, subshells, command substitution and quotes, read through to find a `uv` inside.
 _GROUPING = re.compile(r"[$(){}`\"']")
 # A word with nothing the shell would expand, redirect or treat as an operator.
 _PLAIN = re.compile(r"[\w./=:,@%+-]+")
-# Step conditions that run a step even after an earlier step failed.
-_AFTER_FAILURE = re.compile(r"\b(always|failure|cancelled)\s*\(", re.IGNORECASE)
+# A status-check function in a step condition replaces GitHub's implicit success() guard.
+_STATUS_FN = re.compile(r"\b(always|failure|cancelled|success)\s*\(", re.IGNORECASE)
+_EXPR = re.compile(r"^\$\{\{(.*)\}\}$", re.DOTALL)
+
+
+def _after_failure(condition: object) -> bool:
+    """The step may run after an earlier step failed: its condition uses a status function
+    and isn't exactly `success()`. Any other use (`always()`, `!success()`, #274 F6) is
+    treated as running after a failure, since the scan doesn't evaluate expressions."""
+    text = str(condition or "").strip()
+    if not _STATUS_FN.search(text):
+        return False
+    m = _EXPR.fullmatch(text)
+    inner = m.group(1) if m else text
+    return "".join(inner.split()).lower() != "success()"
 
 
 def _strip_comments(script: str) -> str:
@@ -156,19 +173,25 @@ def _code(script: str) -> str:
     return "\n".join(lines).replace("\\\n", " ")
 
 
+def _is_uv(word: str) -> bool:
+    """The word invokes uv: its last path component is `uv` or `uv.exe`, in any case."""
+    return re.split(r"[\\/]", word)[-1].lower() in {"uv", "uv.exe"}
+
+
 def uv_commands(script: str) -> list[list[str]]:
     """Each `uv` command in a step's script, as its words from the subcommand on.
 
     Comments are dropped, backslash continuations joined, and global options before the
     subcommand (`uv --project x sync`) moved after it. Grouping, subshells, command substitution and
     quotes are read through (`$(uv run --frozen x)` is seen), so a `uv` in a quoted string
-    counts as a command too. Only `uv` invoked by that bare name is seen.
+    counts as a command too. uv is seen by its name, `uv` or `uv.exe` in any case, bare or
+    at the end of a path (`/opt/bin/uv`, `C:\\tools\\uv.exe`; overseer F7, #274).
     """
     found = []
     for segment in _SEPARATORS.split(_code(script)):
         words = _GROUPING.sub(" ", segment).split()
         for i, word in enumerate(words):
-            if word != "uv":
+            if not _is_uv(word):
                 continue
             sub = next((j for j in range(i + 1, len(words)) if words[j] in _SUBCOMMANDS), None)
             if sub is not None:  # global options move after the subcommand, as uv allows
@@ -196,12 +219,15 @@ def _is_check(cmd: list[str]) -> bool:
     """uv itself is told to check the root project's lock (not a program `uv run` launches).
 
     `--no-sync` and `--no-project` make uv skip the check; `--project`, `--directory` and
-    `--script` aim it at another project, which the scan doesn't resolve.
+    `--script` aim it at another project, which the scan doesn't resolve; help and version
+    options, alone or bundled (`-qh`), make uv print and exit 0 without checking.
     """
     sub, opts = cmd[0], _uv_options(cmd)
     if sub not in {"sync", "run", "export", "lock"} or _NOT_A_CHECK.intersection(
         o.split("=")[0] for o in opts
     ):
+        return False
+    if any(o.split("=")[0] in _PRINTS_ONLY or _PRINTS_BUNDLED.fullmatch(o) for o in opts):
         return False
     return "--locked" in opts or (sub == "lock" and "--check" in opts)
 
@@ -246,7 +272,9 @@ def _run_defaults(workflow: dict, job: dict) -> dict:
 
 
 def _env_problems(env: dict | None, where: str) -> list[str]:
-    return [f"{where}: env sets {k}" for k in _SKIPS_CHECK_ENV if k in (env or {})]
+    # Windows reads environment names without regard to case (overseer F5, #274).
+    names = {str(k).upper(): k for k in (env or {})}
+    return [f"{where}: env sets {names[k]}" for k in _SKIPS_CHECK_ENV if k in names]
 
 
 def lock_problems(workflow: dict, name: str) -> list[str]:
@@ -254,8 +282,9 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
 
     A check completes for later steps only in a step that always runs and fails the job
     (`_always_reached`), in a job without `continue-on-error`. Within one step, a check in a
-    `_completes` script covers the commands after it. A step that runs even after a failure
-    (`always()`, `failure()`, `cancelled()`) must check the lock itself. A `uv run --locked`
+    `_completes` script covers the commands after it. A step that can run after a failure
+    (`_after_failure`: any status function but exactly `success()`) must check the lock
+    itself. A `uv run --locked`
     or `uv export --locked` checks the lock itself before it uses it.
     """
     bad = _env_problems(workflow.get("env"), f"{name}: workflow")
@@ -271,7 +300,7 @@ def lock_problems(workflow: dict, name: str) -> list[str]:
         uncredited = False  # an earlier check the scan can't establish
         for n, step in enumerate(steps, 1):
             bad += _env_problems(step.get("env"), f"{name}:{job_id} step {n}:")
-            after_failure = bool(_AFTER_FAILURE.search(str(step.get("if") or "")))
+            after_failure = _after_failure(step.get("if"))
             here = False  # an established check earlier in this step
             for cmd in uv_commands(str(step.get("run") or "")):
                 sub, opts = cmd[0], cmd[1:]
@@ -488,6 +517,41 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
             {"jobs": {"j": {"continue-on-error": True, "steps": [{"run": "uv sync --locked"}]}}},
             "sets continue-on-error",
         ),
+        # Overseer F4 (#274): a check that only prints help or a version exits 0 unchecked.
+        (_job("uv sync --locked --help", "uv run --frozen x"), "before a completed"),
+        (_job("uv lock --check -h", "uv run --frozen x"), "before a completed"),
+        (_job("uv -V sync --locked", "uv run --frozen x"), "before a completed"),
+        (_job("uv run --locked --version x", "uv export --frozen"), "before a completed"),
+        (_job("uv sync --locked -qh", "uv run --frozen x"), "before a completed"),
+        (_job("uv -qV sync --locked", "uv run --frozen x"), "before a completed"),
+        # Overseer F5 (#274): uv's UV_WORKING_DIR alias, and any case (Windows).
+        (_job("uv sync --locked", env={"UV_WORKING_DIR": "other"}), "UV_WORKING_DIR"),
+        (_job("uv sync --locked", env={"uv_frozen": "1"}), "uv_frozen"),
+        (_job("uv sync --locked", env={"Uv_Working_Directory": "x"}), "Uv_Working_Directory"),
+        # Overseer F6 (#274): a status function other than a plain success() drops the guard.
+        (
+            _steps({"run": "uv sync --locked"}, {"run": "uv run --frozen x", "if": "!success()"}),
+            "after the lock check failed",
+        ),
+        (
+            _steps(
+                {"run": "uv sync --locked"},
+                {"run": "uv run --frozen x", "if": "${{ !success() }}"},
+            ),
+            "after the lock check failed",
+        ),
+        (
+            _steps(
+                {"run": "uv sync --locked"},
+                {"run": "uv run --frozen x", "if": "success() || github.event_name == 'push'"},
+            ),
+            "after the lock check failed",
+        ),
+        # Overseer F7 (#274): uv invoked as uv.exe or by a path.
+        (_job("uv.exe run --frozen pytest"), "before a completed lock check"),
+        (_job("/opt/bin/uv export --frozen"), "before a completed lock check"),
+        (_job("C:\\tools\\UV.EXE run --frozen x"), "before a completed lock check"),
+        (_job("uv.exe sync --frozen"), "a sync without --locked"),
     ],
 )
 def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
@@ -523,6 +587,10 @@ def test_the_scan_finds_an_unchecked_lock(workflow: dict, why: str) -> None:
         _job("uv sync --locked", "out=$(uv run --frozen python -V)"),
         _job("uv run --locked -- tool --frozen"),
         _job("uv sync --locked", "uv run --frozen pytest | tee out.log"),
+        _steps({"run": "uv sync --locked"}, {"run": "uv run --frozen x", "if": "${{ success() }}"}),
+        _job("uv sync --locked", env={"UV_CACHE_DIR": "c"}),
+        _job("uvicorn app:x", "uvx ruff check"),
+        _job("uv sync --locked -q", "uv run --frozen -v x"),
     ],
 )
 def test_the_scan_passes_a_checked_lock(workflow: dict) -> None:
@@ -539,13 +607,15 @@ def release_problems(workflow: dict) -> list[str]:
             continue
         builders += 1
         defaults = _run_defaults(workflow, job)
+        if builders == 1:  # the workflow's env reaches every build job; report it once
+            bad += _env_problems(workflow.get("env"), "workflow")
         bad += _env_problems(job.get("env"), f"job {job_id}")
         if job.get("continue-on-error"):
             bad.append(f"job {job_id} sets continue-on-error")
         checked = False
         for n, step in enumerate(steps, 1):
             bad += _env_problems(step.get("env"), f"job {job_id} step {n}")
-            after_failure = bool(_AFTER_FAILURE.search(str(step.get("if") or "")))
+            after_failure = _after_failure(step.get("if"))
             here = False
             for cmd in uv_commands(str(step.get("run") or "")):
                 opts = _uv_options(cmd)
@@ -616,6 +686,18 @@ _CHECK = {"run": "uv lock --check --offline"}
         ),
         ({"jobs": {"j": {"env": {"UV_PROJECT": "x"}, "steps": [_CHECK, _BUILD]}}}, "UV_PROJECT"),
         (_steps(_CHECK, {**_BUILD, "env": {"UV_NO_SYNC": "1"}}), "UV_NO_SYNC"),
+        # Overseer F4-F7 (#274), as in the CI scan.
+        (_steps({"run": "uv lock --check --offline --help"}, _BUILD), "without a completed"),
+        (_steps({"run": "uv lock --check --offline -qh"}, _BUILD), "without a completed"),
+        (
+            {"env": {"UV_WORKING_DIR": "x"}, "jobs": {"j": {"steps": [_CHECK, _BUILD]}}},
+            "UV_WORKING_DIR",
+        ),
+        (_steps(_CHECK, {**_BUILD, "env": {"UV_WORKING_DIR": "x"}}), "UV_WORKING_DIR"),
+        (_steps(_CHECK, {**_BUILD, "env": {"uv_project": "x"}}), "uv_project"),
+        (_steps(_CHECK, {**_BUILD, "if": "${{ !success() }}"}), "even after the lock check failed"),
+        (_steps({"run": "uv.exe build --package seriatim-node"}), "without a completed"),
+        (_steps({"run": "/usr/local/bin/uv build"}), "without a completed"),
     ],
 )
 def test_the_release_scan_finds_an_unchecked_build(workflow: dict, why: str) -> None:
