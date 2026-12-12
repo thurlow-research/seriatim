@@ -81,6 +81,22 @@ def test_locked_sync_and_lock_check_refuse_a_stale_lock(stale: Path, args: tuple
     assert (stale / "uv.lock").read_bytes() == lock  # the check never rewrites the lock
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("sync", "--locked", "--no-install-workspace", "--show-settings"),
+        ("lock", "--check", "--show-settings"),
+    ],
+)
+def test_settings_display_exits_0_on_a_stale_lock(stale: Path, args: tuple[str, ...]) -> None:
+    """Why the scans give `--show-settings` no credit (overseer F11, #274): uv prints its
+    settings and exits 0 without checking, leaving the stale lock as it was."""
+    lock = (stale / "uv.lock").read_bytes()
+    done = _uv(stale, *args)
+    assert done.returncode == 0, done.stderr
+    assert (stale / "uv.lock").read_bytes() == lock
+
+
 def test_locked_sync_accepts_a_current_lock(stale: Path) -> None:
     assert _uv(stale, "lock").returncode == 0
     done = _uv(stale, "sync", "--locked", "--no-install-workspace")
@@ -122,8 +138,8 @@ _SKIPS_CHECK_ENV = (
     "UV_WORKING_DIRECTORY",
     "UV_WORKING_DIR",  # uv's alias for UV_WORKING_DIRECTORY (overseer F5, #274)
 )
-# Options that make uv print and exit without checking anything (overseer F4, #274).
-_PRINTS_ONLY = {"--help", "-h", "--version", "-V"}
+# Options that make uv print and exit without checking anything (overseer F4, F11, #274).
+_PRINTS_ONLY = {"--help", "-h", "--version", "-V", "--show-settings"}
 _PRINTS_BUNDLED = re.compile(r"-[A-Za-z]*[hV][A-Za-z]*")  # `-qh`: uv reads it as `-q -h`
 # uv's global options before the subcommand, from `uv help` at the pinned uv (0.11.19),
 # hidden ones included: those that take a value, and flags (overseer F9, #274).
@@ -160,6 +176,7 @@ _GLOBAL_FLAGS = {
     "--no-native-tls",
     "--no-system-certs",
     "--no-installer-metadata",
+    "--no-color",  # hidden (overseer F13, #274)
     "--help",
     "--version",
 }
@@ -190,7 +207,13 @@ def _after_failure(condition: object) -> bool:
 
 
 def _strip_comments(script: str) -> str:
-    """The script without its comments, reading single and double quotes and backslashes."""
+    """The script without its comments, reading single and double quotes and backslashes.
+
+    From an unquoted `$'` on, the rest of the script is kept whole, comments included
+    (overseer F12, #274): bash reads it as an ANSI-C quote, where `\\'` doesn't end it,
+    while dash and `$$'` read an ordinary quote, so the scan can't tell where it ends. Kept
+    text can only add a finding, never hide a command.
+    """
     out: list[str] = []
     quote: str | None = None
     comment = False
@@ -209,6 +232,9 @@ def _strip_comments(script: str) -> str:
                 out.append(script[i])
             elif c == quote:
                 quote = None
+        elif c == "'" and prev == "$":
+            out.append(script[i:])
+            break
         elif c == "\\" and i + 1 < len(script):
             i += 1
             out += [c, script[i]]
@@ -306,14 +332,17 @@ def _is_check(cmd: list[str]) -> bool:
 
     `--no-sync` and `--no-project` make uv skip the check; `--project`, `--directory` and
     `--script` aim it at another project, which the scan doesn't resolve; help and version
-    options, alone or bundled (`-qh`), make uv print and exit 0 without checking.
+    options, alone or bundled (`-qh`), and `--show-settings` make uv print and exit 0
+    without checking. These are looked for in every word up to `--`, since for `uv run` the
+    scan can't tell an option's value from the program (`--with x --show-settings y`); so
+    `uv run --locked pytest -h` gets no credit either, the safe direction.
     """
     sub, opts = cmd[0], _uv_options(cmd)
-    if sub not in {"sync", "run", "export", "lock"} or _NOT_A_CHECK.intersection(
-        o.split("=")[0] for o in opts
-    ):
+    words = cmd[1 : cmd.index("--")] if "--" in cmd else cmd[1:]
+    names = {w.split("=")[0] for w in words}
+    if sub not in {"sync", "run", "export", "lock"} or _NOT_A_CHECK.intersection(names):
         return False
-    if any(o.split("=")[0] in _PRINTS_ONLY or _PRINTS_BUNDLED.fullmatch(o) for o in opts):
+    if names & _PRINTS_ONLY or any(_PRINTS_BUNDLED.fullmatch(w) for w in words):
         return False
     return "--locked" in opts or (sub == "lock" and "--check" in opts)
 
@@ -495,6 +524,12 @@ def test_every_workflow_job_checks_the_lock_before_it_uses_it() -> None:
         ("echo a\\ #b # c", "echo a\\ #b"),
         ("echo a#b ${#x}", "echo a#b ${#x}"),
         ("# all\nuv run x", "\nuv run x"),
+        # Overseer F12 (#274): from an unquoted `$'` on, nothing is dropped as a comment.
+        ("echo $'it\\'s #1' # c", "echo $'it\\'s #1' # c"),
+        ("echo $$'\\' ; echo ' # x'; uv run y", "echo $$'\\' ; echo ' # x'; uv run y"),
+        ("a # b\necho $'x' # c\n# d", "a\necho $'x' # c\n# d"),
+        ("echo \\$'a' # c", "echo \\$'a'"),
+        ("echo \"$\"'a' # c", "echo \"$\"'a'"),
     ],
 )
 def test_comments_are_dropped_outside_quotes_only(script: str, code: str) -> None:
@@ -667,6 +702,23 @@ def _job(*runs: str, env: dict[str, str] | None = None) -> dict:
         (_job("uv run --locked --version x", "uv export --frozen"), "before a completed"),
         (_job("uv sync --locked -qh", "uv run --frozen x"), "before a completed"),
         (_job("uv -qV sync --locked", "uv run --frozen x"), "before a completed"),
+        # Overseer F11 (#274): settings display prints and exits 0 on a stale lock.
+        (_job("uv --show-settings sync --locked", "uv run --frozen x"), "before a completed"),
+        (_job("uv sync --locked --show-settings", "uv run --frozen x"), "before a completed"),
+        (_job("uv run --locked --show-settings x", "uv export --frozen"), "before a completed"),
+        (_job("uv lock --check --show-settings", "uv run --frozen x"), "before a completed"),
+        # Overseer F12 (#274): an escaped quote inside ANSI-C quotes doesn't hide a consumer.
+        (_job("echo $'a\\'b #x'; uv run --frozen pytest"), "before a completed"),
+        # Self-review (#274): dash, and bash's `$$'`, read an ordinary quote there.
+        (
+            _steps({"run": "echo $'a\\' ; echo ' # x'; uv run --frozen y", "shell": "sh"}),
+            "before a completed",
+        ),
+        (_job("echo $$'\\' ; echo ' # x'; uv run --frozen x"), "before a completed"),
+        # Self-review (#274): a print-only or skipping option after a `uv run` option value.
+        (_job("uv run --locked --with x --show-settings y", "uv run --frozen z"), "before a"),
+        (_job("uv run --locked --with x --help y", "uv run --frozen z"), "before a"),
+        (_job("uv run --locked --with x --no-sync y", "uv run --frozen z"), "before a"),
         # Overseer F5 (#274): uv's UV_WORKING_DIR alias, and any case (Windows).
         (_job("uv sync --locked", env={"UV_WORKING_DIR": "other"}), "UV_WORKING_DIR"),
         (_job("uv sync --locked", env={"uv_frozen": "1"}), "uv_frozen"),
@@ -817,6 +869,9 @@ def test_the_scan_finds_a_rewrite_before_the_first_check(workflow: dict, why: st
         _job("uv --cache-dir lock sync --locked", "uv run --frozen x"),
         _job("uv --color=never -qq sync --locked", "uv run --frozen x"),
         _job("uv --isolated --no-system-certs sync --locked", "uv check --frozen"),
+        # Overseer F11, F13 (#274): settings display isn't a rewrite; the hidden --no-color.
+        _job("uv --show-settings lock", "uv sync --locked"),
+        _job("uv --no-color sync --locked", "uv run --frozen x"),
         {"jobs": {"j": {"container": "python:3.12", "steps": [{"run": "uv sync --locked"}]}}},
         {
             "jobs": {
@@ -938,6 +993,15 @@ _CHECK = {"run": "uv lock --check --offline"}
         # Overseer F4-F7 (#274), as in the CI scan.
         (_steps({"run": "uv lock --check --offline --help"}, _BUILD), "without a completed"),
         (_steps({"run": "uv lock --check --offline -qh"}, _BUILD), "without a completed"),
+        # Overseer F11 (#274): settings display prints and exits 0 on a stale lock.
+        (
+            _steps({"run": "uv lock --check --offline --show-settings"}, _BUILD),
+            "without a completed",
+        ),
+        (
+            _steps({"run": "uv --show-settings lock --check --offline"}, _BUILD),
+            "without a completed",
+        ),
         (
             {"env": {"UV_WORKING_DIR": "x"}, "jobs": {"j": {"steps": [_CHECK, _BUILD]}}},
             "UV_WORKING_DIR",
@@ -997,6 +1061,8 @@ def test_the_release_scan_finds_a_rewrite_before_the_check(workflow: dict, why: 
             {"run": "uv lock --check --offline && git diff --exit-code uv.lock"}, _CHECK, _BUILD
         ),
         _steps({"run": "uv sync --locked"}, _CHECK, _BUILD),
+        # Overseer F13 (#274): uv's hidden --no-color is a known global flag.
+        _steps({"run": "uv --no-color lock --check --offline"}, _BUILD),
     ],
 )
 def test_the_release_scan_passes_a_checked_build(workflow: dict) -> None:

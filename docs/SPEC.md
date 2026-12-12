@@ -2821,9 +2821,13 @@ command output, and never just says "tests pass".
     in that step. `--locked` counts only as uv's own
     option: for `uv run`, only the options before the launched program (a check written
     after an option's value isn't credited). A check with `--no-sync` or `--no-project`
-    (which make uv skip it), with `--help`, `-h`, `--version` or `-V`, alone or bundled
-    (`-qh`), which make uv print and exit 0 without checking, or with `--project`, `--directory` or `--script` (which
-    aim it at another project) isn't credited, and `UV_FROZEN`, `UV_NO_SYNC`,
+    (which make uv skip it), with `--help`, `-h`, `--version` or `-V` (alone or bundled,
+    `-qh`) or `--show-settings`, which make uv print and exit 0 without checking, or with
+    `--project`, `--directory` or `--script` (which aim it at another project) isn't
+    credited. For `uv run` these options are looked for in every word before `--`, since
+    the scan can't tell an option's value from the launched program, so
+    `uv run --locked pytest -h` isn't credited either. Before the program, a print-only
+    command isn't a rewrite. `UV_FROZEN`, `UV_NO_SYNC`,
     `UV_NO_PROJECT`, `UV_PROJECT`, `UV_WORKING_DIRECTORY` or its alias `UV_WORKING_DIR`, in
     any letter case (Windows reads environment names that way), in any workflow, job,
     job container or step `env` fails the scan. uv's global options before the subcommand
@@ -2843,7 +2847,8 @@ command output, and never just says "tests pass".
     release scan applies the same rules to `uv build`, and the same rewrite rule before
     its `uv lock --check --offline`. To find lock users, the test reads
     `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
-    inside quotes starts no comment), and sees uv invoked as `uv` or `uv.exe` in any
+    inside quotes starts no comment; from an unquoted `$'` on, which bash and dash read
+    differently, nothing is dropped as a comment), and sees uv invoked as `uv` or `uv.exe` in any
     letter case, bare or by a path; a check is credited only when written as a bare `uv`.
     It does not follow a `uv` reached through a variable, an alias or another script, or a
     reusable workflow or composite action; it doesn't see environment set by a script
