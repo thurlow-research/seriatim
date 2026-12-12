@@ -2278,6 +2278,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     that the file pins every `[build-system]` requirement in `node/pyproject.toml` at its
     exact version (`tools/ci/release_checks.py build-constraints`), so a backend bump without
     a recompiled file fails. CI runs the same check and the same build on every pull request.
+  - **The lock matches the manifests.** Before building, the build job runs `uv lock
+    --check --offline`, which fails if `uv.lock` no longer matches the `pyproject.toml`
+    manifests, so a release declares the dependency set CI tested and audited (#252).
+    Offline, a stale lock fails without uv fetching an unpinned build backend to read the
+    package's metadata.
   - **What it publishes:** a GitHub Release with a SHA-256 checksum for every asset, and a
     build-provenance attestation (`actions/attest-build-provenance`) for each. The image
     goes to GHCR, and deployers refer to it **by digest**, never by tag.
@@ -2552,7 +2557,8 @@ before S12. It is temporary.
         prune.
       - **`prod` is never wiped.**
     - **The deploy step** is a no-op until there is a service to deploy. From then on it
-      installs with frozen dependencies (`uv sync --frozen`, or the image by digest), runs
+      installs with locked dependencies (`uv sync --locked`, which refuses a stale
+      `uv.lock` (#252), or the image by digest), runs
       the health and local-only checks, rolls back to the previous deployment if they fail
       (`prod`), and logs what it runs.
     - **No hosts in the repository.** The file is generic. Host-specific values come from
@@ -2897,6 +2903,65 @@ command output, and never just says "tests pass".
 ### 8.4 CI checks (rules as checks, not prose)
 
 - **REQ-63. CI on `ubuntu-latest` runs these checks:**
+  - **The lock is current.** Every job that installs the project (in `ci.yml` and
+    `security.yml`) does so with `uv sync --locked`, never `--frozen`, so a `uv.lock` that
+    no longer matches the `pyproject.toml` manifests fails the job before any test or
+    scanner runs on the old dependency set (#252). The `uv run --frozen` and `uv export
+    --frozen` steps after it use the lock that step has just checked. A test
+    (`tests/tools/test_locked_sync.py`) fails a workflow job that uses the lock without a
+    completed check before it. The scan credits only a check it can establish: one in a
+    step whose script is a single line of plain `uv` commands joined by `&&` (no newline,
+    `;`, `||`, pipe, `&`, `!`, redirect, quotes, `$` or grouping), because there every later
+    command runs only after the check succeeds, whatever the shell's `-e` or `pipefail`
+    settings, in a step with no custom `shell:` (bash, sh or pwsh only) and no
+    `working-directory`. Within that step it covers the commands after it. It completes for
+    later steps only if the step also has no `if:` and no `continue-on-error`, in a job
+    without `continue-on-error`. A step whose `if:` uses a status function other than
+    exactly `success()` (`always()`, `failure()`, `cancelled()`, `!success()`, or
+    `success()` combined with anything) can run after a failure, so it must check the lock
+    in that step. `--locked` counts only as uv's own
+    option: for `uv run`, only the options before the launched program (a check written
+    after an option's value isn't credited). A check with `--no-sync` or `--no-project`
+    (which make uv skip it), with `--help`, `-h`, `--version` or `-V` (alone or bundled,
+    `-qh`) or `--show-settings`, which make uv print and exit 0 without checking, or with
+    `--project`, `--directory` or `--script` (which aim it at another project) isn't
+    credited. For `uv run` these options are looked for in every word before `--`, since
+    the scan can't tell an option's value from the launched program, so
+    `uv run --locked pytest -h` isn't credited either. Before the program, a print-only
+    command isn't a rewrite. `UV_FROZEN`, `UV_NO_SYNC`,
+    `UV_NO_PROJECT`, `UV_PROJECT`, `UV_WORKING_DIRECTORY` or its alias `UV_WORKING_DIR`, in
+    any letter case (Windows reads environment names that way), in any workflow, job,
+    job container or step `env` fails the scan. uv's global options before the subcommand
+    are read with their values (`uv --cache-dir sync lock` is a `uv lock`). A `uv`
+    command whose subcommand the scan can't read, but which has a subcommand name after it,
+    fails the scan: an option the scan doesn't know, or a value that quotes, `$(...)` or
+    `${{ }}` break up (`uv --cache-dir "" lock`).
+    A `uv run --locked` or `uv export --locked` without those checks the lock itself. Each
+    check must be made on the lock the commit brought: before a job's first completed
+    check, a `uv lock` without `--check`, `--locked` or `--dry-run`, a `uv sync`,
+    `uv run`, `uv export`, `uv tree`, `uv add`, `uv remove`, `uv version`, `uv check` or
+    `uv audit` without
+    `--locked` or `--frozen`, or a script that names `uv.lock` in any letter case before
+    its own first check (`git checkout -- uv.lock`, `cp`, a redirect, and also a read such
+    as `cat` or `hashFiles`) fails the scan when a lock check follows it. Since quotes are
+    read through, a `uv` in a quoted string counts as such a command too. The
+    release scan applies the same rules to `uv build`, and the same rewrite rule before
+    its `uv lock --check --offline`. uv takes the later of `--offline` and `--no-offline`,
+    so a check that names `--no-offline` anywhere isn't credited, the safe direction
+    (#274 F14). To find lock users, the test reads `run:` scripts through grouping, subshells, command substitution and quotes (a `#`
+    inside quotes starts no comment; from an unquoted `$'` on, which bash and dash read
+    differently, nothing is dropped as a comment). It splits commands where the shell does,
+    at a lone `&` too (not a `2>&1` or `>&2` redirect; `&>` is split, as dash reads it),
+    and removes a backslash-newline outside single quotes as the shell does, so a word
+    split across lines stays one word (#274 F15, F16); after an unquoted `$'` it reads the
+    rest both with and without its continuations joined, and credits no check there. It
+    sees uv invoked as `uv` or `uv.exe` in any
+    letter case, bare or by a path; a check is credited only when written as a bare `uv`.
+    It does not follow a `uv` reached through a variable, an alias or another script, or a
+    reusable workflow or composite action; it doesn't see environment set by a script
+    through `$GITHUB_ENV`; it doesn't notice a lock rewritten after the job's first
+    completed check, nor at any point by an action a `uses:` step runs or by a command
+    that replaces it without naming it (a whole-tree or glob checkout, a reset, `cp uv.*`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
     (#124). Tests aren't type-checked yet;

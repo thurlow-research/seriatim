@@ -43,7 +43,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - run: uv sync --frozen  # bandit is pinned and hash-verified through uv.lock
+      - run: uv sync --locked  # bandit is pinned and hash-verified through uv.lock
       - name: Bandit, medium and high severity (-ll)
         run: |
           set -uo pipefail
@@ -76,7 +76,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - run: uv sync --frozen  # pip-audit is pinned and hash-verified through uv.lock
+      - run: uv sync --locked  # pip-audit is pinned and hash-verified through uv.lock
       - name: pip-audit on the locked third-party dependencies
         run: |
           set -euo pipefail
