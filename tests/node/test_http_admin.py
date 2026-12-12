@@ -578,12 +578,14 @@ def exposed(settings: Settings) -> ExposureMonitor:
 def chat(car, rid: str, key: str) -> httpx.Response:
     """A refusal sent before the body is read can reach a Windows client as a reset instead
     (#122). An admitted request reads its body, so a reset only follows a refusal: it is
-    retried, as #114's ruling A does for R1, and never counts as a reply."""
+    retried, as #114's ruling A does for R1, and never counts as a reply. Not a raw one-write
+    request as in `test_http_num_ctx`: callers need the `httpx.Response` (its JSON, and AS3's
+    `recording` of `call`). A swallowed reset is printed, so a failing test still shows it."""
     for _ in range(2):
         try:
             return call(car, "POST", "/api/chat", rid, key, CHAT)
-        except (httpx.ReadError, httpx.WriteError):
-            pass
+        except (httpx.ReadError, httpx.WriteError) as exc:
+            print(f"chat {rid}: retried after a reset: {exc!r}")
     return call(car, "POST", "/api/chat", rid, key, CHAT)
 
 
