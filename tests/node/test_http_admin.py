@@ -115,7 +115,7 @@ def started(car_factory, fake_ollama, keys: Keys, **kw):
     return car, gate
 
 
-# --- AS1, AS2, AS18: what offline refuses and what it serves ------------------------------------
+# --- AS1, AS2, AS18: what offline refuses and what it serves ---
 
 
 @pytest.mark.td("AS1")
@@ -209,7 +209,7 @@ def test_ungated_routes_and_seriatim_routes_are_served_while_offline(fake_ollama
     assert resp.status_code == 503  # AS31 checks its body
 
 
-# --- AS20, AS21: the bodies and the scopes -------------------------------------------------------
+# --- AS20, AS21: the bodies and the scopes ---
 
 
 BAD_BODIES = [
@@ -369,7 +369,7 @@ def test_a_control_key_uses_the_switch_redacted(fake_ollama, sidecar, keys, cont
     assert resp.json()["changed_by"] is None
 
 
-# --- AS31: health --------------------------------------------------------------------------------
+# --- AS31: health ---
 
 
 @pytest.mark.td("AS31")
@@ -389,7 +389,7 @@ def test_health_while_offline(fake_ollama, sidecar, keys):
     assert resp.json() == {"status": "offline", "reasons": ["ollama_bad_response", "offline_admin"]}
 
 
-# --- AS7, AS8, AS16: the route's 500 --------------------------------------------------------------
+# --- AS7, AS8, AS16: the route's 500 ---
 
 
 @pytest.mark.td("AS16")
@@ -563,7 +563,7 @@ def test_a_directory_gone_during_the_write_gives_500_naming_the_install_step(
     assert car.app.admin.offline is False
 
 
-# --- AS5: precedence; AS19: a slow write blocks nothing ------------------------------------------
+# --- AS5: precedence; AS19: a slow write blocks nothing ---
 
 
 def exposed(settings: Settings) -> ExposureMonitor:
@@ -650,7 +650,7 @@ def test_a_slow_write_blocks_neither_ungated_requests_nor_admission(
     wait_for(lambda: all_free(gate))  # a slot is freed just after its response is sent
 
 
-# --- AS3: the barrier ---------------------------------------------------------------------------
+# --- AS3: the barrier ---
 
 # The write's steps on this OS (TD-slice-4c §2.1): each is paused in turn.
 STEPS = (
@@ -763,7 +763,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
     wait_for(lambda: all_free(gate))  # a slot is freed just after its response is sent
 
 
-# --- AS11: the startup half ----------------------------------------------------------------------
+# --- AS11: the startup half ---
 
 
 @pytest.mark.td("AS11")
@@ -859,7 +859,7 @@ def test_the_lifespan_starts_from_what_the_file_holds(
     assert admin_state["revision"] == 0 and admin_state["epoch"] != _GOOD_FILE["epoch"]
 
 
-# --- AS33: a cancelled switch request still gets its access line (#237 F2) ---------------------
+# --- AS33: a cancelled switch request still gets its access line (#237 F2) ---
 
 
 @pytest.mark.td("AS33")
