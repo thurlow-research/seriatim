@@ -460,7 +460,7 @@ class FakeDocker:
             return ""
         if cmd[:2] == ("docker", "volume") or cmd[:2] == ("docker", "network"):
             assert cmd[2:4] == ("ls", "--format") and g.OWNER_LABEL in cmd[4]
-            mine = sorted(self.volumes) if cmd[1] == "volume" else []
+            mine = sorted(self.volumes) if cmd[1] == "volume" else [f"{g.PROJECT}_default"]
             theirs = [
                 (n.partition(" ")[2], o) for n, o in self.foreign.items() if n.startswith(cmd[1])
             ]
@@ -558,11 +558,14 @@ def test_up_leaves_an_existing_state_volume_alone(isolated, good, monkeypatch, c
     assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
 
 
-def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys):
-    """Self-review finding 4: a first `up` that fails after creating the volume removes it,
-    so the next `up` initialises it rather than leaving it empty for good."""
+@pytest.mark.parametrize("fail", ["init-state", "up"])
+def test_a_failed_first_up_removes_the_new_state_volume(isolated, good, monkeypatch, capsys, fail):
+    """Self-review finding 4: a first `up` that fails after creating the volume (in
+    init-state, or in `compose up` itself: #250) removes it, so the next `up` initialises it
+    rather than leaving it empty for good."""
     docker = FakeDocker(good)
-    docker.fail_init = True
+    docker.fail_init = fail == "init-state"
+    docker.fail_at = None if docker.fail_init else fail
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     assert docker.compose_verbs()[-1] == "down"
@@ -667,7 +670,7 @@ def test_purge_keeps_the_data_while_a_volume_survives(isolated, good, monkeypatc
     docker.in_use = True
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["purge", "--ci"]) == 1
-    assert "seriatim-ppe_state-a still exist (in use?)" in capsys.readouterr().err
+    assert "volumes left after down (in use?): seriatim-ppe_state-a" in capsys.readouterr().err
     assert (isolated / "data" / g.INIT_PENDING).exists()
     docker.in_use = False
     assert g.main(["purge", "--ci"]) == 0
@@ -682,7 +685,7 @@ def test_a_failed_checked_write_leaves_no_directory(ppe, monkeypatch):
     def refused(*_a, **_k):
         raise OSError("disk full")
 
-    monkeypatch.setattr(g.os, "fdopen", refused)
+    monkeypatch.setattr(g, "open", refused, raising=False)  # the module's own `open`
     with pytest.raises(OSError, match="disk full"):
         g.write_checked({})
     assert set(ppe.parent.iterdir()) == before

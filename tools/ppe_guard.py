@@ -22,10 +22,9 @@ refuses to start if any of these holds:
   (`seriatim-ppe_<key>`: an explicit `name:` would reuse, and `down` would remove, another
   project's resource), or one by that name exists already with another Compose project's
   label (Compose reuses and removes by name; `down` and `purge` check both, before they run);
-  a network driver
-  is not the default `bridge`, or a network has `driver_opts`; a volume driver is not
-  `local`, or its `driver_opts` are anything but a bind of a device inside ppe/; a mount type
-  is not bind, volume or tmpfs;
+  a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
+  driver is not `local`, or its `driver_opts` are anything but a bind of a device inside
+  ppe/; a mount type is not bind, volume or tmpfs;
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
   than 4 CPUs or 6 GiB (a service with no CPU or memory limit is unbounded, so it is refused
   too);
@@ -365,8 +364,7 @@ def write_checked(config: dict) -> tuple[Path, str]:
     data = json.dumps(config, indent=1).encode("utf-8")
     path = Path(tempfile.mkdtemp(prefix="seriatim-ppe-")) / "effective-compose.json"
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
+        with open(path, "xb", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
             f.write(data)
     except BaseException:
         shutil.rmtree(path.parent, ignore_errors=True)  # not left behind (#250 F7)
@@ -631,7 +629,9 @@ def purge(ci: bool) -> None:
     names = {name for _, name in _named(config, "volumes")} | {f"{PROJECT}_{STATE_VOLUME}"}
     left = sorted(names & set(existing("volume")))
     if left:
-        raise GuardError(f"{', '.join(left)} still exist (in use?); {DATA_DIR} is kept")
+        raise GuardError(
+            f"volumes left after down (in use?): {', '.join(left)}; {DATA_DIR} is kept"
+        )
     try:
         shutil.rmtree(DATA_DIR)
     except FileNotFoundError:

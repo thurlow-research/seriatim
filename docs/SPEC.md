@@ -2856,10 +2856,10 @@ command output, and never just says "tests pass".
     `down` never removes an external resource);
   - a network or named volume whose effective name is not the project's own
     (`seriatim-ppe_<key>`), or one that exists already with another Compose project's
-    label, or none. Compose reuses a network or volume by name at `up`, removes the
-    project's networks at `down` and its named volumes at `purge` (`down --volumes`),
-    without comparing the label. `down` and `purge` render the configuration and make
-    both checks too, before they remove anything;
+    label, or none. Compose (v5.5.1) reuses a network or volume by name at `up` and
+    removes a named volume by name at `purge` (`down --volumes`), without comparing the
+    label. `down` and `purge` render the configuration and make both checks too, before
+    they remove anything;
   - a network driver other than the default `bridge` (so `host`, `macvlan` and `ipvlan`
     are refused), or any network `driver_opts`;
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
