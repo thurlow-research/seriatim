@@ -2430,6 +2430,31 @@ before S12. It is temporary.
         builder reports that pull request and stops. Otherwise it rebuilds the branch on the
         current `ppe` tip, force-updates it (only the App may), and reuses or opens the pull
         request. So promoting A, then B, then A again works.
+      - **Its HTTP client** sends the token only to `GITHUB_API_URL` (https only) and
+        **refuses every redirect**, because urllib's default handler copies the
+        `Authorization` header to any redirect target, of any origin or scheme (#249). The
+        workflows that call the API with a token (`deploy.yml`, `promotion-source.yml`) fail
+        at once on a redirect, without retrying. A 301, 302, 303, 307 or 308 counts as a
+        redirect whether or not it carries a `Location`. A redirect, an HTTP error, a
+        transport failure (DNS, timeout, reset), or a response that is empty, isn't JSON or
+        is nested past the decoder's limit ends the builder with exit 1 and one line naming
+        the request. A promotion ref counts as absent only on an HTTP 404 status, never from
+        the error's text. Upstream text in that
+        line (an error body, a transport reason) has the token replaced by `[redacted]`
+        before its line breaks are collapsed and it is cut to 300 characters. Each response
+        must be the JSON type its operation reads (an object, or an array for the open pull
+        request search), and a wrong type names the request. Every lookup is checked before
+        the builder writes anything: the source commit and tree, the ppe tip, both
+        `.github` trees, an existing promotion ref and its parents are each a 40-hex-digit
+        SHA, and each pull request in the search has a usable `https` `html_url` (one with
+        a host, any port from 1 to 65535, and no space or control character). Each write's
+        response is checked when it arrives (the new commit's SHA, the ref write reporting
+        that commit, the new pull request's usable `https` `html_url`), and a bad one names
+        the write, which has already been applied. Any of these ends it with exit 1 and a
+        one-line error.
+        A `GH_TOKEN` that is not all visible ASCII (a space, control or non-ASCII
+        character) is refused with exit 2 before any request. Neither ever prints a
+        traceback or the token.
 
       While `T` is still the `ppe` tip, `T` is the merge base, so the merge's tree equals
       `S`'s tree. If `ppe` has moved, the promotion is out of date: the ruleset blocks its
