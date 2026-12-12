@@ -777,7 +777,10 @@ def test_an_interrupted_first_up_is_finished_from_another_checkout(
     (other / "node.toml").write_text(NODE_TOML, encoding="utf-8")
     monkeypatch.setattr(g, "PPE_DIR", other)
     monkeypatch.setattr(g, "DATA_DIR", other / "data")
-    docker.config = json.loads(json.dumps(good).replace(str(isolated), str(other)))
+    # Swap the paths as JSON string bodies: on Windows `json.dumps` escapes each `\`.
+    old_path, new_path = (json.dumps(str(p))[1:-1] for p in (isolated, other))
+    docker.config = json.loads(json.dumps(good).replace(old_path, new_path))
+    assert old_path not in json.dumps(docker.config)
     docker.interrupt_at = None
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
