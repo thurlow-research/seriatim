@@ -847,8 +847,7 @@ def lifecycle_lock():
     image = lock_image()  # once: a wait's retries all start the same image
     deadline = time.monotonic() + LOCK_WAIT  # bounds each attempt and look too (#250 F46)
 
-    def left() -> float:  # the wait left, but at least LOCK_STALE: a last attempt with a
-        # sliver left would be killed before Docker can answer, and named wrongly
+    def left() -> float:  # the wait left, but at least LOCK_STALE, for Docker to answer
         return max(deadline - time.monotonic(), LOCK_STALE)
 
     while isinstance(got := _take_lock(image, left()), str):
