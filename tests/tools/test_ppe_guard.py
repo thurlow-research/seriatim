@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,7 @@ _spec = importlib.util.spec_from_file_location("ppe_guard", ROOT / "tools/ppe_gu
 g = importlib.util.module_from_spec(_spec)
 sys.modules["ppe_guard"] = g
 _spec.loader.exec_module(g)
+TAKE_LOCK = g._take_lock  # the real one, which the `isolated` fixture replaces
 
 GIB = 1024**3
 ANY_ADDRESS = ".".join(["0"] * 4)  # built at run time: a literal trips Bandit B104
@@ -2128,8 +2130,10 @@ class FakeLock:
     def __init__(self):
         self.mine = self.other = self.slow = False
         self.takes = 0
+        self.timeouts: list[float] = []
 
-    def take(self, image):
+    def take(self, image, timeout):
+        self.timeouts.append(timeout)
         assert image == PIN  # resolved once, before the wait
         self.takes += 1
         if self.mine or self.other:
@@ -2252,6 +2256,9 @@ def test_a_lock_held_past_lock_wait_stops_the_command(
     assert g.main(["down", "--ci"]) == 1
     assert "has held this daemon's PPE lock (seriatim-ppe-lock)" in capsys.readouterr().err
     assert docker.compose_verbs() == []
+    # #250 F46: each attempt gets the wait left, but never less than LOCK_STALE, so a last
+    # attempt is not killed before Docker can answer
+    assert daemon_lock.timeouts and set(daemon_lock.timeouts) == {g.LOCK_STALE}
 
 
 def test_a_lock_container_that_never_started_stops_the_command(
@@ -2275,6 +2282,8 @@ def test_a_lock_container_that_never_started_stops_the_command(
     assert g.main(["down", "--ci"]) == 1
     assert "docker rm seriatim-ppe-lock" in capsys.readouterr().err
     assert daemon_lock.takes == 7  # stuck from the fifth look, and past 1.5s at the seventh
+    # #250 F46: each attempt is bounded by the wait left, which shrinks with the clock
+    assert daemon_lock.timeouts == [g.LOCK_WAIT - i for i in range(7)]
     assert docker.compose_verbs() == []
 
 
@@ -2316,7 +2325,7 @@ def test_a_docker_error_taking_the_lock_stops_the_command(
 ):
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
-    monkeypatch.setattr(g, "_take_lock", lambda _: "docker: Cannot connect to the Docker daemon")
+    monkeypatch.setattr(g, "_take_lock", lambda *_: "docker: Cannot connect to the Docker daemon")
     assert g.main(["down", "--ci"]) == 1
     assert "cannot take the PPE lock: docker: Cannot connect" in capsys.readouterr().err
     assert docker.compose_verbs() == []
@@ -2360,7 +2369,7 @@ def test_the_lock_is_a_container_tied_to_this_process(monkeypatch):
     """#250 F39-F41: one LOCK_NAME container per daemon, ended only by our pipe's end."""
     popen = FakePopen("held\n")
     monkeypatch.setattr(g.subprocess, "Popen", popen)
-    assert g._take_lock(PIN) is popen
+    assert g._take_lock(PIN, 5.0) is popen
     argv = popen.argv
     assert argv[:2] == ["docker", "run"]
     assert {"-i", "--rm", "--read-only", "--quiet", "--sig-proxy=false"} <= set(argv)
@@ -2376,7 +2385,75 @@ def test_the_lock_is_a_container_tied_to_this_process(monkeypatch):
 
 def test_a_lock_not_taken_is_dockers_error(monkeypatch):
     monkeypatch.setattr(g.subprocess, "Popen", FakePopen("", CONFLICT + "\n"))
-    assert g._take_lock(PIN) == CONFLICT
+    assert g._take_lock(PIN, 5.0) == CONFLICT
+
+
+class SilentPopen:
+    """A `docker run` client that stays open and prints nothing, neither the lock's line nor
+    an error, until it is killed (#250 F46)."""
+
+    def __init__(self):
+        self.killed = threading.Event()
+        self.waits: list[float] = []
+
+    def __call__(self, argv, **kw):
+        killed = self.killed
+
+        class Stream:
+            closed = False
+
+            def readline(self):
+                killed.wait(30)
+                return ""
+
+            def close(self):
+                self.closed = True
+
+        self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
+        return self
+
+    def kill(self):
+        self.killed.set()
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        return -9
+
+
+def test_a_silent_lock_client_is_killed_at_the_deadline(monkeypatch):
+    """#250 F46: an attempt that neither acknowledges nor exits is bounded by its timeout,
+    and its client is killed, so its container (if any) reads end-of-file and goes."""
+    popen = SilentPopen()
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    start = time.monotonic()
+    got = g._take_lock(PIN, 0.05)
+    assert time.monotonic() - start < 5
+    assert got == "its container seriatim-ppe-lock did not start within 0.05s"
+    assert popen.killed.is_set() and popen.waits == [30]
+    assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
+
+
+def test_a_silent_lock_client_stops_the_command_within_lock_wait(
+    isolated, good, monkeypatch, capsys
+):
+    """#250 F46: SPEC §8.3's wait limit bounds the start of the lock too, so a stalled
+    Docker client cannot hold a teardown short of Compose."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    monkeypatch.setattr(g, "_take_lock", TAKE_LOCK)
+    monkeypatch.setattr(g, "LOCK_WAIT", 0.1)
+    monkeypatch.setattr(g, "LOCK_STALE", 0.1)  # the floor of each attempt's bound
+    popen = SilentPopen()
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    start = time.monotonic()
+    assert g.main(["down", "--ci"]) == 1
+    assert time.monotonic() - start < 5
+    assert "cannot take the PPE lock: its container seriatim-ppe-lock did not start within" in (
+        capsys.readouterr().err
+    )
+    assert popen.killed.is_set()
+    assert docker.compose_verbs() == []
+    assert not g._held
 
 
 PIN = "python:3.12-slim@sha256:" + "a" * 64
@@ -2395,7 +2472,9 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     good, monkeypatch, cached, local, image
 ):
     """#250 F43, F44: node-a's pin as Compose renders it, not another service's; if Docker
-    lacks it, a local python image (an older checkout's), so no pull."""
+    lacks it, a local python image (an older checkout's), so no pull. The local images are
+    cached by digest alone, with no tag, as a pinned pull leaves them: Docker's CLI lists
+    those only with `--all` (#250 F43, CLI 29.8.2)."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
     config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
@@ -2406,7 +2485,7 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
         assert cmd[-1] == (PIN if cmd[2] == "inspect" else "python")
-        return local
+        return local if cmd[2] == "inspect" or "--all" in cmd else ""  # digest-only: hidden
 
     monkeypatch.setattr(g, "run", fake)
     if image == "x":

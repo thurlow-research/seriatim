@@ -120,6 +120,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -789,7 +790,9 @@ _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentran
 def lock_image() -> str:
     """The lock's image: node-a's in the rendered configuration, pinned by digest (#250 F44),
     if Docker has it; else a local python image, such as an older checkout's node-a's, so a
-    `down` or `purge` needs no registry (#250 F43); else the pin, pulled."""
+    `down` or `purge` needs no registry (#250 F43); else the pin, pulled. The listing takes
+    `--all`: without it the CLI hides an image cached by digest alone, with no tag, which is
+    how a digest-pinned image is pulled (#250 F43)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -797,13 +800,17 @@ def lock_image() -> str:
     with contextlib.suppress(GuardError):
         run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
         return pin
-    local = run("docker", "image", "ls", "-q", "--no-trunc", "python", capture=True).split()
+    listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
+    local = run(*listing, capture=True).split()
     return local[0] if local else pin
 
 
-def _take_lock(image: str) -> subprocess.Popen[str] | str:
+def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
-    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3)."""
+    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3).
+    A client that neither acknowledges nor exits within `timeout` is killed, which ends its
+    container's stdin, so a container it started exits and is removed; one it created but
+    never started is left created, which a later wait reports after LOCK_STALE (#250 F46)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
     argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
@@ -811,7 +818,24 @@ def _take_lock(image: str) -> subprocess.Popen[str] | str:
     proc = subprocess.Popen(
         argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
     )
-    if cast(IO[str], proc.stdout).readline() == "held\n":
+    line: list[str] = []
+    reader = threading.Thread(
+        target=lambda: line.append(cast(IO[str], proc.stdout).readline()), daemon=True
+    )
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=30)
+        reader.join(5)  # the kill ends our pipe, so the read returns
+        streams = [proc.stdin, proc.stderr] + ([] if reader.is_alive() else [proc.stdout])
+        for stream in streams:
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
+    if line == ["held\n"]:
         return proc
     return proc.communicate()[1].strip()
 
@@ -842,13 +866,16 @@ def lifecycle_lock():
     if _held:
         yield
         return
-    deadline: float | None = None
     stuck: float | None = None  # since when the container has not been running
+    waiting = False
     image = lock_image()  # once: a wait's retries all start the same image
-    while isinstance(got := _take_lock(image), str):
+    now = time.monotonic()
+    deadline = now + LOCK_WAIT  # bounds each attempt's start too (#250 F46)
+    # Each attempt gets the wait left, but at least LOCK_STALE: a last attempt with a sliver
+    # left would be killed before Docker can answer, and named wrongly (self-review).
+    while isinstance(got := _take_lock(image, max(deadline - now, LOCK_STALE)), str):
         if "is already in use" not in got:
             raise GuardError(f"cannot take the PPE lock: {got}")
-        now = time.monotonic()
         if _lock_state().strip() not in ("created", "exited", "dead"):  # not a start cut short
             stuck = None
         elif stuck is None:
@@ -858,15 +885,16 @@ def lifecycle_lock():
                 f"the PPE lock's container {LOCK_NAME} exists but is not running; if no ppe "
                 f"command is running, remove it with `docker rm {LOCK_NAME}`"
             )
-        if deadline is None:
-            deadline = now + LOCK_WAIT
+        if not waiting:
+            waiting = True
             print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
-        elif now > deadline:
+        time.sleep(LOCK_POLL)
+        now = time.monotonic()
+        if now > deadline:
             raise GuardError(
                 f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
                 f"{LOCK_WAIT:g}s; run this once it ends"
             )
-        time.sleep(LOCK_POLL)
     _held.append(got)
     try:
         yield
