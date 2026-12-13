@@ -892,19 +892,44 @@ def test_a_volume_replaced_after_its_label_is_read_is_not_initialised(
 
 
 def test_a_bind_backed_state_volume_is_created_with_its_storage(isolated, good, monkeypatch):
-    """#250 F19: a state volume the configuration binds to a directory inside ppe/ is created
-    with that driver and those options, not Docker-managed storage."""
+    """#250 F19: a state volume the configuration binds to a directory inside ppe/data/ is
+    created with that driver and those options, not Docker-managed storage. #250 F21: a
+    `purge` deletes the device with ppe/data/, and the next `up` makes it again."""
     device = isolated / "data" / "state-a"
-    device.mkdir(parents=True)
     opts = {"type": "none", "o": "bind", "device": str(device)}
     good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
+    assert device.is_dir()
     made = next(c for c in docker.calls if c[:3] == ("docker", "volume", "create"))
     resolved = os.path.realpath(device)
     flags = ("--driver", "local", "--opt", f"device={resolved}", "--opt", "o=bind")
     assert made[-9:-1] == (*flags, "--opt", "type=none")
+    (device / ".ppe-initialised").write_text("not a record", encoding="utf-8")
+    assert g.main(["purge", "--ci"]) == 0
+    assert not device.exists()  # its files, the record included, went with ppe/data/
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert device.is_dir() and not any(device.iterdir())
+    assert sum("init-state" in c for c in docker.calls) == 1
+
+
+def test_a_docker_made_volume_without_its_bind_device_stops_up(isolated, good, monkeypatch, capsys):
+    """#250 F17, F19: with a bind-backed state volume, the one Docker makes at node-a's mount
+    after an overlapping purge is in Docker's own storage, so `up` stops; a purge clears it."""
+    opts = {"type": "none", "o": "bind", "device": str(isolated / "data" / "state-a")}
+    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    docker = FakeDocker(good)
+    docker.at_mount = lambda: g.main(["purge", "--ci"])
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert "without its configured bind device" in capsys.readouterr().err
+    assert docker.bare and not docker.written and not docker.recorded
+    assert g.main(["purge", "--ci"]) == 0
+    assert not docker.volumes
+    assert g.main(["up", "--ci"]) == 0
+    assert docker.labelled and docker.recorded
 
 
 def test_compose_ps_must_name_one_node_a(isolated, good, monkeypatch, capsys):

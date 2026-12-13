@@ -350,7 +350,9 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
         bind = "bind" in str(opts.get("o", "")).split(",")
         known = set(opts) <= {"type", "o", "device"} and opts.get("type") == "none"
         if not (known and bind and device):
-            out.append(f"volume {name}: driver_opts {opts}; only a bind inside ppe/ is allowed")
+            out.append(
+                f"volume {name}: driver_opts {opts}; only a bind inside ppe/data/ is allowed"
+            )
         else:
             # Inside ppe/data/, which `purge` deletes: Docker's removal of a bind-backed volume
             # leaves its device's files, so one elsewhere would outlive a purge (#250 F21).
@@ -580,7 +582,7 @@ def create_state_volume(config: dict) -> None:
     creation on, so an `up` cut short anywhere before the record leaves a volume the next
     `up` finishes (#250 F14). The name is the project's own: `namespace_refusals` refuses
     any other. It gets the checked configuration's driver and `driver_opts` (a bind inside
-    ppe/, which `refusals` allows), so its storage is the configured one (#250 F19)."""
+    ppe/data/, which `refusals` allows), so its storage is the configured one (#250 F19)."""
     name = STATE_NAME
     if name not in existing("volume"):
         vol = (config.get("volumes") or {}).get(STATE_VOLUME) or {}
@@ -629,16 +631,23 @@ def state_volume_labels() -> dict:
     return labels
 
 
-def state_volume_is_new() -> bool:
+def state_volume_is_new(config: dict) -> bool:
     """Whether node-a's state volume is one whose first initialisation `up` may run. Read after
     `node_a_container`, so it describes the volume that container mounts (#250 F18).
     - FIRST_INIT_LABEL: `create_state_volume` made it.
     - No label at all: Docker made it when it created node-a's container, because a `purge`
       removed the volume after Compose had checked it was there (#250 F17). Neither `up` nor
-      Compose makes a volume without labels, so it is new, and empty.
+      Compose makes a volume without labels, so it is new, and empty (one made by hand under
+      the project's name is taken the same way). Docker made it in its own storage, so with
+      a configured bind device it stops `up` until a `purge` (#250 F19).
     - Compose's labels without FIRST_INIT_LABEL: an older `up` made it, before the record
       existed (#250 F14), or an older checkout's `up` did."""
     labels = state_volume_labels()
+    if not labels and ((config.get("volumes") or {}).get(STATE_VOLUME) or {}).get("driver_opts"):
+        raise GuardError(
+            f"{STATE_NAME} was made by Docker at node-a's mount (a purge overlapped this up), "
+            "without its configured bind device; purge the PPE and run up again"
+        )
     return not labels or labels.get(FIRST_INIT_LABEL) == "1"
 
 
@@ -683,6 +692,12 @@ def up(ci: bool) -> None:
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
+    for vol in (config.get("volumes") or {}).values():
+        # A bind device, resolved and checked inside ppe/data/, which a `purge` deleted: made
+        # again, as Docker's local driver mounts only a device that exists (#250 F21).
+        device = ((vol or {}).get("driver_opts") or {}).get("device")
+        if device:
+            Path(device).mkdir(parents=True, exist_ok=True)
     effective, digest = write_checked(starting_config(config))
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
@@ -695,7 +710,7 @@ def up(ci: bool) -> None:
         create_state_volume(config)
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
         container = node_a_container(effective)
-        new = state_volume_is_new()
+        new = state_volume_is_new(config)
         # One exec checks the record and, with none, runs init-state and writes the record, so
         # the record lands in the volume init-state initialised (#250 F15). A new volume, or
         # one whose first initialisation was cut short, gets an online state, as an install
