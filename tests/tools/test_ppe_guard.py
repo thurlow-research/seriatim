@@ -476,9 +476,9 @@ class FakeDocker:
         self.written = False  # the state volume holds a state file
         self.recorded = False  # the state volume holds .ppe-initialised (#250 F12, F13)
         self.labelled = False  # the state volume has FIRST_INIT_LABEL: `up` made it (#250 F14)
-        self.generation = 0  # counts state volumes made: a purge and new `up` make another
+        self.generation = 0  # state volumes made
         self.malformed = False  # .ppe-initialised is a directory or a symlink (#250 F16)
-        self.during_first_init = None  # called inside the first-init exec, as a race would
+        self.during_first_init = None
         self.after_create = None  # called once `up` has made the state volume (#250 F17)
         self.after_inspect = None  # called once its labels are read (#250 F18)
         # Called in `compose up` after Compose's external-volume check, before Docker mounts
@@ -489,12 +489,12 @@ class FakeDocker:
         self.marks: set[str] = set()  # PENDING_MARK volumes (#250 F30)
         self.lookalikes: list[str] = []  # more lines of the PENDING_LABEL listing (#250 F34)
         self.options: dict[str, dict] = {}  # each volume's bind driver options (#250 F21)
-        self.record_answer: str | None = None  # what the first-init step prints, if not this
+        self.record_answer: str | None = None
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
         self.fail_at: str | None = None  # "up" or "restart": that Compose command fails
-        self.foreign: dict[str, str] = {}  # "volume|network name": owner, another's resources
-        self.in_use = False  # `down --volumes` warns, exits 0 and leaves the volumes
+        self.foreign: dict[str, str] = {}  # name: owner
+        self.in_use = False
 
     def __call__(self, *cmd: str, capture: bool = False, timeout: float | None = None) -> str:
         self.calls.append(cmd)
@@ -509,7 +509,7 @@ class FakeDocker:
                 self.volumes.discard(cmd[-1])
                 if cmd[-1] == g.STATE_NAME:
                     self.written = self.recorded = self.labelled = self.bare = False
-            elif "--force" not in cmd:  # Docker: no such volume; `--force` ignores that
+            elif "--force" not in cmd:
                 raise g.GuardError(f"docker volume rm {cmd[-1]} exited 1: no such volume")
             return ""
         if cmd[:3] == ("docker", "volume", "create") and g.PENDING_MARK in cmd[-1]:
@@ -579,7 +579,7 @@ class FakeDocker:
             hook, self.during_first_init = self.during_first_init, None
             if hook:
                 hook()
-            if self.generation != generation:  # node-a went with its volume, and the exec too
+            if self.generation != generation:
                 raise g.GuardError("docker compose -p seriatim-ppe ... exited 137")
             if self.interrupt_at == "check":
                 raise KeyboardInterrupt
@@ -591,9 +591,9 @@ class FakeDocker:
                 return "kept\n"
             if cmd[-1] != "new" and not self.written:
                 raise g.GuardError("docker compose ... exited 1: ... it stays offline ...")
-            if self.interrupt_at == "init-state":  # killed before init-state wrote anything
+            if self.interrupt_at == "init-state":
                 raise KeyboardInterrupt
-            self.calls.append(("init-state",))  # counted by the tests' "init-state" checks
+            self.calls.append(("init-state",))
             already, self.written = self.written, True
             if self.fail_init:  # e.g. the directory fsync failed after the rename
                 raise g.GuardError("docker compose -p seriatim-ppe ... exited 1")
@@ -621,12 +621,12 @@ class FakeDocker:
             f = Path(cmd[cmd.index("-f") + 1])
             if json.loads(f.read_text())["volumes"][g.STATE_VOLUME].get("external"):
                 raise g.GuardError("docker compose ... exited 1: external volume not found")
-            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up makes it, unlabelled
+            self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
             self.generation += 1
         if "up" in cmd and "node-a" not in cmd:
             f = Path(cmd[cmd.index("-f") + 1])
             for key, vol in json.loads(f.read_text())["volumes"].items():
-                if (vol or {}).get("driver_opts"):  # Compose makes the project's other volumes
+                if (vol or {}).get("driver_opts"):
                     self.volumes.add(f"{g.PROJECT}_{key}")
                     self.options[f"{g.PROJECT}_{key}"] = vol["driver_opts"]
             hook, self.at_mount = self.at_mount, None
@@ -665,7 +665,7 @@ def isolated(monkeypatch, ppe):
     monkeypatch.setattr(g.tempfile, "tempdir", str(ppe.parent))
     monkeypatch.setattr(g, "wait_for_ollama", lambda: "0.40.16")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setenv("DOCKER_HOST", "")  # restored afterwards: endpoint_ok sets it
+    monkeypatch.setenv("DOCKER_HOST", "")
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     (ppe / "node.toml").write_text(NODE_TOML, encoding="utf-8")
     monkeypatch.setattr(g, "_take_lock", FakeLock().take)
@@ -816,7 +816,7 @@ def test_a_labelled_volume_without_its_pending_mark_is_never_initialised(
             g.main(["up", "--ci"])
         assert docker.marks == {g.PENDING_MARK + docker.nonce}
         docker.interrupt_at = None
-        docker.marks.clear()  # `docker volume prune --all`: the mark is in no container
+        docker.marks.clear()  # a prune
     else:
         assert g.main(["up", "--ci"]) == 0
         assert g.NONCE.fullmatch(docker.nonce) and not docker.marks and docker.recorded
@@ -917,7 +917,7 @@ def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
     def overlapping(*cmd, capture=False):
         out = real(*cmd, capture=capture)
         if cmd[:3] == ("docker", "volume", "ls") == docker.calls[-2][:3]:
-            docker.volumes.add(g.STATE_NAME)  # an overlapping `up`, after the left check
+            docker.volumes.add(g.STATE_NAME)
             out += f"{g.STATE_NAME}\t{g.PROJECT}\n"
         return out
 
@@ -1077,7 +1077,7 @@ def test_a_volume_replaced_after_its_label_is_read_is_not_initialised(
 
     def replace():
         assert g.main(["purge", "--ci"]) == 0
-        docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # Compose makes it, unlabelled
+        docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
         docker.generation += 1
 
     docker.after_inspect = replace
@@ -1119,7 +1119,7 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     assert f"{g.STATE_NAME} has no Compose project label" in capsys.readouterr().err
-    assert ("docker", "rm", "--force", "node-a-2") in docker.calls  # the one whose labels were read
+    assert ("docker", "rm", "--force", "node-a-2") in docker.calls
     assert not any(
         c[:3] == ("docker", "volume", "rm") and c[-1] == g.STATE_NAME for c in docker.calls
     )
@@ -1223,7 +1223,7 @@ def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, a
     monkeypatch.setattr(g, "run", labels)
     assert g.main(["up", "--ci"]) == 1
     assert "labels came back as" in capsys.readouterr().err
-    assert docker.compose_verbs() == ["config", "up", "ps"]  # read after, of the volume mounted
+    assert docker.compose_verbs() == ["config", "up", "ps"]
 
 
 def test_a_volume_with_compose_s_labels_only_is_an_older_one(isolated, good, monkeypatch):
@@ -1275,7 +1275,7 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
     assert f"{g.STATE_NAME} has no Compose project label" in err
     assert f"remove it with `docker volume rm {g.STATE_NAME}`" in err
     assert docker.volumes == {g.STATE_NAME} and docker.bare
-    assert ("docker", "rm", "--force", "node-a-1") in docker.calls  # the replacement's
+    assert ("docker", "rm", "--force", "node-a-1") in docker.calls
     assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert not any("init-state" in c for c in docker.calls)
@@ -1311,10 +1311,10 @@ def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     assert g.main(["up", "--ci"]) == 0
     docker.calls.clear()
     capsys.readouterr()
-    assert g.main(["down", "--ci"]) == 0  # only a purge names the devices it keeps
+    assert g.main(["down", "--ci"]) == 0
     assert "keeping" not in capsys.readouterr().err
     assert not any(c[:3] == ("docker", "volume", "inspect") for c in docker.calls)
-    assert g.main(["purge", "--ci"]) == 0  # this checkout's own device: not named, deleted
+    assert g.main(["purge", "--ci"]) == 0
     assert "keeping" not in capsys.readouterr().err
     assert not device.exists()
 
@@ -1412,7 +1412,7 @@ def test_two_volumes_bind_devices_may_not_overlap(good, ppe, w, x, ok):
 @pytest.mark.parametrize(
     "edit",
     [
-        lambda m: m.update(target="/elsewhere"),  # none there: the exec writes the container
+        lambda m: m.update(target="/elsewhere"),
         lambda m: m.update(read_only=True),
         lambda m: m.update(source="cache"),
         lambda m: m.update(type="tmpfs", source=None),
@@ -1645,7 +1645,7 @@ def test_a_failed_checked_write_leaves_no_directory(ppe, monkeypatch):
     def refused(*_a, **_k):
         raise OSError("disk full")
 
-    monkeypatch.setattr(g, "open", refused, raising=False)  # the module's own `open`
+    monkeypatch.setattr(g, "open", refused, raising=False)
     with pytest.raises(OSError, match="disk full"):
         g.write_checked({})
     assert set(ppe.parent.iterdir()) == before
@@ -1780,7 +1780,7 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert docker.compose_verbs() == ["config", "down", "config", "down"]
     # Then the checks for volumes left, for the state volume and for marks (#250 F3, F30).
     assert "--volumes" in docker.calls[-4]
-    for c in docker.calls:  # #250: down runs from the checked file, then removes it
+    for c in docker.calls:
         if c[6:7] == ("down",):
             f = Path(c[c.index("-f") + 1])
             assert f.name == "effective-compose.json"
@@ -2227,7 +2227,7 @@ def test_a_command_waits_for_the_lock(isolated, good, daemon_lock, monkeypatch, 
     def run_purge():
         result.append(g.main(["purge", "--ci"]))
 
-    worker = threading.Thread(target=run_purge, daemon=True)  # a failure here cannot hang
+    worker = threading.Thread(target=run_purge, daemon=True)
     try:
         worker.start()
         worker.join(timeout=1)
@@ -2271,14 +2271,14 @@ def test_a_lock_container_that_never_started_stops_the_command(
             return next(states, "created") + "\n"
         return docker(*cmd, capture=capture)
 
-    clock = iter(range(1000))  # 4 reads a turn: attempt, look, after the look, after the sleep
+    clock = iter(range(1000))  # 4 reads a turn
     monkeypatch.setattr(g.time, "monotonic", lambda: float(next(clock)))
     monkeypatch.setattr(g, "LOCK_STALE", 6.0)
     monkeypatch.setattr(g, "run", watching)
     daemon_lock.other = True
     assert g.main(["down", "--ci"]) == 1
     assert "docker rm seriatim-ppe-lock" in capsys.readouterr().err
-    assert daemon_lock.takes == 7  # stuck from the fifth look, and past 6s at the seventh
+    assert daemon_lock.takes == 7
     # #250 F46: each attempt and each look is bounded by the wait left
     assert daemon_lock.timeouts == [g.LOCK_WAIT - 1 - 4 * i for i in range(7)]
     assert looks == [g.LOCK_WAIT - 2 - 4 * i for i in range(7)]
@@ -2297,7 +2297,7 @@ def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatc
 
     def watching(*cmd, capture=False, timeout=None):
         if cmd[:3] == ("docker", "container", "inspect"):
-            daemon_lock.other = daemon_lock.takes < 2  # a new holder: free at the third
+            daemon_lock.other = daemon_lock.takes < 2  # free at the third
             return "created\n"
         return docker(*cmd, capture=capture)
 

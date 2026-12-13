@@ -617,13 +617,9 @@ def test_only_the_tracked_windows_reset_is_retried(monkeypatch, platform, os_err
 
 
 def refused_chat(car, rid: str, key: str) -> httpx.Response:
-    """For a request that should be refused. A refusal sent before the body is read can
-    reach a Windows client as a reset instead (#122): that reset, and only on Windows, is
-    retried, as #114's ruling A does for R1, and never counts as a reply. Any other lost
-    reply, and any lost reply off Windows, fails the test (#250 F9). Only refusal probes use
-    this, so an admitted request that loses its reply still fails (`chat`). Not a raw
-    one-write request as in `test_http_num_ctx`: callers need the `httpx.Response`. A
-    swallowed reset is printed."""
+    """For a request that should be refused: a refusal sent before the body is read can
+    reach a Windows client as a reset (#122), which alone is retried, as #114's ruling A
+    does, and printed; any other lost reply fails (#250 F9)."""
     for _ in range(2):
         try:
             return chat(car, rid, key)
