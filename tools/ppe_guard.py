@@ -69,12 +69,12 @@ root's and a bind device a launcher makes is not (#250 F33), and node-a mounts i
 and whole, at its state directory, with nothing else there (#250 F32). After `compose
 up`, one exec in node-a's container, named before the label is read, so it mounts the volume
 whose label is read (#250 F18), looks in the volume for
-`.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
-or one whose first initialisation was cut short), it runs `seriatim-node init-state`, as a
-node's install step does, then writes the file, and `up` restarts node-a so its startup read
-finds an online state. With the file there, the volume is left as it is: an ordinary start
-never re-initialises lost state. The first-init label's value is a nonce. Just before it
-makes the state volume, `up` makes an empty pending mark named for it
+`.ppe-initialised`, a regular file (anything else there stops `up`). With none, and with the
+volume's pending mark (below) or a state file there to recheck, it runs `seriatim-node
+init-state`, as a node's install step does, then writes the file, and `up` restarts node-a
+so its startup read finds an online state. With the file there, the volume is left as it
+is: an ordinary start never re-initialises lost state. The first-init label's value is a
+nonce. Just before it makes the state volume, `up` makes an empty pending mark named for it
 (`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the nonce), and removes it once the
 record is written. Only a volume whose pending mark exists gets a first initialisation, so
 one whose files are lost later, record and all, is not taken for a new one: its lost state
@@ -85,6 +85,13 @@ between the record and the mark's removal, whose volume then loses all its files
 next `up`, is initialised again by that `up`. `purge` deletes the volume and, once it
 is gone, the project's pending marks, but never a volume the configuration declares (#250
 F34).
+
+**The lock** (#250 F35). `up`, `down` and `purge` each hold the daemon's PPE lock from their
+endpoint check to their end (`lifecycle_lock`), so none overlaps another, from any checkout:
+a `purge` cannot remove the pending mark of an `up` from another checkout that makes its mark
+and volume between purge's check that the state volume is gone and its removal of the marks.
+The rules here still hold for what the lock does not cover (a Docker prune, a volume removed
+by hand), and the tests still check them.
 
 The record lives in the volume, not in ppe/data/, so it is created and removed with the
 volume: a purge that overlaps an `up`, or an `up` from another checkout using the same
@@ -129,6 +136,7 @@ removes containers of this project that the file no longer has (an older PPE's f
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -146,6 +154,11 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
+
+try:
+    import fcntl
+except ImportError:  # Windows, where check_endpoint refuses Docker's named pipe anyway
+    fcntl = None  # type: ignore[assignment]
 
 PPE_DIR = Path(__file__).resolve().parent.parent / "ppe"
 COMPOSE_FILE = PPE_DIR / "compose.yaml"
@@ -797,11 +810,77 @@ def state_volume_is_new(container: str) -> str | None:
     )
 
 
-def endpoint_ok() -> None:
+def endpoint_ok() -> str:
+    """The Docker endpoint the commands use, once `check_endpoint` allows it."""
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
     ).strip()
     check_endpoint(dict(os.environ), host)
+    return os.environ.get("DOCKER_HOST") or host
+
+
+# Fixed, not tempfile.gettempdir(): TMPDIR differs between sessions, and the lock must not.
+LOCK_DIR = "/tmp"  # nosec B108 # a lock file only, opened read-only with O_NOFOLLOW
+_held: set[str] = set()  # the lock files this process holds (lifecycle_lock is reentrant)
+
+
+def lock_path(endpoint: str) -> tuple[str, str]:
+    """The socket's real path, and the daemon's lock file, named for it, in LOCK_DIR."""
+    sock = os.path.realpath(endpoint.removeprefix("unix://"))
+    digest = hashlib.sha256(sock.encode()).hexdigest()[:16]
+    return sock, os.path.join(LOCK_DIR, f"seriatim-lock-ppe-{digest}")
+
+
+def _open_lock(path: str) -> int:
+    """The lock file, opened read-only: one another user made is used as it is (in a sticky
+    directory, `fs.protected_regular` refuses an O_CREAT open of it), and one is made, mode
+    0644 whatever the umask, only where none exists. Non-blocking, so a FIFO there cannot
+    hang the open; anything but a regular file, or a symlink, is refused."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            try:
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+                os.fchmod(fd, 0o644)
+            except FileExistsError:  # another command made it meanwhile
+                fd = os.open(path, flags)
+    except OSError as e:
+        raise GuardError(f"cannot open the PPE lock {path}: {e}") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise GuardError(f"the PPE lock {path} is not a regular file")
+    return fd
+
+
+@contextlib.contextmanager
+def lifecycle_lock(endpoint: str):
+    """Hold the daemon's PPE lock: one `up`, `down` or `purge` at a time on a Docker daemon,
+    from any checkout (#250 F35). `check_endpoint` allows only a local socket, so every
+    command on the daemon runs on this host and finds the same lock file, named for the
+    socket's real path, in LOCK_DIR, which no environment variable moves. An flock, so the
+    kernel releases it however the command ends. Reentrant within a process."""
+    sock, path = lock_path(endpoint)
+    if path in _held:
+        yield
+        return
+    if fcntl is None:
+        raise GuardError("the PPE runs only where Docker listens on a unix socket")
+    fd = _open_lock(path)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"ppe: waiting for another ppe command on {sock}", file=sys.stderr, flush=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        _held.add(path)
+        try:
+            yield
+        finally:
+            _held.discard(path)
+    finally:
+        os.close(fd)  # releases the flock
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
@@ -820,7 +899,11 @@ def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
 
 def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    endpoint_ok()
+    with lifecycle_lock(endpoint_ok()):
+        _up()
+
+
+def _up() -> None:
     capture = DATA_DIR / "capture"
     node_toml = DATA_DIR / "config" / "node.toml"
     check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture, DATA_DIR / "config"))
@@ -958,13 +1041,17 @@ def checked_down(*flags: str) -> dict:
 
 def down(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    endpoint_ok()
-    checked_down()
+    with lifecycle_lock(endpoint_ok()):
+        checked_down()
 
 
 def purge(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    endpoint_ok()
+    with lifecycle_lock(endpoint_ok()):
+        _purge()
+
+
+def _purge() -> None:
     config = checked_down("--volumes")
     # Compose only warns about a volume in use, and exits 0, so a volume left is reported
     # rather than taken for gone. A purge that failed stops there: ppe/data/ (the model cache)

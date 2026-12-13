@@ -929,13 +929,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when a node's
-        state volume, one `up` made, has no record of a finished first initialisation: a new
-        volume, or one an interrupted or failed `up` left (§8.3). There it may run on a volume
-        whose `init-state` succeeded before the record was written, and only rechecks the
-        valid file, as it does on a volume made before the record whose state file is there.
-        An ordinary service start, an `up` that finds the record, and an `up` on a volume
-        made before the record existed whose state file is gone never run it, so lost state is
-        never re-initialised automatically.
+        state volume has no record of a finished first initialisation and either still has
+        its pending mark (a volume `up` made, new or left by an interrupted or failed `up`)
+        or still has its state file, which `init-state` only rechecks (§8.3). So it may run
+        on a volume whose `init-state` succeeded before the record was written, or one made
+        before the record existed, and only recheck the valid file. An ordinary service
+        start, an `up` that finds the record, and an `up` on a volume with neither the mark
+        nor a state file (one made before the record existed, or one whose files were lost
+        after its first initialisation) never run it: that `up` stops, and the node stays
+        offline until a `purge`. So lost state is never re-initialised automatically, with
+        one exception in the PPE alone (§8.3): an `up` killed after writing the record and
+        before removing the mark, whose volume then loses every file before the next `up`.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -1007,8 +1011,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
       default. `ppe/ppe up` runs `init-state` when it creates the volume, or finishes one an
-      interrupted or failed `up` left (§8.3), then restarts node-a; an existing volume is otherwise
-      left as it is, and `ppe/ppe purge` deletes it.
+      interrupted or failed `up` left (on the conditions above and in §8.3), then restarts
+      node-a; an existing volume is otherwise left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
       where the lock directory is on a tmpfs, provided the last call succeeded. There are
       three exceptions. Two are on a power loss: after a write that failed after the rename
@@ -2938,7 +2942,16 @@ command output, and never just says "tests pass".
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
-      starts online; `purge` deletes it. The volume uses Docker's own storage, never a bind
+      starts online; `purge` deletes it. `up`, `down` and `purge` each hold the Docker
+      daemon's PPE lock from their endpoint check to their end, so one waits for another,
+      from any checkout: an flock, which the kernel releases however the command ends, on
+      a file in `/tmp` (whatever `TMPDIR` says) named for the daemon's socket (the endpoint
+      must be a local socket, so every command on the daemon finds the same file). Killing
+      the guard alone can leave a Docker command it started running after the lock is
+      released; stopping the whole process group, as Ctrl-C does, cannot. A `purge` then
+      cannot remove the pending mark (below) of an `up` from another checkout that makes
+      its mark and volume meanwhile. The rules below still hold for what the lock does not
+      cover: a Docker prune, or a volume removed by hand. The volume uses Docker's own storage, never a bind
       device: the state directory must be root's, with no group or other permissions, and a
       device that a launcher without root makes is its own, which the sidecar, with every
       capability dropped, can neither use nor change. The sidecar must mount it, writable
@@ -2978,7 +2991,8 @@ command output, and never just says "tests pass".
       first initialisation finishes leaves the volume offline until a `purge`. An `up` cut
       short between the record and the mark's removal leaves the record, and the next `up`
       removes the mark; the one gap left is a volume that loses all its files inside that
-      window, before the next `up`, which that `up` initialises again. Once the state
+      window, before the next `up`, which that `up` initialises again (REQ-19a's one PPE
+      exception). Once the state
       volume is gone, `purge` removes the project's pending
       marks, and only volumes whose name, nonce label and project label agree, never one
       the configuration declares. Nothing is

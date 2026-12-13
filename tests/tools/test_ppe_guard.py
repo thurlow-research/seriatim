@@ -7,6 +7,7 @@ forms the earlier denylist let through (issue #28, items 1-5).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -16,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path, PurePosixPath
 
@@ -660,6 +662,9 @@ def isolated(monkeypatch, ppe):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     (ppe / "node.toml").write_text(NODE_TOML, encoding="utf-8")
+    monkeypatch.setattr(g, "LOCK_DIR", str(ppe.parent))
+    if os.name == "nt":  # no flock; the PPE needs a unix socket, so never runs there
+        monkeypatch.setattr(g, "lifecycle_lock", lambda endpoint: contextlib.nullcontext())
     return ppe
 
 
@@ -2147,3 +2152,149 @@ def test_the_committed_compose_file_passes_the_guard():
         for p in config["services"]["ollama-a"]["ports"]
     }
     assert published == {("127.0.0.1", 11434, 11434), ("127.0.0.1", 11436, 11436)}
+
+
+def _locked_elsewhere(endpoint: str = "unix:///var/run/docker.sock") -> bool:
+    """Whether another process's open of the daemon's lock file would find it held."""
+    fd = os.open(g.lock_path(endpoint)[1], os.O_RDONLY)
+    try:
+        g.fcntl.flock(fd, g.fcntl.LOCK_EX | g.fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX; the PPE needs a unix socket")
+@pytest.mark.parametrize(
+    ("command", "at"),
+    [
+        ("purge", ("docker", "volume", "ls", "--format")),  # its listing of the pending marks
+        ("purge", ("docker", "volume", "rm", "--force")),  # its removal of a mark
+        ("up", ("docker", "volume", "create")),  # between the mark and the state volume
+        ("up", ("docker", "exec")),  # the first init
+        ("down", ("docker", "compose", "-p")),  # every Compose call
+    ],
+)
+def test_one_ppe_command_at_a_time_on_a_daemon(isolated, good, monkeypatch, command, at):
+    """#250 F35: `up` and `purge` hold the daemon's lock throughout, so an `up` from another
+    checkout cannot make its mark and state volume between purge's absence check and its
+    removal of the marks, nor a purge remove a mark while an `up` is between the two."""
+    docker = FakeDocker(good)
+    docker.marks.add(g.PENDING_MARK + "1" * 16)  # a stale mark, for purge to remove
+    seen = []
+
+    def watching(*cmd, capture=False):
+        if cmd[: len(at)] == at:
+            seen.append(_locked_elsewhere())
+        return docker(*cmd, capture=capture)
+
+    monkeypatch.setattr(g, "run", watching)
+    assert g.main([command, "--ci"]) == 0
+    assert seen and all(seen)
+    assert not _locked_elsewhere()  # released once the command is done
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX; the PPE needs a unix socket")
+def test_a_command_waits_for_the_lock(isolated, good, monkeypatch, capsys):
+    """#250 F35: a purge started while another checkout's `up` holds the lock waits, and
+    runs nothing of its own on Docker until that lock is released."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    sock, path = g.lock_path(docker.context)
+    fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o644)
+    g.fcntl.flock(fd, g.fcntl.LOCK_EX)
+    result = []
+    run_purge = lambda: result.append(g.main(["purge", "--ci"]))  # noqa: E731
+    worker = threading.Thread(target=run_purge, daemon=True)  # a failure here cannot hang
+    try:
+        worker.start()
+        worker.join(timeout=1)
+        assert worker.is_alive()
+        assert "down" not in docker.compose_verbs()
+    finally:
+        os.close(fd)
+    worker.join(timeout=30)
+    assert result == [0]
+    assert "down" in docker.compose_verbs()
+    assert f"ppe: waiting for another ppe command on {sock}" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks and O_NOFOLLOW are POSIX")
+def test_a_symlink_at_the_lock_path_stops_every_command(isolated, good, monkeypatch, capsys):
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    path = g.lock_path(docker.context)[1]
+    os.symlink(isolated / "elsewhere", path)
+    assert g.main(["purge", "--ci"]) == 1
+    assert "cannot open the PPE lock" in capsys.readouterr().err
+    assert "down" not in docker.compose_verbs()
+
+
+def test_the_lock_needs_flock(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "fcntl", None)
+    monkeypatch.setattr(g, "LOCK_DIR", str(tmp_path))
+    with pytest.raises(g.GuardError, match="unix socket"):
+        with g.lifecycle_lock("unix:///nonexistent/docker.sock"):
+            pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX; the PPE needs a unix socket")
+def test_a_failed_command_releases_the_lock(isolated, good, monkeypatch):
+    docker = FakeDocker(good)
+    docker.interrupt_at = "init-state"
+    monkeypatch.setattr(g, "run", docker)
+    with pytest.raises(KeyboardInterrupt):
+        g.main(["up", "--ci"])
+    assert not _locked_elsewhere()
+    assert not g._held
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes and flock")
+def test_the_lock_file_is_open_to_every_user_whatever_the_umask(isolated, good, monkeypatch):
+    """Another user's command opens it read-only, so a 0600 file would lock them out."""
+    monkeypatch.setattr(g, "run", FakeDocker(good))
+    old = os.umask(0o077)
+    try:
+        assert g.main(["down", "--ci"]) == 0
+    finally:
+        os.umask(old)
+    path = g.lock_path("unix:///var/run/docker.sock")[1]
+    assert os.stat(path).st_mode & 0o777 == 0o644
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX; the PPE needs a unix socket")
+def test_the_lock_ignores_tmpdir(isolated, monkeypatch, tmp_path):
+    """Sessions with different TMPDIRs must still share the daemon's lock."""
+    before = g.lock_path("unix:///var/run/docker.sock")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(g.tempfile, "tempdir", None)
+    assert g.lock_path("unix:///var/run/docker.sock") == before
+    assert g.lock_path("unix:///var/run/docker.sock")[1].startswith(g.LOCK_DIR + os.sep)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="FIFOs are POSIX")
+def test_a_fifo_at_the_lock_path_stops_without_hanging(isolated, good, monkeypatch, capsys):
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    os.mkfifo(g.lock_path(docker.context)[1])
+    assert g.main(["down", "--ci"]) == 1
+    assert "is not a regular file" in capsys.readouterr().err
+    assert docker.compose_verbs() == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX; the PPE needs a unix socket")
+def test_a_lock_file_made_meanwhile_is_used(isolated, monkeypatch):
+    """Two first commands: the one whose O_EXCL create loses opens the other's file."""
+    path = g.lock_path("unix:///var/run/docker.sock")[1]
+    real = os.open
+
+    def racing(p, flags, *mode):
+        if p == path and flags & os.O_EXCL:
+            os.close(real(p, os.O_RDONLY | os.O_CREAT, 0o644))  # the other command's create
+        return real(p, flags, *mode)
+
+    monkeypatch.setattr(g.os, "open", racing)
+    with g.lifecycle_lock("unix:///var/run/docker.sock"):
+        assert _locked_elsewhere()
