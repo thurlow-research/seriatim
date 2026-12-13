@@ -931,8 +931,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
         volume with no record of a finished first initialisation that still has its pending
         mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service
-        start, and an `up` that finds the record or neither the mark nor a state file, never
-        run it: that `up` stops, and the node stays offline until a `purge`. So lost state is
+        start, and an `up` that finds the record, never run it; an `up` that finds neither the
+        mark nor a state file stops, and the node stays offline until a `purge`. So lost state is
         never re-initialised automatically, but for one PPE exception (§8.3): an `up` killed
         after writing the record and before removing the mark, whose volume then loses every
         file before the next `up`.

@@ -2281,13 +2281,13 @@ def test_a_lock_container_that_never_started_stops_the_command(
     assert daemon_lock.takes == 7
     # #250 F46: each attempt and each look is bounded by the wait left
     assert daemon_lock.timeouts == [g.LOCK_WAIT - 1 - 4 * i for i in range(7)]
-    assert looks == [g.LOCK_WAIT - 2 - 4 * i for i in range(7)]
+    assert looks == [g.LOCK_WAIT - 3 - 4 * i for i in range(7)]
     assert docker.compose_verbs() == []
 
 
 def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatch):
-    """#250 F47: a lock seen created is stale LOCK_STALE after that look, not after the
-    start of an attempt that took 35s."""
+    """#250 F47: a lock seen created is stale LOCK_STALE after that look ends, not after the
+    start of an attempt, or a look, that took 35s."""
     docker = FakeDocker(good)
     clock, take = [0.0], daemon_lock.take
 
@@ -2298,6 +2298,7 @@ def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatc
     def watching(*cmd, capture=False, timeout=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             daemon_lock.other = daemon_lock.takes < 2  # free at the third
+            clock[0] += 35 if daemon_lock.takes == 1 else 0
             return "created\n"
         return docker(*cmd, capture=capture)
 
@@ -2307,6 +2308,17 @@ def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatc
     daemon_lock.other = True
     assert g.main(["down", "--ci"]) == 0
     assert daemon_lock.takes == 3 and "down" in docker.compose_verbs()
+
+
+def test_no_look_follows_an_attempt_past_the_wait(isolated, good, daemon_lock, monkeypatch, capsys):
+    clock = iter(range(1000))
+    monkeypatch.setattr(g.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(g, "LOCK_WAIT", 1.5)
+    monkeypatch.setattr(g, "run", docker := FakeDocker(good))
+    daemon_lock.other = True
+    assert g.main(["down", "--ci"]) == 1
+    assert "has held this daemon's PPE lock" in capsys.readouterr().err
+    assert ("docker", "container", "inspect") not in {c[:3] for c in docker.calls}
 
 
 def test_a_docker_call_past_its_timeout_is_killed_and_stops():

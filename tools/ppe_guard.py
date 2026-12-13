@@ -805,8 +805,9 @@ def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
         return f"its container {LOCK_NAME} did not start within {timeout:g}s"
     if line == ["held\n"]:
         return proc
-    try:  # another line: Docker's error, within the same limit (#250 F46)
-        return proc.communicate(timeout=max(end - time.monotonic(), 0))[1].strip()
+    try:  # another line: Docker's error, within the limit, but a few seconds to exit
+        wait = max(end - time.monotonic(), min(5.0, LOCK_STALE))  # (#250 F46, self-review)
+        return proc.communicate(timeout=wait)[1].strip()
     except subprocess.TimeoutExpired:
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -853,6 +854,11 @@ def lifecycle_lock():
     while isinstance(got := _take_lock(image, left()), str):
         if "is already in use" not in got:
             raise GuardError(f"cannot take the PPE lock: {got}")
+        if time.monotonic() >= deadline:  # no look after an attempt past it (self-review)
+            raise GuardError(
+                f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
+                f"{LOCK_WAIT:g}s; run this once it ends"
+            )
         state = _lock_state(left()).strip()
         seen = time.monotonic()  # once Docker answers: a slow attempt is no time stuck (F47)
         if state not in ("created", "exited", "dead"):  # not a start cut short
@@ -868,11 +874,6 @@ def lifecycle_lock():
             waiting = True
             print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
         time.sleep(min(LOCK_POLL, max(deadline - seen, 0)))
-        if time.monotonic() >= deadline:
-            raise GuardError(
-                f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
-                f"{LOCK_WAIT:g}s; run this once it ends"
-            )
     _held.append(got)
     try:
         yield
