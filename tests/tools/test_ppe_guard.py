@@ -926,10 +926,11 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     """#250 F17, F23: a purge (from another checkout) removes the state volume this `up`
     created, after Compose's external-volume check and before Docker mounts it in node-a's
     new container, so Docker makes a new one with no labels (in its own storage, even with a
-    configured bind device). That `up` removes it, with node-a's container, and stops without
-    initialising it; the next `up` creates the volume afresh and initialises it, and a
-    `purge` removes it."""
+    configured bind device). Its origin is unknown, so `up` removes node-a's container and
+    stops, neither initialising nor removing the volume; the next `up` refuses it until it is
+    removed by hand, and the `up` after that creates the volume afresh and initialises it."""
     device = isolated / "data" / "state-a"
+    good["volumes"][g.STATE_VOLUME] = {}  # as compose.yaml has it
     if bind:
         opts = {"type": "none", "o": "bind", "device": str(device)}
         good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
@@ -937,12 +938,17 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     docker.at_mount = lambda: g.main(["purge", "--ci"])
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert "Docker made a new one at node-a's mount, without labels" in capsys.readouterr().err
-    removed = [c[:3] for c in docker.calls if c[1] == "rm" or c[1:3] == ("volume", "rm")]
-    assert removed == [("docker", "rm", "--force"), ("docker", "volume", "rm")]  # in that order
+    assert f"{g.STATE_NAME} has no Compose project label" in capsys.readouterr().err
     assert ("docker", "rm", "--force", "node-a-2") in docker.calls  # the one whose labels were read
-    assert not docker.volumes and not docker.written and not docker.recorded
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert docker.volumes == {g.STATE_NAME} and docker.bare
+    assert not docker.written and not docker.recorded
     assert not any("init-state" in c for c in docker.calls)
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 1
+    assert "exists already and belongs to no Compose project" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config"] and docker.bare
+    docker("docker", "volume", "rm", g.STATE_NAME)  # by hand
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
     assert sum("init-state" in c for c in docker.calls) == 1
@@ -950,6 +956,41 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     assert device.is_dir() == bind
     assert g.main(["purge", "--ci"]) == 0
     assert not docker.volumes and not (isolated / "data").exists()
+
+
+@pytest.mark.parametrize(
+    ("labels", "why"),
+    [
+        (None, "has no Compose project label"),  # `volume create` reused a bare volume
+        ("", "has no Compose project label"),  # some labels, none Compose's
+        ("other", "belongs to other"),
+    ],
+)
+def test_a_volume_create_reused_is_never_initialised_or_removed(
+    isolated, good, monkeypatch, capsys, labels, why
+):
+    """#250 F23, F28: between `up`'s check that the state volume is missing and its
+    `docker volume create`, another makes a volume of that name; Docker's create succeeds by
+    reusing it. Its labels, read after `compose up`, show it is not the project's (none, or
+    another project's), so `up` removes node-a's container and stops: no first-init exec, no
+    record, and the volume is not removed."""
+    docker = FakeDocker(good)
+
+    def reused():
+        docker.labelled = False
+        if labels is None:
+            docker.bare = True
+        else:
+            docker.foreign[f"volume {g.STATE_NAME}"] = labels
+
+    docker.after_create = reused
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert f"{g.STATE_NAME} {why}" in capsys.readouterr().err
+    assert ("docker", "rm", "--force", "node-a-1") in docker.calls
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert not any(c[:2] == ("docker", "exec") for c in docker.calls)
+    assert docker.volumes == {g.STATE_NAME} and not docker.recorded and not docker.written
 
 
 def test_compose_ps_must_name_one_node_a(isolated, good, monkeypatch, capsys):
@@ -1061,7 +1102,7 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     err = capsys.readouterr().err
-    assert "has no labels: neither up nor Compose made it" in err
+    assert f"{g.STATE_NAME} has no Compose project label" in err
     assert f"remove it with `docker volume rm {g.STATE_NAME}`" in err
     assert docker.volumes == {g.STATE_NAME} and docker.bare
     assert ("docker", "rm", "--force", "node-a-1") in docker.calls  # the replacement's
@@ -1149,6 +1190,57 @@ def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
             if ok
             else [f"volume state-a: bind device {os.path.realpath(where)} is outside ppe/data/"]
         )
+
+
+@pytest.mark.parametrize("where", ["", "ollama", "ollama/models", "capture", "config", "keys.json"])
+def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where):
+    """#250 F27: `up` fills ppe/data/ and its own paths there before it checks the device
+    for a removed volume's files, so a device there would always look stale."""
+    device = ppe / "data" / where
+    device.mkdir(parents=True, exist_ok=True)
+    opts = {"type": "none", "o": "bind", "device": str(device)}
+    config = change(good, lambda c: c["volumes"].update({g.STATE_VOLUME: {"driver_opts": opts}}))
+    problems = refused(g.resolve_binds(config), ppe)
+    assert problems == [
+        f"volume state-a: bind device {os.path.realpath(device)} is ppe/data/ or one of up's "
+        "own (ollama, capture, config, keys.json); give it a directory of its own in ppe/data/"
+    ]
+
+
+@pytest.mark.parametrize("where", ["", "ollama"])
+def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
+    isolated, good, monkeypatch, capsys, where
+):
+    """#250 F27: a fresh start with the device at ppe/data/ (or ollama/ in it) is refused by
+    the guard's rule, not taken as stale, and a purge and retry get the same refusal."""
+    opts = {"type": "none", "o": "bind", "device": str(isolated / "data" / where)}
+    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    for _ in range(2):
+        assert g.main(["up", "--ci"]) == 1
+        err = capsys.readouterr().err
+        assert "is ppe/data/ or one of up's own" in err and "removed volume" not in err
+        assert docker.compose_verbs() == ["config"] and not docker.volumes
+        assert g.main(["purge", "--ci"]) == 0
+        docker.calls.clear()
+
+
+@pytest.mark.parametrize("file", ["state-a", "parent"])
+def test_a_file_at_the_bind_device_stops_up(isolated, good, monkeypatch, capsys, file):
+    """#250 F29: a file at the bind device's path, or above it, is a guard error, not a
+    traceback, before the keys and Compose."""
+    data = isolated / "data"
+    device = data / "parent" / "state-a" if file == "parent" else data / "state-a"
+    data.mkdir(exist_ok=True)
+    (data / file).write_text("x")
+    opts = {"type": "none", "o": "bind", "device": str(device)}
+    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert "cannot be a directory" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config"] and not (data / "keys.json").exists()
 
 
 def test_a_failed_first_init_keeps_what_it_wrote(isolated, good, monkeypatch, capsys):

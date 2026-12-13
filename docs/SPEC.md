@@ -2870,7 +2870,8 @@ command output, and never just says "tests pass".
     (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
     Docker's removal of a bind-backed volume leaves the device's files, so a device
     elsewhere would keep the volume's data, and its first-init record, past a `purge`
-    (`up` makes the device again);
+    (`up` makes the device again); the device is a directory of its own there, not
+    `ppe/data/` itself nor `ollama`, `capture`, `config` or `keys.json` in it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
   - a sum of per-service limits above **4 CPUs or 6 GiB**, where each service counts once
     for every container its `scale` or `deploy.replicas` starts;
@@ -2938,14 +2939,17 @@ command output, and never just says "tests pass".
       instead of making one without the label. If a `purge` removes it after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
       at all. A volume's name alone says nothing of where it came from, so a volume or
-      network with no labels is never taken as the project's: `up`, `down` and `purge`
-      refuse one that exists when they begin. If the `up` that created the volume finds the
-      sidecar mounting one with no labels, it is Docker's replacement, new and empty: `up`
-      removes it with the sidecar's container and stops, and the next `up` creates the
-      volume afresh and initialises it. A no-label volume that `up` did not create is left
-      as it is and `up` stops, having removed the sidecar's container so that the volume
-      can be removed by hand. A configured bind device is inside `ppe/data/`, which
-      `purge` deletes. A `purge` from another checkout on the same daemon deletes only its
+      network with no labels, or another Compose project's, is never taken as the
+      project's: `up`, `down` and `purge` refuse one that exists when they begin. If the
+      sidecar mounts one after `compose up` (Docker's replacement at the mount, or one
+      that `docker volume create` reused, as Docker does for an existing name: nothing
+      tells the two apart), `up` removes the sidecar's container and stops, and never
+      initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
+      it is removed by hand (`docker volume rm`); the `up` after that creates the volume
+      afresh and initialises it. A configured bind device is a directory of its own inside
+      `ppe/data/`, which `purge` deletes; it may not be `ppe/data/` itself or one of the
+      paths `up` writes there (`ollama`, `capture`, `config`, `keys.json`), which would
+      always look like a removed volume's files. A `purge` from another checkout on the same daemon deletes only its
       own `ppe/data/`, so it names the bind device it keeps; the next `up` of the checkout
       that owns it refuses the state volume's device while it holds files and the volume
       is missing, before writing the keys, until that checkout is purged. `up`
