@@ -928,18 +928,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       online state with a new epoch.
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
-      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when a node's
-        state volume has no record of a finished first initialisation and either still has
-        its pending mark (a volume `up` made, new or left by an interrupted or failed `up`)
-        or still has its state file, which `init-state` only rechecks (§8.3). So it may run
-        on a volume whose `init-state` succeeded before the record was written, or one made
-        before the record existed, and only recheck the valid file. An ordinary service
-        start, an `up` that finds the record, and an `up` on a volume with neither the mark
-        nor a state file (one made before the record existed, or one whose files were lost
-        after its first initialisation) never run it: that `up` stops, and the node stays
-        offline until a `purge`. So lost state is never re-initialised automatically, with
-        one exception in the PPE alone (§8.3): an `up` killed after writing the record and
-        before removing the mark, whose volume then loses every file before the next `up`.
+      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
+        volume with no record of a finished first initialisation that still has its pending
+        mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service
+        start, and an `up` that finds the record or neither the mark nor a state file, never
+        run it: that `up` stops, and the node stays offline until a `purge`. So lost state is
+        never re-initialised automatically, but for one PPE exception (§8.3): an `up` killed
+        after writing the record and before removing the mark, whose volume then loses every
+        file before the next `up`.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -2954,8 +2950,8 @@ command output, and never just says "tests pass".
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
       Docker call is killed by then, or 30 seconds after), as does one seen created or exited
-      for 30 seconds from the first such look (a start cut short), naming it; a command whose lock is removed meanwhile
-      fails, and a `purge` checks the lock again before it removes pending marks and
+      for 30 seconds from the first such look (a start cut short), naming it; a command whose
+      lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
       `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark
       survives a lost lock (a removal of `ppe/data/` already under way can still overlap).
       Each command pins the endpoint it checked in `DOCKER_HOST`. Docker commands
@@ -3002,8 +2998,8 @@ command output, and never just says "tests pass".
       record and all, its lost state stays offline: `up` stops until a `purge`. Losing a
       mark only withholds an initialisation: a mark that a Docker prune removes before the
       first initialisation finishes leaves the volume offline until a `purge` if its state
-      file is missing or unusable (a valid one is rechecked and the record written). An `up` cut
-      short between the record and the mark's removal leaves the record, and the next `up`
+      file is missing or unusable (a valid one is rechecked and the record written). An `up`
+      cut short between the record and the mark's removal leaves the record, and the next `up`
       removes the mark; the one gap left is a volume that loses all its files inside that
       window, before the next `up`, which that `up` initialises again (REQ-19a's one PPE
       exception). Once the state
