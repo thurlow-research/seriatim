@@ -42,14 +42,16 @@ refuses to start if any of these holds:
 `up` writes the configuration it checked, with the resolved bind sources, to a file of mode
 0600 in a fresh private temporary directory, checks the file's hash again just before
 `compose up`, and starts the PPE from that file. Docker therefore gets the real paths the guard
-checked, not paths a symlink could redirect after the check.
+checked, not paths a symlink could redirect after the check. The file differs from the checked
+configuration only in `state-a`: an external volume of the same name, which `up` itself
+creates from the checked driver and options (`starting_config`).
 
 **The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
 the named volume `state-a`. `up` creates it, if it is missing, with the label
 `org.seriatim.ppe.first-init` and the configured driver options, and starts Compose with it
 as external, so Compose never makes one without the label (#250 F17, F19). After `compose
 up`, one exec in node-a's container, named before the label is read, so it mounts the volume
-read (#250 F18), looks in the volume for
+whose label is read (#250 F18), looks in the volume for
 `.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
 or one whose first initialisation was cut short), it runs `seriatim-node init-state`, as a
 node's install step does, then writes the file, and `up` restarts node-a so its startup read

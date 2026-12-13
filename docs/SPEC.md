@@ -2886,7 +2886,9 @@ command output, and never just says "tests pass".
   real path once, before it checks. It writes the configuration it checked, with those real
   paths, to a file of mode 0600 in a fresh private temporary directory, checks the file's
   hash again just before `compose up`, and starts the PPE from that file. Docker gets the
-  path the guard checked, so a symlink swapped in afterwards can't redirect a mount.
+  path the guard checked, so a symlink swapped in afterwards can't redirect a mount. The
+  file differs from the checked configuration in one way: `state-a` is an external volume
+  of the same name, which `up` itself creates from the checked driver and options.
 
   **Known limit.** A real path names a directory but doesn't pin it. If an ancestor
   directory of a bind source is replaced by a symlink after the check and before Docker
@@ -2929,10 +2931,11 @@ command output, and never just says "tests pass".
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver and options, and runs `seriatim-node init-state` in it, so
       the sidecar starts online; `purge` deletes it. `up` gives Compose the volume as
-      external, so one a `purge` removes before `compose up` stops it rather than being
-      made again without the label. It names the sidecar's container before it reads the
-      label and runs the exec in that container, so a volume replaced after the read stops
-      the exec, because Docker removes no volume a container uses. The record that the first initialisation finished is `.ppe-initialised`, a
+      external, so if a `purge` removes it before `compose up`, `compose up` fails
+      instead of making one without the label. `up` names the sidecar's container before
+      it reads the label and runs the exec in that container, so if the volume is replaced
+      after the read, the exec fails, because Docker removes no volume a container uses.
+      The record that the first initialisation finished is `.ppe-initialised`, a
       regular file in the volume itself (anything else there stops `up`). One exec in the
       sidecar checks for it and, with none, runs `init-state` and then writes it, so the
       record always lands in the volume `init-state` initialised, even if a `purge` and

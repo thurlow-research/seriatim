@@ -534,6 +534,9 @@ class FakeDocker:
         if "config" in cmd:
             return json.dumps(self.config)
         if "--volumes" in cmd and not self.in_use:
+            # Compose leaves an external volume; `purge` must name state-a as its own.
+            down = json.loads(Path(cmd[cmd.index("-f") + 1]).read_text())
+            assert not (down.get("volumes") or {}).get(g.STATE_VOLUME, {}).get("external")
             self.volumes.clear()
             self.written = self.recorded = self.labelled = False
         if cmd[6:7] == ("ps",):
