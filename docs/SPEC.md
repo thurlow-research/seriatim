@@ -2927,8 +2927,12 @@ command output, and never just says "tests pass".
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
-      and runs `seriatim-node init-state` in it, so the sidecar starts online; `purge`
-      deletes it. The record that the first initialisation finished is `.ppe-initialised`, a
+      and the configured driver and options, and runs `seriatim-node init-state` in it, so
+      the sidecar starts online; `purge` deletes it. `up` gives Compose the volume as
+      external, so one a `purge` removes before `compose up` stops it rather than being
+      made again without the label. It names the sidecar's container before it reads the
+      label and runs the exec in that container, so a volume replaced after the read stops
+      the exec, because Docker removes no volume a container uses. The record that the first initialisation finished is `.ppe-initialised`, a
       regular file in the volume itself (anything else there stops `up`). One exec in the
       sidecar checks for it and, with none, runs `init-state` and then writes it, so the
       record always lands in the volume `init-state` initialised, even if a `purge` and

@@ -46,7 +46,10 @@ checked, not paths a symlink could redirect after the check.
 
 **The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
 the named volume `state-a`. `up` creates it, if it is missing, with the label
-`org.seriatim.ppe.first-init`. After `compose up`, one exec in node-a looks in the volume for
+`org.seriatim.ppe.first-init` and the configured driver options, and starts Compose with it
+as external, so Compose never makes one without the label (#250 F17, F19). After `compose
+up`, one exec in node-a's container, named before the label is read, so it mounts the volume
+read (#250 F18), looks in the volume for
 `.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
 or one whose first initialisation was cut short), it runs `seriatim-node init-state`, as a
 node's install step does, then writes the file, and `up` restarts node-a so its startup read
@@ -171,7 +174,8 @@ print("initialised")
 """
 
 
-FIRST_INIT = ("node-a", "python", "-c", first_init_script(STATE_DIR, INIT_STATE_ARGS))
+# Run with `docker exec` in the node-a container `compose ps` named (#250 F18).
+FIRST_INIT = ("python", "-c", first_init_script(STATE_DIR, INIT_STATE_ARGS))
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
 MAX_MEMORY = 6 * 1024**3
@@ -557,24 +561,53 @@ def ownership_refusals(config: dict) -> list[str]:
     return out
 
 
-def create_state_volume() -> None:
+def create_state_volume(config: dict) -> None:
     """Create node-a's state volume if it does not exist yet, with Compose's labels (so
     Compose takes it as the project's own) and FIRST_INIT_LABEL, which marks it from its
     creation on, so an `up` cut short anywhere before the record leaves a volume the next
     `up` finishes (#250 F14). The name is the project's own: `namespace_refusals` refuses
-    any other."""
+    any other. It gets the checked configuration's driver and `driver_opts` (a bind inside
+    ppe/, which `refusals` allows), so its storage is the configured one (#250 F19)."""
     name = f"{PROJECT}_{STATE_VOLUME}"
     if name not in existing("volume"):
+        vol = (config.get("volumes") or {}).get(STATE_VOLUME) or {}
         labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
         labels[FIRST_INIT_LABEL] = "1"
         flags = [arg for k, v in labels.items() for arg in ("--label", f"{k}={v}")]
+        if vol.get("driver"):
+            flags += ["--driver", str(vol["driver"])]
+        for k, v in sorted((vol.get("driver_opts") or {}).items()):
+            flags += ["--opt", f"{k}={v}"]
         run("docker", "volume", "create", *flags, name, capture=True)
 
 
+def starting_config(config: dict) -> dict:
+    """The checked configuration as `up` starts it: node-a's state volume is external, by
+    its name, so `compose up` fails on a missing one rather than making a replacement
+    without FIRST_INIT_LABEL, as a `purge` from another checkout after
+    `create_state_volume` would leave it (#250 F17). The next `up` creates it again."""
+    config = copy.deepcopy(config)
+    config.setdefault("volumes", {})[STATE_VOLUME] = {
+        "external": True,
+        "name": f"{PROJECT}_{STATE_VOLUME}",
+    }
+    return config
+
+
+def node_a_container(effective: Path) -> str:
+    """The id of node-a's container, read before the state volume's label. Docker removes no
+    volume a container uses, so while this container exists its volume is the one the label
+    is read from; `docker exec` in it fails once it is gone (#250 F18)."""
+    out = compose("ps", "-q", "node-a", file=effective, capture=True).split()
+    if len(out) != 1:
+        raise GuardError(f"`compose ps` named {len(out)} node-a containers: {out!r}")
+    return out[0]
+
+
 def state_volume_is_ups() -> bool:
-    """Whether node-a's state volume has FIRST_INIT_LABEL. Read after `compose up`, so it
-    describes the volume node-a mounted, even if a purge replaced it meanwhile. One without
-    the label was made before the record existed, or by Compose after such a purge."""
+    """Whether node-a's state volume has FIRST_INIT_LABEL. Read after `node_a_container`, so
+    it describes the volume that container mounts (#250 F18). One without the label was made
+    before the record existed, or by an older checkout's `up`."""
     name = f"{PROJECT}_{STATE_VOLUME}"
     out = run("docker", "volume", "inspect", "--format", "{{json .Labels}}", name, capture=True)
     try:
@@ -629,7 +662,7 @@ def up(ci: bool) -> None:
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
-    effective, digest = write_checked(config)
+    effective, digest = write_checked(starting_config(config))
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
         check_unchanged(effective, digest)
@@ -638,8 +671,9 @@ def up(ci: bool) -> None:
         write_keys(PPE_DIR, DATA_DIR)
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        create_state_volume()
+        create_state_volume(config)
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+        container = node_a_container(effective)
         new = state_volume_is_ups()
         # One exec checks the record and, with none, runs init-state and writes the record, so
         # the record lands in the volume init-state initialised (#250 F15). A new volume, or
@@ -648,7 +682,7 @@ def up(ci: bool) -> None:
         # is, so a state written by an `up` cut short before the record is only rechecked.
         # Nothing is rolled back on a failure: the next `up` finishes it (#250 F2).
         args = ("new" if new else "existing",)
-        out = compose("exec", "-T", *FIRST_INIT, *args, file=effective, capture=True)
+        out = run("docker", "exec", container, *FIRST_INIT, *args, capture=True)
         lines = out.strip().splitlines()
         if not lines or lines[-1] not in ("kept", "initialised"):
             raise GuardError(f"the state volume's first-init step printed {out!r}")
