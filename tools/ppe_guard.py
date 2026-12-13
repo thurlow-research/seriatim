@@ -408,12 +408,8 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
 
 
 def namespace_refusals(config: dict) -> list[str]:
-    """A network or named volume whose effective name is not `<project>_<key>`.
-
-    Compose renders each one's `name`. An explicit `name:` outside the project's namespace
-    would make `up` reuse another project's resource and `down` remove it. External ones are
-    refused on their own, and Compose never removes them.
-    """
+    """A network or named volume whose rendered name is not `<project>_<key>`: `up` would
+    reuse, and `down` remove, another project's. External ones are refused on their own."""
     out = []
     for kind, label in (("networks", "network"), ("volumes", "volume")):
         for key, item in sorted((config.get(kind) or {}).items()):
@@ -767,11 +763,9 @@ _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentran
 
 
 def lock_image() -> str:
-    """The lock's image: node-a's in the rendered configuration, pinned by digest (#250 F44),
-    if Docker has it; else a local python image, such as an older checkout's node-a's, so a
-    `down` or `purge` needs no registry (#250 F43); else the pin, pulled. The listing takes
-    `--all`: without it the CLI hides an image cached by digest alone, with no tag, which is
-    how a digest-pinned image is pulled (#250 F43)."""
+    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else a
+    local python image, so a teardown needs no registry (#250 F43; `--all` lists one cached
+    by digest alone); else the pin, pulled."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -786,10 +780,9 @@ def lock_image() -> str:
 
 def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
-    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3).
-    A client that neither acknowledges nor exits within `timeout` is killed, which ends its
-    container's stdin, so a container it started exits and is removed; one it created but
-    never started is left created, which a later wait reports after LOCK_STALE (#250 F46)."""
+    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
+    client silent past `timeout` is killed, ending its container's stdin; one created but
+    never started stays, for a later wait to report after LOCK_STALE (#250 F46)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
     argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
@@ -1005,9 +998,8 @@ def volume_device(name: str) -> str:
 
 
 def kept_devices(config: dict) -> list[str]:
-    """Each existing named volume's bind device outside this checkout's ppe/data/: one another
-    checkout's `up` made, which Docker's removal of the volume leaves, as `purge` deletes only
-    this checkout's ppe/data/ (#250 F21)."""
+    """Each existing named volume's bind device outside this checkout's ppe/data/, which
+    `purge` leaves (#250 F21)."""
     found = existing("volume")
     out = []
     for _, name in _named(config, "volumes"):
