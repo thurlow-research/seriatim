@@ -886,8 +886,7 @@ def test_a_malformed_first_init_label_stops_up(isolated, good, monkeypatch, caps
 
 
 def test_a_purge_that_leaves_the_state_volume_keeps_its_mark(isolated, good, monkeypatch):
-    """#250 F30: a purge that fails with the state volume still there (in use) keeps its
-    pending mark, so the volume's cut-short first initialisation is still finished after."""
+    """#250 F30: a purge that fails with the state volume in use keeps its pending mark."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     docker.interrupt_at = "check"
@@ -1049,8 +1048,8 @@ def test_a_malformed_record_stops_up(isolated, good, monkeypatch, capsys):
 def test_a_purge_between_creating_the_volume_and_compose_up_strands_nothing(
     isolated, good, monkeypatch, capsys
 ):
-    """#250 F17: a purge between `up`'s create and `compose up`: the volume is external, so
-    `compose up` fails rather than make an unlabelled one; the next `up` starts afresh."""
+    """#250 F17: a purge between `up`'s create and `compose up`: `compose up` fails, as the
+    volume is external; the next `up` starts afresh."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
 
