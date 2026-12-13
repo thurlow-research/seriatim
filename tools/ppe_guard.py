@@ -130,11 +130,9 @@ INITIALISED = f"{STATE_DIR}/.ppe-initialised"
 # its first initialisation. One without the label predates the record (#250 F14).
 FIRST_INIT_LABEL = "org.seriatim.ppe.first-init"
 NONCE = re.compile(r"[0-9a-f]{16}")  # FIRST_INIT_LABEL's value: one per volume `up` creates
-# The evidence, outside the volume, that the first initialisation of the volume labelled with
-# this nonce is still to finish: an empty volume of its own, made before the state volume and
-# removed once the record is written, seen from any checkout on the daemon. Its absence
-# withholds an initialisation, so a pruned mark keeps lost state offline (#250 F30). It
-# carries PENDING_LABEL, with the nonce, so `purge` removes only marks (#250 F34).
+# An empty volume made before the state volume with this nonce, and removed once its record
+# is written: its first initialisation is still to finish (#250 F30; SPEC §8.3). It carries
+# PENDING_LABEL, with the nonce, so `purge` removes only marks (#250 F34).
 PENDING_MARK = f"{STATE_NAME}-first-init-"
 PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
@@ -780,8 +778,7 @@ def lock_image() -> str:
 def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
     Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
-    client silent past `timeout` is killed, ending its container's stdin; one created but
-    never started stays, for a later wait to report after LOCK_STALE (#250 F46)."""
+    client still starting after `timeout` is killed (#250 F46)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
     argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
