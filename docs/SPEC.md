@@ -2952,9 +2952,9 @@ command output, and never just says "tests pass".
       capabilities), so exactly
       those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
-      however it ends. A wait of 15 minutes stops, its attempts' starts included (a silent
-      Docker client is killed by then, or 30 seconds after), as does one left created or exited for
-      30 seconds (a start cut short), naming it; a command whose lock is removed meanwhile
+      however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
+      Docker call is killed by then, or 30 seconds after), as does one seen created or exited
+      for 30 seconds from the first such look (a start cut short), naming it; a command whose lock is removed meanwhile
       fails, and a `purge` checks the lock again before it removes pending marks and
       `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark
       survives a lost lock (a removal of `ppe/data/` already under way can still overlap).
@@ -3001,7 +3001,8 @@ command output, and never just says "tests pass".
       pending mark exists gets a first initialisation, so if its files are lost later,
       record and all, its lost state stays offline: `up` stops until a `purge`. Losing a
       mark only withholds an initialisation: a mark that a Docker prune removes before the
-      first initialisation finishes leaves the volume offline until a `purge`. An `up` cut
+      first initialisation finishes leaves the volume offline until a `purge` if its state
+      file is missing or unusable (a valid one is rechecked and the record written). An `up` cut
       short between the record and the mark's removal leaves the record, and the next `up`
       removes the mark; the one gap left is a volume that loses all its files inside that
       window, before the next `up`, which that `up` initialises again (REQ-19a's one PPE

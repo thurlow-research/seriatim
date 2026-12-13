@@ -496,7 +496,7 @@ class FakeDocker:
         self.foreign: dict[str, str] = {}  # "volume|network name": owner, another's resources
         self.in_use = False  # `down --volumes` warns, exits 0 and leaves the volumes
 
-    def __call__(self, *cmd: str, capture: bool = False) -> str:
+    def __call__(self, *cmd: str, capture: bool = False, timeout: float | None = None) -> str:
         self.calls.append(cmd)
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
@@ -2263,23 +2263,58 @@ def test_a_lock_container_that_never_started_stops_the_command(
     or removing holder restarts the count."""
     docker = FakeDocker(good)
     states = iter(["created", "running", "created", "removing", "created", "created"])
+    looks = []
 
-    def watching(*cmd, capture=False):
+    def watching(*cmd, capture=False, timeout=None):
         if cmd[:3] == ("docker", "container", "inspect"):
+            looks.append(timeout)
             return next(states, "created") + "\n"
         return docker(*cmd, capture=capture)
 
-    clock = iter(range(1000))
+    clock = iter(range(1000))  # 4 reads a turn: attempt, look, after the look, after the sleep
     monkeypatch.setattr(g.time, "monotonic", lambda: float(next(clock)))
-    monkeypatch.setattr(g, "LOCK_STALE", 1.5)
+    monkeypatch.setattr(g, "LOCK_STALE", 6.0)
     monkeypatch.setattr(g, "run", watching)
     daemon_lock.other = True
     assert g.main(["down", "--ci"]) == 1
     assert "docker rm seriatim-ppe-lock" in capsys.readouterr().err
-    assert daemon_lock.takes == 7  # stuck from the fifth look, and past 1.5s at the seventh
-    # #250 F46: each attempt is bounded by the wait left
-    assert daemon_lock.timeouts == [g.LOCK_WAIT - i for i in range(7)]
+    assert daemon_lock.takes == 7  # stuck from the fifth look, and past 6s at the seventh
+    # #250 F46: each attempt and each look is bounded by the wait left
+    assert daemon_lock.timeouts == [g.LOCK_WAIT - 1 - 4 * i for i in range(7)]
+    assert looks == [g.LOCK_WAIT - 2 - 4 * i for i in range(7)]
     assert docker.compose_verbs() == []
+
+
+def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatch):
+    """#250 F47: a lock seen created is stale LOCK_STALE after that look, not after the
+    start of an attempt that took 35s."""
+    docker = FakeDocker(good)
+    clock, take = [0.0], daemon_lock.take
+
+    def slow(image, timeout):
+        clock[0] += 35 if daemon_lock.takes == 0 else 1
+        return take(image, timeout)
+
+    def watching(*cmd, capture=False, timeout=None):
+        if cmd[:3] == ("docker", "container", "inspect"):
+            daemon_lock.other = daemon_lock.takes < 2  # a new holder: free at the third
+            return "created\n"
+        return docker(*cmd, capture=capture)
+
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g, "_take_lock", slow)
+    monkeypatch.setattr(g, "run", watching)
+    daemon_lock.other = True
+    assert g.main(["down", "--ci"]) == 0
+    assert daemon_lock.takes == 3 and "down" in docker.compose_verbs()
+
+
+def test_a_docker_call_past_its_timeout_is_killed_and_stops():
+    """#250 F46: `run` bounds a call, so a stalled lock look cannot outlast the wait."""
+    start = time.monotonic()
+    with pytest.raises(g.GuardError, match=r"took over 0\.2s"):
+        g.run(sys.executable, "-c", "import time; time.sleep(30)", timeout=0.2)
+    assert time.monotonic() - start < 10
 
 
 def test_a_lock_container_gone_at_each_look_is_waited_for(
@@ -2288,7 +2323,7 @@ def test_a_lock_container_gone_at_each_look_is_waited_for(
     """Gone between the conflict and the look: a holder that let go, so wait on."""
     docker = FakeDocker(good)
 
-    def watching(*cmd, capture=False):
+    def watching(*cmd, capture=False, timeout=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             raise g.GuardError("docker container inspect ... exited 1")
         return docker(*cmd, capture=capture)
@@ -2356,7 +2391,8 @@ class FakePopen:
         self.stdout = io.StringIO(self.out)
         return self
 
-    def communicate(self):
+    def communicate(self, timeout):
+        assert 0 < timeout <= 5.0  # #250 F46: within the attempt's limit
         return self.stdout.read(), self.err
 
 
@@ -2384,17 +2420,21 @@ def test_a_lock_not_taken_is_dockers_error(monkeypatch):
 
 
 class SilentPopen:
-    """A `docker run` client that prints nothing and stays open until killed (#250 F46)."""
+    """A `docker run` client that prints `first` (or nothing) and stays open until killed
+    (#250 F46)."""
+
+    def __init__(self, first=""):
+        self.first = first
 
     def __call__(self, argv, **kw):
         self.killed, self.waits = threading.Event(), []
-        killed = self.killed
+        killed, first = self.killed, self.first
 
         class Stream:
             closed = False
 
             def readline(self):
-                return killed.wait(30) and ""
+                return first or (killed.wait(30) and "")
 
             def close(self):
                 self.closed = True
@@ -2408,22 +2448,34 @@ class SilentPopen:
     def wait(self, timeout):
         self.waits.append(timeout)
 
+    def communicate(self, timeout):
+        self.waits.append(timeout)
+        if not self.killed.wait(timeout):
+            raise subprocess.TimeoutExpired("docker", timeout)
+        for stream in (self.stdin, self.stdout, self.stderr):
+            stream.close()
+        return "", ""
 
-def test_a_silent_lock_client_is_killed_within_lock_wait(isolated, good, monkeypatch, capsys):
-    """#250 F46: SPEC §8.3's limit bounds the lock's start too: a stalled client is killed."""
+
+@pytest.mark.parametrize("first", ["", "Unable to find image\n"])
+def test_a_silent_lock_client_is_killed_within_lock_wait(
+    isolated, good, monkeypatch, capsys, first
+):
+    """#250 F46: SPEC §8.3's limit bounds the lock's start too: a stalled client is killed,
+    silent or after a line other than `held`."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     monkeypatch.setattr(g, "_take_lock", TAKE_LOCK)
     monkeypatch.setattr(g, "LOCK_WAIT", 0.05)
     monkeypatch.setattr(g, "LOCK_STALE", 0.05)  # the least an attempt gets
-    monkeypatch.setattr(g.subprocess, "Popen", popen := SilentPopen())
+    monkeypatch.setattr(g.subprocess, "Popen", popen := SilentPopen(first))
     start = time.monotonic()
     assert g.main(["down", "--ci"]) == 1
     assert time.monotonic() - start < 5
     assert "lock: its container seriatim-ppe-lock did not start within 0.05s" in (
         capsys.readouterr().err
     )
-    assert popen.killed.is_set() and popen.waits == [30]
+    assert popen.killed.is_set() and popen.waits[-1] == 30
     assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
     assert docker.compose_verbs() == [] and not g._held
 

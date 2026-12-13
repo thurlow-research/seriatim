@@ -602,8 +602,11 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
             )
 
 
-def run(*cmd: str, capture: bool = False) -> str:
-    r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
+def run(*cmd: str, capture: bool = False, timeout: float | None = None) -> str:
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=capture, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GuardError(f"{' '.join(cmd[:4])} ... took over {timeout:g}s") from None
     if r.returncode != 0:
         detail = f": {r.stderr.strip()}" if capture and r.stderr else ""
         raise GuardError(f"{' '.join(cmd[:4])} ... exited {r.returncode}{detail}")
@@ -786,7 +789,7 @@ def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
     argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
-    pipe = subprocess.PIPE
+    pipe, end = subprocess.PIPE, time.monotonic() + timeout
     proc = subprocess.Popen(
         argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
     )
@@ -809,14 +812,21 @@ def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
         return f"its container {LOCK_NAME} did not start within {timeout:g}s"
     if line == ["held\n"]:
         return proc
-    return proc.communicate()[1].strip()
+    try:  # another line: Docker's error, within the same limit (#250 F46)
+        return proc.communicate(timeout=max(end - time.monotonic(), 0))[1].strip()
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=30)
+        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
 
 
-def _lock_state() -> str:
-    """The lock container's status, or "" once it is gone."""
+def _lock_state(timeout: float) -> str:
+    """The lock container's status, or "" once it is gone (or past `timeout`, #250 F46)."""
     try:
         status = "{{.State.Status}}"
-        return run("docker", "container", "inspect", "-f", status, LOCK_NAME, capture=True)
+        argv = ("docker", "container", "inspect", "-f", status, LOCK_NAME)
+        return run(*argv, capture=True, timeout=timeout)
     except GuardError:
         return ""
 
@@ -841,18 +851,22 @@ def lifecycle_lock():
     stuck: float | None = None  # since when the container has not been running
     waiting = False
     image = lock_image()  # once: a wait's retries all start the same image
-    now = time.monotonic()
-    deadline = now + LOCK_WAIT  # bounds each attempt's start too (#250 F46)
-    # Each attempt gets the wait left, but at least LOCK_STALE: a last attempt with a sliver
-    # left would be killed before Docker can answer, and named wrongly (self-review).
-    while isinstance(got := _take_lock(image, max(deadline - now, LOCK_STALE)), str):
+    deadline = time.monotonic() + LOCK_WAIT  # bounds each attempt and look too (#250 F46)
+
+    def left() -> float:  # the wait left, but at least LOCK_STALE: a last attempt with a
+        # sliver left would be killed before Docker can answer, and named wrongly
+        return max(deadline - time.monotonic(), LOCK_STALE)
+
+    while isinstance(got := _take_lock(image, left()), str):
         if "is already in use" not in got:
             raise GuardError(f"cannot take the PPE lock: {got}")
-        if _lock_state().strip() not in ("created", "exited", "dead"):  # not a start cut short
+        state = _lock_state(left()).strip()
+        seen = time.monotonic()  # once Docker answers: a slow attempt is no time stuck (F47)
+        if state not in ("created", "exited", "dead"):  # not a start cut short
             stuck = None
         elif stuck is None:
-            stuck = now
-        elif now - stuck > LOCK_STALE:
+            stuck = seen
+        elif seen - stuck > LOCK_STALE:
             raise GuardError(
                 f"the PPE lock's container {LOCK_NAME} exists but is not running; if no ppe "
                 f"command is running, remove it with `docker rm {LOCK_NAME}`"
@@ -860,9 +874,8 @@ def lifecycle_lock():
         if not waiting:
             waiting = True
             print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
-        time.sleep(LOCK_POLL)
-        now = time.monotonic()
-        if now > deadline:
+        time.sleep(min(LOCK_POLL, max(deadline - seen, 0)))
+        if time.monotonic() >= deadline:
             raise GuardError(
                 f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
                 f"{LOCK_WAIT:g}s; run this once it ends"
