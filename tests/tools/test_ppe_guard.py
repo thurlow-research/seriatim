@@ -723,8 +723,7 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
 
 
 def test_the_record_is_in_the_state_volume():
-    """#250 F12, F13: the record is a file in node-a's state directory, which compose.yaml
-    mounts from the state volume, so it goes with the volume."""
+    """#250 F12, F13: the record is in node-a's state directory, the state volume's mount."""
     node_a = yaml.safe_load(g.COMPOSE_FILE.read_text(encoding="utf-8"))["services"]["node-a"]
     target = next(v["target"] for v in node_a["volumes"] if v.get("source") == g.STATE_VOLUME)
     assert str(PurePosixPath(g.INITIALISED).parent) == g.STATE_DIR == target
@@ -783,8 +782,8 @@ def test_the_first_init_program_does_what_it_says(tmp_path):
 
 
 def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch, capsys):
-    """TD-slice-4c §9: an `up` that finds the record runs no init-state, so an ordinary start
-    never re-initialises lost state (SPEC REQ-19a), even with the state file gone."""
+    """TD-slice-4c §9: an `up` that finds the record runs no init-state (SPEC REQ-19a), even
+    with the state file gone."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
@@ -906,8 +905,8 @@ def test_a_purge_that_leaves_the_state_volume_keeps_its_mark(isolated, good, mon
 def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
     isolated, good, monkeypatch
 ):
-    """#250 F30: an `up` that makes the state volume again after this purge's check keeps its
-    mark: the purge removes no mark while a state volume exists."""
+    """#250 F30: a purge removes no mark while a state volume exists, so an overlapping `up`
+    keeps its mark."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     rmtree = shutil.rmtree
@@ -979,8 +978,8 @@ def test_an_interrupted_first_up_is_finished_by_the_next(
 @pytest.mark.parametrize("fail", ["up", "init-state"])
 @pytest.mark.parametrize("earlier", [False, True])
 def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earlier):
-    """#250 F2: init-state can write the state and still fail, so a failed first `up`, or its
-    retry, removes nothing and records nothing: the next `up` finishes it."""
+    """#250 F2: init-state can write the state and still fail, so a failed `up` removes and
+    records nothing; the next finishes it."""
     docker = FakeDocker(good)
     if earlier:  # an earlier `up` made the volume and its pending mark, and was cut short
         docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
@@ -1363,8 +1362,8 @@ def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
     ],
 )
 def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
-    """#250 F27: `up` fills ppe/data/ and its own paths there, and CI stages the services'
-    bind sources, so a device that is or overlaps one would mix its files with theirs."""
+    """#250 F27: a device that is or overlaps ppe/data/, `up`'s paths there or a bind source
+    would mix their files."""
     device = ppe / "data" / where
     device.mkdir(parents=True, exist_ok=True)
     for src in ("node", "state/src"):
@@ -1421,8 +1420,7 @@ def test_two_volumes_bind_devices_may_not_overlap(good, ppe, w, x, ok):
     ],
 )
 def test_node_a_must_mount_the_state_volume_at_its_state_directory(good, ppe, edit):
-    """#250 F32: `up` reads the state volume's labels and runs the first-init step in node-a,
-    so node-a must mount that volume, writable and whole, at the state directory."""
+    """#250 F32: node-a mounts the state volume, writable and whole, at the state directory."""
     config = copy.deepcopy(good)
     edit(config[S]["node-a"]["volumes"][0])
     problems = refused(config, ppe)
@@ -1475,8 +1473,7 @@ def test_a_bind_mount_without_a_source_holds_no_device(good, ppe):
 def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
     isolated, good, monkeypatch, capsys, where
 ):
-    """#250 F27: a fresh start with the device at ppe/data/ (or ollama/ in it) is refused by
-    the guard's rule, and a purge and retry get the same refusal."""
+    """#250 F27: a device at ppe/data/ (or ollama/ in it) is refused, before and after a purge."""
     opts = {"type": "none", "o": "bind", "device": str(isolated / "data" / where)}
     good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
     docker = FakeDocker(good)
@@ -1492,8 +1489,7 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
 
 @pytest.mark.parametrize("file", ["state-a", "parent"])
 def test_a_file_at_the_bind_device_stops_up(isolated, good, monkeypatch, capsys, file):
-    """#250 F29: a file at the bind device's path, or above it, is a guard error, not a
-    traceback, before the keys and Compose."""
+    """#250 F29: a file at or above the bind device's path is a guard error, before Compose."""
     data = isolated / "data"
     device = data / "parent" / "state-a" if file == "parent" else data / "state-a"
     data.mkdir(exist_ok=True)
@@ -1622,8 +1618,7 @@ def test_a_resource_of_another_project_stops_every_command(
 
 
 def test_purge_keeps_the_data_while_a_volume_survives(isolated, good, monkeypatch, capsys):
-    """#250 F3: Compose only warns about a volume in use, so a purge that leaves one fails
-    and keeps ppe/data/ until a purge has removed it."""
+    """#250 F3: a purge leaving a volume in use (Compose only warns) fails, keeping ppe/data/."""
     docker = FakeDocker(good)
     docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
     (isolated / "data" / "ollama").mkdir()
@@ -2217,8 +2212,7 @@ def test_a_purge_that_loses_its_lock_keeps_a_new_up_s_mark_and_the_data(
 
 
 def test_a_command_waits_for_the_lock(isolated, good, daemon_lock, monkeypatch, capsys):
-    """#250 F35: a purge started while another command holds the lock waits, and runs
-    nothing of its own on Docker until that lock is released."""
+    """#250 F35: a purge waits for another command's lock, running nothing on Docker till then."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     daemon_lock.other = True
