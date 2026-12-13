@@ -2869,7 +2869,7 @@ command output, and never just says "tests pass".
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
     (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
     Docker's removal of a bind-backed volume leaves the device's files, so a device
-    elsewhere would keep the volume's data, and its first-init record, past a `purge`
+    elsewhere would keep the volume's data past a `purge`
     (`up` makes the device again); the device is a directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
@@ -2896,7 +2896,7 @@ command output, and never just says "tests pass".
   hash again just before `compose up`, and starts the PPE from that file. Docker gets the
   path the guard checked, so a symlink swapped in afterwards can't redirect a mount. The
   file differs from the checked configuration in one way: `state-a` is an external volume
-  of the same name, which `up` itself creates from the checked driver and options.
+  of the same name, which `up` itself creates from the checked driver.
 
   **Known limit.** A real path names a directory but doesn't pin it. If an ancestor
   directory of a bind source is replaced by a symlink after the check and before Docker
@@ -2942,7 +2942,7 @@ command output, and never just says "tests pass".
       device: the state directory must be root's, with no group or other permissions, and a
       device that a launcher without root makes is its own, which the sidecar, with every
       capability dropped, can neither use nor change. The sidecar must mount it, writable
-      and whole, at its state directory, with nothing else mounted there, so the volume
+      and whole, at its state directory, with nothing else mounted there or below it, so the volume
       whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
       external, so if a `purge` removes it before `compose up`, `compose up` fails
       instead of making one without the label. If a `purge` removes it after Compose's

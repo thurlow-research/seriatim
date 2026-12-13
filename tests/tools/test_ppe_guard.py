@@ -775,8 +775,8 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert docker.compose_verbs() == ["config", "up", "ps"] + ["exec"] * len(g.MODELS)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
-    # Then its mark goes, and the check that the volumes went (#250 F3, F30).
-    assert "--volumes" in docker.calls[-4] and docker.calls[-2][:3] == ("docker", "volume", "rm")
+    # The check that the volumes went, then the mark goes (#250 F3, F30).
+    assert "--volumes" in docker.calls[-4] and docker.calls[-1][:3] == ("docker", "volume", "rm")
     assert not docker.recorded and not docker.marks
 
 
@@ -829,8 +829,61 @@ def test_a_malformed_first_init_label_stops_up(isolated, good, monkeypatch, caps
     docker.labelled, docker.nonce = True, nonce
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert f"{g.FIRST_INIT_LABEL} label is {nonce!r}" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert f"{g.FIRST_INIT_LABEL} label is {nonce!r}" in err and "purge the PPE" in err
+    assert ("docker", "rm", "--force", "node-a-0") in docker.calls
     assert not any(c[:2] == ("docker", "exec") for c in docker.calls)
+
+
+def test_a_purge_that_leaves_the_state_volume_keeps_its_mark(isolated, good, monkeypatch):
+    """#250 F30: a purge that fails with the state volume still there (in use) keeps the mark,
+    so the volume's lost state still stays offline afterwards."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    docker.in_use = True
+    assert g.main(["purge", "--ci"]) == 1
+    assert docker.marks == {g.INITIALISED_MARK + docker.nonce}
+    docker.in_use = False
+    docker.written = docker.recorded = False
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 1
+    assert not any("init-state" in c for c in docker.calls)
+
+
+def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
+    isolated, good, monkeypatch
+):
+    """#250 F30: an `up` that makes the state volume again after this purge's check keeps its
+    mark: the purge removes no mark while a state volume exists."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    rmtree = shutil.rmtree
+    docker.marks.add(g.INITIALISED_MARK + "1" * 16)
+    real = docker.__call__
+
+    def overlapping(*cmd, capture=False):
+        out = real(*cmd, capture=capture)
+        if cmd[:3] == ("docker", "volume", "ls") == docker.calls[-2][:3]:
+            docker.volumes.add(g.STATE_NAME)  # an overlapping `up`, after the left check
+            out += f"{g.STATE_NAME}\t{g.PROJECT}\n"
+        return out
+
+    monkeypatch.setattr(g, "run", overlapping)
+    monkeypatch.setattr(g.shutil, "rmtree", rmtree)
+    assert g.main(["purge", "--ci"]) == 0
+    assert docker.marks == {g.INITIALISED_MARK + "1" * 16}
+
+
+def test_an_existing_state_volume_with_a_bind_device_stops_up(isolated, good, monkeypatch, capsys):
+    """#250 F33: a state volume made with a bind device before the rule is not reused."""
+    docker = FakeDocker(good)
+    docker.volumes.add(g.STATE_NAME)
+    docker.options[g.STATE_NAME] = {"type": "none", "o": "bind", "device": "/x"}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert f"{g.STATE_NAME} has a bind device, /x" in capsys.readouterr().err
+    assert docker.compose_verbs() == ["config"]
 
 
 @pytest.mark.parametrize("answer", ["", "True\n", "kept and more\n", "initialised\nxyz\n"])
@@ -1355,6 +1408,9 @@ def test_node_a_must_mount_the_state_volume_at_its_state_directory(good, ppe, ed
     [
         {"type": "tmpfs", "target": "/var/lib/seriatim/.ppe-initialised"},
         "/x:/var/lib/seriatim",  # the short form
+        {"type": "tmpfs", "target": "//var/lib/seriatim/.ppe-initialised"},
+        {"type": "tmpfs", "target": "/var/lib/x/../seriatim/node-state.json"},
+        {"type": "tmpfs", "target": "var/lib/seriatim"},
     ],
 )
 def test_nothing_else_may_be_mounted_over_the_state_directory(good, ppe, extra):
