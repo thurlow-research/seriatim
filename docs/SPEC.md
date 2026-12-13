@@ -2937,10 +2937,18 @@ command output, and never just says "tests pass".
       external, so if a `purge` removes it before `compose up`, `compose up` fails
       instead of making one without the label. If a `purge` removes it after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
-      at all; neither `up` nor Compose makes one like that, so `up` takes it as new and
-      initialises it, and `up` and `purge` take it as the project's own, not another's (a
-      volume made by hand under that name is taken the same way). With a configured bind
-      device it is in Docker's own storage instead, so `up` stops until a `purge`. `up`
+      at all. A volume's name alone says nothing of where it came from, so a volume or
+      network with no labels is never taken as the project's: `up`, `down` and `purge`
+      refuse one that exists when they begin. If the `up` that created the volume finds the
+      sidecar mounting one with no labels, it is Docker's replacement, new and empty: `up`
+      removes it with the sidecar's container and stops, and the next `up` creates the
+      volume afresh and initialises it. A no-label volume that `up` did not create is left
+      as it is and `up` stops, having removed the sidecar's container so that the volume
+      can be removed by hand. A configured bind device is inside `ppe/data/`, which
+      `purge` deletes. A `purge` from another checkout on the same daemon deletes only its
+      own `ppe/data/`, so it names the bind device it keeps; the next `up` of the checkout
+      that owns it refuses the state volume's device while it holds files and the volume
+      is missing, before writing the keys, until that checkout is purged. `up`
       names the sidecar's container before it reads the label and runs the exec in that
       container, so if the volume is replaced
       after the read, the exec fails, because Docker removes no volume a container uses.
