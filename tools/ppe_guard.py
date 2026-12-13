@@ -652,15 +652,11 @@ def ownership_refusals(config: dict) -> list[str]:
 
 
 def create_state_volume(config: dict) -> None:
-    """Create node-a's state volume if it does not exist yet, with Compose's labels (so
-    Compose takes it as the project's own) and FIRST_INIT_LABEL, which marks it from its
-    creation on, so an `up` cut short anywhere before the record leaves a volume the next
-    `up` finishes (#250 F14). The name is the project's own: `namespace_refusals` refuses
-    any other. It gets the checked configuration's driver; `refusals` allows it no
-    `driver_opts` (#250 F19, F33), so it is in Docker's own storage. Docker reuses a volume
-    made under the name meanwhile, so the volume's labels, read after `compose up`, decide
-    what it is (`state_volume_is_new`), not this call (#250 F23). Its pending mark is made
-    first, so a labelled volume has one until its record is written (#250 F30)."""
+    """Create node-a's state volume if it is missing, with Compose's labels and
+    FIRST_INIT_LABEL, so an `up` cut short before the record leaves a volume the next `up`
+    finishes (#250 F14), and the checked driver, no `driver_opts` (#250 F19, F33). Its labels,
+    read after `compose up`, decide what it is, not this call (#250 F23). Its pending mark
+    is made first (#250 F30)."""
     name = STATE_NAME
     if name in existing("volume"):
         return
@@ -692,10 +688,8 @@ def pending_marks() -> set[str]:
 
 
 def starting_config(config: dict) -> dict:
-    """The checked configuration as `up` starts it: node-a's state volume is external, by
-    its name, so `compose up` fails on a missing one rather than making a replacement
-    without FIRST_INIT_LABEL, as a `purge` from another checkout after
-    `create_state_volume` would leave it (#250 F17). The next `up` creates it again."""
+    """The checked configuration as `up` starts it: node-a's state volume external, by its
+    name, so `compose up` fails on a missing one rather than make one unlabelled (#250 F17)."""
     config = copy.deepcopy(config)
     config.setdefault("volumes", {})[STATE_VOLUME] = {"external": True, "name": STATE_NAME}
     return config
@@ -728,11 +722,9 @@ def state_volume_labels() -> dict:
 
 def state_volume_is_new(container: str) -> str | None:
     """The FIRST_INIT_LABEL nonce of node-a's state volume, or None for an older `up`'s
-    volume with Compose's label alone (#250 F14, F30). Read after `node_a_container`, so it
-    is the volume that container mounts (#250 F18). Any other volume (another project's, or
-    unlabelled: Docker's at the mount, or one `docker volume create` reused) has an unknown
-    origin, and so has a first-init label `up` never writes: `up` removes node-a's
-    container and stops, leaving the volume as it is (#250 F17, F23, F28)."""
+    (#250 F14, F30); read after `node_a_container` (#250 F18). Any other volume, or a label
+    `up` never writes, has an unknown origin: node-a's container is removed and `up` stops,
+    leaving the volume (#250 F17, F23, F28)."""
     labels = state_volume_labels()
     owner = labels.get(OWNER_LABEL)
     if owner == PROJECT:
