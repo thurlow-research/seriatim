@@ -24,7 +24,8 @@ refuses to start if any of these holds:
   label (Compose reuses and removes by name; `down` and `purge` check both, before they run);
   a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
   driver is not `local`, or its `driver_opts` are anything but a bind of a device inside
-  ppe/; a mount type is not bind, volume or tmpfs;
+  ppe/data/ (which `purge` deletes, so a volume's data goes with it: #250 F21); a mount type
+  is not bind, volume or tmpfs;
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
   than 4 CPUs or 6 GiB (a service with no CPU or memory limit is unbounded, so it is refused
   too);
@@ -49,7 +50,10 @@ creates from the checked driver and options (`starting_config`).
 **The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
 the named volume `state-a`. `up` creates it, if it is missing, with the label
 `org.seriatim.ppe.first-init` and the configured driver options, and starts Compose with it
-as external, so Compose never makes one without the label (#250 F17, F19). After `compose
+as external, so Compose never makes one without the label (#250 F17, F19). A `purge` after
+Compose's check and before node-a's container is created leaves Docker to make the volume at
+the mount, with no labels at all; neither `up` nor Compose makes one like that, so `up` takes
+it as new, and `up` and `purge` take it as the project's own (#250 F17). After `compose
 up`, one exec in node-a's container, named before the label is read, so it mounts the volume
 whose label is read (#250 F18), looks in the volume for
 `.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
@@ -68,8 +72,9 @@ written, makes the next `up` only recheck the state. A failed restart of node-a 
 file was written leaves the state; the next `up`'s forced recreate restarts node-a. The check,
 init-state and the write are one exec, so a purge and a new `up` overlapping it cannot get
 the record written into the new volume (#250 F15). A volume made before the record existed
-has neither the label nor the record: a valid state is rechecked and kept, and a lost or
-unreadable one stops `up` until a `purge`, as a lost state is never re-initialised (#250 F14).
+has Compose's labels but neither the first-init label nor the record: a valid state is
+rechecked and kept, and a lost or unreadable one stops `up` until a `purge`, as a lost state
+is never re-initialised (#250 F14).
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -126,6 +131,7 @@ PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
 OWNER_LABEL = "com.docker.compose.project"
 STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
+STATE_NAME = f"{PROJECT}_{STATE_VOLUME}"  # its Docker name; namespace_refusals allows no other
 STATE_DIR = "/var/lib/seriatim"  # where compose.yaml mounts the state volume in node-a
 # The record of a finished first initialisation: a regular file in the state volume, written
 # once init-state has succeeded, so it goes with the volume (#250 F12, F13).
@@ -159,9 +165,9 @@ if k == "file":
     print("kept")
     sys.exit(0)
 if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent":
-    sys.exit("the state volume has no first-init label (it predates the record, or a purge "
-             "replaced it during an up) and no state; it stays offline (SPEC REQ-19a): "
-             "purge the PPE to start it afresh")
+    sys.exit("the state volume has Compose's labels but no first-init label (it predates the "
+             "record, or an older checkout's up made it) and no state; it stays offline (SPEC "
+             "REQ-19a): purge the PPE to start it afresh")
 sys.stdout.flush()
 done = subprocess.run([sys.executable, *{init_args!r}])
 if done.returncode:
@@ -346,7 +352,9 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
         if not (known and bind and device):
             out.append(f"volume {name}: driver_opts {opts}; only a bind inside ppe/ is allowed")
         else:
-            out += _host_path(f"volume {name}: bind device", device, root)
+            # Inside ppe/data/, which `purge` deletes: Docker's removal of a bind-backed volume
+            # leaves its device's files, so one elsewhere would outlive a purge (#250 F21).
+            out += _host_path(f"volume {name}: bind device", device, root / "data", "ppe/data/")
     for kind in ("configs", "secrets"):
         for name, item in sorted((config.get(kind) or {}).items()):
             f = (item or {}).get("file")
@@ -376,10 +384,11 @@ def namespace_refusals(config: dict) -> list[str]:
     return out
 
 
-def _host_path(what: str, path: str, root: Path) -> list[str]:
-    """Refuse a host path outside ppe/, or one Compose would interpolate again at `up`."""
+def _host_path(what: str, path: str, root: Path, where: str = "ppe/") -> list[str]:
+    """Refuse a host path outside `root` (`where`), or one Compose would interpolate again at
+    `up`."""
     if not _inside(path, root):
-        return [f"{what} {path} is outside ppe/"]
+        return [f"{what} {path} is outside {where}"]
     if "$" in path:
         return [f"{what} {path} contains '$', which Compose would interpolate at up"]
     return []
@@ -557,6 +566,8 @@ def ownership_refusals(config: dict) -> list[str]:
     for kind, label in (("networks", "network"), ("volumes", "volume")):
         found = existing(label)
         for key, name in _named(config, kind):
+            if name == STATE_NAME and found.get(name) == "" and not state_volume_labels():
+                continue  # Docker made it at node-a's mount: the project's own (#250 F17)
             if name in found and found[name] != PROJECT:
                 owner = found[name] or "no Compose project"
                 out.append(f"{label} {key}: {name} exists already and belongs to {owner}")
@@ -570,7 +581,7 @@ def create_state_volume(config: dict) -> None:
     `up` finishes (#250 F14). The name is the project's own: `namespace_refusals` refuses
     any other. It gets the checked configuration's driver and `driver_opts` (a bind inside
     ppe/, which `refusals` allows), so its storage is the configured one (#250 F19)."""
-    name = f"{PROJECT}_{STATE_VOLUME}"
+    name = STATE_NAME
     if name not in existing("volume"):
         vol = (config.get("volumes") or {}).get(STATE_VOLUME) or {}
         labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
@@ -589,10 +600,7 @@ def starting_config(config: dict) -> dict:
     without FIRST_INIT_LABEL, as a `purge` from another checkout after
     `create_state_volume` would leave it (#250 F17). The next `up` creates it again."""
     config = copy.deepcopy(config)
-    config.setdefault("volumes", {})[STATE_VOLUME] = {
-        "external": True,
-        "name": f"{PROJECT}_{STATE_VOLUME}",
-    }
+    config.setdefault("volumes", {})[STATE_VOLUME] = {"external": True, "name": STATE_NAME}
     return config
 
 
@@ -606,11 +614,9 @@ def node_a_container(effective: Path) -> str:
     return out[0]
 
 
-def state_volume_is_ups() -> bool:
-    """Whether node-a's state volume has FIRST_INIT_LABEL. Read after `node_a_container`, so
-    it describes the volume that container mounts (#250 F18). One without the label was made
-    before the record existed, or by an older checkout's `up`."""
-    name = f"{PROJECT}_{STATE_VOLUME}"
+def state_volume_labels() -> dict:
+    """The labels of node-a's state volume (`{}` for none at all)."""
+    name = STATE_NAME
     out = run("docker", "volume", "inspect", "--format", "{{json .Labels}}", name, capture=True)
     try:
         labels = json.loads(out)
@@ -620,7 +626,20 @@ def state_volume_is_ups() -> bool:
         labels = {}
     if not isinstance(labels, dict):
         raise GuardError(f"{name}'s labels came back as {out!r}")
-    return labels.get(FIRST_INIT_LABEL) == "1"
+    return labels
+
+
+def state_volume_is_new() -> bool:
+    """Whether node-a's state volume is one whose first initialisation `up` may run. Read after
+    `node_a_container`, so it describes the volume that container mounts (#250 F18).
+    - FIRST_INIT_LABEL: `create_state_volume` made it.
+    - No label at all: Docker made it when it created node-a's container, because a `purge`
+      removed the volume after Compose had checked it was there (#250 F17). Neither `up` nor
+      Compose makes a volume without labels, so it is new, and empty.
+    - Compose's labels without FIRST_INIT_LABEL: an older `up` made it, before the record
+      existed (#250 F14), or an older checkout's `up` did."""
+    labels = state_volume_labels()
+    return not labels or labels.get(FIRST_INIT_LABEL) == "1"
 
 
 def endpoint_ok() -> None:
@@ -676,7 +695,7 @@ def up(ci: bool) -> None:
         create_state_volume(config)
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
         container = node_a_container(effective)
-        new = state_volume_is_ups()
+        new = state_volume_is_new()
         # One exec checks the record and, with none, runs init-state and writes the record, so
         # the record lands in the volume init-state initialised (#250 F15). A new volume, or
         # one whose first initialisation was cut short, gets an online state, as an install
@@ -733,7 +752,7 @@ def purge(ci: bool) -> None:
     # Compose only warns about a volume in use, and exits 0, so a volume left is reported
     # rather than taken for gone. A purge that failed stops there: ppe/data/ (the model cache)
     # goes only with the volumes, so a retried purge removes the lot (#250 F3).
-    names = {name for _, name in _named(config, "volumes")} | {f"{PROJECT}_{STATE_VOLUME}"}
+    names = {name for _, name in _named(config, "volumes")} | {STATE_NAME}
     left = sorted(names & set(existing("volume")))
     if left:
         raise GuardError(

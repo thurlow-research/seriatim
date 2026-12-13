@@ -2867,7 +2867,9 @@ command output, and never just says "tests pass".
   - a network driver other than the default `bridge` (so `host`, `macvlan` and `ipvlan`
     are refused), or any network `driver_opts`;
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
-    (`type: none`, `o: bind`) of a device inside `ppe/`;
+    (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
+    Docker's removal of a bind-backed volume leaves the device's files, so a device
+    elsewhere would keep the volume's data, and its first-init record, past a `purge`;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
   - a sum of per-service limits above **4 CPUs or 6 GiB**, where each service counts once
     for every container its `scale` or `deploy.replicas` starts;
@@ -2932,7 +2934,11 @@ command output, and never just says "tests pass".
       and the configured driver and options, and runs `seriatim-node init-state` in it, so
       the sidecar starts online; `purge` deletes it. `up` gives Compose the volume as
       external, so if a `purge` removes it before `compose up`, `compose up` fails
-      instead of making one without the label. `up` names the sidecar's container before
+      instead of making one without the label. If a `purge` removes it after Compose's
+      check, Docker makes it again when it creates the sidecar's container, with no labels
+      at all; neither `up` nor Compose makes one like that, so `up` takes it as new and
+      initialises it, and `up` and `purge` take it as the project's own, not another's.
+      `up` names the sidecar's container before
       it reads the label and runs the exec in that container, so if the volume is replaced
       after the read, the exec fails, because Docker removes no volume a container uses.
       The record that the first initialisation finished is `.ppe-initialised`, a
@@ -2948,7 +2954,7 @@ command output, and never just says "tests pass".
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves
       the state; the next `up` recreates the sidecar. A volume made before the record existed
-      has neither the label nor the record: a valid state is rechecked and kept, and a lost or
+      has Compose's labels but neither the first-init label nor the record: a valid state is rechecked and kept, and a lost or
       unreadable one stops `up` until a `purge`, rather than being re-initialised.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin

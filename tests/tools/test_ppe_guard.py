@@ -247,7 +247,7 @@ S = "services"
             lambda c: c["volumes"].update(
                 v={"driver_opts": {"type": "none", "o": "bind", "device": "/etc"}}
             ),
-            "volume v: bind device /etc is outside ppe/",
+            "volume v: bind device /etc is outside ppe/data/",
         ),
         # The rest are allowlists too: volume drivers and options, network drivers, mounts.
         (
@@ -454,6 +454,10 @@ class FakeDocker:
         self.during_first_init = None  # called inside the first-init exec, as a race would
         self.after_create = None  # called once `up` has made the state volume (#250 F17)
         self.after_inspect = None  # called once its labels are read (#250 F18)
+        # Called in `compose up` after Compose's external-volume check, before Docker mounts
+        # the volume in node-a's new container; a volume missing then is made, unlabelled.
+        self.at_mount = None
+        self.bare = False  # the state volume has no labels at all: Docker made it (#250 F17)
         self.record_answer: str | None = None  # what the first-init step prints, if not this
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
@@ -467,19 +471,27 @@ class FakeDocker:
             return self.context + "\n"
         if cmd[:3] == ("docker", "volume", "rm"):
             self.volumes.discard(cmd[-1])
-            self.written = self.recorded = self.labelled = False
+            self.written = self.recorded = self.labelled = self.bare = False
             return ""
         if cmd[:3] == ("docker", "volume", "create"):
             assert cmd[-1] == f"{g.PROJECT}_{g.STATE_VOLUME}" and cmd[-1] not in self.volumes
             self.volumes.add(cmd[-1])
             self.generation += 1
-            self.labelled = f"{g.FIRST_INIT_LABEL}=1" in cmd
+            self.labelled, self.bare = f"{g.FIRST_INIT_LABEL}=1" in cmd, False
             hook, self.after_create = self.after_create, None
             if hook:
                 hook()
             return cmd[-1] + "\n"
         if cmd[:3] == ("docker", "volume", "inspect"):
+            owner = self.foreign.get(f"volume {cmd[-1]}")
+            if owner is not None:  # another's: some label, but not this project's
+                return (
+                    json.dumps({"org.example.app": "x"} | ({g.OWNER_LABEL: owner} if owner else {}))
+                    + "\n"
+                )
             assert cmd[-1] in self.volumes
+            if self.bare:
+                return "null\n"  # what Docker prints for a volume with no labels
             labels = {g.OWNER_LABEL: g.PROJECT}
             if self.labelled:
                 labels[g.FIRST_INIT_LABEL] = "1"
@@ -499,7 +511,8 @@ class FakeDocker:
             theirs = [
                 (n.partition(" ")[2], o) for n, o in self.foreign.items() if n.startswith(cmd[1])
             ]
-            return "".join(f"{n}\t{o}\n" for n, o in [(v, g.PROJECT) for v in mine] + theirs)
+            owner = "" if self.bare and cmd[1] == "volume" else g.PROJECT
+            return "".join(f"{n}\t{o}\n" for n, o in [(v, owner) for v in mine] + theirs)
         if cmd[:2] == ("docker", "exec"):
             generation = self.generation
             hook, self.during_first_init = self.during_first_init, None
@@ -538,7 +551,7 @@ class FakeDocker:
             down = json.loads(Path(cmd[cmd.index("-f") + 1]).read_text())
             assert not (down.get("volumes") or {}).get(g.STATE_VOLUME, {}).get("external")
             self.volumes.clear()
-            self.written = self.recorded = self.labelled = False
+            self.written = self.recorded = self.labelled = self.bare = False
         if cmd[6:7] == ("ps",):
             assert cmd[7:] == ("-q", "node-a")
             return f"node-a-{self.generation}\n"
@@ -548,6 +561,16 @@ class FakeDocker:
                 raise g.GuardError("docker compose ... exited 1: external volume not found")
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up makes it, unlabelled
             self.generation += 1
+        if "up" in cmd and "node-a" not in cmd:
+            hook, self.at_mount = self.at_mount, None
+            if hook:
+                hook()
+            if f"{g.PROJECT}_{g.STATE_VOLUME}" not in self.volumes:
+                # Docker makes a missing named volume when it creates the container that
+                # mounts it, with no labels at all.
+                self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+                self.generation += 1
+                self.bare, self.labelled = True, False
         if "up" in cmd:
             where = "restart" if "node-a" in cmd else "up"
             if self.interrupt_at == where:
@@ -614,10 +637,12 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     # node-a reads the new keys; an older PPE's fwd-a is removed.
     assert up[7:] == ("-d", "--wait", "--force-recreate", "--remove-orphans")
     started = docker.started
-    assert started["config"] == g.starting_config(g.resolve_binds(good))
-    # node-a's state volume is external to Compose, so it makes no unlabelled one (#250 F17).
+    # The checked configuration, but for node-a's state volume, which is external to Compose,
+    # so it makes no unlabelled one (#250 F17). Built here, not with starting_config (F22).
     state = {"external": True, "name": f"{g.PROJECT}_{g.STATE_VOLUME}"}
-    assert started["config"]["volumes"][g.STATE_VOLUME] == state
+    expected = g.resolve_binds(good)
+    expected["volumes"][g.STATE_VOLUME] = state
+    assert started["config"] == expected
     for c in docker.calls[-len(g.MODELS) :]:
         assert c[c.index("-f") + 1] == str(started["path"])
     pulled = [c[-1] for c in docker.calls if "pull" in c]
@@ -941,21 +966,74 @@ def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, a
     assert docker.compose_verbs() == ["config", "up", "ps"]  # read after, of the volume mounted
 
 
-def test_a_volume_without_labels_is_an_older_one(isolated, good, monkeypatch):
-    """`docker volume inspect` prints `null` for a volume with no labels at all."""
+def test_a_volume_with_compose_s_labels_only_is_an_older_one(isolated, good, monkeypatch):
+    """#250 F14: Compose's labels without the first-init label: an older `up` made it."""
     docker = FakeDocker(good)
     docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
     docker.written = True
-    real = docker.__call__
-
-    def labels(*cmd, capture=False):
-        if cmd[:3] == ("docker", "volume", "inspect"):
-            return "null\n"
-        return real(*cmd, capture=capture)
-
-    monkeypatch.setattr(g, "run", labels)
+    monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
-    assert any(c[-1] == "existing" for c in docker.calls)
+    assert any(c[:2] == ("docker", "exec") and c[-1] == "existing" for c in docker.calls)
+
+
+def test_a_volume_without_labels_is_new_and_the_project_s(isolated, good, monkeypatch):
+    """#250 F17: `docker volume inspect` prints `null` for a volume with no labels at all,
+    which only Docker makes, at a mount. `up` and `purge` take it as the project's own, and
+    `up` as new: it initialises one with no state."""
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
+    docker.bare = True
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    assert any(c[:2] == ("docker", "exec") and c[-1] == "new" for c in docker.calls)
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.recorded and docker.written
+    assert g.main(["purge", "--ci"]) == 0
+    assert not docker.volumes
+
+
+def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypatch):
+    """#250 F17: a purge (from another checkout) removes the state volume after Compose has
+    checked the external volume is there, and before Docker mounts it in node-a's new
+    container, so Docker makes a new one with no labels. `up` takes the volume node-a mounts
+    as new and initialises it; the next `up` leaves it alone, and a `purge` removes it."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+
+    def purge():
+        assert g.main(["purge", "--ci"]) == 0
+
+    docker.at_mount = purge
+    assert g.main(["up", "--ci"]) == 0
+    assert docker.bare and not docker.labelled
+    first_init = next(c for c in docker.calls if c[:2] == ("docker", "exec"))
+    assert first_init[2] == "node-a-2" and first_init[-1] == "new"  # the replacement's
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.recorded and docker.written
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert not any("init-state" in c for c in docker.calls)
+    assert docker.recorded
+    assert g.main(["purge", "--ci"]) == 0
+    assert not docker.volumes and not (isolated / "data").exists()
+
+
+def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
+    """#250 F21: Docker's removal of a bind-backed volume leaves its device's files. `purge`
+    deletes ppe/data/, so only a device inside it goes with the volume; one elsewhere in
+    ppe/ would keep the state and its record past a purge."""
+    for where, ok in ((ppe / "state-a", False), (ppe / "data" / "state-a", True)):
+        where.mkdir()
+        opts = {"type": "none", "o": "bind", "device": str(where)}
+        config = change(
+            good, lambda c, o=opts: c["volumes"].update({g.STATE_VOLUME: {"driver_opts": o}})
+        )
+        problems = refused(g.resolve_binds(config), ppe)
+        assert problems == (
+            []
+            if ok
+            else [f"volume state-a: bind device {os.path.realpath(where)} is outside ppe/data/"]
+        )
 
 
 def test_a_failed_first_init_keeps_what_it_wrote(isolated, good, monkeypatch, capsys):
