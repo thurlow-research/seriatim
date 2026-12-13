@@ -30,10 +30,10 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   `Enforced: no`.
 - **Obligations can't silently shrink** (pull requests only). Against the base commit:
   - every ID that disappears needs a PR-body line `TD-ID-REMOVED: <ID> - <reason>`;
+  - so does an ID an enforced base TD listed that the PR moves into a TD at 'Enforced: no',
+    even while its test passes (a later PR could drop the test unseen);
   - a TD that main has as `Enforced: yes` and the PR turns to `no` or deletes needs a line
     `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
-  - an ID an enforced base TD listed, which the PR moves into a TD at 'Enforced: no', keeps
-    its requirement: it needs a passing test or a `TD-ID-REMOVED` line.
   The separator may be " - " or " — ". A base TD written before this check existed has no
   'Enforced:' line and counts as 'Enforced: no'. The human-proxy confirms each waiver at
   review. On a push to main both checks are skipped with a notice: main changes only by pull
@@ -233,9 +233,9 @@ def waivers(body: str) -> dict[str, dict[str, str]]:
     return found
 
 
-def shrink_errors(base: list[TD], head: list[TD], body: str, passed: set[str]) -> list[str]:
-    """Removed IDs, enforced IDs moved out of enforcement with no passing test, and
-    turned-off enforcement, each without a PR-body waiver."""
+def shrink_errors(base: list[TD], head: list[TD], body: str) -> list[str]:
+    """Removed IDs, enforced IDs moved out of enforcement, and turned-off enforcement,
+    each without a PR-body waiver."""
     w = waivers(body)
     errors = []
     head_owner = {tid: td for td in head for tid in td.ids}
@@ -251,12 +251,11 @@ def shrink_errors(base: list[TD], head: list[TD], body: str, passed: set[str]) -
                     f"'TD-ID-REMOVED: {tid} - <reason>'"
                 )
             elif td.enforced and now_in.name != td.name and not now_in.enforced:
-                if tid not in passed:
-                    errors.append(
-                        f"{tid} moved from {td.name} ('Enforced: yes' on the base) to "
-                        f"{now_in.name} ('Enforced: no') and has no passing test; keep it "
-                        f"passing or add a PR-body line 'TD-ID-REMOVED: {tid} - <reason>'"
-                    )
+                errors.append(
+                    f"{tid} moved from {td.name} ('Enforced: yes' on the base) to "
+                    f"{now_in.name} ('Enforced: no'), so nothing requires its test any more; "
+                    f"add a PR-body line 'TD-ID-REMOVED: {tid} - <reason>'"
+                )
         now = head_by_name.get(td.name)
         if td.enforced and (now is None or not now.enforced):
             if td.name not in w["TD-ENFORCEMENT-OFF"]:
@@ -328,8 +327,7 @@ def main(argv: list[str] | None = None) -> int:
             base = env.get("BASE_SHA", "")
             if not SHA_RE.fullmatch(base):
                 raise CheckError("BASE_SHA must be a 40-character commit SHA")
-            base_tds = load_base_tds(base, a.td_dir)
-            errors += shrink_errors(base_tds, tds, pr_body(env), set(passed))
+            errors += shrink_errors(load_base_tds(base, a.td_dir), tds, pr_body(env))
         elif event == "push":
             print(
                 "::notice::push to main: the removal and enforcement checks run on pull "

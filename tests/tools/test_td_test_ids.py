@@ -331,12 +331,12 @@ def test_base_td_without_flag_is_not_ratcheted(tmp_path, monkeypatch, capsys):
     "cases, body, code",
     [
         (PASSING[:1], "", 1),
-        (PASSING[:1], "TD-ID-REMOVED: C2 - now a PPE-only check", 0),
-        (PASSING, "", 0),
         ([("a", ["C1"], None), ("b", ["C2"], "skipped")], "", 1),
+        (PASSING, "", 1),  # passing now, but a later PR could drop the test unseen
+        (PASSING[:1], "TD-ID-REMOVED: C2 - now a PPE-only check", 0),
     ],
 )
-def test_moving_an_enforced_id_out_of_enforcement_keeps_it(
+def test_moving_an_enforced_id_out_of_enforcement_needs_a_waiver(
     base_repo, monkeypatch, capsys, cases, body, code
 ):
     # #254 F36-A: C2 moves from enforced TD-slice-1 to TD-slice-0a at 'Enforced: no'.
@@ -372,7 +372,8 @@ def test_an_unreadable_body_file_fails(base_repo, monkeypatch, capsys):
 @needs_git
 @pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="the step is bash")
 def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
-    # #254 F23-B: run ci.yml's own step script, as the ubuntu runner does.
+    # #254 F23-B: run ci.yml's own step script, as the ubuntu runner does. The overflow is
+    # Linux's (131,072 bytes per environment string), so the ubuntu leg is the one that bites.
     import yaml
 
     repo, base = base_repo

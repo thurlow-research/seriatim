@@ -3138,16 +3138,16 @@ command output, and never just says "tests pass".
     - **Obligations can't silently shrink** (pull requests only), against the base commit:
       - an ID that disappears fails unless the PR body has a line
         `TD-ID-REMOVED: <ID> - <reason>`;
-      - an ID that an enforced base TD lists and the PR moves into a TD at `Enforced: no`
-        keeps its requirement: it fails without a passing test, unless the PR body has a
-        `TD-ID-REMOVED` line for it (#254);
+      - so does an ID that an enforced base TD lists and the PR moves into a TD at
+        `Enforced: no`, even while its test passes, since a later PR could drop the test
+        unseen (#254);
       - a TD that is `Enforced: yes` on the base and turns `no`, or is deleted, fails unless
         the PR body has a line `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
 
       The separator may be ` - ` or ` — `. The human-proxy confirms each waiver at review.
-      The PR body reaches the script only as a file, whose path `PR_BODY_FILE` gives
-      through `env:`; never interpolated into a command, and never as an environment value,
-      which a long body overflows (#254). The job reads the pull
+      The PR body reaches the script only as the file `gh api` wrote, whose path the step
+      exports as `PR_BODY_FILE`: never interpolated into a command, and never as an
+      environment value, which a long body overflows (#254). The job reads the pull
       request's current body from the API when it runs, not the event's copy, so after
       adding a waiver line, re-running the failed jobs of the head's run re-checks it
       (`ci.yml` doesn't run on `edited`, so a body edit never starts a second run; #239).
