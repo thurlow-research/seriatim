@@ -256,10 +256,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           NEEDS: ${{ toJSON(needs) }}
+        # The body goes as a file: a long one overflows an environment value (#254).
         run: |
-          PR_BODY=""
-          if [ -f "$RUNNER_TEMP/pr-body.txt" ]; then PR_BODY="$(cat "$RUNNER_TEMP/pr-body.txt")"; fi
-          export PR_BODY
+          if [ -f "$RUNNER_TEMP/pr-body.txt" ]; then export PR_BODY_FILE="$RUNNER_TEMP/pr-body.txt"; fi
           python3 -I tools/ci/td_test_ids.py \
             --junit "$RUNNER_TEMP/junit/junit.xml" \
             --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"

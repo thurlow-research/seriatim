@@ -13,7 +13,8 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   all fail.
 - **Enforcement.** Each TD carries exactly one line `Enforced: yes` or `Enforced: no` in its
   first 20 lines; a missing line or any other value fails. The TD's slice comes from its file
-  name (`TD-slice-1.md` is S1) and must have a row in ADR-001 §10. For an enforced TD, every ID
+  name (`TD-slice-1.md` is S1) and must have a row in ADR-001 §10's slice-plan table (a
+  row elsewhere in the ADR doesn't count). For an enforced TD, every ID
   needs a passing test; for one that isn't, the job prints a notice.
 - **Discharge by execution.** IDs are read from every JUnit file given: in CI, the ubuntu
   `test` leg's (`junit-test-ubuntu`) and the `ppe` job's (`junit-ppe`), from the same run.
@@ -31,13 +32,18 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   - every ID that disappears needs a PR-body line `TD-ID-REMOVED: <ID> - <reason>`;
   - a TD that main has as `Enforced: yes` and the PR turns to `no` or deletes needs a line
     `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
+  - an ID an enforced base TD listed, which the PR moves into a TD at 'Enforced: no', keeps
+    its requirement: it needs a passing test or a `TD-ID-REMOVED` line.
   The separator may be " - " or " — ". A base TD written before this check existed has no
   'Enforced:' line and counts as 'Enforced: no'. The human-proxy confirms each waiver at
   review. On a push to main both checks are skipped with a notice: main changes only by pull
   request, whose run enforced them, and a merge commit's first-parent diff would show the very
   removal the pull request waived.
 
-Environment: EVENT (`pull_request` or `push`), BASE_SHA (pull requests), PR_BODY, NEEDS.
+Environment: EVENT (`pull_request` or `push`), BASE_SHA (pull requests), NEEDS, and
+PR_BODY_FILE: the path of a file holding the PR body. The body comes as a file, not as an
+environment value, because a long body exceeds Linux's per-string limit and stops the step
+before Python starts (#254).
 """
 
 from __future__ import annotations
@@ -49,6 +55,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,6 +66,7 @@ ID_RE = re.compile(r"^[A-Z]{1,4}(?:-[A-Z]{1,6})?[0-9]{1,3}[a-z]?$")
 ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
 ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*", re.M)
+ADR_PLAN_RE = re.compile(r"^## 10\. .*?(?=^## |\Z)", re.M | re.S)
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -135,10 +143,18 @@ def check_unique(tds: list[TD]) -> None:
             seen[tid] = td.name
 
 
+def plan_slices(adr_text: str) -> set[str]:
+    """The slices with a row in ADR-001 §10 (the slice plan), and nowhere else."""
+    m = ADR_PLAN_RE.search(adr_text)
+    if not m:
+        raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
+    return set(ADR_ROW_RE.findall(m.group(0)))
+
+
 def load_tds(td_dir: Path, adr: Path) -> list[TD]:
     files = sorted(td_dir.glob("TD-slice-*.md"))
     tds = [parse_td(p.name, p.read_text(encoding="utf-8")) for p in files]
-    slices = set(ADR_ROW_RE.findall(adr.read_text(encoding="utf-8")))
+    slices = plan_slices(adr.read_text(encoding="utf-8"))
     for td in tds:
         if td.slice not in slices:
             raise CheckError(f"{td.name}: slice {td.slice} has no row in ADR-001 §10")
@@ -217,19 +233,30 @@ def waivers(body: str) -> dict[str, dict[str, str]]:
     return found
 
 
-def shrink_errors(base: list[TD], head: list[TD], body: str) -> list[str]:
-    """Removed IDs and turned-off enforcement without a PR-body waiver."""
+def shrink_errors(base: list[TD], head: list[TD], body: str, passed: set[str]) -> list[str]:
+    """Removed IDs, enforced IDs moved out of enforcement with no passing test, and
+    turned-off enforcement, each without a PR-body waiver."""
     w = waivers(body)
     errors = []
-    head_ids = {tid for td in head for tid in td.ids}
+    head_owner = {tid: td for td in head for tid in td.ids}
     head_by_name = {td.name: td for td in head}
     for td in base:
-        for tid in sorted(set(td.ids) - head_ids):
-            if tid not in w["TD-ID-REMOVED"]:
+        for tid in sorted(td.ids):
+            if tid in w["TD-ID-REMOVED"]:
+                continue
+            now_in = head_owner.get(tid)
+            if now_in is None:
                 errors.append(
                     f"{tid} ({td.name}) was removed; add a PR-body line "
                     f"'TD-ID-REMOVED: {tid} - <reason>'"
                 )
+            elif td.enforced and now_in.name != td.name and not now_in.enforced:
+                if tid not in passed:
+                    errors.append(
+                        f"{tid} moved from {td.name} ('Enforced: yes' on the base) to "
+                        f"{now_in.name} ('Enforced: no') and has no passing test; keep it "
+                        f"passing or add a PR-body line 'TD-ID-REMOVED: {tid} - <reason>'"
+                    )
         now = head_by_name.get(td.name)
         if td.enforced and (now is None or not now.enforced):
             if td.name not in w["TD-ENFORCEMENT-OFF"]:
@@ -238,6 +265,17 @@ def shrink_errors(base: list[TD], head: list[TD], body: str) -> list[str]:
                     f"'TD-ENFORCEMENT-OFF: {td.name} - <reason>'"
                 )
     return errors
+
+
+def pr_body(env: Mapping[str, str]) -> str:
+    """The PR body, read from the file PR_BODY_FILE names; no file named means no body."""
+    path = env.get("PR_BODY_FILE", "")
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise CheckError(f"PR_BODY_FILE {path}: {type(e).__name__}: {e}") from e
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -290,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             base = env.get("BASE_SHA", "")
             if not SHA_RE.fullmatch(base):
                 raise CheckError("BASE_SHA must be a 40-character commit SHA")
-            errors += shrink_errors(load_base_tds(base, a.td_dir), tds, env.get("PR_BODY", ""))
+            base_tds = load_base_tds(base, a.td_dir)
+            errors += shrink_errors(base_tds, tds, pr_body(env), set(passed))
         elif event == "push":
             print(
                 "::notice::push to main: the removal and enforcement checks run on pull "

@@ -3113,7 +3113,8 @@ command output, and never just says "tests pass".
       its §9 row gives it, and the reviewer sends back a PR that doesn't discharge exactly
       those IDs, or a single-PR slice that adds files its ADR-001 §10 row names while the
       TD still says `no`. The TD's slice comes from
-      its file name (`TD-slice-1.md` is S1), and a TD whose slice has no §10 row fails.
+      its file name (`TD-slice-1.md` is S1), and a TD whose slice has no row in §10's
+      slice-plan table fails; a row elsewhere in the ADR doesn't count (#254).
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
       `tests/conftest.py`: the ubuntu `test` leg
@@ -3137,11 +3138,16 @@ command output, and never just says "tests pass".
     - **Obligations can't silently shrink** (pull requests only), against the base commit:
       - an ID that disappears fails unless the PR body has a line
         `TD-ID-REMOVED: <ID> - <reason>`;
+      - an ID that an enforced base TD lists and the PR moves into a TD at `Enforced: no`
+        keeps its requirement: it fails without a passing test, unless the PR body has a
+        `TD-ID-REMOVED` line for it (#254);
       - a TD that is `Enforced: yes` on the base and turns `no`, or is deleted, fails unless
         the PR body has a line `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
 
       The separator may be ` - ` or ` — `. The human-proxy confirms each waiver at review.
-      The PR body reaches the script only through `env:`. The job reads the pull
+      The PR body reaches the script only as a file, whose path `PR_BODY_FILE` gives
+      through `env:`; never interpolated into a command, and never as an environment value,
+      which a long body overflows (#254). The job reads the pull
       request's current body from the API when it runs, not the event's copy, so after
       adding a waiver line, re-running the failed jobs of the head's run re-checks it
       (`ci.yml` doesn't run on `edited`, so a body edit never starts a second run; #239).

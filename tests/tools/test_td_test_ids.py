@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,10 @@ hooks = load(ROOT / "tests" / "conftest.py", "td_hooks")
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
-ADR = "| slice | files |\n|---|---|\n| **S0a** Tooling | x |\n| **S1** Gate | `node/` |\n"
+ADR = (
+    "# ADR\n\n## 9. Evaluation\n\nx\n\n## 10. Slice plan\n\n| slice | files |\n|---|---|\n"
+    "| **S0a** Tooling | x |\n| **S1** Gate | `node/` |\n\n## Appendix A\n\nx\n"
+)
 
 
 def td_text(ids: list[str], enforced: str | None = "no", extra: str = "") -> str:
@@ -117,6 +121,23 @@ def test_load_tds_needs_an_adr_row_and_unique_ids(tmp_path):
         td_test_ids.load_tds(design, adr)
 
 
+def test_load_tds_reads_slice_rows_from_section_10_only(tmp_path):
+    # #254 F36-B: an S99 row outside §10's slice plan doesn't schedule TD-slice-99.
+    design, adr = (
+        tmp_path / "docs" / "design",
+        tmp_path / "docs" / "adr" / "ADR-001-architecture.md",
+    )
+    appendix = ADR + "| **S99** Appendix row | x |\n"
+    before = "## 3. Decisions\n\n| **S99** Early row | x |\n\n" + ADR
+    for text in (appendix, before):
+        write_docs(tmp_path, {"TD-slice-99.md": td_text(["Z1"])}, adr=text)
+        with pytest.raises(td_test_ids.CheckError, match="S99 has no row"):
+            td_test_ids.load_tds(design, adr)
+    write_docs(tmp_path, {"TD-slice-1.md": td_text(["C1"])}, adr=ADR.replace("## 10.", "## 11."))
+    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+        td_test_ids.load_tds(design, adr)
+
+
 # --- JUnit --------------------------------------------------------------------------------
 
 
@@ -162,8 +183,11 @@ def run(tmp_path, monkeypatch, capsys, cases, event="push", **env) -> tuple[int,
     monkeypatch.chdir(tmp_path)
     (tmp_path / "j.xml").write_text(junit(cases))
     monkeypatch.setenv("EVENT", event)
-    for k in ("BASE_SHA", "PR_BODY", "NEEDS"):
+    for k in ("BASE_SHA", "PR_BODY_FILE", "NEEDS"):
         monkeypatch.delenv(k, raising=False)
+    if "PR_BODY" in env:  # the workflow hands the body over as a file (#254 F23-B)
+        (tmp_path / "body.txt").write_text(env.pop("PR_BODY"), encoding="utf-8")
+        env["PR_BODY_FILE"] = str(tmp_path / "body.txt")
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     code = td_test_ids.main(["--junit", "j.xml"])
@@ -300,6 +324,77 @@ def test_base_td_without_flag_is_not_ratcheted(tmp_path, monkeypatch, capsys):
         tmp_path, monkeypatch, capsys, [("a", ["C1"], None)], "pull_request", BASE_SHA=base
     )
     assert code == 0
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "cases, body, code",
+    [
+        (PASSING[:1], "", 1),
+        (PASSING[:1], "TD-ID-REMOVED: C2 - now a PPE-only check", 0),
+        (PASSING, "", 0),
+        ([("a", ["C1"], None), ("b", ["C2"], "skipped")], "", 1),
+    ],
+)
+def test_moving_an_enforced_id_out_of_enforcement_keeps_it(
+    base_repo, monkeypatch, capsys, cases, body, code
+):
+    # #254 F36-A: C2 moves from enforced TD-slice-1 to TD-slice-0a at 'Enforced: no'.
+    repo, base = base_repo
+    tds = {"TD-slice-1.md": td_text(["C1"], "yes"), "TD-slice-0a.md": td_text(["C2"], "no")}
+    write_docs(repo, tds)
+    got, out = run(repo, monkeypatch, capsys, cases, "pull_request", BASE_SHA=base, PR_BODY=body)
+    assert got == code
+    if code:
+        assert "C2 moved from TD-slice-1 ('Enforced: yes' on the base) to TD-slice-0a" in out
+
+
+@needs_git
+def test_a_long_multibyte_body_is_read_whole(base_repo, monkeypatch, capsys):
+    # #254 F23-B: 135,000 bytes, over Linux's 131,072-byte limit on one environment string.
+    repo, base = base_repo
+    write_docs(repo, {"TD-slice-1.md": td_text(["C1"], "yes")})
+    body = "€" * 45000 + "\nTD-ID-REMOVED: C2 - merged into C1\n"
+    got, _ = run(repo, monkeypatch, capsys, PASSING[:1], "pull_request", BASE_SHA=base,
+                 PR_BODY=body)  # fmt: skip
+    assert got == 0
+
+
+@needs_git
+def test_an_unreadable_body_file_fails(base_repo, monkeypatch, capsys):
+    repo, base = base_repo
+    missing = str(repo / "no-such-body.txt")
+    got, out = run(repo, monkeypatch, capsys, PASSING, "pull_request", BASE_SHA=base,
+                   PR_BODY_FILE=missing)  # fmt: skip
+    assert got == 1 and "PR_BODY_FILE" in out and "FileNotFoundError" in out
+
+
+@needs_git
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="the step is bash")
+def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
+    # #254 F23-B: run ci.yml's own step script, as the ubuntu runner does.
+    import yaml
+
+    repo, base = base_repo
+    write_docs(repo, {"TD-slice-1.md": td_text(["C1"], "yes")})
+    (repo / "tools" / "ci").mkdir(parents=True)
+    shutil.copy(ROOT / "tools" / "ci" / "td_test_ids.py", repo / "tools" / "ci")
+    temp = repo / "runner-temp"
+    for sub, name in (("junit", "junit.xml"), ("junit-ppe", "junit-ppe.xml")):
+        (temp / sub).mkdir(parents=True)
+        (temp / sub / name).write_text(junit(PASSING[:1]))
+    body = "€" * 45000 + "\nTD-ID-REMOVED: C2 - merged into C1\n"
+    (temp / "pr-body.txt").write_text(body, encoding="utf-8")
+    steps = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())["jobs"][
+        "td-test-ids"
+    ]["steps"]
+    script = next(s["run"] for s in steps if s.get("name", "").startswith("Every TD test ID"))
+    env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(temp), "EVENT": "pull_request",
+           "BASE_SHA": base}  # fmt: skip
+    r = subprocess.run(["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True,
+                       text=True, check=False)  # fmt: skip
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "every check passed" in r.stdout
 
 
 # --- the td marker hook -------------------------------------------------------------------
