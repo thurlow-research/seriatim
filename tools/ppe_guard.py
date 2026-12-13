@@ -19,17 +19,13 @@ refuses to start if any of these holds:
   rest are refused), or a `deploy` key not on the deploy allowlists;
 - `network_mode` is set to anything but `service:<another service of this project>`;
 - a network or a named volume is external, or its effective name is not this project's own
-  (`seriatim-ppe_<key>`: an explicit `name:` would reuse, and `down` would remove, another
-  project's resource), or one by that name exists already with another Compose project's
-  label, or none (Compose reuses and removes by name; `down` and `purge` check both, before
-  they run);
+  (`seriatim-ppe_<key>`), or one by that name exists already with another Compose project's
+  label, or none (`down` and `purge` check both too);
   a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
-  driver is not `local`, or its `driver_opts` are anything but a bind of a device inside
-  ppe/data/ (which `purge` deletes, so a volume's data goes with it: #250 F21), in a
-  directory of its own: not ppe/data/ itself, and overlapping neither ollama, capture, config
-  or keys.json there nor any service's bind source (#250 F27), nor another volume's device
-  (#250 F31); `state-a` has any `driver_opts` (#250 F33); a mount type is not bind, volume or
-  tmpfs;
+  driver is not `local`, or its `driver_opts` are anything but a bind of a device in a
+  directory of its own inside ppe/data/, overlapping no other volume's device, bind source
+  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a mount
+  type is not bind, volume or tmpfs;
 - node-a does not mount `state-a`, writable and whole, at /var/lib/seriatim, or mounts
   anything else there or below it (#250 F32);
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
