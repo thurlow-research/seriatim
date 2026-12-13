@@ -2264,7 +2264,7 @@ def _file(mode):
     ("make", "gid", "says"),
     [
         (lambda p: os.symlink(p + ".elsewhere", p), 0, "cannot open the PPE lock"),
-        (os.mkfifo, 0, "is not a regular file"),  # and its open cannot hang
+        (lambda p: os.mkfifo(p), 0, "is not a regular file"),  # and its open cannot hang
         (_file(0o644), 0, "no wider access"),  # #250 F39: open to others
         (_file(0o660), 1, "no wider access"),  # #250 F39: another group's
     ],
