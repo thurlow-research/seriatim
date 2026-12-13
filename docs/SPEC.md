@@ -928,9 +928,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       online state with a new epoch.
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
-      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` when it
-        creates a node's state volume. An ordinary service start never runs it, so lost
-        state is never re-initialised automatically.
+      - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
+        volume with no record of a finished first initialisation that still has its pending
+        mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service
+        start, and an `up` that finds the record, never run it; an `up` that finds neither the
+        mark nor a state file stops, and the node stays offline until a `purge`. So lost state is
+        never re-initialised automatically, but for one PPE exception (§8.3): an `up` killed
+        after writing the record and before removing the mark, whose volume then loses every
+        file before the next `up`.
     - **Writes are atomic and durable.** A temporary file with a unique name
       (`node-state.json.<pid>.<random>.tmp`) in the same directory is written and fsynced, then renamed over the old one, then made durable:
       - **POSIX:** `os.replace`, then an fsync of the directory. On macOS each fsync is
@@ -1001,8 +1006,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
-      default. `ppe/ppe up` runs `init-state` when it creates the volume, then restarts
-      node-a; an existing volume is left as it is, and `ppe/ppe purge` deletes it.
+      default. `ppe/ppe up` runs `init-state` when it creates the volume, or finishes one an
+      interrupted or failed `up` left (on the conditions above and in §8.3), then restarts
+      node-a; an existing volume is otherwise left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
       where the lock directory is on a tmpfs, provided the last call succeeded. There are
       three exceptions. Two are on a power loss: after a write that failed after the rename
@@ -2850,11 +2856,26 @@ command output, and never just says "tests pass".
     reservations;
   - a `network_mode` other than `service:<another service of this project>`, such as
     `host` or `container:<name>`;
-  - an external network or an external named volume;
+  - an external network or an external named volume (refused by `up` only: Compose's
+    `down` never removes an external resource);
+  - a network or named volume whose effective name is not the project's own
+    (`seriatim-ppe_<key>`), or one that exists already with another Compose project's
+    label, or none. Compose (v5.5.1) reuses a network or volume by name at `up` and
+    removes a named volume by name at `purge` (`down --volumes`), without comparing the
+    label. `down` and `purge` render the configuration and make both checks too, before
+    they remove anything;
   - a network driver other than the default `bridge` (so `host`, `macvlan` and `ipvlan`
     are refused), or any network `driver_opts`;
   - a volume driver other than `local`, or volume `driver_opts` other than a bind
-    (`type: none`, `o: bind`) of a device inside `ppe/`;
+    (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
+    Docker's removal of a bind-backed volume leaves the device's files, so a device
+    elsewhere would keep the volume's data past a `purge`
+    (`up` makes the device again); the device is a directory of its own there: not
+    `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
+    `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
+    volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
+  - a `node-a` that does not mount `state-a`, writable and whole, at `/var/lib/seriatim`,
+    or that mounts anything else there or below it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
   - a sum of per-service limits above **4 CPUs or 6 GiB**, where each service counts once
     for every container its `scale` or `deploy.replicas` starts;
@@ -2873,7 +2894,9 @@ command output, and never just says "tests pass".
   real path once, before it checks. It writes the configuration it checked, with those real
   paths, to a file of mode 0600 in a fresh private temporary directory, checks the file's
   hash again just before `compose up`, and starts the PPE from that file. Docker gets the
-  path the guard checked, so a symlink swapped in afterwards can't redirect a mount.
+  path the guard checked, so a symlink swapped in afterwards can't redirect a mount. The
+  file differs from the checked configuration in one way: `state-a` is an external volume
+  of the same name, which `up` itself creates from the checked driver.
 
   **Known limit.** A real path names a directory but doesn't pin it. If an ancestor
   directory of a bind source is replaced by a symlink after the check and before Docker
@@ -2912,9 +2935,84 @@ command output, and never just says "tests pass".
       mounts read-only. Both are under the gitignored `ppe/data/`; no key is ever committed.
       `up` recreates the containers, so the sidecar always starts with the keys just written.
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
-      volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up` runs
-      `seriatim-node init-state` when it creates the volume, so the sidecar starts online;
-      `purge` deletes it.
+      volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
+      creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
+      and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
+      starts online; `purge` deletes it. `up`, `down` and `purge` each take the Docker
+      daemon's PPE lock just after their endpoint check and hold it to their end, so one
+      waits for another, from any checkout, socket, account or filesystem: the daemon's one
+      running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
+      rendered configuration; if Docker lacks it, a local python image, such as an older
+      checkout's node-a's, tagged or cached by digest alone, so a teardown needs no
+      registry; else pulled; no network or
+      capabilities), so exactly
+      those who can use the daemon can take it. Its stdin is the
+      command's pipe and it takes no signals, so it is removed once the command ends,
+      however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
+      Docker call is killed by then, or 30 seconds after), as does one seen created or exited
+      for 30 seconds from the first such look (a start cut short), naming it; a command whose
+      lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
+      `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark
+      survives a lost lock (a removal of `ppe/data/` already under way can still overlap).
+      Each command pins the endpoint it checked in `DOCKER_HOST`. Docker commands
+      outside the guard take no lock. Killing
+      the guard alone can leave a Docker command it started running after the lock is
+      released; stopping the whole process group, as Ctrl-C does, cannot. A `purge` then
+      cannot remove the pending mark (below) of an `up` from another checkout that makes
+      its mark and volume meanwhile. The rules below still hold for what the lock does not
+      cover: a Docker prune, or a volume removed by hand. The volume uses Docker's own storage, never a bind
+      device: the state directory must be root's, with no group or other permissions, and a
+      device that a launcher without root makes is its own, which the sidecar, with every
+      capability dropped, can neither use nor change. The sidecar must mount it, writable
+      and whole, at its state directory, with nothing else mounted there or below it, so the volume
+      whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
+      external, so if it is removed outside the lock before `compose up`, `compose up` fails
+      instead of making one without the label. If it is removed after Compose's
+      check, Docker makes it again when it creates the sidecar's container, with no labels
+      at all. A volume's name alone says nothing of where it came from, so a volume or
+      network with no labels, or another Compose project's, is never taken as the
+      project's: `up`, `down` and `purge` refuse one that exists when they begin. If the
+      sidecar mounts one after `compose up` (Docker's replacement at the mount, or one
+      that `docker volume create` reused, as Docker does for an existing name: nothing
+      tells the two apart), `up` removes the sidecar's container and stops, and never
+      initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
+      it is removed by hand (`docker volume rm`); the `up` after that creates the volume
+      afresh and initialises it. A `purge` from another checkout on the same daemon
+      deletes only its own `ppe/data/`, so it names any other volume's bind device it
+      keeps. `up` names the sidecar's container before it reads the label and runs the exec in that
+      container, so if the volume is replaced
+      after the read, the exec fails, because Docker removes no volume a container uses.
+      The record that the first initialisation finished is `.ppe-initialised`, a
+      regular file in the volume itself (anything else there stops `up`). One exec in the
+      sidecar checks for it and, with none, runs `init-state` and then writes it, so the
+      record always lands in the volume `init-state` initialised, even if a `purge` and
+      another `up` replace the volume meanwhile. It is created and removed with the volume,
+      so a `purge` that overlaps an `up`, or an `up` from another checkout on the same
+      Docker daemon, sees the same record as the volume. After `compose up`, `up` runs
+      `init-state` only on a volume without the record, so a first initialisation that is
+      cut short is finished by the next `up`, from either checkout. The first-init label's
+      value is a nonce. Just before it creates the state volume, `up` makes an empty
+      pending mark named for it (`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the
+      nonce), and removes it once the record is written. Only a labelled volume whose
+      pending mark exists gets a first initialisation, so if its files are lost later,
+      record and all, its lost state stays offline: `up` stops until a `purge`. Losing a
+      mark only withholds an initialisation: a mark that a Docker prune removes before the
+      first initialisation finishes leaves the volume offline until a `purge` if its state
+      file is missing or unusable (a valid one is rechecked and the record written). An `up`
+      cut short between the record and the mark's removal leaves the record, and the next `up`
+      removes the mark; the one gap left is a volume that loses all its files inside that
+      window, before the next `up`, which that `up` initialises again (REQ-19a's one PPE
+      exception). Once the state
+      volume is gone, `purge` removes the project's pending
+      marks, and only volumes whose name, nonce label and project label agree, never one
+      the configuration declares. Nothing is
+      rolled back, because `init-state` may have written state even if it reported a failure.
+      An `up` killed between a successful `init-state` and the record makes the next one only
+      recheck the valid state file. A failed restart of the sidecar after the record leaves
+      the state; the next `up` recreates the sidecar. A volume made before the record existed
+      has Compose's labels but neither the first-init label nor the record: a valid state
+      is rechecked and kept, and a lost or unreadable one stops `up` until a `purge`, rather
+      than being re-initialised.
     - **Every P request carries a key,** except P10's two refusal requests (one with no key,
       one with a key no table holds): the `infer` key, or the `admin` key on the admin
       routes and on the gate probe, an unknown gated pair (REQ-5). Health needs none.

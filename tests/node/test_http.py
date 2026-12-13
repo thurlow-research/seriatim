@@ -3657,10 +3657,16 @@ def test_body_stream_interruptions():
 
 
 def test_body_stream_timeout_is_idle_not_total():
-    """Four chunks 0.15 s apart take 0.6 s, past the 0.3 s timeout, and still arrive."""
-    parts = [_part(b"a"), _part(b"b"), _part(b"c"), _part(b"d", False)]
-    events, error = _stream(parts, timeout_s=0.3, every_s=0.15)
-    assert (events, error) == ([b"f", b"a", b"b", b"c", "end", b"d"], None)
+    """Chunks 0.15 s apart, together past the idle timeout, still all arrive. The timeout is
+    the gap plus `TIMING_BOUND_S`, so a CI runner's timer slip can't make one gap a stall."""
+    every_s = 0.15
+    timeout_s = every_s + TIMING_BOUND_S
+    count = int(timeout_s / every_s) + 2  # so the chunks take longer than the timeout
+    assert count * every_s > timeout_s
+    bodies = [bytes([ord("a") + i]) for i in range(count)]
+    parts = [_part(body) for body in bodies[:-1]] + [_part(bodies[-1], False)]
+    events, error = _stream(parts, timeout_s=timeout_s, every_s=every_s)
+    assert (events, error) == ([b"f", *bodies[:-1], "end", bodies[-1]], None)
 
 
 class _AnswersEarly(httpx.AsyncBaseTransport):

@@ -18,9 +18,16 @@ refuses to start if any of these holds:
   `devices`, `security_opt`, `cgroup_parent`, `sysctls`, `volumes_from`, `privileged` and the
   rest are refused), or a `deploy` key not on the deploy allowlists;
 - `network_mode` is set to anything but `service:<another service of this project>`;
-- a network or a named volume is external; a network driver is not the default `bridge`,
-  or a network has `driver_opts`; a volume driver is not `local`, or its `driver_opts` are
-  anything but a bind of a device inside ppe/; a mount type is not bind, volume or tmpfs;
+- a network or a named volume is external, or its effective name is not this project's own
+  (`seriatim-ppe_<key>`), or one by that name exists already with another Compose project's
+  label, or none (`down` and `purge` check both too);
+  a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
+  driver is not `local`, or its `driver_opts` are anything but a bind of a device in a
+  directory of its own inside ppe/data/, overlapping no other volume's device, bind source
+  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a mount
+  type is not bind, volume or tmpfs;
+- node-a does not mount `state-a`, writable and whole, at /var/lib/seriatim, or mounts
+  anything else there or below it (#250 F32);
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
   than 4 CPUs or 6 GiB (a service with no CPU or memory limit is unbounded, so it is refused
   too);
@@ -38,13 +45,20 @@ refuses to start if any of these holds:
 `up` writes the configuration it checked, with the resolved bind sources, to a file of mode
 0600 in a fresh private temporary directory, checks the file's hash again just before
 `compose up`, and starts the PPE from that file. Docker therefore gets the real paths the guard
-checked, not paths a symlink could redirect after the check.
+checked, not paths a symlink could redirect after the check. The file differs from the checked
+configuration only in `state-a`: an external volume of the same name, which `up` itself
+creates from the checked driver (`starting_config`).
 
-**The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
-the named volume `state-a`. When `up` finds no such volume, it creates it with the rest and
-then runs `seriatim-node init-state` in node-a, as a node's install step does, and restarts
-node-a so its startup read finds an online state. An existing volume is left as it is: an
-ordinary start never re-initialises lost state. `purge` deletes the volume.
+**The admin state** (SPEC REQ-19a and §8.3, which give the rules in full; TD-slice-4c §9).
+node-a's state directory is the named volume `state-a`, in Docker's own storage (#250 F32,
+F33). `up` creates it with a first-init label and a pending mark (#250 F17, F19), and after
+`compose up` one exec (#250 F18) runs `seriatim-node init-state` and writes the record
+`.ppe-initialised` in the volume (#250 F12-F15, F30) unless it is there. `purge` deletes
+the volume and the project's marks (#250 F34). Volumes not the project's are never taken
+(#250 F23, F24, F28).
+
+**The lock** (#250 F35, F37, F39-F46). `up`, `down` and `purge` hold the daemon's PPE lock,
+a running container (`lifecycle_lock`; SPEC §8.3), and pin the endpoint they checked.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -75,10 +89,13 @@ removes containers of this project that the file no longer has (an older PPE's f
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
 import os
+import posixpath
+import re
 import secrets
 import shutil
 import socket
@@ -86,21 +103,85 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import IO, cast
 
 PPE_DIR = Path(__file__).resolve().parent.parent / "ppe"
 COMPOSE_FILE = PPE_DIR / "compose.yaml"
 DATA_DIR = PPE_DIR / "data"
+DATA_OWN = ("ollama", "capture", "config", "keys.json")  # what `up` writes in ppe/data/
 ALLOWED_HOST = PPE_DIR / ".allowed-host"
 KEY_PREFIX = "seriatim_"  # seriatim-node keygen's format (TD-slice-2 §7, Q2)
 KEY_IDS = {"infer": "ppe-infer", "admin": "ppe-admin"}  # scope: key id
 PROJECT = "seriatim-ppe"
 OLLAMA_URL = "http://127.0.0.1:11434"
+OWNER_LABEL = "com.docker.compose.project"
 STATE_VOLUME = "state-a"  # node-a's persistent state directory (compose.yaml; REQ-19a)
-INIT_STATE = ("node-a", "python", "-m", "seriatim_node", "init-state")
+STATE_NAME = f"{PROJECT}_{STATE_VOLUME}"  # its Docker name; namespace_refusals allows no other
+STATE_DIR = "/var/lib/seriatim"  # where compose.yaml mounts the state volume in node-a
+# The record of a finished first initialisation: a regular file in the state volume, written
+# once init-state has succeeded, so it goes with the volume (#250 F12, F13).
+INITIALISED = f"{STATE_DIR}/.ppe-initialised"
+# On a state volume `up` created itself: such a volume without the record has not finished
+# its first initialisation. One without the label predates the record (#250 F14).
+FIRST_INIT_LABEL = "org.seriatim.ppe.first-init"
+NONCE = re.compile(r"[0-9a-f]{16}")  # FIRST_INIT_LABEL's value: one per volume `up` creates
+# An empty volume made before the state volume with this nonce, and removed once its record
+# is written: its first initialisation is still to finish (#250 F30; SPEC §8.3). It carries
+# PENDING_LABEL, with the nonce, so `purge` removes only marks (#250 F34).
+PENDING_MARK = f"{STATE_NAME}-first-init-"
+PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
+INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
+
+
+def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
+    """The program `up` runs in node-a, in one exec, so the record lands in the volume
+    init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
+    created and whose pending mark exists. It prints `kept` (the record is there) or
+    `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
+    file (#250 F16), on a volume with no state and no pending mark (an older volume, #250 F14,
+    or one whose first initialisation finished, #250 F30), or when init-state fails."""
+    return f"""\
+import os, stat, subprocess, sys
+d = {state_dir!r}
+record = os.path.join(d, ".ppe-initialised")
+def kind(p):
+    try:
+        mode = os.lstat(p).st_mode
+    except FileNotFoundError:
+        return "absent"
+    return "file" if stat.S_ISREG(mode) else "other"
+k = kind(record)
+if k == "other":
+    sys.exit(record + " is not a regular file; purge the PPE to start it afresh")
+if k == "file":
+    print("kept")
+    sys.exit(0)
+if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent":
+    sys.exit("the state volume has no state and no pending mark (its first initialisation "
+             "finished, the volume predates the record, or the mark was pruned or purged "
+             "before it finished): lost state stays "
+             "offline (SPEC REQ-19a); purge the PPE to start it afresh")
+sys.stdout.flush()
+done = subprocess.run([sys.executable, *{init_args!r}])
+if done.returncode:
+    sys.exit("init-state exited %d" % done.returncode)
+fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+os.fsync(fd)
+os.close(fd)
+fd = os.open(d, os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+print("initialised")
+"""
+
+
+# Run with `docker exec` in the node-a container `compose ps` named (#250 F18).
+FIRST_INIT = ("python", "-c", first_init_script(STATE_DIR, INIT_STATE_ARGS))
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
 MAX_MEMORY = 6 * 1024**3
@@ -176,6 +257,8 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
     """Every §8.3 rule the effective configuration breaks; empty when it may start."""
     root = Path(os.path.realpath(ppe_dir or PPE_DIR))
     out: list[str] = []
+    binds: list[str] = []  # each service's bind source, resolved
+    devices: list[tuple[str, str]] = []  # each named volume's bind device, resolved
     services = config.get("services") or {}
     if not services:
         out.append("the configuration has no services")
@@ -239,10 +322,13 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
                 out.append(f"{name}: mounts the Docker socket ({source or target})")
             elif kind == "bind":
                 out += _host_path(f"{name}: bind mount", source, root)
+                if source:
+                    binds.append(os.path.realpath(source))
     if cpus > MAX_CPUS:
         out.append(f"the CPU limits sum to {cpus:g}, above {MAX_CPUS:g}")
     if memory > MAX_MEMORY:
         out.append(f"the memory limits sum to {memory / 1024**3:.3g} GiB, above 6 GiB")
+    out += namespace_refusals(config)
     for name, net in sorted((config.get("networks") or {}).items()):
         net = net or {}
         if net.get("external"):
@@ -262,13 +348,51 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
         opts = vol.get("driver_opts") or {}
         if not opts:
             continue
+        if name == STATE_VOLUME:
+            # node-a's state directory must be root's, with no group or other bits. A
+            # launcher run without root makes a bind device its own, which node-a, with every
+            # capability dropped, can neither use nor change; Docker makes its own storage
+            # root's (#250 F33).
+            out.append(
+                f"volume {name}: driver_opts {opts}; node-a's state volume must use Docker's "
+                "own storage"
+            )
+            continue
         device = str(opts.get("device") or "")
         bind = "bind" in str(opts.get("o", "")).split(",")
         known = set(opts) <= {"type", "o", "device"} and opts.get("type") == "none"
         if not (known and bind and device):
-            out.append(f"volume {name}: driver_opts {opts}; only a bind inside ppe/ is allowed")
+            out.append(
+                f"volume {name}: driver_opts {opts}; only a bind inside ppe/data/ is allowed"
+            )
         else:
-            out += _host_path(f"volume {name}: bind device", device, root)
+            # Inside ppe/data/, which `purge` deletes: Docker's removal of a bind-backed volume
+            # leaves its device's files, so one elsewhere would outlive a purge (#250 F21).
+            where = _host_path(f"volume {name}: bind device", device, root / "data", "ppe/data/")
+            # Not ppe/data/ itself, one of `up`'s own paths in it, or a path that overlaps a
+            # service's bind source (ppe/data/node, which CI stages, among them): the volume's
+            # files would mix with theirs (#250 F27).
+            data = Path(os.path.realpath(root / "data"))
+            used = [str(data / own) for own in DATA_OWN] + binds
+            if not where and (
+                Path(os.path.realpath(device)) == data
+                or any(_inside(device, Path(u)) or _inside(u, Path(device)) for u in used)
+            ):
+                where = [
+                    f"volume {name}: bind device {device} is ppe/data/, or overlaps one of "
+                    f"up's own paths there ({', '.join(DATA_OWN)}) or a service's bind "
+                    "source; give it a directory of its own in ppe/data/"
+                ]
+            out += where
+            if not where:
+                devices.append((name, os.path.realpath(device)))
+    # Each bind device a directory of its own: one inside another volume's would mix the two
+    # volumes' files (#250 F31).
+    for i, (a, da) in enumerate(devices):
+        for b, db in devices[i + 1 :]:
+            if _inside(da, Path(db)) or _inside(db, Path(da)):
+                out.append(f"volumes {a} and {b}: their bind devices {da} and {db} overlap")
+    out += state_mount_refusals(config)
     for kind in ("configs", "secrets"):
         for name, item in sorted((config.get(kind) or {}).items()):
             f = (item or {}).get("file")
@@ -277,10 +401,63 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
     return out
 
 
-def _host_path(what: str, path: str, root: Path) -> list[str]:
-    """Refuse a host path outside ppe/, or one Compose would interpolate again at `up`."""
+def namespace_refusals(config: dict) -> list[str]:
+    """A network or named volume whose rendered name is not `<project>_<key>`: `up` would
+    reuse, and `down` remove, another project's. External ones are refused on their own."""
+    out = []
+    for kind, label in (("networks", "network"), ("volumes", "volume")):
+        for key, item in sorted((config.get(kind) or {}).items()):
+            item = item or {}
+            name = item.get("name")
+            # Compose v2 renders `name` for every network and named volume; one it leaves out
+            # can only have the default, `<project>_<key>`.
+            if not item.get("external") and name is not None and name != f"{PROJECT}_{key}":
+                out.append(
+                    f"{label} {key}: its name {name} is outside the project's own ({PROJECT}_{key})"
+                )
+    return out
+
+
+def state_mount_refusals(config: dict) -> list[str]:
+    """node-a must mount the state volume, writable and whole, at its state directory, with
+    no other mount there or below it: `up` reads the volume's labels and runs the first-init
+    step in node-a, so the two must be the same storage (#250 F32)."""
+    node_a = (config.get("services") or {}).get("node-a") or {}
+    here = PurePosixPath(STATE_DIR)
+    mounts = []
+    for v in node_a.get("volumes") or []:
+        if not isinstance(v, dict):  # short form, `source:target[:mode]` (or a bare target)
+            parts = str(v).split(":")
+            v = {"type": "bind", "target": parts[1] if len(parts) > 1 else parts[0]}
+        raw = str(v.get("target") or "/")
+        target = PurePosixPath(raw)
+        # A target not in normal form (`..`, `//`, relative) could name the state directory
+        # in a spelling the comparison misses, so it counts as one there.
+        odd = raw != posixpath.normpath(raw) or raw.startswith("//") or not raw.startswith("/")
+        if odd or target == here or here in target.parents:
+            mounts.append(v)
+    ok = (
+        len(mounts) == 1
+        and mounts[0].get("type") == "volume"
+        and mounts[0].get("source") == STATE_VOLUME
+        and mounts[0].get("target") == STATE_DIR
+        and not mounts[0].get("read_only")
+        and not (mounts[0].get("volume") or {}).get("subpath")
+        and STATE_VOLUME in (config.get("volumes") or {})
+    )
+    if ok:
+        return []
+    return [
+        f"node-a: it must mount the volume {STATE_VOLUME}, writable and whole, at {STATE_DIR}, "
+        "and nothing else there or below it"
+    ]
+
+
+def _host_path(what: str, path: str, root: Path, where: str = "ppe/") -> list[str]:
+    """Refuse a host path outside `root` (`where`), or one Compose would interpolate again at
+    `up`."""
     if not _inside(path, root):
-        return [f"{what} {path} is outside ppe/"]
+        return [f"{what} {path} is outside {where}"]
     if "$" in path:
         return [f"{what} {path} contains '$', which Compose would interpolate at up"]
     return []
@@ -325,9 +502,12 @@ def write_checked(config: dict) -> tuple[Path, str]:
     """
     data = json.dumps(config, indent=1).encode("utf-8")
     path = Path(tempfile.mkdtemp(prefix="seriatim-ppe-")) / "effective-compose.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
+    try:
+        with open(path, "xb", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+            f.write(data)
+    except BaseException:
+        shutil.rmtree(path.parent, ignore_errors=True)  # not left behind (#250 F7)
+        raise
     return path, hashlib.sha256(data).hexdigest()
 
 
@@ -416,8 +596,11 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
             )
 
 
-def run(*cmd: str, capture: bool = False) -> str:
-    r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
+def run(*cmd: str, capture: bool = False, timeout: float | None = None) -> str:
+    try:
+        r = subprocess.run(cmd, check=False, capture_output=capture, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GuardError(f"{' '.join(cmd[:4])} ... took over {timeout:g}s") from None
     if r.returncode != 0:
         detail = f": {r.stderr.strip()}" if capture and r.stderr else ""
         raise GuardError(f"{' '.join(cmd[:4])} ... exited {r.returncode}{detail}")
@@ -428,18 +611,277 @@ def compose(*args: str, file: Path = COMPOSE_FILE, capture: bool = False) -> str
     return run("docker", "compose", "-p", PROJECT, "-f", str(file), *args, capture=capture)
 
 
-def state_volume_exists() -> bool:
-    """Whether node-a's state volume exists already (compose names it `<project>_state-a`)."""
-    name = f"{PROJECT}_{STATE_VOLUME}"
-    out = run("docker", "volume", "ls", "-q", "--filter", f"name=^{name}$", capture=True)
-    return name in out.split()
+def existing(kind: str) -> dict[str, str]:
+    """Docker's volumes or networks (`kind`): each name, with its Compose project label."""
+    fmt = "{{.Name}}\t{{.Label " + f'"{OWNER_LABEL}"' + "}}"
+    out = run("docker", kind, "ls", "--format", fmt, capture=True)
+    return {name: owner for name, _, owner in (line.partition("\t") for line in out.splitlines())}
 
 
-def endpoint_ok() -> None:
+def _named(config: dict, kind: str) -> list[tuple[str, str]]:
+    """Each non-external network or named volume (`kind`): its key and effective name."""
+    items = sorted((config.get(kind) or {}).items())
+    return [
+        (k, (i or {}).get("name") or f"{PROJECT}_{k}")
+        for k, i in items
+        if not (i or {}).get("external")
+    ]
+
+
+def ownership_refusals(config: dict) -> list[str]:
+    """A network or named volume that exists already with another owner (#250 F1).
+
+    Compose reuses one by name at `up` and removes one by name at `down --volumes` without
+    comparing its project label, so a matching name is not enough.
+    """
+    out = []
+    for kind, label in (("networks", "network"), ("volumes", "volume")):
+        found = existing(label)
+        for key, name in _named(config, kind):
+            if name in found and found[name] != PROJECT:
+                owner = found[name] or "no Compose project"
+                out.append(f"{label} {key}: {name} exists already and belongs to {owner}")
+    return out
+
+
+def create_state_volume(config: dict) -> None:
+    """Create node-a's state volume if it is missing, with Compose's labels and
+    FIRST_INIT_LABEL, so an `up` cut short before the record leaves a volume the next `up`
+    finishes (#250 F14), and the checked driver, no `driver_opts` (#250 F19, F33). Its labels,
+    read after `compose up`, decide what it is, not this call (#250 F23). Its pending mark
+    is made first (#250 F30)."""
+    name = STATE_NAME
+    if name in existing("volume"):
+        return
+    vol = (config.get("volumes") or {}).get(STATE_VOLUME) or {}
+    nonce = secrets.token_hex(8)
+    mark = ("--label", f"{OWNER_LABEL}={PROJECT}", "--label", f"{PENDING_LABEL}={nonce}")
+    run("docker", "volume", "create", *mark, PENDING_MARK + nonce, capture=True)
+    labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
+    labels[FIRST_INIT_LABEL] = nonce
+    flags = [arg for k, v in labels.items() for arg in ("--label", f"{k}={v}")]
+    if vol.get("driver"):
+        flags += ["--driver", str(vol["driver"])]
+    run("docker", "volume", "create", *flags, name, capture=True)
+
+
+def pending_marks() -> set[str]:
+    """The project's pending marks: each volume named PENDING_MARK and a nonce, with that
+    nonce as its PENDING_LABEL and the project's Compose label. A volume merely named like
+    one is not one (#250 F34)."""
+    fmt = "\t".join("{{.Label " + f'"{k}"' + "}}" for k in (PENDING_LABEL, OWNER_LABEL))
+    fmt, filt = "{{.Name}}\t" + fmt, f"label={PENDING_LABEL}"
+    out = run("docker", "volume", "ls", "--format", fmt, "--filter", filt, capture=True)
+    marks = set()
+    for line in out.splitlines():
+        name, nonce, owner = (line.split("\t") + ["", ""])[:3]
+        if owner == PROJECT and NONCE.fullmatch(nonce) and name == PENDING_MARK + nonce:
+            marks.add(name)
+    return marks
+
+
+def starting_config(config: dict) -> dict:
+    """The checked configuration as `up` starts it: node-a's state volume external, by its
+    name, so `compose up` fails on a missing one rather than make one unlabelled (#250 F17)."""
+    config = copy.deepcopy(config)
+    config.setdefault("volumes", {})[STATE_VOLUME] = {"external": True, "name": STATE_NAME}
+    return config
+
+
+def node_a_container(effective: Path) -> str:
+    """The id of node-a's container, read before the state volume's label. Docker removes no
+    volume a container uses, so while this container exists its volume is the one the label
+    is read from; `docker exec` in it fails once it is gone (#250 F18)."""
+    out = compose("ps", "-q", "node-a", file=effective, capture=True).split()
+    if len(out) != 1:
+        raise GuardError(f"`compose ps` named {len(out)} node-a containers: {out!r}")
+    return out[0]
+
+
+def state_volume_labels() -> dict:
+    """The labels of node-a's state volume (`{}` for none at all)."""
+    name = STATE_NAME
+    out = run("docker", "volume", "inspect", "--format", "{{json .Labels}}", name, capture=True)
+    try:
+        labels = json.loads(out)
+    except ValueError:
+        labels = ()
+    if labels is None:  # what Docker prints for a volume with no labels
+        labels = {}
+    if not isinstance(labels, dict):
+        raise GuardError(f"{name}'s labels came back as {out!r}")
+    return labels
+
+
+def state_volume_is_new(container: str) -> str | None:
+    """The FIRST_INIT_LABEL nonce of node-a's state volume, or None for an older `up`'s
+    (#250 F14, F30); read after `node_a_container` (#250 F18). Any other volume, or a label
+    `up` never writes, has an unknown origin: node-a's container is removed and `up` stops,
+    leaving the volume (#250 F17, F23, F28)."""
+    labels = state_volume_labels()
+    owner = labels.get(OWNER_LABEL)
+    if owner == PROJECT:
+        nonce = labels.get(FIRST_INIT_LABEL)
+        if nonce is None or (isinstance(nonce, str) and NONCE.fullmatch(nonce)):
+            return nonce
+        run("docker", "rm", "--force", container, capture=True)
+        raise GuardError(
+            f"{STATE_NAME}'s {FIRST_INIT_LABEL} label is {nonce!r}, not one `up` writes; "
+            "node-a's container is removed: purge the PPE to start it afresh"
+        )
+    run("docker", "rm", "--force", container, capture=True)
+    whose = f"belongs to {owner}" if owner else "has no Compose project label"
+    raise GuardError(
+        f"{STATE_NAME} {whose}, so it may be another's; node-a's container is removed and "
+        f"the volume left as it is (if it is the PPE's, remove it with `docker volume rm "
+        f"{STATE_NAME}` and run up again)"
+    )
+
+
+def endpoint_ok() -> str:
+    """The Docker endpoint the commands use, once `check_endpoint` allows it. Pinned in
+    DOCKER_HOST, so every later docker and Compose call goes to the daemon the guard checked
+    and locked, whatever context is current by then (#250 F37)."""
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
     ).strip()
     check_endpoint(dict(os.environ), host)
+    endpoint = os.environ.get("DOCKER_HOST") or host
+    os.environ.pop("DOCKER_CONTEXT", None)
+    os.environ["DOCKER_HOST"] = endpoint
+    return endpoint
+
+
+LOCK_NAME = "seriatim-ppe-lock"  # the container that is the daemon's PPE lock while it runs
+LOCK_WAIT = 900.0  # seconds a command waits for another's lock before it stops
+LOCK_POLL = 1.0  # seconds between attempts
+LOCK_STALE = 30.0  # seconds the lock's container may sit created or exited (a start cut short)
+_held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentrant)
+
+
+def lock_image() -> str:
+    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else a
+    local python image, so a teardown needs no registry (#250 F43; `--all` lists one cached
+    by digest alone); else the pin, pulled."""
+    config = json.loads(compose("config", "--format", "json", capture=True))
+    pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
+    if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
+        raise GuardError(f"node-a's image {pin!r} is no digest-pinned python image for the lock")
+    with contextlib.suppress(GuardError):
+        run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
+        return pin
+    listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
+    local = run(*listing, capture=True).split()
+    return local[0] if local else pin
+
+
+def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
+    """Start the lock's container: the process if it holds the lock, else Docker's error.
+    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
+    client still starting after `timeout` is killed (#250 F46)."""
+    argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
+    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
+    argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
+    pipe, end = subprocess.PIPE, time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
+    )
+    line: list[str] = []
+    reader = threading.Thread(
+        target=lambda: line.append(cast(IO[str], proc.stdout).readline()), daemon=True
+    )
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=30)
+        reader.join(5)  # the kill ends our pipe, so the read returns
+        streams = [proc.stdin, proc.stderr] + ([] if reader.is_alive() else [proc.stdout])
+        for stream in streams:
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
+    if line == ["held\n"]:
+        return proc
+    try:  # another line: Docker's error, given the time left, or a few seconds (#250 F46)
+        wait = max(end - time.monotonic(), min(5.0, LOCK_STALE))
+        return proc.communicate(timeout=wait)[1].strip()
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=30)
+        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
+
+
+def _lock_state(timeout: float) -> str:
+    """The lock container's status, or "" once it is gone (or past `timeout`, #250 F46)."""
+    try:
+        status = "{{.State.Status}}"
+        argv = ("docker", "container", "inspect", "-f", status, LOCK_NAME)
+        return run(*argv, capture=True, timeout=timeout)
+    except GuardError:
+        return ""
+
+
+def lock_kept() -> None:
+    """Stop if the lock this process holds has ended: its container stopped or removed
+    outside the guard, so another ppe command may overlap this one (#250 F42)."""
+    if _held and _held[0].poll() is not None:
+        raise GuardError(
+            f"the PPE lock's container {LOCK_NAME} ended during this command (stopped or "
+            "removed outside the guard), so another ppe command may have overlapped it"
+        )
+
+
+@contextlib.contextmanager
+def lifecycle_lock():
+    """Hold the daemon's PPE lock, the one running LOCK_NAME container: one `up`, `down` or
+    `purge` at a time on a daemon (#250 F35, F39-F41; SPEC §8.3). Reentrant."""
+    if _held:
+        yield
+        return
+    stuck: float | None = None  # since when the container has not been running
+    waiting = False
+    image = lock_image()  # once: a wait's retries all start the same image
+    deadline = time.monotonic() + LOCK_WAIT  # bounds each attempt and look too (#250 F46)
+
+    def left() -> float:  # the wait left, but at least LOCK_STALE, for Docker to answer
+        return max(deadline - time.monotonic(), LOCK_STALE)
+
+    while isinstance(got := _take_lock(image, left()), str):
+        if "is already in use" not in got:
+            raise GuardError(f"cannot take the PPE lock: {got}")
+        if time.monotonic() >= deadline:  # no look past it
+            raise GuardError(
+                f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
+                f"{LOCK_WAIT:g}s; run this once it ends"
+            )
+        state = _lock_state(left()).strip()
+        seen = time.monotonic()  # after the look (#250 F47)
+        if state not in ("created", "exited", "dead"):  # not a start cut short
+            stuck = None
+        elif stuck is None:
+            stuck = seen
+        elif seen - stuck > LOCK_STALE:
+            raise GuardError(
+                f"the PPE lock's container {LOCK_NAME} exists but is not running; if no ppe "
+                f"command is running, remove it with `docker rm {LOCK_NAME}`"
+            )
+        if not waiting:
+            waiting = True
+            print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
+        time.sleep(min(LOCK_POLL, max(deadline - seen, 0)))
+    _held.append(got)
+    try:
+        yield
+        lock_kept()
+    finally:
+        _held.clear()
+        cast(IO[str], got.stdin).close()  # the container reads end-of-file and is removed
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            got.wait(timeout=30)
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
@@ -459,6 +901,11 @@ def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
 def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
+    with lifecycle_lock():
+        _up()
+
+
+def _up() -> None:
     capture = DATA_DIR / "capture"
     node_toml = DATA_DIR / "config" / "node.toml"
     check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture, DATA_DIR / "config"))
@@ -472,34 +919,66 @@ def up(ci: bool) -> None:
         # come only just before `compose up` (the module's docstring).
         _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
-    problems = refusals(config)
+    problems = refusals(config) + ownership_refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
+    if STATE_NAME in existing("volume") and volume_device(STATE_NAME):
+        # One made with a bind device before `refusals` refused it is reused as it is, so its
+        # storage is checked too (#250 F33).
+        raise GuardError(
+            f"{STATE_NAME} has a bind device, {volume_device(STATE_NAME)}; node-a's state "
+            "volume must use Docker's own storage: purge the PPE to start it afresh"
+        )
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
-    effective, digest = write_checked(config)
+    for vol in (config.get("volumes") or {}).values():
+        # A bind device, resolved and checked inside ppe/data/, which a `purge` deleted: made
+        # again, as Docker's local driver mounts only a device that exists (#250 F21).
+        device = ((vol or {}).get("driver_opts") or {}).get("device")
+        if device:
+            try:
+                Path(device).mkdir(parents=True, exist_ok=True)
+            except OSError as e:  # a file at the path or above it (#250 F29)
+                raise GuardError(f"bind device {device} cannot be a directory: {e}") from None
+    effective, digest = write_checked(starting_config(config))
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
         check_unchanged(effective, digest)
         # Last before `compose up`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
         write_keys(PPE_DIR, DATA_DIR)
-        new_state = not state_volume_exists()
         # Recreated, so node-a reads the keys just written (it reads them only at its start);
         # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
-        try:
-            compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
-            if new_state:
-                # A new state volume gets an online state, as an install step does (SPEC
-                # REQ-19a; TD-slice-4c §9); then node-a restarts, so its startup read finds it.
-                out = compose("exec", "-T", *INIT_STATE, file=effective, capture=True)
-                print(f"ppe: {out.strip()}", flush=True)
-                compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
-        except GuardError:
-            if new_state:
-                # Not left half-made: the next `up` finds no volume and initialises it.
-                compose("down", "--remove-orphans", file=effective)
-                run("docker", "volume", "rm", "-f", f"{PROJECT}_{STATE_VOLUME}")
-            raise
+        create_state_volume(config)
+        compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
+        container = node_a_container(effective)
+        nonce = state_volume_is_new(container)
+        # A labelled volume is new only while its pending mark exists, so one emptied after its
+        # first initialisation, or whose mark was pruned, keeps its lost state offline (#250
+        # F30). The mark is daemon-wide, so an `up` from another checkout finishes a cut-short
+        # first one (#250 F13).
+        pending = pending_marks()
+        new = nonce is not None and PENDING_MARK + nonce in pending
+        # One exec checks the record and, with none, runs init-state and writes the record, so
+        # the record lands in the volume init-state initialised (#250 F15). A new volume, or
+        # one whose first initialisation was cut short, gets an online state, as an install
+        # step does (SPEC REQ-19a; TD-slice-4c §9). init-state leaves a valid state file as it
+        # is, so a state written by an `up` cut short before the record is only rechecked.
+        # Nothing is rolled back on a failure: the next `up` finishes it (#250 F2).
+        args = ("new" if new else "existing",)
+        out = run("docker", "exec", container, *FIRST_INIT, *args, capture=True)
+        lines = out.strip().splitlines()
+        if not lines or lines[-1] not in ("kept", "initialised"):
+            raise GuardError(f"the state volume's first-init step printed {out!r}")
+        for line in lines[:-1]:
+            print(f"ppe: {line}", flush=True)
+        if new:
+            # After the record, so the mark goes only once the initialisation has finished. An
+            # `up` cut short between the two leaves the record, and the next `up` removes it.
+            run("docker", "volume", "rm", "--force", PENDING_MARK + nonce, capture=True)
+        if lines[-1] == "initialised":
+            # node-a restarts, so its startup read finds the state. If this is cut short, the
+            # next `up`'s forced recreate restarts it.
+            compose("up", "-d", "--wait", "--force-recreate", "node-a", file=effective)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
@@ -510,16 +989,96 @@ def up(ci: bool) -> None:
     print(f"ppe: up, with {', '.join(MODELS)}", flush=True)
 
 
+def volume_device(name: str) -> str:
+    """The bind device of an existing volume (`""` for none)."""
+    out = run("docker", "volume", "inspect", "--format", "{{json .Options}}", name, capture=True)
+    try:
+        opts = json.loads(out)
+    except ValueError:
+        opts = ()
+    if opts is None:  # a volume with no driver options
+        opts = {}
+    if not isinstance(opts, dict):
+        raise GuardError(f"{name}'s options came back as {out!r}")
+    return str(opts.get("device") or "")
+
+
+def kept_devices(config: dict) -> list[str]:
+    """Each existing named volume's bind device outside this checkout's ppe/data/, which
+    `purge` leaves (#250 F21)."""
+    found = existing("volume")
+    out = []
+    for _, name in _named(config, "volumes"):
+        device = volume_device(name) if name in found else ""
+        if device and not _inside(device, DATA_DIR):
+            out.append(f"{name}: {device}")
+    return out
+
+
+def checked_down(*flags: str) -> dict:
+    """`compose down`, from the rendered configuration once no network or volume it would
+    remove is outside the project's namespace or another project's. Returns the configuration.
+    With `--volumes`, it first names the bind devices whose files it keeps (#250 F21)."""
+    config = json.loads(compose("config", "--format", "json", capture=True))
+    problems = namespace_refusals(config) + ownership_refusals(config)
+    if problems:
+        raise GuardError("refusing to remove:\n  - " + "\n  - ".join(problems))
+    if "--volumes" in flags:
+        for kept in kept_devices(config):
+            print(
+                f"ppe: keeping {kept}: another checkout's bind device, outside {DATA_DIR}; "
+                "its files survive this purge (purge that checkout to reset them)",
+                file=sys.stderr,
+                flush=True,
+            )
+    effective, digest = write_checked(config)
+    try:
+        check_unchanged(effective, digest)
+        compose("down", "--remove-orphans", *flags, file=effective)
+    finally:
+        shutil.rmtree(effective.parent, ignore_errors=True)
+    return config
+
+
 def down(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
-    compose("down", "--remove-orphans")
+    with lifecycle_lock():
+        checked_down()
 
 
 def purge(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
-    compose("down", "--remove-orphans", "--volumes")
+    with lifecycle_lock():
+        _purge()
+
+
+def _purge() -> None:
+    config = checked_down("--volumes")
+    # Compose only warns about a volume in use, and exits 0, so a volume left is reported
+    # rather than taken for gone. A purge that failed stops there: ppe/data/ (the model cache)
+    # goes only with the volumes, so a retried purge removes the lot (#250 F3).
+    names = {name for _, name in _named(config, "volumes")} | {STATE_NAME}
+    left = sorted(names & set(existing("volume")))
+    if left:
+        raise GuardError(
+            f"volumes left after down (in use?): {', '.join(left)}; {DATA_DIR} is kept"
+        )
+    # The pending marks go once the state volume has (#250 F30): only the project's own marks
+    # (`pending_marks`), never a volume the configuration declares, external or not (#250
+    # F34), and none while a state volume exists again (an `up` overlapping this purge made
+    # it, and its mark lets it finish its first initialisation). The marks are listed before
+    # the lock is checked, so a mark an `up` makes once this lock is lost is never removed,
+    # and neither is ppe/data/ (#250 F42).
+    vols = (config.get("volumes") or {}).items()
+    declared = {(v or {}).get("name") or f"{PROJECT}_{k}" for k, v in vols}
+    marks = sorted(pending_marks() - declared)
+    if STATE_NAME not in existing("volume"):
+        lock_kept()
+        for name in marks:
+            run("docker", "volume", "rm", "--force", name, capture=True)
+    lock_kept()
     try:
         shutil.rmtree(DATA_DIR)
     except FileNotFoundError:

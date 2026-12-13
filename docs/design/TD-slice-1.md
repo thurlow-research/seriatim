@@ -1896,8 +1896,8 @@ A log line, one per request:
     (`docker compose config`) as SPEC §8.3 requires. In a local run it also checks the
     hostname against the gitignored `ppe/.allowed-host`. `--ci` is accepted only when
     `GITHUB_ACTIONS=true`. It then pulls `qwen2.5:0.5b`, `qwen2.5:1.5b` and `all-minilm:22m`, with no
-    `ollama cp` aliases. Each sidecar container's entrypoint runs `seriatim-node init-state`
-    against its test state directory before it starts, from S4c on.
+    `ollama cp` aliases. From S4c on, `up` runs `seriatim-node init-state` in the sidecar,
+    not its entrypoint (SPEC §8.3; TD-slice-4c §9, S4c-1).
   - **Fixtures.** `tools/capture_fixtures.py` drives `ollama-a` directly. For each exchange
     it records:
     - `id`: for example `chat.stream`, `chat.nostream`, `generate.stream`, `embed`,
