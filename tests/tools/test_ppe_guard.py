@@ -102,7 +102,7 @@ def test_the_good_configuration_passes(good, ppe):
 
 
 def test_limits_exactly_at_the_maximum_pass(good, ppe):
-    good["services"]["ollama-a"] = svc("3", str(5 * GIB + GIB // 4))  # 4 CPUs, 6 GiB
+    good["services"]["ollama-a"] = svc("3", str(5 * GIB + GIB // 4))
     assert refused(good, ppe) == []
 
 
@@ -472,27 +472,27 @@ class FakeDocker:
         self.config, self.context, self.calls = config, context, []
         self.started: dict = {}
         self.volumes: set[str] = set()
-        self.fail_init = False  # init-state writes the state, then exits 1 (#250 F2)
+        self.fail_init = False  # #250 F2
         self.written = False  # the state volume holds a state file
-        self.recorded = False  # the state volume holds .ppe-initialised (#250 F12, F13)
-        self.labelled = False  # the state volume has FIRST_INIT_LABEL: `up` made it (#250 F14)
+        self.recorded = False  # #250 F12, F13
+        self.labelled = False  # #250 F14
         self.generation = 0  # state volumes made
-        self.malformed = False  # .ppe-initialised is a directory or a symlink (#250 F16)
+        self.malformed = False  # #250 F16
         self.during_first_init = None
-        self.after_create = None  # called once `up` has made the state volume (#250 F17)
+        self.after_create = None  # #250 F17
         self.after_inspect = None  # called once its labels are read (#250 F18)
         # Called in `compose up` after Compose's external-volume check, before Docker mounts
         # the volume in node-a's new container; a volume missing then is made, unlabelled.
         self.at_mount = None
-        self.bare = False  # the state volume has no labels at all: Docker made it (#250 F17)
+        self.bare = False  # #250 F17
         self.nonce = "0" * 16  # its FIRST_INIT_LABEL value, when labelled
         self.marks: set[str] = set()  # PENDING_MARK volumes (#250 F30)
-        self.lookalikes: list[str] = []  # more lines of the PENDING_LABEL listing (#250 F34)
-        self.options: dict[str, dict] = {}  # each volume's bind driver options (#250 F21)
+        self.lookalikes: list[str] = []  # #250 F34
+        self.options: dict[str, dict] = {}  # #250 F21
         self.record_answer: str | None = None
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
-        self.fail_at: str | None = None  # "up" or "restart": that Compose command fails
+        self.fail_at: str | None = None
         self.foreign: dict[str, str] = {}  # name: owner
         self.in_use = False
 
@@ -862,7 +862,7 @@ def test_purge_removes_only_the_project_s_marks(isolated, good, monkeypatch):
     docker.lookalikes = [
         f"{g.PENDING_MARK}{'1' * 16}\t{'1' * 16}\tother",  # another project's
         f"{g.PENDING_MARK}cache\tcache\t{g.PROJECT}",  # no nonce
-        f"{g.PENDING_MARK}{'4' * 16}\t{'5' * 16}\t{g.PROJECT}",  # the label and name differ
+        f"{g.PENDING_MARK}{'4' * 16}\t{'5' * 16}\t{g.PROJECT}",
         f"{g.PENDING_MARK}{'6' * 16}\t\t{g.PROJECT}",  # no nonce label value
         f"{declared}\t{'2' * 16}\t{g.PROJECT}",  # declared external
     ]
@@ -2164,9 +2164,9 @@ def daemon_lock(monkeypatch):
 @pytest.mark.parametrize(
     ("command", "at"),
     [
-        ("purge", ("docker", "volume", "ls", "--format")),  # its listing of the pending marks
-        ("purge", ("docker", "volume", "rm", "--force")),  # its removal of a mark
-        ("up", ("docker", "volume", "create")),  # between the mark and the state volume
+        ("purge", ("docker", "volume", "ls", "--format")),
+        ("purge", ("docker", "volume", "rm", "--force")),
+        ("up", ("docker", "volume", "create")),
         ("up", ("docker", "exec")),  # the first init
         ("down", ("docker", "compose", "-p")),  # every Compose call
     ],
@@ -2176,7 +2176,7 @@ def test_one_ppe_command_at_a_time_on_a_daemon(
 ):
     """#250 F35: `up`, `down` and `purge` hold the daemon's lock at each of these steps."""
     docker = FakeDocker(good)
-    docker.marks.add(g.PENDING_MARK + "1" * 16)  # a stale mark, for purge to remove
+    docker.marks.add(g.PENDING_MARK + "1" * 16)
     seen = []
 
     def watching(*cmd, capture=False):
