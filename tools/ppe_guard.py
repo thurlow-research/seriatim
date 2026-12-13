@@ -53,41 +53,22 @@ checked, not paths a symlink could redirect after the check. The file differs fr
 configuration only in `state-a`: an external volume of the same name, which `up` itself
 creates from the checked driver (`starting_config`).
 
-**The admin state** (SPEC REQ-19a; TD-slice-4c §9). node-a's persistent state directory is
-the named volume `state-a`. `up` creates it, if it is missing, with the label
-`org.seriatim.ppe.first-init` and the configured driver, and starts Compose with it
-as external, so Compose never makes one without the label (#250 F17, F19). A `purge` after
-Compose's check and before node-a's container is created leaves Docker to make the volume at
-the mount, with no labels at all. A volume with no labels, or another project's, is never
-taken as the project's, since its name alone says nothing of its origin (#250 F23, F24, F28):
-`up`, `down` and `purge` refuse one that exists when they begin. If node-a mounts one after
-`compose up` (made at the mount, or one `docker volume create` reused, which Docker does for
-an existing name), `up` removes node-a's container and stops, and the volume is left as it
-is: the next `up`, `down` and `purge` refuse it until it is removed by hand. The state
-volume uses Docker's own storage, with no `driver_opts`, since node-a's state directory must be
-root's and a bind device a launcher makes is not (#250 F33), and node-a mounts it, writable
-and whole, at its state directory, with nothing else there (#250 F32). After `compose
-up`, one exec in node-a's container, named before the label is read, so it mounts the volume
-whose label is read (#250 F18), looks in the volume for
-`.ppe-initialised`, a regular file (anything else there stops `up`). With none, and with the
-volume's pending mark (below) or a state file there to recheck, it runs `seriatim-node
-init-state`, as a node's install step does, then writes the file, and `up` restarts node-a
-so its startup read finds an online state. With the file there, the volume is left as it
-is: an ordinary start never re-initialises lost state. The first-init label's value is a
-nonce. Just before it makes the state volume, `up` makes an empty pending mark named for it
-(`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the nonce), and removes it once the
-record is written. Only a volume whose pending mark exists gets a first initialisation, so
-one whose files are lost later, record and all, is not taken for a new one: its lost state
-stays offline (#250 F30). Removing a mark only ever withholds an initialisation: a mark that
-`docker volume prune --all` removes before the first initialisation finishes leaves the
-volume offline until a `purge`, never re-initialised. The one gap left: an `up` cut short
-between the record and the mark's removal, whose volume then loses all its files before the
-next `up`, is initialised again by that `up`. `purge` deletes the volume and, once it
-is gone, the project's pending marks, but never a volume the configuration declares (#250
-F34).
+**The admin state** (SPEC REQ-19a and §8.3, which give the rules in full; TD-slice-4c §9).
+node-a's persistent state directory is the named volume `state-a`, in Docker's own storage,
+mounted writable and whole at that directory, with nothing else there (#250 F32, F33). `up`
+creates it, if it is missing, with the label `org.seriatim.ppe.first-init` (a nonce), just
+after an empty pending mark named for that nonce, and starts Compose with it as external
+(#250 F17, F19). After `compose up`, one exec in node-a's container (#250 F18) looks for
+`.ppe-initialised`. With none, and with the volume's pending mark or a state file there to
+recheck, it runs `seriatim-node init-state` and writes the record; `up` then removes the
+mark and restarts node-a. With the record there, the volume is left as it is: an ordinary
+start never re-initialises lost state (#250 F30). A volume with no labels, or another
+project's, is never taken as the project's (#250 F23, F24, F28). `purge` deletes the volume
+and then the project's pending marks, never a volume the configuration declares (#250 F34).
 
-**The lock** (#250 F35, F37, F39-F41). `up`, `down` and `purge` each hold the daemon's PPE
-lock from their endpoint check to their end (`lifecycle_lock`), so none overlaps another from
+**The lock** (#250 F35, F37, F39-F45). `up`, `down` and `purge` each take the daemon's PPE
+lock just after their endpoint check and hold it to their end (`lifecycle_lock`; its limits
+are SPEC §8.3's), so none overlaps another from
 any checkout, socket, account or filesystem, and pin that endpoint for every Docker call. The
 lock is a running container, so Docker's access is its access. What the lock does not cover
 (a Docker prune, a volume removed by hand) the rules here still handle, and the tests check.
@@ -758,23 +739,12 @@ def state_volume_labels() -> dict:
 
 
 def state_volume_is_new(container: str) -> str | None:
-    """The FIRST_INIT_LABEL nonce of node-a's state volume, if it has one: a volume whose first
-    initialisation `up` may run while its PENDING_MARK exists (#250 F30). Read
-    after `node_a_container`, so it describes the volume that container mounts (#250 F18).
-    - FIRST_INIT_LABEL: `create_state_volume` made it.
-    - Compose's labels without FIRST_INIT_LABEL: an older `up` made it, before the record
-      existed (#250 F14), or an older checkout's `up` did.
-    - Another Compose project's label, or none, on a volume of a stale resource list: never
-      the project's (#250 F28).
-    - No label at all: neither `up` nor Compose made it. It may be Docker's, made at the
-      mount after a `purge` removed ours (#250 F17), or another's that `docker volume
-      create` reused, as it does for an existing name on the same driver; nothing tells the
-      two apart, so its origin is unknown and it is never removed (#250 F23).
-    On any but the first two, `up` removes node-a's container (the one `node_a_container`
-    named, by its id) and stops, leaving the volume as it is. The next `up`, `down` and
-    `purge` refuse it by its labels (`ownership_refusals`) until it is removed by hand. On a
-    first-init label `up` never writes, it removes the container too and stops, until a
-    `purge`."""
+    """The FIRST_INIT_LABEL nonce of node-a's state volume, or None for an older `up`'s
+    volume with Compose's label alone (#250 F14, F30). Read after `node_a_container`, so it
+    is the volume that container mounts (#250 F18). Any other volume (another project's, or
+    unlabelled: Docker's at the mount, or one `docker volume create` reused) has an unknown
+    origin, and so has a first-init label `up` never writes: `up` removes node-a's
+    container and stops, leaving the volume as it is (#250 F17, F23, F28)."""
     labels = state_volume_labels()
     owner = labels.get(OWNER_LABEL)
     if owner == PROJECT:
@@ -817,22 +787,25 @@ _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentran
 
 
 def lock_image() -> str:
-    """node-a's image, pinned by digest in compose.yaml, so the lock needs no image of its own."""
-    found = re.search(
-        r"^\s*image:\s*(python:\S+@sha256:[0-9a-f]{64})\s*$",
-        COMPOSE_FILE.read_text(encoding="utf-8"),
-        re.M,
-    )
-    if not found:
-        raise GuardError(f"{COMPOSE_FILE} pins no python image for the PPE lock")
-    return found.group(1)
+    """The lock's image: node-a's in the rendered configuration, pinned by digest (#250 F44),
+    if Docker has it; else a local python image, such as an older checkout's node-a's, so a
+    `down` or `purge` needs no registry (#250 F43); else the pin, pulled."""
+    config = json.loads(compose("config", "--format", "json", capture=True))
+    pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
+    if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
+        raise GuardError(f"node-a's image {pin!r} is no digest-pinned python image for the lock")
+    with contextlib.suppress(GuardError):
+        run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
+        return pin
+    local = run("docker", "image", "ls", "-q", "--no-trunc", "python", capture=True).split()
+    return local[0] if local else pin
 
 
-def _take_lock() -> subprocess.Popen[str] | str:
+def _take_lock(image: str) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
     Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
-    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", lock_image(), "python"]
+    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
     pipe = subprocess.PIPE
     proc = subprocess.Popen(
@@ -852,6 +825,16 @@ def _lock_state() -> str:
         return ""
 
 
+def lock_kept() -> None:
+    """Stop if the lock this process holds has ended: its container stopped or removed
+    outside the guard, so another ppe command may overlap this one (#250 F42)."""
+    if _held and _held[0].poll() is not None:
+        raise GuardError(
+            f"the PPE lock's container {LOCK_NAME} ended during this command (stopped or "
+            "removed outside the guard), so another ppe command may have overlapped it"
+        )
+
+
 @contextlib.contextmanager
 def lifecycle_lock():
     """Hold the daemon's PPE lock, the one running LOCK_NAME container: one `up`, `down` or
@@ -861,7 +844,8 @@ def lifecycle_lock():
         return
     deadline: float | None = None
     stuck: float | None = None  # since when the container has not been running
-    while isinstance(got := _take_lock(), str):
+    image = lock_image()  # once: a wait's retries all start the same image
+    while isinstance(got := _take_lock(image), str):
         if "is already in use" not in got:
             raise GuardError(f"cannot take the PPE lock: {got}")
         now = time.monotonic()
@@ -886,11 +870,7 @@ def lifecycle_lock():
     _held.append(got)
     try:
         yield
-        if got.poll() is not None:
-            raise GuardError(
-                f"the PPE lock's container {LOCK_NAME} ended during this command (stopped or "
-                "removed outside the guard), so another ppe command may have overlapped it"
-            )
+        lock_kept()
     finally:
         _held.clear()
         cast(IO[str], got.stdin).close()  # the container reads end-of-file and is removed
@@ -1083,12 +1063,17 @@ def _purge() -> None:
     # The pending marks go once the state volume has (#250 F30): only the project's own marks
     # (`pending_marks`), never a volume the configuration declares, external or not (#250
     # F34), and none while a state volume exists again (an `up` overlapping this purge made
-    # it, and its mark lets it finish its first initialisation).
+    # it, and its mark lets it finish its first initialisation). The marks are listed before
+    # the lock is checked, so a mark an `up` makes once this lock is lost is never removed,
+    # and neither is ppe/data/ (#250 F42).
     vols = (config.get("volumes") or {}).items()
     declared = {(v or {}).get("name") or f"{PROJECT}_{k}" for k, v in vols}
+    marks = sorted(pending_marks() - declared)
     if STATE_NAME not in existing("volume"):
-        for name in sorted(pending_marks() - declared):
+        lock_kept()
+        for name in marks:
             run("docker", "volume", "rm", "--force", name, capture=True)
+    lock_kept()
     try:
         shutil.rmtree(DATA_DIR)
     except FileNotFoundError:

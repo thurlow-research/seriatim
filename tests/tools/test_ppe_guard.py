@@ -667,6 +667,7 @@ def isolated(monkeypatch, ppe):
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
     (ppe / "node.toml").write_text(NODE_TOML, encoding="utf-8")
     monkeypatch.setattr(g, "_take_lock", FakeLock().take)
+    monkeypatch.setattr(g, "lock_image", lambda: PIN)
     return ppe
 
 
@@ -731,9 +732,7 @@ def test_the_record_is_in_the_state_volume():
 
 @pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW and symlinks are POSIX; node-a is Linux")
 def test_the_first_init_program_does_what_it_says(tmp_path):
-    """`up`'s program in node-a, with a stand-in init-state: a new volume is initialised and
-    recorded once; a malformed record stops it (#250 F16); an older volume with no state
-    stays offline, one with a state is rechecked (F14); a failed init-state records nothing."""
+    """`up`'s program in node-a with a stand-in init-state (#250 F14, F16)."""
     state = tmp_path / "state"
     state.mkdir()
     record = state / ".ppe-initialised"
@@ -796,8 +795,8 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert docker.compose_verbs() == ["config", "up", "ps"] + ["exec"] * len(g.MODELS)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
-    # The check that the volumes went, then the pending marks: none (#250 F3, F30).
-    assert "--volumes" in docker.calls[-4] and "--filter" in docker.calls[-1]
+    # The volumes went; then the marks are listed before the state volume is checked (#250 F42).
+    assert "--volumes" in docker.calls[-4] and "--filter" in docker.calls[-2]
     assert not docker.recorded and not docker.marks
 
 
@@ -805,9 +804,8 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
 def test_a_labelled_volume_without_its_pending_mark_is_never_initialised(
     isolated, good, monkeypatch, capsys, case
 ):
-    """#250 F30: a labelled volume emptied later, record and all, is never initialised:
-    `up` stops until a purge. `cut-short`: the next `up` removes the mark. `pruned-early`:
-    a mark pruned before the first init withholds it."""
+    """#250 F30: a labelled volume without its mark is never initialised: `up` stops until
+    a purge."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     if case == "pruned-early":
@@ -842,9 +840,7 @@ def test_a_labelled_volume_without_its_pending_mark_is_never_initialised(
 
 
 def test_a_mark_removed_during_the_first_init_does_not_fail_up(isolated, good, monkeypatch):
-    """#250 F30: a pending mark that goes after `up` read it (another checkout's `up`
-    finishing the same volume, a purge's sweep, a prune) is removed with `--force`, so the
-    `up` that initialised the volume still succeeds and restarts node-a."""
+    """#250 F30: a mark removed after `up` read it goes with `--force`, so `up` succeeds."""
     docker = FakeDocker(good)
     docker.during_first_init = docker.marks.clear
     monkeypatch.setattr(g, "run", docker)
@@ -855,9 +851,8 @@ def test_a_mark_removed_during_the_first_init_does_not_fail_up(isolated, good, m
 
 
 def test_purge_removes_only_the_project_s_marks(isolated, good, monkeypatch):
-    """#250 F34: `purge` removes a pending mark only with the evidence of one (the name, the
-    nonce label and the project's label agree), and never a volume the configuration
-    declares, even an external one that looks like a mark."""
+    """#250 F34: `purge` removes only a true mark (name, nonce and project agree), never a
+    declared volume."""
     declared = g.PENDING_MARK + "2" * 16
     good["volumes"]["kept"] = {"external": True, "name": declared}
     docker = FakeDocker(good)
@@ -961,10 +956,8 @@ def test_an_unexpected_record_check_answer_stops_up(isolated, good, monkeypatch,
 def test_an_interrupted_first_up_is_finished_by_the_next(
     isolated, good, monkeypatch, where, resumed
 ):
-    """#250 F27-B: `up` killed after `compose up` made the state volume, before the record
-    was written, leaves a volume without it; the next `up` runs init-state once, and the one
-    after leaves the volume alone. Killed after the record (in node-a's restart), the next
-    `up` runs none."""
+    """#250 F27-B: `up` killed before the record: the next `up` runs init-state once, the one
+    after none. Killed after the record, the next runs none."""
     docker = FakeDocker(good)
     docker.interrupt_at = where
     monkeypatch.setattr(g, "run", docker)
@@ -985,9 +978,8 @@ def test_an_interrupted_first_up_is_finished_by_the_next(
 @pytest.mark.parametrize("fail", ["up", "init-state"])
 @pytest.mark.parametrize("earlier", [False, True])
 def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earlier):
-    """#250 F2: init-state can write the state and still exit nonzero (a failed directory
-    fsync, a lost exec result), so a failed first `up`, or a failed retry of one, removes
-    nothing and writes no record: the next `up` finishes it."""
+    """#250 F2: init-state can write the state and still fail, so a failed first `up`, or its
+    retry, removes nothing and records nothing: the next `up` finishes it."""
     docker = FakeDocker(good)
     if earlier:  # an earlier `up` made the volume and its pending mark, and was cut short
         docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
@@ -1025,9 +1017,8 @@ def test_a_volume_from_before_the_record_is_rechecked_once(isolated, good, monke
 
 
 def test_an_older_volume_with_lost_state_stays_offline(isolated, good, monkeypatch, capsys):
-    """#250 F14: a state volume an older `up` made and initialised has neither the label nor
-    the record. With its state lost, `up` stops and init-state is not run, every time, as a
-    lost state is never re-initialised (SPEC REQ-19a); a purge starts it afresh."""
+    """#250 F14: an older `up`'s volume (no label, no record) with its state lost stops `up`
+    without init-state, every time (SPEC REQ-19a); a purge starts it afresh."""
     docker = FakeDocker(good)
     docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
     monkeypatch.setattr(g, "run", docker)
@@ -1057,9 +1048,8 @@ def test_a_malformed_record_stops_up(isolated, good, monkeypatch, capsys):
 def test_a_purge_between_creating_the_volume_and_compose_up_strands_nothing(
     isolated, good, monkeypatch, capsys
 ):
-    """#250 F17: a purge (from another checkout) removes the volume `up` just made, before
-    `compose up`. The volume is external to the started configuration, so `compose up`
-    fails rather than making an unlabelled one, and the next `up` initialises a new one."""
+    """#250 F17: a purge between `up`'s create and `compose up`: the volume is external, so
+    `compose up` fails rather than make an unlabelled one; the next `up` starts afresh."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
 
@@ -1101,10 +1091,8 @@ def test_a_volume_replaced_after_its_label_is_read_is_not_initialised(
 
 
 def test_a_bind_backed_volume_s_device_is_made_and_purged(isolated, good, monkeypatch):
-    """#250 F21: `up` makes the device of a volume bound inside ppe/data/; a `purge` deletes
-    it with ppe/data/, and the next `up` makes it again. #250 F19, F33: the state volume is
-    created with the configured driver, in Docker's own storage (the double refuses
-    `--opt`)."""
+    """#250 F21: `up` makes a bind device inside ppe/data/, `purge` deletes it, `up` makes it
+    again. F19, F33: the state volume uses the configured driver and Docker's storage."""
     device = isolated / "data" / "v"
     opts = {"type": "none", "o": "bind", "device": str(device)}
     good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
@@ -1125,9 +1113,8 @@ def test_a_bind_backed_volume_s_device_is_made_and_purged(isolated, good, monkey
 
 
 def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypatch, capsys):
-    """#250 F17, F23: a purge removes the state volume after Compose's check and before the
-    mount, so Docker makes one with no labels. `up` removes node-a's container and stops;
-    the next `up` refuses it until it is removed by hand, and the one after starts afresh."""
+    """#250 F17, F23: a purge between Compose's check and the mount leaves Docker's unlabelled
+    volume: `up` stops, the next refuses it until removed by hand, then one starts afresh."""
     docker = FakeDocker(good)
     docker.at_mount = lambda: g.main(["purge", "--ci"])
     monkeypatch.setattr(g, "run", docker)
@@ -1164,9 +1151,8 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
 def test_a_volume_create_reused_is_never_initialised_or_removed(
     isolated, good, monkeypatch, capsys, labels, why
 ):
-    """#250 F23, F28: a volume made by another between `up`'s check and its create, which
-    Docker reuses, is not the project's: `up` removes node-a's container and stops, with no
-    first-init exec or record, and leaves the volume."""
+    """#250 F23, F28: another's volume that `docker volume create` reused: `up` removes
+    node-a's container and stops, with no first init, and leaves the volume."""
     docker = FakeDocker(good)
 
     def reused():
@@ -1203,9 +1189,8 @@ def test_compose_ps_must_name_one_node_a(isolated, good, monkeypatch, capsys):
 
 
 def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, monkeypatch):
-    """#250 F15: during `up` A's first init, a purge and an `up` B cut short before
-    init-state. The record is written by A's exec, in node-a, gone with A's volume, so B's
-    volume has none and the next `up` initialises it."""
+    """#250 F15: A's record lands in A's volume, gone with it, so B's replacement volume has
+    none and the next `up` initialises it."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
 
@@ -1275,9 +1260,7 @@ def test_a_volume_without_labels_is_no_one_s(isolated, good, monkeypatch, capsys
 def test_a_volume_without_labels_this_up_did_not_create_is_left(
     isolated, good, monkeypatch, capsys
 ):
-    """#250 F23: node-a mounts a volume with no labels that this `up` did not create (the
-    state volume was there when it began, and was replaced since): it is left as it is,
-    not initialised and not removed."""
+    """#250 F23: an unlabelled volume this `up` did not create is left as it is."""
     docker = FakeDocker(good)
     docker.volumes.add(g.STATE_NAME)
     docker.labelled = docker.written = docker.recorded = True
@@ -1302,9 +1285,8 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
 def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     isolated, good, monkeypatch, capsys, tmp_path
 ):
-    """#250 F21: checkout A's `up` makes a bind-backed volume in A's ppe/data/. A purge from
-    checkout B, on the same daemon, removes the volume and B's ppe/data/ only: it names A's
-    device as kept. A's own purge deletes it."""
+    """#250 F21: B's purge removes A's bind-backed volume but names A's device as kept; A's
+    own purge deletes it."""
     device = isolated / "data" / "v"
     opts = {"type": "none", "o": "bind", "device": str(device)}
     good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
@@ -1355,9 +1337,7 @@ def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
 
 
 def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
-    """#250 F21: Docker's removal of a bind-backed volume leaves its device's files. `purge`
-    deletes ppe/data/, so only a device inside it goes with the volume; one elsewhere in
-    ppe/ would keep the volume's files past a purge."""
+    """#250 F21: only a device inside ppe/data/, which `purge` deletes, goes with its volume."""
     for where, ok in ((ppe / "state-a", False), (ppe / "data" / "state-a", True)):
         where.mkdir()
         opts = {"type": "none", "o": "bind", "device": str(where)}
@@ -1561,9 +1541,8 @@ def test_a_failed_restart_after_init_keeps_the_state(isolated, good, monkeypatch
 
 
 def test_a_purge_overlapping_a_first_up_strands_nothing(isolated, good, monkeypatch):
-    """#250 F12: a purge has removed the volumes and is about to delete ppe/data/ when an
-    `up` makes the volume again and is killed before init-state. The record is in the volume,
-    not ppe/data/, so the next `up` still initialises it."""
+    """#250 F12: an `up` killed before init-state during a purge: the record is in the
+    volume, not ppe/data/, so the next `up` still initialises it."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     rmtree = shutil.rmtree
@@ -1593,9 +1572,8 @@ def test_a_purge_overlapping_a_first_up_strands_nothing(isolated, good, monkeypa
 def test_an_interrupted_first_up_is_finished_from_another_checkout(
     isolated, good, monkeypatch, tmp_path
 ):
-    """#250 F13: the volume belongs to the daemon's project, not the checkout, and so does
-    its record: an `up` from a second checkout finishes the first one's cut-short `up`, and
-    a third `up` from the first checkout leaves the volume alone."""
+    """#250 F13: the volume and its record are the daemon's project's: a second checkout's
+    `up` finishes a cut-short one, and a third leaves the volume alone."""
     docker = FakeDocker(good)
     docker.interrupt_at = "init-state"
     monkeypatch.setattr(g, "run", docker)
@@ -2151,7 +2129,8 @@ class FakeLock:
         self.mine = self.other = self.slow = False
         self.takes = 0
 
-    def take(self):
+    def take(self, image):
+        assert image == PIN  # resolved once, before the wait
         self.takes += 1
         if self.mine or self.other:
             return CONFLICT
@@ -2176,6 +2155,7 @@ class FakeLock:
 def daemon_lock(monkeypatch):
     lock = FakeLock()
     monkeypatch.setattr(g, "_take_lock", lock.take)
+    monkeypatch.setattr(g, "lock_image", lambda: PIN)
     monkeypatch.setattr(g, "LOCK_POLL", 0.02)
     return lock
 
@@ -2193,9 +2173,7 @@ def daemon_lock(monkeypatch):
 def test_one_ppe_command_at_a_time_on_a_daemon(
     isolated, good, daemon_lock, monkeypatch, command, at
 ):
-    """#250 F35: `up` and `purge` hold the daemon's lock throughout, so an `up` from another
-    checkout cannot make its mark and state volume between purge's absence check and its
-    removal of the marks, nor a purge remove a mark while an `up` is between the two."""
+    """#250 F35: `up`, `down` and `purge` hold the daemon's lock at each of these steps."""
     docker = FakeDocker(good)
     docker.marks.add(g.PENDING_MARK + "1" * 16)  # a stale mark, for purge to remove
     seen = []
@@ -2209,6 +2187,33 @@ def test_one_ppe_command_at_a_time_on_a_daemon(
     assert g.main([command, "--ci"]) == 0
     assert seen and all(seen)
     assert not daemon_lock.mine  # released once the command is done
+
+
+@pytest.mark.parametrize("when", ["before", "after", "volume"])
+def test_a_purge_that_loses_its_lock_keeps_a_new_up_s_mark_and_the_data(
+    isolated, good, daemon_lock, monkeypatch, capsys, when
+):
+    """#250 F42: the lock ends by the marks' listing and another `up` makes its mark (`before`
+    or `after` it), and maybe its state `volume`. The purge fails, removing neither the mark
+    nor ppe/data/."""
+    docker = FakeDocker(good)
+    new = g.PENDING_MARK + "9" * 16
+
+    def losing(*cmd, capture=False):
+        listing = cmd[:3] == ("docker", "volume", "ls") and "--filter" in cmd
+        if listing and when != "before":
+            out = docker(*cmd, capture=capture)
+        if listing:
+            daemon_lock.mine, daemon_lock.other = False, True
+            docker.marks.add(new)
+            if when == "volume":
+                docker.volumes.add(g.STATE_NAME)
+        return out if listing and when != "before" else docker(*cmd, capture=capture)
+
+    monkeypatch.setattr(g, "run", losing)
+    assert g.main(["purge", "--ci"]) == 1
+    assert "ended during this command" in capsys.readouterr().err
+    assert new in docker.marks and (isolated / "data").is_dir()
 
 
 def test_a_command_waits_for_the_lock(isolated, good, daemon_lock, monkeypatch, capsys):
@@ -2311,7 +2316,7 @@ def test_a_docker_error_taking_the_lock_stops_the_command(
 ):
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
-    monkeypatch.setattr(g, "_take_lock", lambda: "docker: Cannot connect to the Docker daemon")
+    monkeypatch.setattr(g, "_take_lock", lambda _: "docker: Cannot connect to the Docker daemon")
     assert g.main(["down", "--ci"]) == 1
     assert "cannot take the PPE lock: docker: Cannot connect" in capsys.readouterr().err
     assert docker.compose_verbs() == []
@@ -2355,7 +2360,7 @@ def test_the_lock_is_a_container_tied_to_this_process(monkeypatch):
     """#250 F39-F41: one LOCK_NAME container per daemon, ended only by our pipe's end."""
     popen = FakePopen("held\n")
     monkeypatch.setattr(g.subprocess, "Popen", popen)
-    assert g._take_lock() is popen
+    assert g._take_lock(PIN) is popen
     argv = popen.argv
     assert argv[:2] == ["docker", "run"]
     assert {"-i", "--rm", "--read-only", "--quiet", "--sig-proxy=false"} <= set(argv)
@@ -2365,19 +2370,50 @@ def test_the_lock_is_a_container_tied_to_this_process(monkeypatch):
         "none",
         "ALL",
     )
-    assert g.lock_image() in argv and "sys.stdin.read()" in argv[-1]
+    assert PIN in argv and "sys.stdin.read()" in argv[-1]
     assert (popen.kw["stdin"], popen.kw["start_new_session"]) == (g.subprocess.PIPE, True)
 
 
-def test_a_lock_not_taken_is_dockers_error_and_its_image_is_pinned(monkeypatch, tmp_path):
+def test_a_lock_not_taken_is_dockers_error(monkeypatch):
     monkeypatch.setattr(g.subprocess, "Popen", FakePopen("", CONFLICT + "\n"))
-    assert g._take_lock() == CONFLICT
-    assert re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", g.lock_image())
-    unpinned = tmp_path / "compose.yaml"
-    unpinned.write_text("services:\n  node-a:\n    image: python:3.12\n", encoding="utf-8")
-    monkeypatch.setattr(g, "COMPOSE_FILE", unpinned)
-    with pytest.raises(g.GuardError, match="pins no python image"):
-        g.lock_image()
+    assert g._take_lock(PIN) == CONFLICT
+
+
+PIN = "python:3.12-slim@sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("cached", "local", "image"),
+    [
+        (True, "", PIN),
+        (False, "sha256:old\nsha256:x\n", "sha256:old"),
+        (False, "", PIN),
+        (1, "", "x"),
+    ],
+)
+def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
+    good, monkeypatch, cached, local, image
+):
+    """#250 F43, F44: node-a's pin as Compose renders it, not another service's; if Docker
+    lacks it, a local python image (an older checkout's), so no pull."""
+    config = copy.deepcopy(good)
+    config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
+    config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
+
+    def fake(*cmd, capture=False):
+        if "config" in cmd:
+            return json.dumps(config)
+        if cmd[2:4] == ("inspect", "-f") and not cached:
+            raise g.GuardError("docker image inspect ... exited 1: No such image")
+        assert cmd[-1] == (PIN if cmd[2] == "inspect" else "python")
+        return local
+
+    monkeypatch.setattr(g, "run", fake)
+    if image == "x":
+        with pytest.raises(g.GuardError, match="no digest-pinned python image"):
+            g.lock_image()
+    else:
+        assert g.lock_image() == image
 
 
 def test_every_docker_call_uses_the_endpoint_checked(isolated, good, monkeypatch):

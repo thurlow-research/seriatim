@@ -2942,16 +2942,21 @@ command output, and never just says "tests pass".
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
-      starts online; `purge` deletes it. `up`, `down` and `purge` each hold the Docker
-      daemon's PPE lock from their endpoint check to their end, so one waits for another,
-      from any checkout, socket, account or filesystem: the daemon's one running container
-      named `seriatim-ppe-lock` (node-a's image, pulled if missing; no network or
-      capabilities), so exactly those who can use the daemon can take it. Its stdin is the
+      starts online; `purge` deletes it. `up`, `down` and `purge` each take the Docker
+      daemon's PPE lock just after their endpoint check and hold it to their end, so one
+      waits for another, from any checkout, socket, account or filesystem: the daemon's one
+      running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
+      rendered configuration; if Docker lacks it, a local python image, such as an older
+      checkout's node-a's, so a teardown needs no registry; else pulled; no network or
+      capabilities), so exactly
+      those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, as does one left created or exited for
       30 seconds (a start cut short), naming it; a command whose lock is removed meanwhile
-      fails. Each command pins the endpoint
-      it checked in `DOCKER_HOST`. Docker commands
+      fails, and a `purge` checks the lock again before it removes pending marks and
+      `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark
+      survives a lost lock (a removal of `ppe/data/` already under way can still overlap).
+      Each command pins the endpoint it checked in `DOCKER_HOST`. Docker commands
       outside the guard take no lock. Killing
       the guard alone can leave a Docker command it started running after the lock is
       released; stopping the whole process group, as Ctrl-C does, cannot. A `purge` then
