@@ -2870,8 +2870,9 @@ command output, and never just says "tests pass".
     (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
     Docker's removal of a bind-backed volume leaves the device's files, so a device
     elsewhere would keep the volume's data, and its first-init record, past a `purge`
-    (`up` makes the device again); the device is a directory of its own there, not
-    `ppe/data/` itself nor `ollama`, `capture`, `config` or `keys.json` in it;
+    (`up` makes the device again); the device is a directory of its own there: not
+    `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
+    `keys.json` in it nor any service's bind source (such as `ppe/data/node`);
   - a service mount type other than `bind`, `volume` and `tmpfs`;
   - a sum of per-service limits above **4 CPUs or 6 GiB**, where each service counts once
     for every container its `scale` or `deploy.replicas` starts;
@@ -2947,10 +2948,10 @@ command output, and never just says "tests pass".
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
       afresh and initialises it. A configured bind device is a directory of its own inside
-      `ppe/data/`, which `purge` deletes; it may not be `ppe/data/` itself or one of the
-      paths `up` writes there (`ollama`, `capture`, `config`, `keys.json`), which would
-      always look like a removed volume's files. A `purge` from another checkout on the same daemon deletes only its
-      own `ppe/data/`, so it names the bind device it keeps; the next `up` of the checkout
+      `ppe/data/`, which `purge` deletes; it may not be `ppe/data/` itself or overlap the
+      paths `up` writes there or a service's bind source, which are filled before the
+      check below and so would always look like a removed volume's files. A `purge` from
+      another checkout on the same daemon deletes only its own `ppe/data/`, so it names the bind device it keeps; the next `up` of the checkout
       that owns it refuses the state volume's device while it holds files and the volume
       is missing, before writing the keys, until that checkout is purged. `up`
       names the sidecar's container before it reads the label and runs the exec in that

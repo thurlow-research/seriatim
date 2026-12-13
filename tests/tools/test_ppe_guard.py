@@ -345,12 +345,17 @@ def test_resolve_binds_writes_real_paths(good, ppe, tmp_path):
             ]
         ),
     )
-    config["volumes"]["v"] = {"driver_opts": {"type": "none", "o": "bind", "device": str(link)}}
+    # A device of its own, not a service's bind source (#250 F27), through a link too.
+    (ppe / "data" / "real-v").mkdir()
+    (ppe / "data" / "link-v").symlink_to(ppe / "data" / "real-v", target_is_directory=True)
+    opts = {"type": "none", "o": "bind", "device": str(ppe / "data" / "link-v")}
+    config["volumes"]["v"] = {"driver_opts": opts}
     config["configs"] = {"k": {"file": str(link / "f")}, "e": {"environment": "E"}}
     resolved = g.resolve_binds(config)
     assert resolved[S]["dbg-a"]["volumes"][0]["source"] == os.path.realpath(real)
     assert resolved[S]["dbg-a"]["volumes"][1]["source"] == "cache"
-    assert resolved["volumes"]["v"]["driver_opts"]["device"] == os.path.realpath(real)
+    device = resolved["volumes"]["v"]["driver_opts"]["device"]
+    assert device == os.path.realpath(ppe / "data" / "real-v")
     assert resolved["configs"]["k"]["file"] == os.path.realpath(real / "f")
     assert config[S]["dbg-a"]["volumes"][0]["source"] == str(link)  # a copy, not in place
     assert refused(resolved, ppe) == []
@@ -1192,19 +1197,63 @@ def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
         )
 
 
-@pytest.mark.parametrize("where", ["", "ollama", "ollama/models", "capture", "config", "keys.json"])
-def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where):
-    """#250 F27: `up` fills ppe/data/ and its own paths there before it checks the device
-    for a removed volume's files, so a device there would always look stale."""
+@pytest.mark.parametrize(
+    ("where", "ok"),
+    [
+        ("", False),
+        ("ollama", False),
+        ("ollama/models", False),
+        ("capture", False),
+        ("config", False),
+        ("keys.json", False),
+        ("node", False),  # a service's bind source (CI stages ppe/data/node)
+        ("node/sub", False),  # inside one
+        ("state", False),  # holding one: state/src is a bind source below
+        ("state-a", True),
+    ],
+)
+def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
+    """#250 F27: `up` fills ppe/data/ and its own paths there, and CI stages the services'
+    bind sources, before `up` checks the device for a removed volume's files, so a device
+    that is or overlaps one would always look stale."""
     device = ppe / "data" / where
     device.mkdir(parents=True, exist_ok=True)
+    for src in ("node", "state/src"):
+        (ppe / "data" / src).mkdir(parents=True, exist_ok=True)
     opts = {"type": "none", "o": "bind", "device": str(device)}
-    config = change(good, lambda c: c["volumes"].update({g.STATE_VOLUME: {"driver_opts": opts}}))
-    problems = refused(g.resolve_binds(config), ppe)
-    assert problems == [
-        f"volume state-a: bind device {os.path.realpath(device)} is ppe/data/ or one of up's "
-        "own (ollama, capture, config, keys.json); give it a directory of its own in ppe/data/"
-    ]
+
+    def edit(c):
+        c["volumes"][g.STATE_VOLUME] = {"driver_opts": opts}
+        for src in ("node", "state/src"):
+            mount = {"type": "bind", "source": str(ppe / "data" / src), "target": f"/{src}"}
+            c[S]["dbg-a"].setdefault("volumes", []).append(mount)
+
+    problems = refused(g.resolve_binds(change(good, edit)), ppe)
+    assert problems == (
+        []
+        if ok
+        else [
+            f"volume state-a: bind device {os.path.realpath(device)} is ppe/data/, or overlaps "
+            "one of up's own paths there (ollama, capture, config, keys.json) or a service's "
+            "bind source; give it a directory of its own in ppe/data/"
+        ]
+    )
+
+
+def test_a_bind_mount_without_a_source_holds_no_device(good, ppe):
+    """A bind with no source is refused on its own, and is no bind source a device could
+    overlap (#250 F27)."""
+    device = ppe / "data" / "state-a"
+    device.mkdir(parents=True)
+    opts = {"type": "none", "o": "bind", "device": str(device)}
+
+    def edit(c):
+        c["volumes"][g.STATE_VOLUME] = {"driver_opts": opts}
+        c[S]["dbg-a"]["volumes"] = [{"type": "bind", "target": "/x"}]
+
+    problems = refused(change(good, edit), ppe)
+    assert [p for p in problems if "state-a" in p] == []
+    assert any(p.startswith("dbg-a: bind mount") for p in problems)
 
 
 @pytest.mark.parametrize("where", ["", "ollama"])
@@ -1220,7 +1269,7 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
     for _ in range(2):
         assert g.main(["up", "--ci"]) == 1
         err = capsys.readouterr().err
-        assert "is ppe/data/ or one of up's own" in err and "removed volume" not in err
+        assert "is ppe/data/, or overlaps" in err and "removed volume" not in err
         assert docker.compose_verbs() == ["config"] and not docker.volumes
         assert g.main(["purge", "--ci"]) == 0
         docker.calls.clear()

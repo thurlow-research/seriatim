@@ -26,9 +26,9 @@ refuses to start if any of these holds:
   a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
   driver is not `local`, or its `driver_opts` are anything but a bind of a device inside
   ppe/data/ (which `purge` deletes, so a volume's data goes with it: #250 F21), in a
-  directory of its own, not ppe/data/ itself nor ollama, capture, config or keys.json there
-  (#250 F27); a mount type
-  is not bind, volume or tmpfs;
+  directory of its own: not ppe/data/ itself, and overlapping neither ollama, capture, config
+  or keys.json there nor any service's bind source (#250 F27); a mount type is not bind,
+  volume or tmpfs;
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
   than 4 CPUs or 6 GiB (a service with no CPU or memory limit is unbounded, so it is refused
   too);
@@ -61,11 +61,10 @@ taken as the project's, since its name alone says nothing of its origin (#250 F2
 `compose up` (made at the mount, or one `docker volume create` reused, which Docker does for
 an existing name), `up` removes node-a's container and stops, and the volume is left as it
 is: the next `up`, `down` and `purge` refuse it until it is removed by hand. The state
-volume's bind device is a directory of its own in ppe/data/, not ppe/data/ itself nor one of
-`up`'s own paths there (#250 F27); one with files while the volume is missing holds a
-removed volume's files (a `purge` from another checkout names it and keeps it), so `up`
-refuses it, before the keys,
-until this checkout is purged (#250 F21). After `compose
+volume's bind device is a directory of its own in ppe/data/, overlapping none of `up`'s own
+paths there nor a service's bind source (#250 F27); one with files while the volume is
+missing holds a removed volume's files (a `purge` from another checkout names it and keeps
+it), so `up` refuses it, before the keys, until this checkout is purged (#250 F21). After `compose
 up`, one exec in node-a's container, named before the label is read, so it mounts the volume
 whose label is read (#250 F18), looks in the volume for
 `.ppe-initialised`, a regular file (anything else there stops `up`). With none (a new volume,
@@ -272,6 +271,7 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
     """Every §8.3 rule the effective configuration breaks; empty when it may start."""
     root = Path(os.path.realpath(ppe_dir or PPE_DIR))
     out: list[str] = []
+    binds: list[str] = []  # each service's bind source, resolved
     services = config.get("services") or {}
     if not services:
         out.append("the configuration has no services")
@@ -335,6 +335,8 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
                 out.append(f"{name}: mounts the Docker socket ({source or target})")
             elif kind == "bind":
                 out += _host_path(f"{name}: bind mount", source, root)
+                if source:
+                    binds.append(os.path.realpath(source))
     if cpus > MAX_CPUS:
         out.append(f"the CPU limits sum to {cpus:g}, above {MAX_CPUS:g}")
     if memory > MAX_MEMORY:
@@ -370,17 +372,20 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
             # Inside ppe/data/, which `purge` deletes: Docker's removal of a bind-backed volume
             # leaves its device's files, so one elsewhere would outlive a purge (#250 F21).
             where = _host_path(f"volume {name}: bind device", device, root / "data", "ppe/data/")
-            # Not ppe/data/ itself nor one of `up`'s own paths in it, which `up` fills before
-            # it checks the device for a removed volume's files, so they would always look
-            # stale, even after a purge (#250 F27).
+            # Not ppe/data/ itself, one of `up`'s own paths in it, or a path that overlaps a
+            # service's bind source (ppe/data/node, which CI stages, among them): those are
+            # filled before `up` checks the device for a removed volume's files, so they
+            # would always look stale, even after a purge (#250 F27).
             data = Path(os.path.realpath(root / "data"))
+            used = [str(data / own) for own in DATA_OWN] + binds
             if not where and (
                 Path(os.path.realpath(device)) == data
-                or any(_inside(device, data / own) for own in DATA_OWN)
+                or any(_inside(device, Path(u)) or _inside(u, Path(device)) for u in used)
             ):
                 where = [
-                    f"volume {name}: bind device {device} is ppe/data/ or one of up's own "
-                    f"({', '.join(DATA_OWN)}); give it a directory of its own in ppe/data/"
+                    f"volume {name}: bind device {device} is ppe/data/, or overlaps one of "
+                    f"up's own paths there ({', '.join(DATA_OWN)}) or a service's bind "
+                    "source; give it a directory of its own in ppe/data/"
                 ]
             out += where
     for kind in ("configs", "secrets"):
