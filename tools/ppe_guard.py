@@ -54,28 +54,15 @@ configuration only in `state-a`: an external volume of the same name, which `up`
 creates from the checked driver (`starting_config`).
 
 **The admin state** (SPEC REQ-19a and §8.3, which give the rules in full; TD-slice-4c §9).
-node-a's persistent state directory is the named volume `state-a`, in Docker's own storage,
-mounted writable and whole at that directory, with nothing else there (#250 F32, F33). `up`
-creates it, if it is missing, with the label `org.seriatim.ppe.first-init` (a nonce), just
-after an empty pending mark named for that nonce, and starts Compose with it as external
-(#250 F17, F19). After `compose up`, one exec in node-a's container (#250 F18) looks for
-`.ppe-initialised`. With none, and with the volume's pending mark or a state file there to
-recheck, it runs `seriatim-node init-state` and writes the record; `up` then removes the
-mark and restarts node-a. With the record there, the volume is left as it is: an ordinary
-start never re-initialises lost state (#250 F30). A volume with no labels, or another
-project's, is never taken as the project's (#250 F23, F24, F28). `purge` deletes the volume
-and then the project's pending marks, never a volume the configuration declares (#250 F34).
+node-a's state directory is the named volume `state-a`, in Docker's own storage (#250 F32,
+F33). `up` creates it with a first-init label and a pending mark (#250 F17, F19), and after
+`compose up` one exec (#250 F18) runs `seriatim-node init-state` and writes the record
+`.ppe-initialised` in the volume (#250 F12-F15, F30) unless it is there. `purge` deletes
+the volume and the project's marks (#250 F34). Volumes not the project's are never taken
+(#250 F23, F24, F28).
 
-**The lock** (#250 F35, F37, F39-F45). `up`, `down` and `purge` each take the daemon's PPE
-lock just after their endpoint check and hold it to their end (`lifecycle_lock`; its limits
-are SPEC §8.3's), so none overlaps another from
-any checkout, socket, account or filesystem, and pin that endpoint for every Docker call. The
-lock is a running container, so Docker's access is its access. What the lock does not cover
-(a Docker prune, a volume removed by hand) the rules here still handle, and the tests check.
-
-The record lives in the volume, so it is created and removed with it (#250 F12, F13); the
-check, init-state and the write are one exec (F15). SPEC §8.3 says what an `up` cut short or
-failed, or a volume made before the record existed (F14), leaves, and what the next `up` does.
+**The lock** (#250 F35, F37, F39-F46). `up`, `down` and `purge` hold the daemon's PPE lock,
+a running container (`lifecycle_lock`; SPEC §8.3), and pin the endpoint they checked.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s

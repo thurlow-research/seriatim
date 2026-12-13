@@ -2389,22 +2389,17 @@ def test_a_lock_not_taken_is_dockers_error(monkeypatch):
 
 
 class SilentPopen:
-    """A `docker run` client that stays open and prints nothing, neither the lock's line nor
-    an error, until it is killed (#250 F46)."""
-
-    def __init__(self):
-        self.killed = threading.Event()
-        self.waits: list[float] = []
+    """A `docker run` client that prints nothing and stays open until killed (#250 F46)."""
 
     def __call__(self, argv, **kw):
+        self.killed, self.waits = threading.Event(), []
         killed = self.killed
 
         class Stream:
             closed = False
 
             def readline(self):
-                killed.wait(30)
-                return ""
+                return killed.wait(30) and ""
 
             def close(self):
                 self.closed = True
@@ -2417,43 +2412,25 @@ class SilentPopen:
 
     def wait(self, timeout):
         self.waits.append(timeout)
-        return -9
 
 
-def test_a_silent_lock_client_is_killed_at_the_deadline(monkeypatch):
-    """#250 F46: an attempt that neither acknowledges nor exits is bounded by its timeout,
-    and its client is killed, so its container (if any) reads end-of-file and goes."""
-    popen = SilentPopen()
-    monkeypatch.setattr(g.subprocess, "Popen", popen)
-    start = time.monotonic()
-    got = g._take_lock(PIN, 0.05)
-    assert time.monotonic() - start < 5
-    assert got == "its container seriatim-ppe-lock did not start within 0.05s"
-    assert popen.killed.is_set() and popen.waits == [30]
-    assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
-
-
-def test_a_silent_lock_client_stops_the_command_within_lock_wait(
-    isolated, good, monkeypatch, capsys
-):
-    """#250 F46: SPEC §8.3's wait limit bounds the start of the lock too, so a stalled
-    Docker client cannot hold a teardown short of Compose."""
+def test_a_silent_lock_client_is_killed_within_lock_wait(isolated, good, monkeypatch, capsys):
+    """#250 F46: SPEC §8.3's limit bounds the lock's start too: a stalled client is killed."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     monkeypatch.setattr(g, "_take_lock", TAKE_LOCK)
-    monkeypatch.setattr(g, "LOCK_WAIT", 0.1)
-    monkeypatch.setattr(g, "LOCK_STALE", 0.1)  # the floor of each attempt's bound
-    popen = SilentPopen()
-    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    monkeypatch.setattr(g, "LOCK_WAIT", 0.05)
+    monkeypatch.setattr(g, "LOCK_STALE", 0.05)  # the least an attempt gets
+    monkeypatch.setattr(g.subprocess, "Popen", popen := SilentPopen())
     start = time.monotonic()
     assert g.main(["down", "--ci"]) == 1
     assert time.monotonic() - start < 5
-    assert "cannot take the PPE lock: its container seriatim-ppe-lock did not start within" in (
+    assert "lock: its container seriatim-ppe-lock did not start within 0.05s" in (
         capsys.readouterr().err
     )
-    assert popen.killed.is_set()
-    assert docker.compose_verbs() == []
-    assert not g._held
+    assert popen.killed.is_set() and popen.waits == [30]
+    assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
+    assert docker.compose_verbs() == [] and not g._held
 
 
 PIN = "python:3.12-slim@sha256:" + "a" * 64
