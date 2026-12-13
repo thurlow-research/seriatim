@@ -1004,8 +1004,7 @@ def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earli
 
 
 def test_a_volume_from_before_the_record_is_rechecked_once(isolated, good, monkeypatch, capsys):
-    """A state volume an older `up` made and initialised has no record: the next `up` runs
-    init-state, which keeps its valid state, and writes the record; the one after runs none."""
+    """An older `up`'s initialised volume, with no record: rechecked and recorded once."""
     docker = FakeDocker(good)
     docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
     docker.written = True
@@ -1072,8 +1071,7 @@ def test_a_purge_between_creating_the_volume_and_compose_up_strands_nothing(
 def test_a_volume_replaced_after_its_label_is_read_is_not_initialised(
     isolated, good, monkeypatch, capsys
 ):
-    """#250 F18: a purge and an older `up` replace the volume and node-a after the label is
-    read. The exec's container went with the labelled volume, so it fails, and the
+    """#250 F18: volume and node-a replaced after the label is read: the exec fails, and the
     replacement stays offline."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
@@ -2197,9 +2195,8 @@ def test_one_ppe_command_at_a_time_on_a_daemon(
 def test_a_purge_that_loses_its_lock_keeps_a_new_up_s_mark_and_the_data(
     isolated, good, daemon_lock, monkeypatch, capsys, when
 ):
-    """#250 F42: the lock ends by the marks' listing and another `up` makes its mark (`before`
-    or `after` it), and maybe its state `volume`. The purge fails, removing neither the mark
-    nor ppe/data/."""
+    """#250 F42: the lock lost, and another `up`'s mark made (`before` or `after` the listing),
+    maybe with its `volume`: the purge fails, removing neither the mark nor ppe/data/."""
     docker = FakeDocker(good)
     new = g.PENDING_MARK + "9" * 16
 
