@@ -86,26 +86,14 @@ next `up`, is initialised again by that `up`. `purge` deletes the volume and, on
 is gone, the project's pending marks, but never a volume the configuration declares (#250
 F34).
 
-**The lock** (#250 F35). `up`, `down` and `purge` each hold the daemon's PPE lock from their
-endpoint check to their end (`lifecycle_lock`), so none overlaps another, from any checkout:
-a `purge` cannot remove the pending mark of an `up` from another checkout that makes its mark
-and volume between purge's check that the state volume is gone and its removal of the marks.
-The rules here still hold for what the lock does not cover (a Docker prune, a volume removed
-by hand), and the tests still check them.
+**The lock** (#250 F35, F37). `up`, `down` and `purge` each hold the daemon's PPE lock from
+their endpoint check to their end (`lifecycle_lock`), so none overlaps another from any
+checkout or socket, and pin that endpoint for every Docker call. What the lock does not cover
+(a Docker prune, a volume removed by hand) the rules here still handle, and the tests check.
 
-The record lives in the volume, not in ppe/data/, so it is created and removed with the
-volume: a purge that overlaps an `up`, or an `up` from another checkout using the same
-daemon, sees the same record as the volume (#250 F12, F13). A first initialisation that is cut
-short (a failed command, or the guard killed anywhere before the file is written) leaves a
-volume without it, so the next `up` finishes it; nothing is rolled back. init-state leaves a
-valid state file as it is, so an `up` killed after init-state succeeded, before the file was
-written, makes the next `up` only recheck the state. A failed restart of node-a after the
-file was written leaves the state; the next `up`'s forced recreate restarts node-a. The check,
-init-state and the write are one exec, so a purge and a new `up` overlapping it cannot get
-the record written into the new volume (#250 F15). A volume made before the record existed
-has Compose's labels but neither the first-init label nor the record: a valid state is
-rechecked and kept, and a lost or unreadable one stops `up` until a `purge`, as a lost state
-is never re-initialised (#250 F14).
+The record lives in the volume, so it is created and removed with it (#250 F12, F13); the
+check, init-state and the write are one exec (F15). SPEC §8.3 says what an `up` cut short or
+failed, or a volume made before the record existed (F14), leaves, and what the next `up` does.
 
 **The keys** (TD-slice-4a §6; S4a-R16). node-a runs as a node runs, with keys and without
 test mode. Each `up` makes a new `infer` key and a new `admin` key, in `seriatim-node keygen`'s
@@ -811,69 +799,103 @@ def state_volume_is_new(container: str) -> str | None:
 
 
 def endpoint_ok() -> str:
-    """The Docker endpoint the commands use, once `check_endpoint` allows it."""
+    """The Docker endpoint the commands use, once `check_endpoint` allows it. Pinned in
+    DOCKER_HOST, so every later docker and Compose call goes to the daemon the guard checked
+    and locked, whatever context is current by then (#250 F37)."""
     host = run(
         "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
     ).strip()
     check_endpoint(dict(os.environ), host)
-    return os.environ.get("DOCKER_HOST") or host
+    endpoint = os.environ.get("DOCKER_HOST") or host
+    os.environ.pop("DOCKER_CONTEXT", None)
+    os.environ["DOCKER_HOST"] = endpoint
+    return endpoint
 
 
 # Fixed, not tempfile.gettempdir(): TMPDIR differs between sessions, and the lock must not.
 LOCK_DIR = "/tmp"  # nosec B108 # a lock file only, opened read-only with O_NOFOLLOW
+LOCK_WAIT = 900.0  # seconds a command waits for another's lock before it stops
 _held: set[str] = set()  # the lock files this process holds (lifecycle_lock is reentrant)
 
 
-def lock_path(endpoint: str) -> tuple[str, str]:
-    """The socket's real path, and the daemon's lock file, named for it, in LOCK_DIR."""
-    sock = os.path.realpath(endpoint.removeprefix("unix://"))
-    digest = hashlib.sha256(sock.encode()).hexdigest()[:16]
-    return sock, os.path.join(LOCK_DIR, f"seriatim-lock-ppe-{digest}")
+def lock_path(daemon_id: str) -> str:
+    """The daemon's lock file in LOCK_DIR, named for its ID, which every socket it listens
+    on reports (#250 F35)."""
+    digest = hashlib.sha256(daemon_id.encode()).hexdigest()[:16]
+    return os.path.join(LOCK_DIR, f"seriatim-lock-ppe-{digest}")
 
 
-def _open_lock(path: str) -> int:
-    """The lock file, opened read-only: one another user made is used as it is (in a sticky
-    directory, `fs.protected_regular` refuses an O_CREAT open of it), and one is made, mode
-    0644 whatever the umask, only where none exists. Non-blocking, so a FIFO there cannot
-    hang the open; anything but a regular file, or a symlink, is refused."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+def socket_access(sock: str) -> tuple[int, int]:
+    """The Docker socket's group and read and write permissions, which the lock takes (F39)."""
+    st = os.stat(sock)
+    return st.st_gid, stat.S_IMODE(st.st_mode) & 0o666
+
+
+def _open_lock(path: str, sock: str) -> int:
+    """The lock file, opened read-only and non-blocking (a FIFO cannot hang it). One is made
+    only where none exists, linked into place once it has the socket's group and mode (F38).
+    A symlink, or anything but a regular file of that group (any, if the socket is open to
+    all) with no wider access than the socket, is refused."""
     try:
-        try:
-            fd = os.open(path, flags)
-        except FileNotFoundError:
+        gid, mode = socket_access(sock)
+        everyone = mode & 0o006 == 0o006
+        if not os.path.lexists(path):
+            fd, tmp = tempfile.mkstemp(dir=LOCK_DIR, prefix=".seriatim-lock-")
             try:
-                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
-                os.fchmod(fd, 0o644)
-            except FileExistsError:  # another command made it meanwhile
-                fd = os.open(path, flags)
+                if not everyone:
+                    os.fchown(fd, -1, gid)
+                os.fchmod(fd, mode)
+                with contextlib.suppress(FileExistsError):  # another command's, made meanwhile
+                    os.link(tmp, path)
+            finally:
+                os.close(fd)
+                os.unlink(tmp)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as e:
         raise GuardError(f"cannot open the PPE lock {path}: {e}") from None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    st = os.fstat(fd)
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_mode & 0o777 & ~mode
+        or (not everyone and st.st_gid != gid)
+    ):
         os.close(fd)
-        raise GuardError(f"the PPE lock {path} is not a regular file")
+        raise GuardError(
+            f"the PPE lock {path} is not a regular file of {sock}'s group with no wider "
+            "access; its owner or root must remove it"
+        )
     return fd
 
 
 @contextlib.contextmanager
 def lifecycle_lock(endpoint: str):
     """Hold the daemon's PPE lock: one `up`, `down` or `purge` at a time on a Docker daemon,
-    from any checkout (#250 F35). `check_endpoint` allows only a local socket, so every
-    command on the daemon runs on this host and finds the same lock file, named for the
-    socket's real path, in LOCK_DIR, which no environment variable moves. An flock, so the
-    kernel releases it however the command ends. Reentrant within a process."""
-    sock, path = lock_path(endpoint)
+    from any checkout or socket (#250 F35): the endpoint is a local socket, so every command
+    on the daemon finds this file, named for its ID, in LOCK_DIR. An flock, so the kernel
+    releases it however the command ends; a wait past LOCK_WAIT stops (F39). Reentrant."""
+    if fcntl is None:
+        raise GuardError("the PPE runs only where Docker listens on a unix socket")
+    path = lock_path(run("docker", "info", "--format", "{{.ID}}", capture=True).strip())
     if path in _held:
         yield
         return
-    if fcntl is None:
-        raise GuardError("the PPE runs only where Docker listens on a unix socket")
-    fd = _open_lock(path)
+    fd = _open_lock(path, endpoint.removeprefix("unix://"))
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"ppe: waiting for another ppe command on {sock}", file=sys.stderr, flush=True)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline: float | None = None
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if deadline is None:
+                    deadline = time.monotonic() + LOCK_WAIT
+                    print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
+                elif time.monotonic() > deadline:
+                    raise GuardError(
+                        f"another ppe command has held this daemon's PPE lock ({path}) for "
+                        f"{LOCK_WAIT:g}s; run this once it ends"
+                    ) from None
+                time.sleep(0.2)
         _held.add(path)
         try:
             yield

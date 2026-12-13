@@ -2945,8 +2945,12 @@ command output, and never just says "tests pass".
       starts online; `purge` deletes it. `up`, `down` and `purge` each hold the Docker
       daemon's PPE lock from their endpoint check to their end, so one waits for another,
       from any checkout: an flock, which the kernel releases however the command ends, on
-      a file in `/tmp` (whatever `TMPDIR` says) named for the daemon's socket (the endpoint
-      must be a local socket, so every command on the daemon finds the same file). Killing
+      a file in `/tmp` (whatever `TMPDIR` says) named for the daemon's ID (the endpoint
+      must be a local socket, so every command on the daemon, through any socket, finds
+      it), with the socket's group and mode, so a user who reaches the socket only through
+      an ACL cannot take it; a wait of 15 minutes for it
+      stops. Each command pins the endpoint it checked in `DOCKER_HOST`. Docker commands
+      outside the guard take no lock. Killing
       the guard alone can leave a Docker command it started running after the lock is
       released; stopping the whole process group, as Ctrl-C does, cannot. A `purge` then
       cannot remove the pending mark (below) of an `up` from another checkout that makes
