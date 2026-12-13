@@ -73,11 +73,18 @@ whose label is read (#250 F18), looks in the volume for
 or one whose first initialisation was cut short), it runs `seriatim-node init-state`, as a
 node's install step does, then writes the file, and `up` restarts node-a so its startup read
 finds an online state. With the file there, the volume is left as it is: an ordinary start
-never re-initialises lost state. The first-init label's value is a nonce; once the first
-initialisation has finished, `up` also makes an empty volume named for it
-(`seriatim-ppe_state-a-initialised-<nonce>`), outside the state volume, so a volume whose
-files are lost later, record and all, is not taken for a new one: its lost state stays
-offline (#250 F30). `purge` deletes the volume and its marks.
+never re-initialises lost state. The first-init label's value is a nonce. Just before it
+makes the state volume, `up` makes an empty pending mark named for it
+(`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the nonce), and removes it once the
+record is written. Only a volume whose pending mark exists gets a first initialisation, so
+one whose files are lost later, record and all, is not taken for a new one: its lost state
+stays offline (#250 F30). Removing a mark only ever withholds an initialisation: a mark that
+`docker volume prune --all` removes before the first initialisation finishes leaves the
+volume offline until a `purge`, never re-initialised. The one gap left: an `up` cut short
+between the record and the mark's removal, whose volume then loses all its files before the
+next `up`, is initialised again by that `up`. `purge` deletes the volume and, once it
+is gone, the project's pending marks, but never a volume the configuration declares (#250
+F34).
 
 The record lives in the volume, not in ppe/data/, so it is created and removed with the
 volume: a purge that overlaps an `up`, or an `up` from another checkout using the same
@@ -160,20 +167,23 @@ INITIALISED = f"{STATE_DIR}/.ppe-initialised"
 # its first initialisation. One without the label predates the record (#250 F14).
 FIRST_INIT_LABEL = "org.seriatim.ppe.first-init"
 NONCE = re.compile(r"[0-9a-f]{16}")  # FIRST_INIT_LABEL's value: one per volume `up` creates
-# The record, outside the volume, that the first initialisation of the volume labelled with
-# this nonce finished: an empty volume of its own, so it outlives the state volume's files
-# and is seen from any checkout on the daemon. `purge` removes it (#250 F30).
-INITIALISED_MARK = f"{STATE_NAME}-initialised-"
+# The evidence, outside the volume, that the first initialisation of the volume labelled with
+# this nonce is still to finish: an empty volume of its own, made before the state volume and
+# removed once the record is written, seen from any checkout on the daemon. Its absence
+# withholds an initialisation, so a pruned mark keeps lost state offline (#250 F30). It
+# carries PENDING_LABEL, with the nonce, so `purge` removes only marks (#250 F34).
+PENDING_MARK = f"{STATE_NAME}-first-init-"
+PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
 
 
 def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
     """The program `up` runs in node-a, in one exec, so the record lands in the volume
     init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
-    created. It prints `kept` (the record is there) or `initialised` last; it exits nonzero,
-    with the reason, on a record that is not a regular file (#250 F16), on an older volume
-    with no state (#250 F14) or one whose finished first initialisation a mark records
-    (#250 F30), or when init-state fails."""
+    created and whose pending mark exists. It prints `kept` (the record is there) or
+    `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
+    file (#250 F16), on a volume with no state and no pending mark (an older volume, #250 F14,
+    or one whose first initialisation finished, #250 F30), or when init-state fails."""
     return f"""\
 import os, stat, subprocess, sys
 d = {state_dir!r}
@@ -191,8 +201,9 @@ if k == "file":
     print("kept")
     sys.exit(0)
 if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent":
-    sys.exit("the state volume has no state, and is not one whose first initialisation is "
-             "unfinished (it finished, or the volume predates the record): lost state stays "
+    sys.exit("the state volume has no state and no pending mark (its first initialisation "
+             "finished, the volume predates the record, or the mark was pruned or purged "
+             "before it finished): lost state stays "
              "offline (SPEC REQ-19a); purge the PPE to start it afresh")
 sys.stdout.flush()
 done = subprocess.run([sys.executable, *{init_args!r}])
@@ -681,25 +692,36 @@ def create_state_volume(config: dict) -> None:
     any other. It gets the checked configuration's driver; `refusals` allows it no
     `driver_opts` (#250 F19, F33), so it is in Docker's own storage. Docker reuses a volume
     made under the name meanwhile, so the volume's labels, read after `compose up`, decide
-    what it is (`state_volume_is_new`), not this call (#250 F23)."""
+    what it is (`state_volume_is_new`), not this call (#250 F23). Its pending mark is made
+    first, so a labelled volume has one until its record is written (#250 F30)."""
     name = STATE_NAME
     if name in existing("volume"):
         return
     vol = (config.get("volumes") or {}).get(STATE_VOLUME) or {}
+    nonce = secrets.token_hex(8)
+    mark = ("--label", f"{OWNER_LABEL}={PROJECT}", "--label", f"{PENDING_LABEL}={nonce}")
+    run("docker", "volume", "create", *mark, PENDING_MARK + nonce, capture=True)
     labels = {OWNER_LABEL: PROJECT, "com.docker.compose.volume": STATE_VOLUME}
-    labels[FIRST_INIT_LABEL] = secrets.token_hex(8)  # a nonce, matched by INITIALISED_MARK
+    labels[FIRST_INIT_LABEL] = nonce
     flags = [arg for k, v in labels.items() for arg in ("--label", f"{k}={v}")]
     if vol.get("driver"):
         flags += ["--driver", str(vol["driver"])]
     run("docker", "volume", "create", *flags, name, capture=True)
 
 
-def mark_initialised(nonce: str) -> None:
-    """Record outside the volume that the first initialisation of the state volume labelled
-    `nonce` finished, so an emptied volume is not taken for a new one (#250 F30)."""
-    name = INITIALISED_MARK + nonce
-    if name not in existing("volume"):
-        run("docker", "volume", "create", "--label", f"{OWNER_LABEL}={PROJECT}", name, capture=True)
+def pending_marks() -> set[str]:
+    """The project's pending marks: each volume named PENDING_MARK and a nonce, with that
+    nonce as its PENDING_LABEL and the project's Compose label. A volume merely named like
+    one is not one (#250 F34)."""
+    fmt = "\t".join("{{.Label " + f'"{k}"' + "}}" for k in (PENDING_LABEL, OWNER_LABEL))
+    fmt, filt = "{{.Name}}\t" + fmt, f"label={PENDING_LABEL}"
+    out = run("docker", "volume", "ls", "--format", fmt, "--filter", filt, capture=True)
+    marks = set()
+    for line in out.splitlines():
+        name, nonce, owner = (line.split("\t") + ["", ""])[:3]
+        if owner == PROJECT and NONCE.fullmatch(nonce) and name == PENDING_MARK + nonce:
+            marks.add(name)
+    return marks
 
 
 def starting_config(config: dict) -> dict:
@@ -739,7 +761,7 @@ def state_volume_labels() -> dict:
 
 def state_volume_is_new(container: str) -> str | None:
     """The FIRST_INIT_LABEL nonce of node-a's state volume, if it has one: a volume whose first
-    initialisation `up` may run unless INITIALISED_MARK records it finished (#250 F30). Read
+    initialisation `up` may run while its PENDING_MARK exists (#250 F30). Read
     after `node_a_container`, so it describes the volume that container mounts (#250 F18).
     - FIRST_INIT_LABEL: `create_state_volume` made it.
     - Compose's labels without FIRST_INIT_LABEL: an older `up` made it, before the record
@@ -845,10 +867,12 @@ def up(ci: bool) -> None:
         compose("up", "-d", "--wait", "--force-recreate", "--remove-orphans", file=effective)
         container = node_a_container(effective)
         nonce = state_volume_is_new(container)
-        # A labelled volume is new until its mark records a finished first initialisation, so
-        # one emptied since keeps its lost state offline (#250 F30). The mark is daemon-wide,
-        # so an `up` from another checkout finishes a cut-short first one (#250 F13).
-        new = nonce is not None and INITIALISED_MARK + nonce not in existing("volume")
+        # A labelled volume is new only while its pending mark exists, so one emptied after its
+        # first initialisation, or whose mark was pruned, keeps its lost state offline (#250
+        # F30). The mark is daemon-wide, so an `up` from another checkout finishes a cut-short
+        # first one (#250 F13).
+        pending = pending_marks()
+        new = nonce is not None and PENDING_MARK + nonce in pending
         # One exec checks the record and, with none, runs init-state and writes the record, so
         # the record lands in the volume init-state initialised (#250 F15). A new volume, or
         # one whose first initialisation was cut short, gets an online state, as an install
@@ -862,10 +886,10 @@ def up(ci: bool) -> None:
             raise GuardError(f"the state volume's first-init step printed {out!r}")
         for line in lines[:-1]:
             print(f"ppe: {line}", flush=True)
-        if nonce is not None:
-            # After the record, so the mark never precedes a finished initialisation. An `up`
-            # cut short between the two leaves the record, and the next `up` adds the mark.
-            mark_initialised(nonce)
+        if new:
+            # After the record, so the mark goes only once the initialisation has finished. An
+            # `up` cut short between the two leaves the record, and the next `up` removes it.
+            run("docker", "volume", "rm", "--force", PENDING_MARK + nonce, capture=True)
         if lines[-1] == "initialised":
             # node-a restarts, so its startup read finds the state. If this is cut short, the
             # next `up`'s forced recreate restarts it.
@@ -951,14 +975,15 @@ def purge(ci: bool) -> None:
         raise GuardError(
             f"volumes left after down (in use?): {', '.join(left)}; {DATA_DIR} is kept"
         )
-    # The marks of finished first initialisations go once the state volume has (#250 F30):
-    # only the project's own, and none while a state volume exists again (an `up` overlapping
-    # this purge made it, and its mark is the record of its first initialisation).
-    found = existing("volume")
-    if STATE_NAME not in found:
-        for name, owner in sorted(found.items()):
-            if name.startswith(INITIALISED_MARK) and owner == PROJECT:
-                run("docker", "volume", "rm", name, capture=True)
+    # The pending marks go once the state volume has (#250 F30): only the project's own marks
+    # (`pending_marks`), never a volume the configuration declares, external or not (#250
+    # F34), and none while a state volume exists again (an `up` overlapping this purge made
+    # it, and its mark lets it finish its first initialisation).
+    vols = (config.get("volumes") or {}).items()
+    declared = {(v or {}).get("name") or f"{PROJECT}_{k}" for k, v in vols}
+    if STATE_NAME not in existing("volume"):
+        for name in sorted(pending_marks() - declared):
+            run("docker", "volume", "rm", "--force", name, capture=True)
     try:
         shutil.rmtree(DATA_DIR)
     except FileNotFoundError:

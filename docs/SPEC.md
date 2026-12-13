@@ -2969,12 +2969,19 @@ command output, and never just says "tests pass".
       Docker daemon, sees the same record as the volume. After `compose up`, `up` runs
       `init-state` only on a volume without the record, so a first initialisation that is
       cut short is finished by the next `up`, from either checkout. The first-init label's
-      value is a nonce, and once the first initialisation has finished, `up` also makes an
-      empty volume named for it (`seriatim-ppe_state-a-initialised-<nonce>`), which `purge`
-      removes. A labelled volume with that mark is no longer new, so if its files are lost
-      later, record and all, its lost state stays offline: `up` stops until a `purge`. An
-      `up` cut short between the record and the mark leaves the record, and the next `up`
-      adds the mark. Nothing is
+      value is a nonce. Just before it creates the state volume, `up` makes an empty
+      pending mark named for it (`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the
+      nonce), and removes it once the record is written. Only a labelled volume whose
+      pending mark exists gets a first initialisation, so if its files are lost later,
+      record and all, its lost state stays offline: `up` stops until a `purge`. Losing a
+      mark only withholds an initialisation: a mark that a Docker prune removes before the
+      first initialisation finishes leaves the volume offline until a `purge`. An `up` cut
+      short between the record and the mark's removal leaves the record, and the next `up`
+      removes the mark; the one gap left is a volume that loses all its files inside that
+      window, before the next `up`, which that `up` initialises again. Once the state
+      volume is gone, `purge` removes the project's pending
+      marks, and only volumes whose name, nonce label and project label agree, never one
+      the configuration declares. Nothing is
       rolled back, because `init-state` may have written state even if it reported a failure.
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves

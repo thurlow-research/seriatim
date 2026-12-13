@@ -481,7 +481,8 @@ class FakeDocker:
         self.at_mount = None
         self.bare = False  # the state volume has no labels at all: Docker made it (#250 F17)
         self.nonce = "0" * 16  # its FIRST_INIT_LABEL value, when labelled
-        self.marks: set[str] = set()  # INITIALISED_MARK volumes (#250 F30)
+        self.marks: set[str] = set()  # PENDING_MARK volumes (#250 F30)
+        self.lookalikes: list[str] = []  # more lines of the PENDING_LABEL listing (#250 F34)
         self.options: dict[str, dict] = {}  # each volume's bind driver options (#250 F21)
         self.record_answer: str | None = None  # what the first-init step prints, if not this
         # "up", "check", "init-state", "record" or "restart": killed there
@@ -497,14 +498,27 @@ class FakeDocker:
         if cmd[:3] == ("docker", "volume", "rm"):
             if cmd[-1] in self.marks:
                 self.marks.discard(cmd[-1])
-                return ""
-            self.volumes.discard(cmd[-1])
-            self.written = self.recorded = self.labelled = self.bare = False
+            elif cmd[-1] in self.volumes:
+                self.volumes.discard(cmd[-1])
+                if cmd[-1] == g.STATE_NAME:
+                    self.written = self.recorded = self.labelled = self.bare = False
+            elif "--force" not in cmd:  # Docker: no such volume; `--force` ignores that
+                raise g.GuardError(f"docker volume rm {cmd[-1]} exited 1: no such volume")
             return ""
-        if cmd[:3] == ("docker", "volume", "create") and g.INITIALISED_MARK in cmd[-1]:
+        if cmd[:3] == ("docker", "volume", "create") and g.PENDING_MARK in cmd[-1]:
+            nonce = cmd[-1].removeprefix(g.PENDING_MARK)
             assert cmd[-1] not in self.marks and f"{g.OWNER_LABEL}={g.PROJECT}" in cmd
+            assert (
+                f"{g.PENDING_LABEL}={nonce}" in cmd and f"{g.PROJECT}_state-a" not in self.volumes
+            )
             self.marks.add(cmd[-1])
             return cmd[-1] + "\n"
+        if cmd[:3] == ("docker", "volume", "ls") and "--filter" in cmd:
+            assert cmd[-1] == f"label={g.PENDING_LABEL}" and g.PENDING_LABEL in cmd[4]
+            mine = [
+                f"{m}\t{m.removeprefix(g.PENDING_MARK)}\t{g.PROJECT}" for m in sorted(self.marks)
+            ]
+            return "".join(f"{line}\n" for line in mine + self.lookalikes)
         if cmd[:3] == ("docker", "volume", "create"):
             assert cmd[-1] == f"{g.PROJECT}_{g.STATE_VOLUME}" and cmd[-1] not in self.volumes
             assert "--opt" not in cmd  # it uses Docker's own storage (#250 F33)
@@ -775,29 +789,38 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert docker.compose_verbs() == ["config", "up", "ps"] + ["exec"] * len(g.MODELS)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
-    # The check that the volumes went, then the mark goes (#250 F3, F30).
-    assert "--volumes" in docker.calls[-4] and docker.calls[-1][:3] == ("docker", "volume", "rm")
+    # The check that the volumes went, then the pending marks: none (#250 F3, F30).
+    assert "--volumes" in docker.calls[-4] and "--filter" in docker.calls[-1]
     assert not docker.recorded and not docker.marks
 
 
-@pytest.mark.parametrize("lost_mark", [False, True])
-def test_a_labelled_volume_emptied_after_its_first_init_stays_offline(
-    isolated, good, monkeypatch, capsys, lost_mark
+@pytest.mark.parametrize("case", ["finished", "cut-short", "pruned-early"])
+def test_a_labelled_volume_without_its_pending_mark_is_never_initialised(
+    isolated, good, monkeypatch, capsys, case
 ):
-    """#250 F30: once the first initialisation has finished, a mark outside the volume
-    records it, so a labelled volume whose files are all lost later (state and record) is not
-    taken for a new one: `up` runs no init-state and stops, every time, until a purge, which
-    removes the mark too. An `up` cut short between the record and the mark (`lost_mark`)
-    leaves the record, and the next `up` adds the mark."""
+    """#250 F30: `up` makes a pending mark before the state volume and removes it once the
+    record is written, so nothing a prune could remove is left to vouch for an emptied
+    volume. A labelled volume whose files are all lost later (state and record) is not taken
+    for a new one: `up` runs no init-state and stops, every time, until a purge. An `up` cut
+    short between the record and the mark's removal (`cut-short`) leaves the record, and the
+    next `up` removes the mark. A mark pruned before the first initialisation finished
+    (`pruned-early`) withholds it: the volume stays offline, never initialised."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
-    assert g.main(["up", "--ci"]) == 0
-    mark = g.INITIALISED_MARK + docker.nonce
-    assert g.NONCE.fullmatch(docker.nonce) and docker.marks == {mark}
-    if lost_mark:
-        docker.marks.clear()
+    if case == "pruned-early":
+        docker.interrupt_at = "check"
+        with pytest.raises(KeyboardInterrupt):
+            g.main(["up", "--ci"])
+        assert docker.marks == {g.PENDING_MARK + docker.nonce}
+        docker.interrupt_at = None
+        docker.marks.clear()  # `docker volume prune --all`: the mark is in no container
+    else:
         assert g.main(["up", "--ci"]) == 0
-        assert docker.marks == {mark}
+        assert g.NONCE.fullmatch(docker.nonce) and not docker.marks and docker.recorded
+    if case == "cut-short":
+        docker.marks.add(g.PENDING_MARK + docker.nonce)
+        assert g.main(["up", "--ci"]) == 0
+        assert not docker.marks
     docker.written = docker.recorded = False  # the volume's files are lost
     docker.calls.clear()
     for _ in range(2):
@@ -806,20 +829,47 @@ def test_a_labelled_volume_emptied_after_its_first_init_stays_offline(
         assert [c[-1] for c in docker.calls if c[:2] == ("docker", "exec")][-1] == "existing"
         assert not any("init-state" in c for c in docker.calls)
         assert not docker.written and not docker.recorded
+    nonce = docker.nonce
     assert g.main(["purge", "--ci"]) == 0
     assert not docker.marks and not docker.volumes
     docker.calls.clear()
     assert g.main(["up", "--ci"]) == 0
     assert sum("init-state" in c for c in docker.calls) == 1
-    assert docker.marks == {g.INITIALISED_MARK + docker.nonce} != {mark}
+    assert docker.nonce != nonce and not docker.marks
+
+
+def test_a_mark_removed_during_the_first_init_does_not_fail_up(isolated, good, monkeypatch):
+    """#250 F30: a pending mark that goes after `up` read it (another checkout's `up`
+    finishing the same volume, a purge's sweep, a prune) is removed with `--force`, so the
+    `up` that initialised the volume still succeeds and restarts node-a."""
+    docker = FakeDocker(good)
+    docker.during_first_init = docker.marks.clear
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    assert docker.recorded and not docker.marks
+    assert ("docker", "volume", "rm", "--force", g.PENDING_MARK + docker.nonce) in docker.calls
+    assert docker.compose_verbs()[:4] == ["config", "up", "ps", "up"]
 
 
 def test_purge_removes_only_the_project_s_marks(isolated, good, monkeypatch):
+    """#250 F34: `purge` removes a pending mark only with the evidence of one (the name, the
+    nonce label and the project's label agree), and never a volume the configuration
+    declares, even an external one that looks like a mark."""
+    declared = g.PENDING_MARK + "2" * 16
+    good["volumes"]["kept"] = {"external": True, "name": declared}
     docker = FakeDocker(good)
-    docker.foreign[f"volume {g.INITIALISED_MARK}{'1' * 16}"] = "other"
+    docker.marks.add(g.PENDING_MARK + "3" * 16)
+    docker.lookalikes = [
+        f"{g.PENDING_MARK}{'1' * 16}\t{'1' * 16}\tother",  # another project's
+        f"{g.PENDING_MARK}cache\tcache\t{g.PROJECT}",  # no nonce
+        f"{g.PENDING_MARK}{'4' * 16}\t{'5' * 16}\t{g.PROJECT}",  # the label and name differ
+        f"{g.PENDING_MARK}{'6' * 16}\t\t{g.PROJECT}",  # no nonce label value
+        f"{declared}\t{'2' * 16}\t{g.PROJECT}",  # declared external
+    ]
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["purge", "--ci"]) == 0
-    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    removed = [c[-1] for c in docker.calls if c[:3] == ("docker", "volume", "rm")]
+    assert removed == [g.PENDING_MARK + "3" * 16]
 
 
 @pytest.mark.parametrize("nonce", ["1", "", "0" * 15 + "g", 7])
@@ -836,19 +886,22 @@ def test_a_malformed_first_init_label_stops_up(isolated, good, monkeypatch, caps
 
 
 def test_a_purge_that_leaves_the_state_volume_keeps_its_mark(isolated, good, monkeypatch):
-    """#250 F30: a purge that fails with the state volume still there (in use) keeps the mark,
-    so the volume's lost state still stays offline afterwards."""
+    """#250 F30: a purge that fails with the state volume still there (in use) keeps its
+    pending mark, so the volume's cut-short first initialisation is still finished after."""
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
-    assert g.main(["up", "--ci"]) == 0
+    docker.interrupt_at = "check"
+    with pytest.raises(KeyboardInterrupt):
+        g.main(["up", "--ci"])
+    docker.interrupt_at = None
     docker.in_use = True
     assert g.main(["purge", "--ci"]) == 1
-    assert docker.marks == {g.INITIALISED_MARK + docker.nonce}
+    assert docker.marks == {g.PENDING_MARK + docker.nonce}
     docker.in_use = False
-    docker.written = docker.recorded = False
     docker.calls.clear()
-    assert g.main(["up", "--ci"]) == 1
-    assert not any("init-state" in c for c in docker.calls)
+    assert g.main(["up", "--ci"]) == 0
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.recorded and not docker.marks
 
 
 def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
@@ -859,7 +912,7 @@ def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     rmtree = shutil.rmtree
-    docker.marks.add(g.INITIALISED_MARK + "1" * 16)
+    docker.marks.add(g.PENDING_MARK + "1" * 16)
     real = docker.__call__
 
     def overlapping(*cmd, capture=False):
@@ -872,7 +925,7 @@ def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
     monkeypatch.setattr(g, "run", overlapping)
     monkeypatch.setattr(g.shutil, "rmtree", rmtree)
     assert g.main(["purge", "--ci"]) == 0
-    assert docker.marks == {g.INITIALISED_MARK + "1" * 16}
+    assert docker.marks == {g.PENDING_MARK + "1" * 16}
 
 
 def test_an_existing_state_volume_with_a_bind_device_stops_up(isolated, good, monkeypatch, capsys):
@@ -933,9 +986,10 @@ def test_a_failed_up_rolls_nothing_back(isolated, good, monkeypatch, fail, earli
     fsync, a lost exec result), so a failed first `up`, or a failed retry of one, removes
     nothing and writes no record: the next `up` finishes it."""
     docker = FakeDocker(good)
-    if earlier:  # an earlier `up` made the volume and was cut short
+    if earlier:  # an earlier `up` made the volume and its pending mark, and was cut short
         docker.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")
         docker.labelled = True
+        docker.marks.add(g.PENDING_MARK + docker.nonce)
     docker.fail_init = fail == "init-state"
     docker.fail_at = None if docker.fail_init else fail
     monkeypatch.setattr(g, "run", docker)
@@ -1057,7 +1111,9 @@ def test_a_bind_backed_volume_s_device_is_made_and_purged(isolated, good, monkey
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
     assert device.is_dir()
-    made = next(c for c in docker.calls if c[:3] == ("docker", "volume", "create"))
+    made = next(
+        c for c in docker.calls if c[:3] == ("docker", "volume", "create") and c[-1] == g.STATE_NAME
+    )
     assert made[-3:] == ("--driver", "local", g.STATE_NAME)
     (device / "file").write_text("x", encoding="utf-8")
     assert g.main(["purge", "--ci"]) == 0
@@ -1079,7 +1135,9 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     assert g.main(["up", "--ci"]) == 1
     assert f"{g.STATE_NAME} has no Compose project label" in capsys.readouterr().err
     assert ("docker", "rm", "--force", "node-a-2") in docker.calls  # the one whose labels were read
-    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert not any(
+        c[:3] == ("docker", "volume", "rm") and c[-1] == g.STATE_NAME for c in docker.calls
+    )
     assert docker.volumes == {g.STATE_NAME} and docker.bare
     assert not docker.written and not docker.recorded
     assert not any("init-state" in c for c in docker.calls)
@@ -1499,7 +1557,9 @@ def test_a_failed_restart_after_init_keeps_the_state(isolated, good, monkeypatch
     docker.fail_at = "restart"
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert not any(
+        c[:3] == ("docker", "volume", "rm") and c[-1] == g.STATE_NAME for c in docker.calls
+    )
     assert docker.compose_verbs()[-1] == "up"
     assert docker.recorded
     docker.fail_at = None
@@ -1749,7 +1809,8 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "down", "config", "down"]
-    assert "--volumes" in docker.calls[-3]  # then marks, then volumes left (#250 F3)
+    # Then the checks for volumes left, for the state volume and for marks (#250 F3, F30).
+    assert "--volumes" in docker.calls[-4]
     for c in docker.calls:  # #250: down runs from the checked file, then removes it
         if c[6:7] == ("down",):
             f = Path(c[c.index("-f") + 1])
