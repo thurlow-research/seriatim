@@ -86,9 +86,10 @@ next `up`, is initialised again by that `up`. `purge` deletes the volume and, on
 is gone, the project's pending marks, but never a volume the configuration declares (#250
 F34).
 
-**The lock** (#250 F35, F37). `up`, `down` and `purge` each hold the daemon's PPE lock from
-their endpoint check to their end (`lifecycle_lock`), so none overlaps another from any
-checkout or socket, and pin that endpoint for every Docker call. What the lock does not cover
+**The lock** (#250 F35, F37, F39-F41). `up`, `down` and `purge` each hold the daemon's PPE
+lock from their endpoint check to their end (`lifecycle_lock`), so none overlaps another from
+any checkout, socket, account or filesystem, and pin that endpoint for every Docker call. The
+lock is a running container, so Docker's access is its access. What the lock does not cover
 (a Docker prune, a volume removed by hand) the rules here still handle, and the tests check.
 
 The record lives in the volume, so it is created and removed with it (#250 F12, F13); the
@@ -142,11 +143,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
-
-try:
-    import fcntl
-except ImportError:  # Windows, where check_endpoint refuses Docker's named pipe anyway
-    fcntl = None  # type: ignore[assignment]
+from typing import IO, cast
 
 PPE_DIR = Path(__file__).resolve().parent.parent / "ppe"
 COMPOSE_FILE = PPE_DIR / "compose.yaml"
@@ -812,97 +809,93 @@ def endpoint_ok() -> str:
     return endpoint
 
 
-# Fixed, not tempfile.gettempdir(): TMPDIR differs between sessions, and the lock must not.
-LOCK_DIR = "/tmp"  # nosec B108 # a lock file only, opened read-only with O_NOFOLLOW
+LOCK_NAME = "seriatim-ppe-lock"  # the container that is the daemon's PPE lock while it runs
 LOCK_WAIT = 900.0  # seconds a command waits for another's lock before it stops
-_held: set[str] = set()  # the lock files this process holds (lifecycle_lock is reentrant)
+LOCK_POLL = 1.0  # seconds between attempts
+LOCK_STALE = 30.0  # seconds the lock's container may sit created or exited (a start cut short)
+_held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentrant)
 
 
-def lock_path(daemon_id: str) -> str:
-    """The daemon's lock file in LOCK_DIR, named for its ID, which every socket it listens
-    on reports (#250 F35)."""
-    digest = hashlib.sha256(daemon_id.encode()).hexdigest()[:16]
-    return os.path.join(LOCK_DIR, f"seriatim-lock-ppe-{digest}")
+def lock_image() -> str:
+    """node-a's image, pinned by digest in compose.yaml, so the lock needs no image of its own."""
+    found = re.search(
+        r"^\s*image:\s*(python:\S+@sha256:[0-9a-f]{64})\s*$",
+        COMPOSE_FILE.read_text(encoding="utf-8"),
+        re.M,
+    )
+    if not found:
+        raise GuardError(f"{COMPOSE_FILE} pins no python image for the PPE lock")
+    return found.group(1)
 
 
-def socket_access(sock: str) -> tuple[int, int]:
-    """The Docker socket's group and read and write permissions, which the lock takes (F39)."""
-    st = os.stat(sock)
-    return st.st_gid, stat.S_IMODE(st.st_mode) & 0o666
+def _take_lock() -> subprocess.Popen[str] | str:
+    """Start the lock's container: the process if it holds the lock, else Docker's error.
+    Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3)."""
+    argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
+    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", lock_image(), "python"]
+    argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
+    pipe = subprocess.PIPE
+    proc = subprocess.Popen(
+        argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
+    )
+    if cast(IO[str], proc.stdout).readline() == "held\n":
+        return proc
+    return proc.communicate()[1].strip()
 
 
-def _open_lock(path: str, sock: str) -> int:
-    """The lock file, opened read-only and non-blocking (a FIFO cannot hang it). One is made
-    only where none exists, linked into place once it has the socket's group and mode (F38).
-    A symlink, or anything but a regular file of that group (any, if the socket is open to
-    all) with no wider access than the socket, is refused."""
+def _lock_state() -> str:
+    """The lock container's status, or "" once it is gone."""
     try:
-        gid, mode = socket_access(sock)
-        everyone = mode & 0o006 == 0o006
-        if not os.path.lexists(path):
-            fd, tmp = tempfile.mkstemp(dir=LOCK_DIR, prefix=".seriatim-lock-")
-            try:
-                if not everyone:
-                    os.fchown(fd, -1, gid)
-                os.fchmod(fd, mode)
-                with contextlib.suppress(FileExistsError):  # another command's, made meanwhile
-                    os.link(tmp, path)
-            finally:
-                os.close(fd)
-                os.unlink(tmp)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError as e:
-        raise GuardError(f"cannot open the PPE lock {path}: {e}") from None
-    st = os.fstat(fd)
-    if (
-        not stat.S_ISREG(st.st_mode)
-        or st.st_mode & 0o777 & ~mode
-        or (not everyone and st.st_gid != gid)
-    ):
-        os.close(fd)
-        raise GuardError(
-            f"the PPE lock {path} is not a regular file of {sock}'s group with no wider "
-            "access; its owner or root must remove it"
-        )
-    return fd
+        status = "{{.State.Status}}"
+        return run("docker", "container", "inspect", "-f", status, LOCK_NAME, capture=True)
+    except GuardError:
+        return ""
 
 
 @contextlib.contextmanager
-def lifecycle_lock(endpoint: str):
-    """Hold the daemon's PPE lock: one `up`, `down` or `purge` at a time on a Docker daemon,
-    from any checkout or socket (#250 F35): the endpoint is a local socket, so every command
-    on the daemon finds this file, named for its ID, in LOCK_DIR. An flock, so the kernel
-    releases it however the command ends; a wait past LOCK_WAIT stops (F39). Reentrant."""
-    if fcntl is None:
-        raise GuardError("the PPE runs only where Docker listens on a unix socket")
-    path = lock_path(run("docker", "info", "--format", "{{.ID}}", capture=True).strip())
-    if path in _held:
+def lifecycle_lock():
+    """Hold the daemon's PPE lock, the one running LOCK_NAME container: one `up`, `down` or
+    `purge` at a time on a daemon (#250 F35, F39-F41; SPEC §8.3). Reentrant."""
+    if _held:
         yield
         return
-    fd = _open_lock(path, endpoint.removeprefix("unix://"))
+    deadline: float | None = None
+    stuck: float | None = None  # since when the container has not been running
+    while isinstance(got := _take_lock(), str):
+        if "is already in use" not in got:
+            raise GuardError(f"cannot take the PPE lock: {got}")
+        now = time.monotonic()
+        if _lock_state().strip() not in ("created", "exited", "dead"):  # not a start cut short
+            stuck = None
+        elif stuck is None:
+            stuck = now
+        elif now - stuck > LOCK_STALE:
+            raise GuardError(
+                f"the PPE lock's container {LOCK_NAME} exists but is not running; if no ppe "
+                f"command is running, remove it with `docker rm {LOCK_NAME}`"
+            )
+        if deadline is None:
+            deadline = now + LOCK_WAIT
+            print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
+        elif now > deadline:
+            raise GuardError(
+                f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
+                f"{LOCK_WAIT:g}s; run this once it ends"
+            )
+        time.sleep(LOCK_POLL)
+    _held.append(got)
     try:
-        deadline: float | None = None
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if deadline is None:
-                    deadline = time.monotonic() + LOCK_WAIT
-                    print("ppe: waiting for another ppe command", file=sys.stderr, flush=True)
-                elif time.monotonic() > deadline:
-                    raise GuardError(
-                        f"another ppe command has held this daemon's PPE lock ({path}) for "
-                        f"{LOCK_WAIT:g}s; run this once it ends"
-                    ) from None
-                time.sleep(0.2)
-        _held.add(path)
-        try:
-            yield
-        finally:
-            _held.discard(path)
+        yield
+        if got.poll() is not None:
+            raise GuardError(
+                f"the PPE lock's container {LOCK_NAME} ended during this command (stopped or "
+                "removed outside the guard), so another ppe command may have overlapped it"
+            )
     finally:
-        os.close(fd)  # releases the flock
+        _held.clear()
+        cast(IO[str], got.stdin).close()  # the container reads end-of-file and is removed
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            got.wait(timeout=30)
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
@@ -921,7 +914,8 @@ def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
 
 def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    with lifecycle_lock(endpoint_ok()):
+    endpoint_ok()
+    with lifecycle_lock():
         _up()
 
 
@@ -1063,13 +1057,15 @@ def checked_down(*flags: str) -> dict:
 
 def down(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    with lifecycle_lock(endpoint_ok()):
+    endpoint_ok()
+    with lifecycle_lock():
         checked_down()
 
 
 def purge(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
-    with lifecycle_lock(endpoint_ok()):
+    endpoint_ok()
+    with lifecycle_lock():
         _purge()
 
 

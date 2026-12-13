@@ -2944,12 +2944,14 @@ command output, and never just says "tests pass".
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
       starts online; `purge` deletes it. `up`, `down` and `purge` each hold the Docker
       daemon's PPE lock from their endpoint check to their end, so one waits for another,
-      from any checkout: an flock, which the kernel releases however the command ends, on
-      a file in `/tmp` (whatever `TMPDIR` says) named for the daemon's ID (the endpoint
-      must be a local socket, so every command on the daemon, through any socket, finds
-      it), with the socket's group and mode, so a user who reaches the socket only through
-      an ACL cannot take it; a wait of 15 minutes for it
-      stops. Each command pins the endpoint it checked in `DOCKER_HOST`. Docker commands
+      from any checkout, socket, account or filesystem: the daemon's one running container
+      named `seriatim-ppe-lock` (node-a's image, pulled if missing; no network or
+      capabilities), so exactly those who can use the daemon can take it. Its stdin is the
+      command's pipe and it takes no signals, so it is removed once the command ends,
+      however it ends. A wait of 15 minutes stops, as does one left created or exited for
+      30 seconds (a start cut short), naming it; a command whose lock is removed meanwhile
+      fails. Each command pins the endpoint
+      it checked in `DOCKER_HOST`. Docker commands
       outside the guard take no lock. Killing
       the guard alone can leave a Docker command it started running after the lock is
       released; stopping the whole process group, as Ctrl-C does, cannot. A `purge` then
@@ -2961,8 +2963,8 @@ command output, and never just says "tests pass".
       capability dropped, can neither use nor change. The sidecar must mount it, writable
       and whole, at its state directory, with nothing else mounted there or below it, so the volume
       whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
-      external, so if a `purge` removes it before `compose up`, `compose up` fails
-      instead of making one without the label. If a `purge` removes it after Compose's
+      external, so if it is removed outside the lock before `compose up`, `compose up` fails
+      instead of making one without the label. If it is removed after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
       at all. A volume's name alone says nothing of where it came from, so a volume or
       network with no labels, or another Compose project's, is never taken as the
