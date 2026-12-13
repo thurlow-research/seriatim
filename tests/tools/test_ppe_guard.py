@@ -50,6 +50,9 @@ def ppe(tmp_path) -> Path:
     return d
 
 
+STATE_MOUNT = {"type": "volume", "source": "state-a", "target": "/var/lib/seriatim", "volume": {}}
+
+
 @pytest.fixture
 def good(ppe) -> dict:
     """The shape of the real effective configuration, which passes."""
@@ -57,8 +60,8 @@ def good(ppe) -> dict:
         "name": "seriatim-ppe",
         "services": {
             "ollama-a": svc(
-                "3",
-                str(5 * GIB),
+                "2.75",
+                str(5 * GIB - GIB // 8),
                 environment={"OLLAMA_HOST": "127.0.0.1:11435"},
                 networks={"default": None},
                 ports=[{"host_ip": "127.0.0.1", "target": 11434, "published": "11434"}],
@@ -73,9 +76,15 @@ def good(ppe) -> dict:
                 depends_on={"ollama-a": {"condition": "service_started", "required": True}},
             ),
             "dbg-a": svc(0.25, str(GIB // 8), network_mode="service:ollama-a", cap_drop=["ALL"]),
+            "node-a": svc(
+                0.25,
+                str(GIB // 8),
+                network_mode="service:ollama-a",
+                volumes=[STATE_MOUNT],
+            ),
         },
         "networks": {"default": {"name": "seriatim-ppe_default"}},
-        "volumes": {"cache": {}},
+        "volumes": {"cache": {}, "state-a": {}},
     }
 
 
@@ -88,7 +97,7 @@ def test_the_good_configuration_passes(good, ppe):
 
 
 def test_limits_exactly_at_the_maximum_pass(good, ppe):
-    good["services"]["ollama-a"] = svc("3.25", str(5 * GIB + GIB * 3 // 8))  # 4 CPUs, 6 GiB
+    good["services"]["ollama-a"] = svc("3", str(5 * GIB + GIB // 4))  # 4 CPUs, 6 GiB
     assert refused(good, ppe) == []
 
 
@@ -105,10 +114,10 @@ S = "services"
     ("edit", "message"),
     [
         # A sum of per-service limits above 4 CPUs or 6 GiB.
-        (lambda c: c[S]["ollama-a"].update(svc("3.5")), "the CPU limits sum to 4.25, above 4"),
+        (lambda c: c[S]["ollama-a"].update(svc("3.5")), "the CPU limits sum to 4.5, above 4"),
         (
             lambda c: c[S]["ollama-a"].update(svc("3", str(6 * GIB))),
-            "the memory limits sum to 6.62 GiB, above 6 GiB",
+            "the memory limits sum to 6.75 GiB, above 6 GiB",
         ),
         (lambda c: c[S].update({"extra": svc("1")}), "the CPU limits sum to 4.75, above 4"),
         # The tighter of deploy and service-level limits counts; none at all is unbounded.
@@ -248,6 +257,14 @@ S = "services"
                 v={"driver_opts": {"type": "none", "o": "bind", "device": "/etc"}}
             ),
             "volume v: bind device /etc is outside ppe/data/",
+        ),
+        # #250 F33: node-a's state volume uses Docker's own storage.
+        (
+            lambda c: c["volumes"].update(
+                {"state-a": {"driver_opts": {"type": "none", "o": "bind", "device": "/x"}}}
+            ),
+            "volume state-a: driver_opts {'type': 'none', 'o': 'bind', 'device': '/x'}; "
+            "node-a's state volume must use Docker's own storage",
         ),
         # The rest are allowlists too: volume drivers and options, network drivers, mounts.
         (
@@ -463,7 +480,9 @@ class FakeDocker:
         # the volume in node-a's new container; a volume missing then is made, unlabelled.
         self.at_mount = None
         self.bare = False  # the state volume has no labels at all: Docker made it (#250 F17)
-        self.options: dict | None = None  # the state volume's driver options (#250 F21)
+        self.nonce = "0" * 16  # its FIRST_INIT_LABEL value, when labelled
+        self.marks: set[str] = set()  # INITIALISED_MARK volumes (#250 F30)
+        self.options: dict[str, dict] = {}  # each volume's bind driver options (#250 F21)
         self.record_answer: str | None = None  # what the first-init step prints, if not this
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
@@ -476,23 +495,32 @@ class FakeDocker:
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
         if cmd[:3] == ("docker", "volume", "rm"):
+            if cmd[-1] in self.marks:
+                self.marks.discard(cmd[-1])
+                return ""
             self.volumes.discard(cmd[-1])
             self.written = self.recorded = self.labelled = self.bare = False
             return ""
+        if cmd[:3] == ("docker", "volume", "create") and g.INITIALISED_MARK in cmd[-1]:
+            assert cmd[-1] not in self.marks and f"{g.OWNER_LABEL}={g.PROJECT}" in cmd
+            self.marks.add(cmd[-1])
+            return cmd[-1] + "\n"
         if cmd[:3] == ("docker", "volume", "create"):
             assert cmd[-1] == f"{g.PROJECT}_{g.STATE_VOLUME}" and cmd[-1] not in self.volumes
+            assert "--opt" not in cmd  # it uses Docker's own storage (#250 F33)
             self.volumes.add(cmd[-1])
             self.generation += 1
-            self.labelled, self.bare = f"{g.FIRST_INIT_LABEL}=1" in cmd, False
-            opts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--opt"]
-            self.options = dict(o.split("=", 1) for o in opts) or None
+            label = [a for a in cmd if a.startswith(f"{g.FIRST_INIT_LABEL}=")]
+            self.labelled, self.bare = bool(label), False
+            if label:
+                self.nonce = label[0].partition("=")[2]
             hook, self.after_create = self.after_create, None
             if hook:
                 hook()
             return cmd[-1] + "\n"
         if cmd[:3] == ("docker", "volume", "inspect") and ".Options" in cmd[4]:
             assert cmd[-1] in self.volumes
-            return json.dumps(None if self.bare else self.options) + "\n"
+            return json.dumps(self.options.get(cmd[-1])) + "\n"
         if cmd[:3] == ("docker", "volume", "inspect"):
             owner = self.foreign.get(f"volume {cmd[-1]}")
             if owner is not None:  # another's: some label, but not this project's
@@ -505,7 +533,7 @@ class FakeDocker:
                 return "null\n"  # what Docker prints for a volume with no labels
             labels = {g.OWNER_LABEL: g.PROJECT}
             if self.labelled:
-                labels[g.FIRST_INIT_LABEL] = "1"
+                labels[g.FIRST_INIT_LABEL] = self.nonce
             hook, self.after_inspect = self.after_inspect, None
             if hook:
                 hook()
@@ -523,7 +551,8 @@ class FakeDocker:
                 (n.partition(" ")[2], o) for n, o in self.foreign.items() if n.startswith(cmd[1])
             ]
             owner = "" if self.bare and cmd[1] == "volume" else g.PROJECT
-            return "".join(f"{n}\t{o}\n" for n, o in [(v, owner) for v in mine] + theirs)
+            marks = [(m, g.PROJECT) for m in sorted(self.marks)] if cmd[1] == "volume" else []
+            return "".join(f"{n}\t{o}\n" for n, o in [(v, owner) for v in mine] + marks + theirs)
         if cmd[:2] == ("docker", "exec"):
             generation = self.generation
             hook, self.during_first_init = self.during_first_init, None
@@ -562,6 +591,7 @@ class FakeDocker:
             down = json.loads(Path(cmd[cmd.index("-f") + 1]).read_text())
             assert not (down.get("volumes") or {}).get(g.STATE_VOLUME, {}).get("external")
             self.volumes.clear()
+            self.options.clear()
             self.written = self.recorded = self.labelled = self.bare = False
         if cmd[6:7] == ("ps",):
             assert cmd[7:] == ("-q", "node-a")
@@ -573,6 +603,11 @@ class FakeDocker:
             self.volumes.add(f"{g.PROJECT}_{g.STATE_VOLUME}")  # compose up makes it, unlabelled
             self.generation += 1
         if "up" in cmd and "node-a" not in cmd:
+            f = Path(cmd[cmd.index("-f") + 1])
+            for key, vol in json.loads(f.read_text())["volumes"].items():
+                if (vol or {}).get("driver_opts"):  # Compose makes the project's other volumes
+                    self.volumes.add(f"{g.PROJECT}_{key}")
+                    self.options[f"{g.PROJECT}_{key}"] = vol["driver_opts"]
             hook, self.at_mount = self.at_mount, None
             if hook:
                 hook()
@@ -740,8 +775,62 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert docker.compose_verbs() == ["config", "up", "ps"] + ["exec"] * len(g.MODELS)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
-    assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
-    assert not docker.recorded
+    # Then its mark goes, and the check that the volumes went (#250 F3, F30).
+    assert "--volumes" in docker.calls[-4] and docker.calls[-2][:3] == ("docker", "volume", "rm")
+    assert not docker.recorded and not docker.marks
+
+
+@pytest.mark.parametrize("lost_mark", [False, True])
+def test_a_labelled_volume_emptied_after_its_first_init_stays_offline(
+    isolated, good, monkeypatch, capsys, lost_mark
+):
+    """#250 F30: once the first initialisation has finished, a mark outside the volume
+    records it, so a labelled volume whose files are all lost later (state and record) is not
+    taken for a new one: `up` runs no init-state and stops, every time, until a purge, which
+    removes the mark too. An `up` cut short between the record and the mark (`lost_mark`)
+    leaves the record, and the next `up` adds the mark."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    mark = g.INITIALISED_MARK + docker.nonce
+    assert g.NONCE.fullmatch(docker.nonce) and docker.marks == {mark}
+    if lost_mark:
+        docker.marks.clear()
+        assert g.main(["up", "--ci"]) == 0
+        assert docker.marks == {mark}
+    docker.written = docker.recorded = False  # the volume's files are lost
+    docker.calls.clear()
+    for _ in range(2):
+        assert g.main(["up", "--ci"]) == 1
+        assert "stays offline" in capsys.readouterr().err
+        assert [c[-1] for c in docker.calls if c[:2] == ("docker", "exec")][-1] == "existing"
+        assert not any("init-state" in c for c in docker.calls)
+        assert not docker.written and not docker.recorded
+    assert g.main(["purge", "--ci"]) == 0
+    assert not docker.marks and not docker.volumes
+    docker.calls.clear()
+    assert g.main(["up", "--ci"]) == 0
+    assert sum("init-state" in c for c in docker.calls) == 1
+    assert docker.marks == {g.INITIALISED_MARK + docker.nonce} != {mark}
+
+
+def test_purge_removes_only_the_project_s_marks(isolated, good, monkeypatch):
+    docker = FakeDocker(good)
+    docker.foreign[f"volume {g.INITIALISED_MARK}{'1' * 16}"] = "other"
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["purge", "--ci"]) == 0
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+
+
+@pytest.mark.parametrize("nonce", ["1", "", "0" * 15 + "g", 7])
+def test_a_malformed_first_init_label_stops_up(isolated, good, monkeypatch, capsys, nonce):
+    docker = FakeDocker(good)
+    docker.volumes.add(g.STATE_NAME)
+    docker.labelled, docker.nonce = True, nonce
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    assert f"{g.FIRST_INIT_LABEL} label is {nonce!r}" in capsys.readouterr().err
+    assert not any(c[:2] == ("docker", "exec") for c in docker.calls)
 
 
 @pytest.mark.parametrize("answer", ["", "True\n", "kept and more\n", "initialised\nxyz\n"])
@@ -902,43 +991,35 @@ def test_a_volume_replaced_after_its_label_is_read_is_not_initialised(
     assert not docker.written and not docker.recorded
 
 
-def test_a_bind_backed_state_volume_is_created_with_its_storage(isolated, good, monkeypatch):
-    """#250 F19: a state volume the configuration binds to a directory inside ppe/data/ is
-    created with that driver and those options, not Docker-managed storage. #250 F21: a
-    `purge` deletes the device with ppe/data/, and the next `up` makes it again."""
-    device = isolated / "data" / "state-a"
+def test_a_bind_backed_volume_s_device_is_made_and_purged(isolated, good, monkeypatch):
+    """#250 F21: `up` makes the device of a volume bound inside ppe/data/; a `purge` deletes
+    it with ppe/data/, and the next `up` makes it again. #250 F19, F33: the state volume is
+    created with the configured driver, in Docker's own storage (the double refuses
+    `--opt`)."""
+    device = isolated / "data" / "v"
     opts = {"type": "none", "o": "bind", "device": str(device)}
-    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    good["volumes"][g.STATE_VOLUME] = {"driver": "local"}
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
     assert device.is_dir()
     made = next(c for c in docker.calls if c[:3] == ("docker", "volume", "create"))
-    resolved = os.path.realpath(device)
-    flags = ("--driver", "local", "--opt", f"device={resolved}", "--opt", "o=bind")
-    assert made[-9:-1] == (*flags, "--opt", "type=none")
-    (device / ".ppe-initialised").write_text("not a record", encoding="utf-8")
+    assert made[-3:] == ("--driver", "local", g.STATE_NAME)
+    (device / "file").write_text("x", encoding="utf-8")
     assert g.main(["purge", "--ci"]) == 0
-    assert not device.exists()  # its files, the record included, went with ppe/data/
-    docker.calls.clear()
+    assert not device.exists()  # its files went with ppe/data/
     assert g.main(["up", "--ci"]) == 0
     assert device.is_dir() and not any(device.iterdir())
-    assert sum("init-state" in c for c in docker.calls) == 1
 
 
-@pytest.mark.parametrize("bind", [False, True])
-def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypatch, capsys, bind):
+def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypatch, capsys):
     """#250 F17, F23: a purge (from another checkout) removes the state volume this `up`
     created, after Compose's external-volume check and before Docker mounts it in node-a's
-    new container, so Docker makes a new one with no labels (in its own storage, even with a
-    configured bind device). Its origin is unknown, so `up` removes node-a's container and
-    stops, neither initialising nor removing the volume; the next `up` refuses it until it is
-    removed by hand, and the `up` after that creates the volume afresh and initialises it."""
-    device = isolated / "data" / "state-a"
-    good["volumes"][g.STATE_VOLUME] = {}  # as compose.yaml has it
-    if bind:
-        opts = {"type": "none", "o": "bind", "device": str(device)}
-        good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    new container, so Docker makes a new one with no labels. Its origin is unknown, so `up`
+    removes node-a's container and stops, neither initialising nor removing the volume; the
+    next `up` refuses it until it is removed by hand, and the `up` after that creates the
+    volume afresh and initialises it."""
     docker = FakeDocker(good)
     docker.at_mount = lambda: g.main(["purge", "--ci"])
     monkeypatch.setattr(g, "run", docker)
@@ -958,9 +1039,8 @@ def test_a_purge_after_compose_s_check_strands_nothing(isolated, good, monkeypat
     assert g.main(["up", "--ci"]) == 0
     assert sum("init-state" in c for c in docker.calls) == 1
     assert docker.labelled and docker.recorded and docker.written
-    assert device.is_dir() == bind
     assert g.main(["purge", "--ci"]) == 0
-    assert not docker.volumes and not (isolated / "data").exists()
+    assert not docker.volumes and not docker.marks and not (isolated / "data").exists()
 
 
 @pytest.mark.parametrize(
@@ -1119,17 +1199,16 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
 def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     isolated, good, monkeypatch, capsys, tmp_path
 ):
-    """#250 F21: checkout A's `up` makes a bind-backed state volume in A's ppe/data/. A purge
-    from checkout B, on the same daemon, removes the volume and B's ppe/data/ only: it names
-    A's device as kept. A's next `up` refuses the device's leftover files (a malformed record
-    here) rather than reuse them, and A's purge resets it."""
-    device = isolated / "data" / "state-a"
+    """#250 F21: checkout A's `up` makes a bind-backed volume in A's ppe/data/. A purge from
+    checkout B, on the same daemon, removes the volume and B's ppe/data/ only: it names A's
+    device as kept. A's own purge deletes it."""
+    device = isolated / "data" / "v"
     opts = {"type": "none", "o": "bind", "device": str(device)}
-    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
-    (device / ".ppe-initialised").mkdir()
+    (device / "file").write_text("x", encoding="utf-8")
     other = tmp_path / "other" / "ppe"
     (other / "data").mkdir(parents=True)
     monkeypatch.setattr(g, "PPE_DIR", other)
@@ -1139,28 +1218,21 @@ def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     capsys.readouterr()
     assert g.main(["purge", "--ci"]) == 0
     err = capsys.readouterr().err
-    assert f"keeping {g.STATE_NAME}: {os.path.realpath(device)}: another checkout's" in err
+    assert f"keeping {g.PROJECT}_v: {os.path.realpath(device)}: another checkout's" in err
     assert not docker.volumes and not (other / "data").exists()
-    assert (device / ".ppe-initialised").is_dir()
+    assert (device / "file").is_file()
     monkeypatch.setattr(g, "PPE_DIR", isolated)
     monkeypatch.setattr(g, "DATA_DIR", isolated / "data")
     docker.config = good
+    assert g.main(["up", "--ci"]) == 0
     docker.calls.clear()
-    keys = (isolated / "data" / "keys.json").read_bytes()
-    assert g.main(["up", "--ci"]) == 1
-    assert "holds a removed volume's files" in capsys.readouterr().err
-    assert docker.compose_verbs() == ["config"]  # refused before the keys and Compose
-    assert (isolated / "data" / "keys.json").read_bytes() == keys
-    assert not docker.volumes and not any("init-state" in c for c in docker.calls)
     capsys.readouterr()
     assert g.main(["down", "--ci"]) == 0  # only a purge names the devices it keeps
     assert "keeping" not in capsys.readouterr().err
     assert not any(c[:3] == ("docker", "volume", "inspect") for c in docker.calls)
-    assert g.main(["purge", "--ci"]) == 0
+    assert g.main(["purge", "--ci"]) == 0  # this checkout's own device: not named, deleted
     assert "keeping" not in capsys.readouterr().err
-    docker.calls.clear()
-    assert g.main(["up", "--ci"]) == 0
-    assert sum("init-state" in c for c in docker.calls) == 1
+    assert not device.exists()
 
 
 @pytest.mark.parametrize(
@@ -1182,18 +1254,14 @@ def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
 def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
     """#250 F21: Docker's removal of a bind-backed volume leaves its device's files. `purge`
     deletes ppe/data/, so only a device inside it goes with the volume; one elsewhere in
-    ppe/ would keep the state and its record past a purge."""
+    ppe/ would keep the volume's files past a purge."""
     for where, ok in ((ppe / "state-a", False), (ppe / "data" / "state-a", True)):
         where.mkdir()
         opts = {"type": "none", "o": "bind", "device": str(where)}
-        config = change(
-            good, lambda c, o=opts: c["volumes"].update({g.STATE_VOLUME: {"driver_opts": o}})
-        )
+        config = change(good, lambda c, o=opts: c["volumes"].update({"v": {"driver_opts": o}}))
         problems = refused(g.resolve_binds(config), ppe)
         assert problems == (
-            []
-            if ok
-            else [f"volume state-a: bind device {os.path.realpath(where)} is outside ppe/data/"]
+            [] if ok else [f"volume v: bind device {os.path.realpath(where)} is outside ppe/data/"]
         )
 
 
@@ -1214,8 +1282,7 @@ def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
 )
 def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
     """#250 F27: `up` fills ppe/data/ and its own paths there, and CI stages the services'
-    bind sources, before `up` checks the device for a removed volume's files, so a device
-    that is or overlaps one would always look stale."""
+    bind sources, so a device that is or overlaps one would mix its files with theirs."""
     device = ppe / "data" / where
     device.mkdir(parents=True, exist_ok=True)
     for src in ("node", "state/src"):
@@ -1223,7 +1290,7 @@ def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
     opts = {"type": "none", "o": "bind", "device": str(device)}
 
     def edit(c):
-        c["volumes"][g.STATE_VOLUME] = {"driver_opts": opts}
+        c["volumes"]["v"] = {"driver_opts": opts}
         for src in ("node", "state/src"):
             mount = {"type": "bind", "source": str(ppe / "data" / src), "target": f"/{src}"}
             c[S]["dbg-a"].setdefault("volumes", []).append(mount)
@@ -1233,11 +1300,74 @@ def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
         []
         if ok
         else [
-            f"volume state-a: bind device {os.path.realpath(device)} is ppe/data/, or overlaps "
+            f"volume v: bind device {os.path.realpath(device)} is ppe/data/, or overlaps "
             "one of up's own paths there (ollama, capture, config, keys.json) or a service's "
             "bind source; give it a directory of its own in ppe/data/"
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ("w", "x", "ok"), [("v", "v/x", False), ("v/x", "v", False), ("v", "x", True)]
+)
+def test_two_volumes_bind_devices_may_not_overlap(good, ppe, w, x, ok):
+    """#250 F31: each volume's bind device is a directory of its own; one inside another's
+    would mix the two volumes' files."""
+    for d in (w, x):
+        (ppe / "data" / d).mkdir(parents=True, exist_ok=True)
+
+    def edit(c):
+        for key, d in (("w", w), ("x", x)):
+            opts = {"type": "none", "o": "bind", "device": str(ppe / "data" / d)}
+            c["volumes"][key] = {"driver_opts": opts}
+
+    problems = refused(g.resolve_binds(change(good, edit)), ppe)
+    real = [os.path.realpath(ppe / "data" / d) for d in (w, x)]
+    expected = f"volumes w and x: their bind devices {real[0]} and {real[1]} overlap"
+    assert problems == ([] if ok else [expected])
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda m: m.update(target="/elsewhere"),  # none there: the exec writes the container
+        lambda m: m.update(read_only=True),
+        lambda m: m.update(source="cache"),
+        lambda m: m.update(type="tmpfs", source=None),
+        lambda m: m.update(target="/var/lib/seriatim/sub"),
+        lambda m: m.update(volume={"subpath": "x"}),
+    ],
+)
+def test_node_a_must_mount_the_state_volume_at_its_state_directory(good, ppe, edit):
+    """#250 F32: `up` reads the state volume's labels and runs the first-init step in node-a,
+    so node-a must mount that volume, writable and whole, at the state directory."""
+    config = copy.deepcopy(good)
+    edit(config[S]["node-a"]["volumes"][0])
+    problems = refused(config, ppe)
+    assert problems == [
+        "node-a: it must mount the volume state-a, writable and whole, at /var/lib/seriatim, "
+        "and nothing else there or below it"
+    ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"type": "tmpfs", "target": "/var/lib/seriatim/.ppe-initialised"},
+        "/x:/var/lib/seriatim",  # the short form
+    ],
+)
+def test_nothing_else_may_be_mounted_over_the_state_directory(good, ppe, extra):
+    """#250 F32: a second mount there or below it would hide the volume's files."""
+    config = copy.deepcopy(good)
+    config[S]["node-a"]["volumes"].append(extra)
+    assert any(p.startswith("node-a: it must mount") for p in refused(config, ppe))
+
+
+def test_node_a_needs_the_state_volume_declared(good, ppe):
+    config = copy.deepcopy(good)
+    config["volumes"].pop("state-a")
+    assert any(p.startswith("node-a: it must mount") for p in refused(config, ppe))
 
 
 def test_a_bind_mount_without_a_source_holds_no_device(good, ppe):
@@ -1248,11 +1378,11 @@ def test_a_bind_mount_without_a_source_holds_no_device(good, ppe):
     opts = {"type": "none", "o": "bind", "device": str(device)}
 
     def edit(c):
-        c["volumes"][g.STATE_VOLUME] = {"driver_opts": opts}
+        c["volumes"]["v"] = {"driver_opts": opts}
         c[S]["dbg-a"]["volumes"] = [{"type": "bind", "target": "/x"}]
 
     problems = refused(change(good, edit), ppe)
-    assert [p for p in problems if "state-a" in p] == []
+    assert [p for p in problems if "volume v" in p] == []
     assert any(p.startswith("dbg-a: bind mount") for p in problems)
 
 
@@ -1261,15 +1391,15 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
     isolated, good, monkeypatch, capsys, where
 ):
     """#250 F27: a fresh start with the device at ppe/data/ (or ollama/ in it) is refused by
-    the guard's rule, not taken as stale, and a purge and retry get the same refusal."""
+    the guard's rule, and a purge and retry get the same refusal."""
     opts = {"type": "none", "o": "bind", "device": str(isolated / "data" / where)}
-    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     for _ in range(2):
         assert g.main(["up", "--ci"]) == 1
         err = capsys.readouterr().err
-        assert "is ppe/data/, or overlaps" in err and "removed volume" not in err
+        assert "is ppe/data/, or overlaps" in err
         assert docker.compose_verbs() == ["config"] and not docker.volumes
         assert g.main(["purge", "--ci"]) == 0
         docker.calls.clear()
@@ -1284,7 +1414,7 @@ def test_a_file_at_the_bind_device_stops_up(isolated, good, monkeypatch, capsys,
     data.mkdir(exist_ok=True)
     (data / file).write_text("x")
     opts = {"type": "none", "o": "bind", "device": str(device)}
-    good["volumes"][g.STATE_VOLUME] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
     docker = FakeDocker(good)
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
@@ -1563,7 +1693,7 @@ def test_down_and_purge(isolated, good, monkeypatch):
     assert (isolated / "data").exists()
     assert g.main(["purge", "--ci"]) == 0
     assert docker.compose_verbs() == ["config", "down", "config", "down"]
-    assert "--volumes" in docker.calls[-2]  # then the check that the volumes went (#250 F3)
+    assert "--volumes" in docker.calls[-3]  # then marks, then volumes left (#250 F3)
     for c in docker.calls:  # #250: down runs from the checked file, then removes it
         if c[6:7] == ("down",):
             f = Path(c[c.index("-f") + 1])

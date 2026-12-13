@@ -2872,7 +2872,10 @@ command output, and never just says "tests pass".
     elsewhere would keep the volume's data, and its first-init record, past a `purge`
     (`up` makes the device again); the device is a directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
-    `keys.json` in it nor any service's bind source (such as `ppe/data/node`);
+    `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
+    volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
+  - a `node-a` that does not mount `state-a`, writable and whole, at `/var/lib/seriatim`,
+    or that mounts anything else there or below it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
   - a sum of per-service limits above **4 CPUs or 6 GiB**, where each service counts once
     for every container its `scale` or `deploy.replicas` starts;
@@ -2934,8 +2937,13 @@ command output, and never just says "tests pass".
     - **The admin state** (from S4c-1; REQ-19a): the sidecar's state directory is the named
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
-      and the configured driver and options, and runs `seriatim-node init-state` in it, so
-      the sidecar starts online; `purge` deletes it. `up` gives Compose the volume as
+      and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
+      starts online; `purge` deletes it. The volume uses Docker's own storage, never a bind
+      device: the state directory must be root's, with no group or other permissions, and a
+      device that a launcher without root makes is its own, which the sidecar, with every
+      capability dropped, can neither use nor change. The sidecar must mount it, writable
+      and whole, at its state directory, with nothing else mounted there, so the volume
+      whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
       external, so if a `purge` removes it before `compose up`, `compose up` fails
       instead of making one without the label. If a `purge` removes it after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
@@ -2947,14 +2955,9 @@ command output, and never just says "tests pass".
       tells the two apart), `up` removes the sidecar's container and stops, and never
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
-      afresh and initialises it. A configured bind device is a directory of its own inside
-      `ppe/data/`, which `purge` deletes; it may not be `ppe/data/` itself or overlap the
-      paths `up` writes there or a service's bind source, which are filled before the
-      check below and so would always look like a removed volume's files. A `purge` from
-      another checkout on the same daemon deletes only its own `ppe/data/`, so it names the bind device it keeps; the next `up` of the checkout
-      that owns it refuses the state volume's device while it holds files and the volume
-      is missing, before writing the keys, until that checkout is purged. `up`
-      names the sidecar's container before it reads the label and runs the exec in that
+      afresh and initialises it. A `purge` from another checkout on the same daemon
+      deletes only its own `ppe/data/`, so it names any other volume's bind device it
+      keeps. `up` names the sidecar's container before it reads the label and runs the exec in that
       container, so if the volume is replaced
       after the read, the exec fails, because Docker removes no volume a container uses.
       The record that the first initialisation finished is `.ppe-initialised`, a
@@ -2965,7 +2968,13 @@ command output, and never just says "tests pass".
       so a `purge` that overlaps an `up`, or an `up` from another checkout on the same
       Docker daemon, sees the same record as the volume. After `compose up`, `up` runs
       `init-state` only on a volume without the record, so a first initialisation that is
-      cut short is finished by the next `up`; nothing is
+      cut short is finished by the next `up`, from either checkout. The first-init label's
+      value is a nonce, and once the first initialisation has finished, `up` also makes an
+      empty volume named for it (`seriatim-ppe_state-a-initialised-<nonce>`), which `purge`
+      removes. A labelled volume with that mark is no longer new, so if its files are lost
+      later, record and all, its lost state stays offline: `up` stops until a `purge`. An
+      `up` cut short between the record and the mark leaves the record, and the next `up`
+      adds the mark. Nothing is
       rolled back, because `init-state` may have written state even if it reported a failure.
       An `up` killed between a successful `init-state` and the record makes the next one only
       recheck the valid state file. A failed restart of the sidecar after the record leaves
