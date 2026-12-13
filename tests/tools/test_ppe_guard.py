@@ -2256,8 +2256,7 @@ def test_a_lock_held_past_lock_wait_stops_the_command(
     assert g.main(["down", "--ci"]) == 1
     assert "has held this daemon's PPE lock (seriatim-ppe-lock)" in capsys.readouterr().err
     assert docker.compose_verbs() == []
-    # #250 F46: each attempt gets the wait left, but never less than LOCK_STALE, so a last
-    # attempt is not killed before Docker can answer
+    # #250 F46: each attempt gets the wait left, but at least LOCK_STALE
     assert daemon_lock.timeouts and set(daemon_lock.timeouts) == {g.LOCK_STALE}
 
 
@@ -2282,7 +2281,7 @@ def test_a_lock_container_that_never_started_stops_the_command(
     assert g.main(["down", "--ci"]) == 1
     assert "docker rm seriatim-ppe-lock" in capsys.readouterr().err
     assert daemon_lock.takes == 7  # stuck from the fifth look, and past 1.5s at the seventh
-    # #250 F46: each attempt is bounded by the wait left, which shrinks with the clock
+    # #250 F46: each attempt is bounded by the wait left
     assert daemon_lock.timeouts == [g.LOCK_WAIT - i for i in range(7)]
     assert docker.compose_verbs() == []
 
@@ -2448,10 +2447,8 @@ PIN = "python:3.12-slim@sha256:" + "a" * 64
 def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     good, monkeypatch, cached, local, image
 ):
-    """#250 F43, F44: node-a's pin as Compose renders it, not another service's; if Docker
-    lacks it, a local python image (an older checkout's), so no pull. The local images are
-    cached by digest alone, with no tag, as a pinned pull leaves them: Docker's CLI lists
-    those only with `--all` (#250 F43, CLI 29.8.2)."""
+    """#250 F43, F44: node-a's rendered pin; if Docker lacks it, a local python image, here
+    cached by digest alone, which the CLI lists only with `--all`."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
     config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
