@@ -14,8 +14,9 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
 - **Enforcement.** Each TD carries exactly one line `Enforced: yes` or `Enforced: no` in its
   first 20 lines; a missing line or any other value fails. The TD's slice comes from its file
   name (`TD-slice-1.md` is S1) and must have a row in ADR-001 §10's slice-plan table (a
-  row in another table, elsewhere or in a fenced block doesn't count). For an enforced TD, every ID
-  needs a passing test; for one that isn't, the job prints a notice.
+  row in another table, elsewhere, in a fenced block or in an HTML comment doesn't count; the
+  ADR must keep to the Markdown subset REQ-63 gives, or the check fails). For an enforced TD,
+  every ID needs a passing test; for one that isn't, the job prints a notice.
 - **Discharge by execution.** IDs are read from every JUnit file given: in CI, the ubuntu
   `test` leg's (`junit-test-ubuntu`) and the `ppe` job's (`junit-ppe`), from the same run.
   Tests declare IDs with `@pytest.mark.td("H14")`, and `tests/conftest.py` records them as
@@ -73,6 +74,9 @@ HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 NESTED_FENCE_RE = re.compile(r"^(?:\s*(?:[-*+]|[0-9]{1,9}[.)])\s+|\s+)(?:`{3,}|~{3,})")
 HTML_RE = re.compile(r"^<[A-Za-z/?!]")
+NESTED_PLAN_RE = re.compile(
+    r"^[\s>]*(?:(?:[-*+]|[0-9]{1,9}[.)])\s+)*\|\s*slice\s*\|", re.IGNORECASE
+)
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -152,7 +156,15 @@ def check_unique(tds: list[TD]) -> None:
 def top_level(line: str) -> str:
     """The line without its indent if it is a top-level block line (0-3 spaces), else ''."""
     stripped = line.lstrip(" ")
-    return stripped if len(line) - len(stripped) <= 3 and stripped[:1] not in ("", "\t") else ""
+    return stripped if len(line) - len(stripped) <= 3 else ""
+
+
+def gfm_cells(line: str) -> list[str]:
+    """A table row's cells as GFM counts them: one edge pipe each side, '\\|' is no split."""
+    body = line.strip()
+    body = body[1:] if body.startswith("|") else body
+    body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
+    return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
 def blocks(text: str) -> list[str]:
@@ -206,19 +218,25 @@ def plan_slices(adr_text: str) -> set[str]:
     HTML comments don't count (#254 F2, F3).
     """
     lines = blocks(adr_text)
-    start = next((i for i, ln in enumerate(lines) if ln.startswith("## 10. ")), None)
-    if start is None:
-        raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
+    starts = [i for i, ln in enumerate(lines) if ln.startswith("## 10. ")]
+    if len(starts) != 1:
+        raise CheckError(
+            f"ADR-001 needs exactly one '## 10.' section (the plan), has {len(starts)}"
+        )
+    start = starts[0]
     end = next((i for i in range(start + 1, len(lines)) if 0 < level(lines[i]) <= 2), len(lines))
     section = [top_level(ln) for ln in lines[start + 1 : end]]
+    for n, (raw, ln) in enumerate(zip(lines[start + 1 : end], section, strict=True), start + 2):
+        if NESTED_PLAN_RE.match(raw) and not ln.startswith("|"):
+            raise CheckError(f"ADR-001:{n}: a '| slice |' table in a list, quote or code block")
     heads = [
         i
         for i in range(len(section) - 1)
         if section[i].startswith("|")
-        and cells(section[i])[0].lower() == "slice"
+        and gfm_cells(section[i])[0].lower() == "slice"
         and SEPARATOR_RE.match(section[i + 1])
-        and len(cells(section[i + 1])) == len(cells(section[i]))
-        and not (i and section[i - 1].startswith("|"))
+        and len(gfm_cells(section[i + 1])) == len(gfm_cells(section[i]))
+        and (i == 0 or section[i - 1] == "")
     ]
     if len(heads) != 1:
         raise CheckError(
@@ -230,6 +248,8 @@ def plan_slices(adr_text: str) -> set[str]:
         if m:
             slices.add(m.group(1))
         i += 1
+    if i < len(section) and section[i] != "":
+        raise CheckError(f"ADR-001:{start + 2 + i}: the slice plan must end at a blank line")
     return slices
 
 

@@ -134,7 +134,7 @@ def test_load_tds_reads_slice_rows_from_section_10_only(tmp_path):
         with pytest.raises(td_test_ids.CheckError, match="S99 has no row"):
             td_test_ids.load_tds(design, adr)
     write_docs(tmp_path, {"TD-slice-1.md": td_text(["C1"])}, adr=ADR.replace("## 10.", "## 11."))
-    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '## 10.' section.*has 0"):
         td_test_ids.load_tds(design, adr)
 
 
@@ -179,7 +179,7 @@ def test_plan_slices_ignores_headings_in_fences(fence):
     inline = "```inline``` code\n\n"
     text = ADR.replace("| slice |", hidden + inline + "| slice |")
     assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
-    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '## 10.' section.*has 0"):
         td_test_ids.plan_slices(f"{fence}\n" + ADR)
 
 
@@ -227,7 +227,7 @@ def test_plan_slices_ignores_comments_and_refuses_nested_fences():
     commented = ADR.replace(table, "<!--\n" + table + "\n-->")
     with pytest.raises(td_test_ids.CheckError, match="has 0"):
         td_test_ids.plan_slices(commented)
-    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '## 10.' section.*has 0"):
         td_test_ids.plan_slices("<!-- open to the end\n" + ADR)
     for note in ("<!-- a note --> x", "<!-->", "<!--->"):
         text = ADR.replace("| slice |", note + "\n\n| slice |")
@@ -254,6 +254,50 @@ def test_plan_slices_splits_lines_as_commonmark_does():
     assert td_test_ids.plan_slices(fake + ADR) == {"S0a", "S1"}
     assert td_test_ids.plan_slices(ADR.replace("\n", "\r\n")) == {"S0a", "S1"}
     assert td_test_ids.plan_slices(ADR.replace("\n", "\r")) == {"S0a", "S1"}
+
+
+def test_plan_slices_counts_cells_as_gfm_does():
+    # Self-review (#254): an extra edge pipe or an escaped pipe changes GFM's cell count, so
+    # these headers don't match their delimiter rows and GFM renders no table.
+    for header in ("|| slice | files |", "| slice | files ||", "| slice | a \\| b |"):
+        text = ADR.replace("| slice | files |", header)
+        if "\\|" in header:
+            text = text.replace("|---|---|", "|---|---|---|")
+        with pytest.raises(td_test_ids.CheckError, match="has 0"):
+            td_test_ids.plan_slices(text)
+
+
+def test_plan_slices_needs_a_blank_line_around_the_plan():
+    # Self-review (#254): GFM carries a table on through a pipe-less row, so a header right
+    # after another table's row is that table's data, and a pipe-less line after the plan
+    # is still one of its rows.
+    lazy = "| term | m |\n|---|---|\na | b\n"
+    with pytest.raises(td_test_ids.CheckError, match="has 0"):
+        td_test_ids.plan_slices(ADR.replace("| slice |", lazy + "| slice |"))
+    with pytest.raises(td_test_ids.CheckError, match="the slice plan must end at a blank line"):
+        td_test_ids.plan_slices(
+            ADR.replace("| **S1** Gate | `node/` |\n", "| **S1** x |\n**S2** | x\n")
+        )
+
+
+@pytest.mark.parametrize("prefix", ["1. old:\n\n    ", "> ", "- "])
+def test_plan_slices_refuses_a_plan_table_in_a_container(prefix):
+    # Self-review (#254): a second '| slice |' table in a list or quote is still a table.
+    table = ADR[ADR.index("| slice") : ADR.index("\n\n## App")]
+    text = ADR.replace("\n\n## App", "\n\n" + prefix + table.split("\n")[0] + "\n\n## App")
+    with pytest.raises(td_test_ids.CheckError, match="a '\\| slice \\|' table in a list"):
+        td_test_ids.plan_slices(text)
+
+
+def test_plan_slices_needs_one_section_10_and_atx_levels():
+    # Self-review (#254): two '## 10.' headings fail; '#254 x' is no heading, and an indented
+    # '  ## 11.' is one.
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '## 10.' section.*has 2"):
+        td_test_ids.plan_slices(ADR + "\n## 10. Again\n")
+    note = ADR.replace("| slice |", "#254 note\n\n| slice |")
+    assert td_test_ids.plan_slices(note) == {"S0a", "S1"}
+    with pytest.raises(td_test_ids.CheckError, match="has 0"):
+        td_test_ids.plan_slices(ADR.replace("| slice |", "  ## 11. Next\n\n| slice |"))
 
 
 # --- JUnit --------------------------------------------------------------------------------
