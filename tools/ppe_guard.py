@@ -776,21 +776,24 @@ LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Py
 LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
 
 
-def _runs_the_lock(image: str) -> bool:
-    """Whether `image` gives the lock's handshake: a trial run of it, in the lock's limits
-    and bounded by LOCK_STALE, its launch counted (#283: a cached Python 2 image cannot)."""
+def _runs_the_lock(image: str, until: float) -> bool | None:
+    """Whether `image` gives the lock's handshake in a trial run in the lock's limits (#283:
+    a cached Python 2 image cannot), or None if the run is still going at `until`, a
+    monotonic time its launch counts against: a stall says nothing of the image."""
     argv = ("docker", "run", "--rm", "--quiet", *LOCK_RUN, image, "python", "-c", LOCK_HELLO)
     try:
-        return run(*argv, capture=True, until=time.monotonic() + LOCK_STALE) == "held\n"
+        return run(*argv, capture=True, until=until) == "held\n"
     except GuardError:
-        return False
+        return None if time.monotonic() >= until else False
 
 
 def lock_image() -> str:
     """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else the
     first local python image that gives the lock's handshake in a trial run, so a teardown
     needs no registry (#250 F43; `--all` lists one cached by digest alone; #283); else the
-    pin, pulled."""
+    pin, pulled. The trials share one LOCK_STALE limit, so they take at most that and the
+    30 s reap whatever the cache holds; one still running at the limit ends them and its
+    image is used, as a slow daemon would start the pin no sooner (#283)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -800,7 +803,11 @@ def lock_image() -> str:
         return pin
     listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
     local = dict.fromkeys(run(*listing, capture=True).split())  # an id once per tag: once
-    return next((image for image in local if _runs_the_lock(image)), pin)
+    until = time.monotonic() + LOCK_STALE
+    for image in local:
+        if (ok := _runs_the_lock(image, until)) is None or ok:
+            return image
+    return pin
 
 
 def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:

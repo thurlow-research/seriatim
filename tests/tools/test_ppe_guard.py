@@ -2764,14 +2764,17 @@ def test_a_silent_lock_client_is_killed_within_lock_wait(
 PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 
-def _trial(image: str) -> str:
-    """What a trial run of the lock's handshake gives in `image` (#283): a Python 2 image
-    fails on its syntax, a stalled start runs past its limit, `odd` prints something else."""
+def _trial(image: str, clock: list[float], until: float) -> str:
+    """What a trial run of the lock's handshake gives in `image` (#283), each taking 4 s on
+    `clock`: a Python 2 image fails on its syntax, `slow` is still starting at `until`, `odd`
+    prints nothing and `noisy` a line before the handshake."""
+    clock[0] += 4
     if "py2" in image:
         raise g.GuardError("docker run --rm --quiet ... exited 1: SyntaxError: invalid syntax")
     if "slow" in image:
+        clock[0] = until
         raise g.GuardError("docker run --rm --quiet ... ran past its limit")
-    return "" if "odd" in image else "held\n"
+    return {"odd": "", "noisy": "Python 3.9 warning\nheld\n"}.get(image[7:], "held\n")
 
 
 @pytest.mark.parametrize(
@@ -2781,15 +2784,22 @@ def _trial(image: str) -> str:
         (False, "sha256:old\nsha256:x\n", "sha256:old", ["sha256:old"]),
         (False, "", PIN, []),
         (1, "", "x", []),
-        # #283: a cached Python 2 image (or one that stalls, or gives no handshake) listed
-        # ahead of a usable one is passed over; an id listed once per tag is tried once.
+        # #283: a cached Python 2 image, or one that gives no handshake, listed ahead of a
+        # usable one is passed over; an id listed once per tag is tried once.
         (
             False,
-            "sha256:py2\nsha256:py2\nsha256:slow\nsha256:odd\nsha256:new\nsha256:z\n",
+            "sha256:py2\nsha256:py2\nsha256:odd\nsha256:noisy\nsha256:new\nsha256:z\n",
             "sha256:new",
-            ["sha256:py2", "sha256:slow", "sha256:odd", "sha256:new"],
+            ["sha256:py2", "sha256:odd", "sha256:noisy", "sha256:new"],
         ),
         (False, "sha256:py2\nsha256:odd\n", PIN, ["sha256:py2", "sha256:odd"]),  # pulled
+        # A trial still running at the shared limit ends the trials: its image is used.
+        (
+            False,
+            "sha256:py2\nsha256:slow\nsha256:new\n",
+            "sha256:slow",
+            ["sha256:py2", "sha256:slow"],
+        ),
     ],
 )
 def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
@@ -2797,11 +2807,13 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
 ):
     """#250 F43, F44: node-a's rendered pin; if Docker lacks it, a local python image, here
     cached by digest alone, which the CLI lists only with `--all`; #283: the first one whose
-    trial run, in the lock's limits and bounded by LOCK_STALE, gives the lock's handshake."""
+    trial run, in the lock's limits, gives the lock's handshake, the trials sharing one
+    LOCK_STALE limit."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
     config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
-    trials = []
+    trials, limits, clock = [], set(), [1000.0]
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
 
     def fake(*cmd, capture=False, until=None):
         if "config" in cmd:
@@ -2810,9 +2822,9 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
             at = cmd.index("python")
             assert cmd[: at - 1] == ("docker", "run", "--rm", "--quiet", *g.LOCK_RUN)
             assert cmd[at:] == ("python", "-c", g.LOCK_HELLO) and capture
-            assert 0 < until - time.monotonic() <= g.LOCK_STALE
+            limits.add(until)
             trials.append(cmd[at - 1])
-            return _trial(cmd[at - 1])
+            return _trial(cmd[at - 1], clock, until)
         assert until is None
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
@@ -2826,6 +2838,7 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     else:
         assert g.lock_image() == image
     assert trials == tried
+    assert limits == ({1000.0 + g.LOCK_STALE} if tried else set())  # one, from the listing
 
 
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
