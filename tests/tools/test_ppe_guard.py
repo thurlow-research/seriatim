@@ -1548,7 +1548,7 @@ def test_no_tmpfs_key_may_cover_the_state_directory(good, ppe, tmpfs):
 
 def test_node_a_s_tmpfs_key_elsewhere_is_allowed(good, ppe):
     config = copy.deepcopy(good)
-    config[S]["node-a"]["tmpfs"] = ["/run/seriatim", "/tmp:size=1m"]
+    config[S]["node-a"]["tmpfs"] = ["/run/seriatim", "/var/lib/seriatim-cache:size=1m"]
     assert refused(config, ppe) == refused(good, ppe)
 
 
