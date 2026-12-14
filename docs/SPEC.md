@@ -2958,9 +2958,12 @@ command output, and never just says "tests pass".
       and waits, by that id, for it to run and, if its image has a health check, to be
       healthy, as `compose up --wait` did; a service that depends on
       node-a, by `depends_on` or `network_mode`, is refused, as `compose start` would start
-      node-a with it, and so is a node-a dependency on a service completing
-      (`service_completed_successfully`), which `compose start --wait`, not seeing node-a,
-      would wait for as one that stays running. The step's mounts come by
+      node-a with it, and so is any node-a dependency condition but `service_started`, as
+      `compose start --wait`, not seeing node-a, would wait for a service completing
+      (`service_completed_successfully`) as one that stays running, and accept one needed
+      healthy (`service_healthy`) running with no health check, which Compose's own start
+      refuses. `up` needs a Compose whose `docker compose start --help` lists `--wait`
+      (v2.40.3's does not), and checks for it before it changes anything. The step's mounts come by
       `--volumes-from`, which cannot copy a tmpfs mount, so node-a's tmpfs lock directory uses Compose's `tmpfs` key and a tmpfs
       `volumes` entry on node-a is refused; `purge` deletes the volume. `up`, `down`
       and `purge` each take the Docker daemon's PPE lock just after their endpoint check

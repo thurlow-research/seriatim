@@ -186,7 +186,15 @@ S = "services"
                     "dbg-a": {"condition": "service_completed_successfully"},
                 }
             ),
-            "node-a: waits for dbg-a to complete;",
+            "node-a: waits for dbg-a to be service_completed_successfully;",
+        ),
+        # #284 F16: `start --wait` accepts a running service with no health check, which
+        # Compose's own start refuses for a required service_healthy dependency.
+        (
+            lambda c: c[S]["node-a"].update(
+                depends_on={"dbg-a": {"condition": "service_healthy", "required": True}}
+            ),
+            "node-a: waits for dbg-a to be service_healthy;",
         ),
         (
             lambda c: c[S]["dbg-a"].update(network_mode="service:dbg-a"),
@@ -525,6 +533,8 @@ class FakeDocker:
         self.env_input: str | None = None  # the first-init run's standard input (#284 F13)
         self.env: dict = {}  # the environment it gives init-state (#284 F7)
         self.started_answers: list[str] = []  # node-a's state after its start (#284 F9)
+        self.start_wait = True  # Compose's `start` has `--wait` (v2.40.3's has not: #284 F17)
+        self.compose_version = "2.40.3\n"  # None: `docker compose version` fails
 
     def __call__(
         self, *cmd: str, capture: bool = False, until: float | None = None, input=None
@@ -534,6 +544,18 @@ class FakeDocker:
         assert (input is not None) == (cmd[:2] == ("docker", "run"))
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
+        if cmd == ("docker", "compose", "start", "--help"):
+            wait = "      --wait                   Wait for services to be running|healthy.\n"
+            return (
+                "Usage:  docker compose start [SERVICE...]\n\nOptions:\n"
+                + (wait if self.start_wait else "")
+                + "      --wait-timeout int       Maximum duration in seconds to wait\n"
+                + "      --dry-run                Execute command in dry run mode\n"
+            )
+        if cmd == ("docker", "compose", "version", "--short"):
+            if self.compose_version is None:
+                raise g.GuardError("docker compose version --short ... exited 1")
+            return self.compose_version
         if cmd[:2] == ("docker", "info"):
             return DAEMON + "\n"
         if cmd[:3] == ("docker", "volume", "rm"):
@@ -730,7 +752,7 @@ class FakeDocker:
         return ""
 
     def compose_verbs(self) -> list[str]:
-        return [c[6] for c in self.calls if c[:2] == ("docker", "compose")]
+        return [c[6] for c in self.calls if c[:3] == ("docker", "compose", "-p")]
 
 
 @pytest.fixture
@@ -2350,9 +2372,9 @@ def test_run_gives_its_input_on_standard_input():
     assert g.run(*echo, capture=True, input="abc").strip() == "cba"
 
 
-@pytest.mark.parametrize("condition", ["service_started", "service_healthy", None])
-def test_node_a_may_wait_for_a_service_started_or_healthy(good, ppe, condition):
-    """#284 F15: only a one-shot dependency of node-a is refused."""
+@pytest.mark.parametrize("condition", ["service_started", None])
+def test_node_a_may_wait_for_a_service_started(good, ppe, condition):
+    """#284 F15, F16: a started dependency, the one condition `start --wait` keeps, passes."""
     how = {"condition": condition} if condition else None
     good["services"]["node-a"]["depends_on"] = {"ollama-a": how}
     assert not g.refusals(good, ppe)
@@ -4115,3 +4137,33 @@ def test_every_docker_call_uses_the_endpoint_checked(isolated, good, monkeypatch
     monkeypatch.setattr(g, "run", watching)
     assert g.main(["down", "--ci"]) == 0
     assert seen == {("unix:///run/checked.sock", None)}
+
+
+@pytest.mark.parametrize("version", ["2.40.3\n", None])
+def test_a_compose_start_with_no_wait_stops_up_before_any_change(
+    isolated, good, monkeypatch, capsys, version
+):
+    """#284 F17: Compose v2.40.3's `start` has no `--wait`; `up` refuses it before the keys.
+
+    Its help's `--wait-timeout` is not `--wait`, and a failed version lookup still refuses.
+    """
+    docker = FakeDocker(good)
+    docker.start_wait = False
+    docker.compose_version = version
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    err = capsys.readouterr().err
+    shown = "2.40.3" if version else "(version unknown)"
+    assert f"Docker Compose {shown} has no `compose start --wait`" in err
+    assert "nothing was changed" in err
+    assert docker.compose_verbs() == [] and not (isolated / "data" / "keys.json").exists()
+
+
+def test_a_compose_start_with_wait_is_checked_first(isolated, good, monkeypatch):
+    """#284 F17: the check is `up`'s first Docker command after the lock; no version asked."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    first = next(i for i, c in enumerate(docker.calls) if c[:2] == ("docker", "compose"))
+    assert docker.calls[first] == ("docker", "compose", "start", "--help")
+    assert ("docker", "compose", "version", "--short") not in docker.calls

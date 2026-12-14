@@ -322,18 +322,18 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
             out.append(f"{name}: depends on node-a, which `up` starts last, by its checked id")
         # node-a is outside `compose start --wait`'s selection, so Compose never sees its
         # dependencies' conditions: a service it waits on to exit successfully would be
-        # waited for as one that stays running, and fail the wait once it exits (#284 F15).
+        # waited for as one that stays running, and fail the wait once it exits (#284 F15),
+        # and one it needs healthy would be accepted running when it has no health check, as
+        # `--wait` accepts such a service, where Compose's own start refuses it (#284 F16).
+        # Only service_started, which the wait does keep, is allowed.
         deps = svc.get("depends_on")
         if name == "node-a" and isinstance(deps, dict):
             for dep, how in sorted(deps.items()):
-                if (
-                    isinstance(how, dict)
-                    and how.get("condition") == "service_completed_successfully"
-                ):
+                cond = how.get("condition") if isinstance(how, dict) else None
+                if cond not in (None, "service_started"):
                     out.append(
-                        f"node-a: waits for {dep} to complete; `up` starts node-a by its "
-                        "checked id, outside Compose's wait, so only service_started or "
-                        "service_healthy is allowed"
+                        f"node-a: waits for {dep} to be {cond}; `up` starts node-a by its "
+                        "checked id, outside Compose's wait, so only service_started is allowed"
                     )
         added = {str(c).upper().removeprefix("CAP_") for c in svc.get("cap_add") or []}
         dropped = {str(c).upper() for c in svc.get("cap_drop") or []}
@@ -1358,7 +1358,26 @@ def up(ci: bool) -> None:
         _up()
 
 
+def check_compose_start_wait() -> None:
+    """Refuse a Compose whose `start` has no `--wait` (v2.40.3 has none), before any change.
+
+    `up` starts the services with `compose start --wait`, after the keys are rotated and the
+    containers recreated; without this check, such a Compose fails only then (#284 F17).
+    """
+    out = run("docker", "compose", "start", "--help", capture=True)
+    if not re.search(r"(?m)^\s*--wait(?=\s|$)", out):  # not --wait-timeout alone
+        try:
+            version = run("docker", "compose", "version", "--short", capture=True).strip()
+        except GuardError:  # the refusal still says why
+            version = ""
+        raise GuardError(
+            f"Docker Compose {version or '(version unknown)'} has no `compose start --wait`, "
+            "which `up` needs: update Compose; nothing was changed"
+        )
+
+
 def _up() -> None:
+    check_compose_start_wait()
     capture = DATA_DIR / "capture"
     node_toml = DATA_DIR / "config" / "node.toml"
     check_data_dirs(PPE_DIR, (DATA_DIR, DATA_DIR / "ollama", capture, DATA_DIR / "config"))
@@ -1450,8 +1469,8 @@ def _up() -> None:
             run("docker", "start", container, capture=True)
         except GuardError as e:
             raise GuardError(
-                f"node-a's container {container}, checked above, did not start (gone or "
-                f"replaced?): {e}"
+                f"node-a's container {container}, checked above, did not start (gone, "
+                f"replaced, or refused by Docker): {e}"
             ) from None
         wait_started(container)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
