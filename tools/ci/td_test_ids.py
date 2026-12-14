@@ -66,19 +66,24 @@ TD_NAME_RE = re.compile(r"^TD-slice-(?P<slice>[0-9]+[a-z]?)\.md$")
 ID_RE = re.compile(r"^[A-Z]{1,4}(?:-[A-Z]{1,6})?[0-9]{1,3}[a-z]?$")
 ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
-ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
+SLICE_CELL_RE = re.compile(r"\*\*(S[0-9]+[a-z]?)\*\*.*")  # a plan row's first cell (#254 F3)
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then its info string
 # ADR-001's Markdown subset (#254): ATX headings, fences at column 0, comments as the only
 # HTML. A setext underline, a fence in a list item, quote or indent, or other HTML fails closed.
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
-SECTION_10_RE = re.compile(  # any spelling, container or indent counts (#254 F2)
-    r"^(?:[ \t]|>|(?:[-*+]|[0-9]{1,9}[.)])[ \t])*#{1,6}[ \t]+10\."
-)
+# Any indent, quote or list-item prefix, one character or marker at a time: no run of it
+# can be matched two ways, so a failed match can't backtrack exponentially (#254 F1).
+PREFIX = r"(?:[ \t]|>|(?:[-*+]|[0-9]{1,9}[.)])[ \t])"
+SECTION_10_RE = re.compile(f"^{PREFIX}*#{{1,6}}[ \\t]+10\\.")  # any container (#254 F2)
+# An H1 or H2 at any indent or in any container ends §10 for the marker (#254 F4).
+H1_H2_RE = re.compile(f"^{PREFIX}*#{{1,2}}(?:[ \\t]|$)")
 PLAN_MARK = "<!-- slice-plan -->"
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-NESTED_FENCE_RE = re.compile(r"^(?:[ \t]+|>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)+(?:`{3,}|~{3,})")
+NESTED_FENCE_RE = re.compile(f"^{PREFIX}+(?:`{{3,}}|~{{3,}})")
 HTML_RE = re.compile(r"^<[A-Za-z/?!]")
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
+# A GFM delimiter cell: spaces and tabs only around it, not other Unicode spaces (#254 F2).
+DELIMITER_RE = re.compile(r"[ \t]*:?-+:?[ \t]*")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
 
@@ -161,11 +166,12 @@ def top_level(line: str) -> str:
 
 
 def gfm_cells(line: str) -> list[str]:
-    """A table row's cells as GFM counts them: one edge pipe each side, '\\|' is no split."""
-    body = line.strip()
+    """A table row's cells as GFM counts them: one edge pipe each side, '\\|' is no split.
+    Cells are returned unstripped; GFM trims only spaces and tabs (#254 F2)."""
+    body = line.strip(" \t")
     body = body[1:] if body.startswith("|") else body
     body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
-    return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
+    return re.split(r"(?<!\\)\|", body)
 
 
 def still_open(rest: str, n: int) -> bool:
@@ -237,9 +243,11 @@ def plan_slices(adr_text: str) -> set[str]:
     up to a blank line or the end. A line at column 0 starts a top-level block unless an
     open fence or comment holds it, and the gate rejects other HTML blocks, so no list,
     quote or section end needs guessing. Only one line may read as a '10.' heading, at any
-    level, indent or in a list or quote, and it is '## 10. ' at column 0 (#254 F2); none of
-    level 1 or 2 may lie between it and the marker. Fenced code and HTML comments don't
-    count, and a one-line comment reads as a blank line.
+    level, indent or in a list or quote, and it is '## 10. ' at column 0 (#254 F2); no
+    heading of level 1 or 2, read the same way, may lie between it and the marker (F4). A
+    row counts if its first cell, trimmed of spaces and tabs, starts '**S<N>**' (F3), and
+    the delimiter's cells may hold only spaces and tabs around the dashes (F2). Fenced code
+    and HTML comments don't count, and a one-line comment reads as a blank line.
     """
     lines = blocks(adr_text)
     heads = [i for i, ln in enumerate(lines) if SECTION_10_RE.match(ln)]
@@ -251,16 +259,16 @@ def plan_slices(adr_text: str) -> set[str]:
     if len(marks) != 1 or adr_text.count(PLAN_MARK) != 1:
         raise CheckError(f"ADR-001 needs exactly one '{PLAN_MARK}' line, outside code and comments")
     head, mark = heads[0], marks[0]
-    if mark < head or any(0 < level(ln) <= 2 for ln in lines[head + 1 : mark]):
+    if mark < head or any(H1_H2_RE.match(ln) for ln in lines[head + 1 : mark]):
         raise CheckError(f"ADR-001:{mark + 1}: '{PLAN_MARK}' must be in §10")
     rows = lines[mark + 1 :] + ["", "", ""]  # the end of the file reads as blank lines
     header = gfm_cells(rows[1]) if rows[1].startswith("|") else [""]
     if (
         rows[0].strip(" \t")
-        or header[0].lower() != "slice"
+        or header[0].strip(" \t").lower() != "slice"
         or not rows[2].startswith("|")
         or len(gfm_cells(rows[2])) != len(header)
-        or not all(re.fullmatch(r":?-+:?", c) for c in gfm_cells(rows[2]))
+        or not all(DELIMITER_RE.fullmatch(c) for c in gfm_cells(rows[2]))
     ):
         raise CheckError(
             f"ADR-001:{mark + 2}: '{PLAN_MARK}' needs a blank line, then the '| slice |' "
@@ -268,7 +276,7 @@ def plan_slices(adr_text: str) -> set[str]:
         )
     slices, i = set(), 3
     while rows[i].startswith("|"):
-        m = ADR_ROW_RE.match(rows[i])
+        m = SLICE_CELL_RE.fullmatch(gfm_cells(rows[i])[0].strip(" \t"))
         if m:
             slices.add(m.group(1))
         i += 1

@@ -167,12 +167,19 @@ def test_plan_slices_reads_only_the_marked_table():
         with pytest.raises(td_test_ids.CheckError, match=one):
             td_test_ids.plan_slices(text)
     early = ADR.replace(MARK + "\n\n" + TABLE, "").replace("## 10.", f"{MARK}\n\n{TABLE}\n\n## 10.")
-    for text in (early, above("# Archive\n\n"), above("- note\n\n  ## Aside\n\n")):
+    # #254 F4: an H1 or H2 in a list item or a quote ends §10 just as a top-level one does.
+    for text in (
+        early,
+        above("# Archive\n\n"),
+        above("- note\n\n  ## Aside\n\n"),
+        above("> ## Aside\n\n"),
+        above("> - # Aside\n\n"),
+    ):
         with pytest.raises(td_test_ids.CheckError, match="must be in §10"):
             td_test_ids.plan_slices(text)
     # A level-3 heading, a '#254' line and a break don't end §10 (#254 F6: '---' under a
     # heading is a break).
-    other = "## 10. Slice plan\n---\n\n### Detail\n\n#254 note\n\n---\n\n"
+    other = "## 10. Slice plan\n---\n\n### Detail\n\n> ### Quoted\n\n#254 note\n\n---\n\n"
     text = ADR.replace("## 10. Slice plan\n\n", other)
     assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
 
@@ -198,13 +205,21 @@ def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
     # with as many cells (any GFM delimiter), then a blank line or the end.
     tabs = ADR.replace(f"{MARK}\n\n", f"{MARK}\n\t\n").replace("|\n\n## App", "|\n \t\n## App")
     short = ADR.replace("|---|---|", "|:-:|-:|")
-    for text in (tabs, short, ADR[: ADR.index("\n\n## App") + 1]):
+    padded = ADR.replace("|---|---|", "| \t--- | ---\t|")
+    # #254 F3: GitHub renders the ID the same with any spaces or tabs after the pipe.
+    snug = ADR.replace("| **S0a**", "|**S0a**").replace("| **S1**", "|  \t**S1**")
+    for text in (tabs, short, padded, snug, ADR[: ADR.index("\n\n## App") + 1]):
         assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
+    # A cell that holds the ID after other text is no row.
+    assert td_test_ids.plan_slices(ADR.replace("| **S1** Gate |", "| x **S1** |")) == {"S0a"}
     for text in (
         ADR.replace(f"{MARK}\n\n", f"{MARK}\n"),
         ADR.replace("|---|---|", "| text | x |"),
         ADR.replace("|---|---|", "|---|"),
         ADR.replace("|---|---|", "|---|-x-|"),
+        # #254 F2: GitHub renders a paragraph when a delimiter cell holds U+00A0.
+        ADR.replace("|---|---|", "|--- |---|"),
+        ADR.replace("|---|---|", "| ---|---|"),
         ADR.replace("| slice |", "  | slice |"),
         ADR.replace("|---|", "  |---|"),
         ADR.replace(TABLE, "| term | x |\n|---|---|"),
@@ -295,6 +310,25 @@ def test_plan_slices_refuses_nested_fences_and_other_html():
     for bad in html + ("    <!-- example -->",):
         with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: an HTML tag or autolink"):
             td_test_ids.plan_slices("# ADR\n\n" + bad + "\n" + ADR)
+
+
+def test_plan_slices_reads_deep_indents_without_a_fence_quickly(tmp_path):
+    # #254 F1: the nested-fence check let '+' re-split an indent it had matched, so indented
+    # text with no fence took exponential time. Run in a child, which a hang can't stall.
+    indent = " \t" * 20
+    deep = "".join(f"{p}{indent}text\n\n" for p in ("", "> ", "- ", "1. "))
+    adr = tmp_path / "adr.md"
+    adr.write_text(above(deep), encoding="utf-8")
+    script = (
+        "import importlib.util, pathlib, sys\n"
+        "s = importlib.util.spec_from_file_location('t', sys.argv[1])\n"
+        "m = importlib.util.module_from_spec(s); sys.modules['t'] = m; s.loader.exec_module(m)\n"
+        "print(sorted(m.plan_slices(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))))\n"
+    )
+    checker = str(ROOT / "tools" / "ci" / "td_test_ids.py")
+    cmd = [sys.executable, "-c", script, checker, str(adr)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout.strip()) == (0, "['S0a', 'S1']"), r.stderr
 
 
 def test_plan_slices_splits_lines_as_commonmark_does():
