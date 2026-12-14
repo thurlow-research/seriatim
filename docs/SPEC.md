@@ -2977,9 +2977,10 @@ command output, and never just says "tests pass".
       first line is not the handshake has its stdin ended at once and is given only the time
       left for Docker's error, which is read by line, so a line is kept as soon as it is
       written even while a helper process keeps stderr open, and one that ends with none
-      read by the end of its readers' 5 seconds each fails naming its exit status, and its
-      first line if any, never with a blank reason; no attempt or look starts at or
-      after it, even when the look before it ran late), as does one seen created or exited
+      read by the end of its readers' 5 seconds each fails naming the lock, its Docker
+      client's exit status and its first line if any, never with a blank reason, and that
+      reason is never read as the lock in use, whatever the line says; no attempt or look
+      starts at or after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
       `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark

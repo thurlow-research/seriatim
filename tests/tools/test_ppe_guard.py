@@ -2746,9 +2746,33 @@ def test_a_lock_not_taken_with_no_error_says_why(monkeypatch, out, said):
     naming its exit status (and its first line, if any), never a blank one."""
     monkeypatch.setattr(g.subprocess, "Popen", FakePopen(out, ""))
     assert g._take_lock(PIN, time.monotonic() + 5.0) == (
-        f"its container seriatim-ppe-lock exited 125{said} without taking it, "
-        "and no error from Docker was read in time"
+        f"the Docker client starting its container seriatim-ppe-lock exited 125{said} "
+        "without taking it, and no error from Docker was read in time"
     )
+
+
+IN_USE = "the configuration is already in use"  # a first line that reads as contention
+
+
+def test_a_first_line_never_reads_as_the_lock_in_use(isolated, good, monkeypatch, capsys):
+    """#293 F1: a client that fails with no error read, its first line on stdout saying
+    "is already in use", stops the command at once: no look at the lock, no wait for it."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    monkeypatch.setattr(g, "_take_lock", TAKE_LOCK)
+    monkeypatch.setattr(g, "LOCK_WAIT", 1.0)
+    monkeypatch.setattr(g, "LOCK_STALE", 1.0)  # each attempt's limit within FakePopen's 5 s
+    looks = []
+    monkeypatch.setattr(g, "_lock_state", lambda until: looks.append(until) or "running")
+    monkeypatch.setattr(g.subprocess, "Popen", FakePopen(IN_USE + "\n", ""))
+    assert g.main(["down", "--ci"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        "cannot take the PPE lock: the Docker client starting its container "
+        f"seriatim-ppe-lock exited 125, its first line {IN_USE!r}, without taking it"
+    ) in err
+    assert "waiting for another ppe command" not in err and looks == []
+    assert docker.compose_verbs() == [] and not g._held
 
 
 class HeldOpen(io.StringIO):
@@ -2772,7 +2796,11 @@ class HeldOpen(io.StringIO):
     ("lines", "reason"),
     [
         (CONFLICT + "\n", CONFLICT),  # read as written: the wait for the lock goes on
-        ("", "its container seriatim-ppe-lock exited 125, its first line 'starting', without"),
+        (
+            "",
+            "the Docker client starting its container seriatim-ppe-lock exited 125, its "
+            "first line 'starting', without",
+        ),
     ],
 )
 def test_a_lock_not_taken_with_stderr_held_open(monkeypatch, lines, reason):
@@ -2820,14 +2848,16 @@ def test_a_stderr_line_is_kept_while_its_pipe_stays_open():
     client = g._Client(proc)
     reader = threading.Thread(target=client.read_err, daemon=True)
     reader.start()
-    os.write(err_w, (CONFLICT + "\n").encode())
-    deadline = time.monotonic() + 10
-    while not client.err and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert client.error() == CONFLICT and reader.is_alive()  # kept, the pipe still open
-    os.close(err_w)  # the pipe ends: its reader closes it
-    reader.join(10)
-    assert not reader.is_alive() and proc.stderr.closed
+    try:
+        os.write(err_w, (CONFLICT + "\n").encode())
+        deadline = time.monotonic() + 10
+        while not client.err and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.error() == CONFLICT and reader.is_alive()  # kept, the pipe still open
+    finally:  # even on a failure above, the pipe ends and its reader returns (#293 F3)
+        os.close(err_w)
+        reader.join(10)
+    assert not reader.is_alive() and proc.stderr.closed  # its reader closed it
 
 
 class SilentPopen:

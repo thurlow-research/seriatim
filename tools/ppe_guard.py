@@ -1056,16 +1056,23 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
         raise
 
 
-def _no_error(client: _Client) -> str:
+class _NoError(str):
+    """A reason the guard gave, not Docker's error: whatever it quotes, it never reads as
+    the lock in use, so it never starts a wait for a lock that may be free (#293 F1)."""
+
+
+def _no_error(client: _Client) -> _NoError:
     """Why an attempt that ended without the lock failed, when no error from Docker was read
     by the end of its readers' grace: a helper process can keep stderr open past the
-    client's exit, so its reader has not returned what was written (#291). Names the exit
-    status and the first line, if one was read."""
+    client's exit, so its reader has not returned what was written (#291). Names the lock,
+    the Docker client's exit status (the `docker run` process, which may end before any
+    container is made: #293 F2) and its first line, if one was read."""
     first = "".join(client.line).strip()
     said = f", its first line {first[:200]!r}," if first else ""
-    return (
-        f"its container {LOCK_NAME} exited {client.proc.poll()}{said} without taking "
-        "it, and no error from Docker was read in time"
+    return _NoError(
+        f"the Docker client starting its container {LOCK_NAME} exited "
+        f"{client.proc.poll()}{said} without taking it, and no error from Docker was read "
+        "in time"
     )
 
 
@@ -1117,7 +1124,7 @@ def lifecycle_lock():
         overdue(now)  # no attempt past it, after a late look or the last poll (#282)
         if not isinstance(got := _take_lock(image, now + left(now)), str):
             break  # held by `now + left(now)`: the deadline, or LOCK_STALE after (#282)
-        if "is already in use" not in got:
+        if isinstance(got, _NoError) or "is already in use" not in got:  # #293 F1
             raise GuardError(f"cannot take the PPE lock: {got}")
         now = time.monotonic()
         overdue(now)  # no look past it, and the look is timed from this checked reading
