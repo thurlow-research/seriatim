@@ -1007,8 +1007,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       removed at startup, after the file is read.
     - **In the PPE** (§8.3), node-a's state directory is a named Docker volume at Linux's
       default. `ppe/ppe up` runs `init-state` when it creates the volume, or finishes one an
-      interrupted or failed `up` left (on the conditions above and in §8.3), then restarts
-      node-a; an existing volume is otherwise left as it is, and `ppe/ppe purge` deletes it.
+      interrupted or failed `up` left (on the conditions above and in §8.3), before it starts
+      node-a, so the sidecar is stopped while `init-state` runs, as an install step requires;
+      an existing volume is otherwise left as it is, and `ppe/ppe purge` deletes it.
     - **A reboot during maintenance** therefore never brings a GPU back into service, even
       where the lock directory is on a tmpfs, provided the last call succeeded. There are
       three exceptions. Two are on a power loss: after a write that failed after the rename
@@ -2938,7 +2939,10 @@ command output, and never just says "tests pass".
       volume `state-a` at `/var/lib/seriatim`, apart from its tmpfs lock directory. `up`
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
-      starts online; `purge` deletes it. `up`, `down` and `purge` each take the Docker
+      starts online. `up` creates the containers with none started, runs the first-init step
+      in a one-off container with node-a's mounts, image and environment, no network and no
+      capabilities, and only then starts them, so no sidecar runs, and no admin write can
+      land, between `init-state`'s check and its write; `purge` deletes it. `up`, `down` and `purge` each take the Docker
       daemon's PPE lock just after their endpoint check and hold it to their end, so one
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
@@ -3012,17 +3016,18 @@ command output, and never just says "tests pass".
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
       afresh and initialises it. A `purge` from another checkout on the same daemon
       deletes only its own `ppe/data/`, so it names any other volume's bind device it
-      keeps. `up` names the sidecar's container before it reads the label and runs the exec in that
-      container, so if the volume is replaced
-      after the read, the exec fails, because Docker removes no volume a container uses.
+      keeps. `up` names the sidecar's container, created and not started, before it reads the
+      label and takes the first-init step's mounts from that container, so if the volume is
+      replaced after the read, the step fails, because Docker removes no volume a container
+      uses, even one not started.
       The record that the first initialisation finished is `.ppe-initialised`, a
-      regular file in the volume itself (anything else there stops `up`). One exec in the
-      sidecar checks for it and, with none, runs `init-state` and then writes it, so the
+      regular file in the volume itself (anything else there stops `up`). One first-init step
+      checks for it and, with none, runs `init-state` and then writes it, so the
       record always lands in the volume `init-state` initialised, even if a `purge` and
       another `up` replace the volume meanwhile. It is created and removed with the volume,
       so a `purge` that overlaps an `up`, or an `up` from another checkout on the same
-      Docker daemon, sees the same record as the volume. After `compose up`, `up` runs
-      `init-state` only on a volume without the record, so a first initialisation that is
+      Docker daemon, sees the same record as the volume. Before it starts the sidecar, `up`
+      runs `init-state` only on a volume without the record, so a first initialisation that is
       cut short is finished by the next `up`, from either checkout. The first-init label's
       value is a nonce. Just before it creates the state volume, `up` makes an empty
       pending mark named for it (`seriatim-ppe_state-a-first-init-<nonce>`, labelled with the
@@ -3041,8 +3046,8 @@ command output, and never just says "tests pass".
       the configuration declares. Nothing is
       rolled back, because `init-state` may have written state even if it reported a failure.
       An `up` killed between a successful `init-state` and the record makes the next one only
-      recheck the valid state file. A failed restart of the sidecar after the record leaves
-      the state; the next `up` recreates the sidecar. A volume made before the record existed
+      recheck the valid state file. A failed start of the containers after the record leaves
+      the state; the next `up` recreates them. A volume made before the record existed
       has Compose's labels but neither the first-init label nor the record: a valid state
       is rechecked and kept, and a lost or unreadable one stops `up` until a `purge`, rather
       than being re-initialised.
