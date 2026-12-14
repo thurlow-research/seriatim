@@ -140,9 +140,11 @@ PENDING_MARK = f"{STATE_NAME}-first-init-"
 PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
 FIRST_INIT_NAME = f"{PROJECT}-first-init"  # the one-off first-init container (#284)
-# The one variable of the first-init run's environment file: node-a's whole environment, as
-# a JSON object on one line, so a value with a line break in it, which Compose allows and a
-# `--env-file` line cannot hold, reaches init-state as it is (#284 F7).
+# The prefix of the first-init run's environment-file variables: node-a's whole environment,
+# as one ASCII JSON object cut into numbered parts (`_0`, `_1`, ...), each on its own line,
+# so a value with a line break in it, which Compose allows and a `--env-file` line cannot
+# hold, reaches init-state as it is (#284 F7), and an environment longer than Docker's
+# env-file line does too (#284 F10).
 FIRST_INIT_ENV = "SERIATIM_PPE_FIRST_INIT_ENV"
 
 
@@ -155,11 +157,14 @@ def first_init_script(
     `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
     file (#250 F16), on a volume with no state and no pending mark (an older volume, #250 F14,
     or one whose first initialisation finished, #250 F30), or when init-state fails.
-    init-state runs with the environment in `env_name`, a JSON object, as its whole
-    environment: node-a's, as its sidecar has it (#284 F7)."""
+    init-state runs with the JSON object in `env_name`'s numbered parts, joined in order, as
+    its whole environment: node-a's, as its sidecar has it (#284 F7, F10)."""
     return f"""\
-import json, os, stat, subprocess, sys
-env = json.loads(os.environ[{env_name!r}])
+import itertools, json, os, stat, subprocess, sys
+parts = itertools.takewhile(
+    lambda v: v is not None, (os.environ.get(f"{env_name}_{{i}}") for i in itertools.count())
+)
+env = json.loads("".join(parts))
 d = {state_dir!r}
 record = os.path.join(d, ".ppe-initialised")
 def kind(p):
@@ -752,13 +757,14 @@ def node_a_container(effective: Path) -> str:
     return out[0]
 
 
-ENV_FILE_LINE = 60_000  # characters: under the 64 KiB line Docker's env-file parser reads
+ENV_FILE_LINE = 60_000  # a part's characters: under the 64 KiB line Docker's env file takes
 INSPECT_FORMAT = "\t".join(
     ("{{.Image}}", "{{.HostConfig.NanoCpus}}", "{{.HostConfig.Memory}}", "{{json .Config.Env}}")
 )
 LIVE_STATES = ("running", "restarting", "paused", "removing")  # docker ps's .State values
 RUN_LABEL = "org.seriatim.ppe.first-init-run"  # on the first-init container, PROJECT its value
 DIGITS = re.compile(r"[0-9]+")
+FULL_ID = re.compile(r"[0-9a-f]{64}")  # a container id, as `--no-trunc` prints it
 
 
 def clear_stale_first_init() -> None:
@@ -769,13 +775,25 @@ def clear_stale_first_init() -> None:
     started meanwhile. A container of that name without RUN_LABEL is not the PPE's: it is
     never removed, and it stops this command, as a name proves nothing (#250 F23). The one
     removed is named by the id whose label and state were checked, so a container that took
-    the name meanwhile is never removed in its place (#284 F6)."""
+    the name meanwhile is never removed in its place (#284 F6). The label comes as JSON, and
+    the whole of it is compared, so a value holding a tab or a line break cannot pass for the
+    PPE's (#284 F11)."""
     out = run(
         "docker", "ps", "--all", "--no-trunc", "--filter", f"name=^/?{FIRST_INIT_NAME}$",
-        "--format", "{{.ID}}\t{{.State}}\t{{.Label " + f'"{RUN_LABEL}"' + "}}", capture=True,
+        "--format", "{{.ID}}\t{{.State}}\t{{json (.Label " + f'"{RUN_LABEL}"' + ")}}",
+        capture=True,
     )  # fmt: skip
-    found = [(line.split("\t") + ["", ""])[:3] for line in out.splitlines() if line.strip()]
-    if any(label != PROJECT or not cid for cid, _, label in found):
+    found = []
+    for line in out.splitlines():
+        if line.strip():
+            cid, _, rest = line.partition("\t")
+            state, _, label = rest.partition("\t")
+            try:
+                label = json.loads(label)
+            except ValueError:
+                label = None
+            found.append((cid, state, label))
+    if any(label != PROJECT or not FULL_ID.fullmatch(cid) for cid, _, label in found):
         raise GuardError(
             f"a container named {FIRST_INIT_NAME} exists that is not the PPE's first-init "
             "step; rename or remove it"
@@ -800,8 +818,10 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
     that overlaps a killed one's still-running step, fails rather than racing it. The
     environment goes in a 0600 file in `private`, never in the arguments, where any process
     could read its values, and a malformed answer is never echoed (#284 F4). It goes as one
-    JSON line, FIRST_INIT_ENV, which FIRST_INIT gives init-state as its whole environment, so
-    any value Compose allows arrives as it is (#284 F7)."""
+    ASCII JSON object, cut into FIRST_INIT_ENV's numbered parts of at most ENV_FILE_LINE
+    characters, one a line, which FIRST_INIT joins and gives init-state as its whole
+    environment, so any value Compose allows arrives as it is (#284 F7), however long the
+    environment (#284 F10)."""
     out = run("docker", "inspect", "--format", INSPECT_FORMAT, container, capture=True)
     fields = out.strip().split("\t")
     env = None
@@ -818,18 +838,20 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
     ok = isinstance(env, list) and all(
         isinstance(e, str) and e.find("=") > 0 and "\0" not in e for e in env
     )
-    line = f"{FIRST_INIT_ENV}=" + json.dumps(dict(e.split("=", 1) for e in env or ())) if ok else ""
-    if not ok or not int(fields[1]) or not int(fields[2]) or len(line) > ENV_FILE_LINE:
+    if not ok or not int(fields[1]) or not int(fields[2]):
         raise GuardError(
             f"node-a's container {container} was inspected as something other than an image, "
-            "a CPU and a memory limit and an environment of NAME=value entries under "
-            f"{ENV_FILE_LINE} characters in all "
+            "a CPU and a memory limit and an environment of NAME=value entries "
             f"({len(out)} characters, not shown: the environment may hold secrets)"
         )
+    # ASCII (json.dumps escapes the rest), so a part's characters are its bytes, and with no
+    # control character, so each part stays on its line.
+    carried = json.dumps(dict(e.split("=", 1) for e in env))
+    parts = [carried[i : i + ENV_FILE_LINE] for i in range(0, len(carried), ENV_FILE_LINE)]
     env_file = private / "first-init.env"
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write(line + "\n")
+    with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
+        f.writelines(f"{FIRST_INIT_ENV}_{i}={part}\n" for i, part in enumerate(parts))
     return (
         "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--label", f"{RUN_LABEL}={PROJECT}",
         "--entrypoint", "",
@@ -1295,6 +1317,33 @@ def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
             time.sleep(2)
 
 
+STARTED_FORMAT = "{{.State.Status}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}"
+
+
+def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
+    """Wait, as `compose up --wait` did, for node-a's container, by the id `up` checked, to be
+    running and, if its image has a health check, healthy (#284 F9). One that has stopped,
+    is unhealthy or is still not ready at `timeout` stops `up`, and so does an inspect the
+    daemon stalls. A health check disabled (`NONE`) gives no health state, as no check."""
+    deadline = time.monotonic() + timeout
+    while True:
+        out = run(
+            "docker", "inspect", "--format", STARTED_FORMAT, container,
+            capture=True, until=deadline + 30,
+        )  # fmt: skip
+        status, _, health = out.rstrip("\r\n").partition("\t")
+        if status == "running" and health in ("", "healthy"):
+            return
+        state = " ".join(s for s in (status, health) if s) or "unknown"
+        if status not in ("running", "restarting") or health == "unhealthy":
+            raise GuardError(f"node-a's container {container} is {state}, not ready")
+        if time.monotonic() > deadline:
+            raise GuardError(
+                f"node-a's container {container} was not ready in {timeout:g}s: {state}"
+            )
+        time.sleep(2)
+
+
 def up(ci: bool) -> None:
     check_where(ci, dict(os.environ), socket.gethostname(), ALLOWED_HOST)
     endpoint_ok()
@@ -1382,9 +1431,13 @@ def _up() -> None:
         # `up`, makes none, and starts every service but node-a, whose network namespace is
         # ollama-a's, so that one comes first. node-a's starts by the id checked above, never
         # by a fresh lookup that could find a replacement, so no sidecar starts on a volume
-        # nothing checked; with that container gone, `up` stops (#284 F5).
+        # nothing checked; with that container gone, `up` stops (#284 F5). With no other
+        # service there is no `compose start` at all, as one naming none starts the whole
+        # project, node-a too, by a fresh lookup (#284 F5). node-a is then waited for, by the
+        # same id, as `compose up --wait` did (#284 F9).
         others = sorted(set(config["services"]) - {"node-a"})
-        compose("start", "--wait", *others, file=effective)
+        if others:
+            compose("start", "--wait", *others, file=effective)
         try:
             run("docker", "start", container, capture=True)
         except GuardError as e:
@@ -1392,6 +1445,7 @@ def _up() -> None:
                 f"node-a's container {container}, checked above, did not start (gone or "
                 f"replaced?): {e}"
             ) from None
+        wait_started(container)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.

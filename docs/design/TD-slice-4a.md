@@ -930,11 +930,16 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
     key write, `compose create --force-recreate --remove-orphans` recreates the containers,
     none started, so `node-a` still reads the keys just written when it starts and `fwd-a`
     is still removed. The first-init step then runs in a one-off container with `node-a`'s
-    mounts. Last, `compose start --wait` starts the other services and `docker start`
-    starts `node-a`'s container by the id `up` checked. A `compose create` that fails
-    part-way can still leave an old `node-a` on the old keys, as above; a failure after it
-    has finished leaves `node-a` recreated and stopped. Either way the next successful `up`
-    repairs it.
+    mounts. Last, `compose start --wait` starts the other services (with none, no `compose
+    start` runs, as one naming none would start node-a too) and `docker start`
+    starts `node-a`'s container by the id `up` checked, and `up` waits for it to run (and be
+    healthy, if its image has a health check). A `compose create` that fails part-way can
+    still leave an old `node-a` on the old keys, as above; a failure after it has finished
+    and before `node-a`'s start leaves `node-a` recreated and stopped, with any other service
+    `compose start` had started running. A failure after that
+    start (an unready `node-a`, Ollama not answering, a failed model pull) leaves the
+    containers it started running, `node-a` on the new keys. Either way the next successful
+    `up` repairs it.
 - **compose.yaml.** `node-a` sets `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT:
   "11436"`, drops `ALLOW_UNAUTHENTICATED`, and mounts `./data/config/node.toml` read-only
   where it mounted `./node.toml`. `fwd-a` is gone, and its 0.1 CPU and 64 MiB are left free,

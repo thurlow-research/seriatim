@@ -2944,16 +2944,19 @@ command output, and never just says "tests pass".
       environment and CPU and memory limits, no network and no capabilities, and only then
       starts them, so no sidecar runs, and no admin write can land, between `init-state`'s
       check and its write. The environment reaches it in a private 0600 file, never in its
-      arguments, as one JSON line that the step gives `init-state` as its whole environment,
-      so any value Compose allows, a multiline one too, arrives as it is; `up` stops on an
-      environment whose line would pass 60,000 characters, under Docker's 64 KiB line, and
-      an unreadable answer about node-a's container is never echoed. A first-init container
-      left unstarted, by an `up` cut short between Docker's create and start, is removed by
-      the next `up` or `purge`, by the id whose label and state were checked; one still
-      running stops either, and a container of that name without the PPE's label is never
-      removed. `up` then starts the other containers it created with `compose start`, which
-      makes none, and node-a's last, by the container id it checked, never by a fresh
-      lookup, so it stops if that container is gone or replaced; a service that depends on
+      arguments, as one ASCII JSON object, cut into numbered lines of at most 60,000
+      characters (under Docker's 64 KiB env-file line), that the step joins and gives
+      `init-state` as its whole environment, so any value Compose allows, a multiline one
+      too, arrives as it is, however long the environment; an unreadable answer about
+      node-a's container is never echoed. A first-init container left unstarted, by an `up`
+      cut short between Docker's create and start, is removed by the next `up` or `purge`,
+      by the id whose label and state were checked; one still running stops either, and a
+      container of that name whose label is not exactly the PPE's is never removed. `up`
+      then starts the other containers it created with `compose start`, which makes none
+      (with no other service, there is none), and node-a's last, by the container id it
+      checked, never by a fresh lookup, so it stops if that container is gone or replaced,
+      and waits, by that id, for it to run and, if its image has a health check, to be
+      healthy, as `compose up --wait` did; a service that depends on
       node-a, by `depends_on` or `network_mode`, is refused, as `compose start` would start
       node-a with it. The step's mounts come by `--volumes-from`, which cannot copy a tmpfs
       mount, so node-a's tmpfs lock directory uses Compose's `tmpfs` key and a tmpfs
