@@ -3128,6 +3128,71 @@ def test_an_interrupted_late_lock_is_reaped_once(monkeypatch):
     assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
 
 
+def test_a_trial_interrupted_before_its_timeout_kill_is_killed_and_reaped(monkeypatch):
+    """#288 F17: a real client that ignores its stdin reaches its trial's limit; a Ctrl-C
+    as `_end` checks whether to kill it still kills and reaps it once, closes its pipes and
+    leaves its container named for removal, and then goes on."""
+    started, stalled, polls = [], [], []
+    script = "import time; print('held', flush=True); time.sleep(60)"  # its stdin ignored
+    popen = subprocess.Popen  # the class, before the stand-in replaces its name
+    real_poll, real_wait = popen.poll, popen.wait
+    monkeypatch.setattr(g.subprocess, "Popen", _recording(script, started))
+
+    def poll(self):
+        polls.append(self.returncode)
+        if len(polls) == 1:  # the first check, in `_end`, before any kill
+            raise KeyboardInterrupt
+        return real_poll(self)
+
+    def wait(self, timeout=None):
+        if polls:  # the reap, after the Ctrl-C
+            reaps.append(timeout)
+        return real_wait(self, timeout)
+
+    reaps = []
+    monkeypatch.setattr(popen, "poll", poll)
+    monkeypatch.setattr(popen, "wait", wait)
+    with pytest.raises(KeyboardInterrupt):
+        g._runs_the_lock("sha256:new", time.monotonic() + 1.5, stalled)
+    trial = started[0]
+    assert polls[0] is None and trial.returncode is not None  # killed and reaped
+    assert reaps == [30]  # one reap, after the kill
+    assert len(stalled) == 1 and stalled[0].startswith("seriatim-ppe-trial-")
+    assert trial.stdin.closed and trial.stdout.closed and trial.stderr.closed
+
+
+def test_end_interrupted_before_its_kill_still_kills_and_reaps(monkeypatch):
+    """#288 F17 (self-review): `_end` itself, with no caller to retry it: a Ctrl-C as it
+    checks whether to kill a running client sends the one kill, reaps it, marks it ended
+    and closes its pipes before the Ctrl-C goes on."""
+    popen = subprocess.Popen
+    script = "import time; print('held', flush=True); time.sleep(60)"
+    monkeypatch.setattr(g.subprocess, "Popen", _real_client(script))
+    client = g._lock_client("seriatim-ppe-trial-x", "sha256:new")
+    assert client.said.wait(10) and client.line == ["held\n"]
+    real_poll, real_kill = popen.poll, popen.kill
+    polls, kills = [], []
+
+    def poll(self):
+        polls.append(self.returncode)
+        if len(polls) == 1:
+            raise KeyboardInterrupt
+        return real_poll(self)
+
+    def kill(self):
+        kills.append(self.returncode)
+        return real_kill(self)
+
+    monkeypatch.setattr(popen, "poll", poll)
+    monkeypatch.setattr(popen, "kill", kill)
+    with pytest.raises(KeyboardInterrupt):
+        g._end(client)
+    assert client.ended and client.proc.returncode is not None and kills == [None]
+    assert client.proc.stdin.closed and client.proc.stdout.closed and client.proc.stderr.closed
+    g._end(client)  # once only
+    assert kills == [None]
+
+
 STARTUP_THEN_ERROR = (  # a line other than `held`, then, once its stdin ends, an error (F15)
     "import sys; print('starting', flush=True); sys.stdin.read(); "
     "sys.stderr.write('no lock here'); sys.exit(125)"

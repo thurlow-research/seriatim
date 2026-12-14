@@ -893,17 +893,27 @@ def _close(client: _Client) -> None:
 def _end(client: _Client) -> None:
     """Kill a client if it is still running, reap it for up to 30 s after the kill, and
     close its pipes, even if the reap is interrupted (#288 F12); once only, so a Ctrl-C in
-    the reap gives no second (#288 F14). Every path that finishes with a client ends here."""
+    the reap gives no second (#288 F14). A Ctrl-C before the kill is sent, as it is checked
+    whether to kill, still sends it and reaps the client, then goes on (#288 F17). Every
+    path that finishes with a client ends here."""
     if client.ended:
         return
+    interrupted: BaseException | None = None
     try:
-        running = client.proc.poll() is None
-        if running:  # killed at once, with no wait before the kill (#287 F5)
-            client.proc.kill()
+        try:
+            running = client.proc.poll() is None
+            if running:  # killed at once, with no wait before the kill (#287 F5)
+                client.proc.kill()
+        except BaseException as exc:  # before the kill was sent: send it still (#288 F17)
+            interrupted, running = exc, True
+            with contextlib.suppress(OSError):
+                client.proc.kill()  # nothing, once it has been reaped
         client.ended = True  # killed, or reaped already: a Ctrl-C from here gives no second
         if running:
             with contextlib.suppress(subprocess.TimeoutExpired):
-                client.proc.wait(timeout=30)  # the reap, after the kill
+                client.proc.wait(timeout=30)  # the reap, after the kill: once only
+        if interrupted is not None:
+            raise interrupted
     finally:
         _close(client)
 
@@ -927,16 +937,16 @@ def _runs_the_lock(image: str, until: float, stalled: list[str]) -> bool:
     try:
         client = _lock_client(name, image)
         ended = _trial(client, until)
-    except BaseException:  # a Ctrl-C: end the client too, if it was made
+        if ended is None:  # still going at `until`
+            _end(client)
+            return False
+        stalled.remove(name)
+        _end(client)  # it has ended: only its pipes are left
+        return ended
+    except BaseException:  # a Ctrl-C, its ending too: end the client, if made (#288 F17)
         if client is not None:
             _end(client)
         raise
-    if ended is None:  # still going at `until`
-        _end(client)
-        return False
-    stalled.remove(name)
-    _end(client)  # it has ended: only its pipes are left
-    return ended
 
 
 def _trial(client: _Client, until: float) -> bool | None:
