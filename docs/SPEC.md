@@ -2949,7 +2949,8 @@ command output, and never just says "tests pass".
       those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
-      Docker call is killed by then, or 30 seconds after), as does one seen created or exited
+      Docker call is killed by then, or 30 seconds after, and no attempt or look starts
+      after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
       `ppe/data/`, and removes only marks it listed before that check, so a new `up`'s mark

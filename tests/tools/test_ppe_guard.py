@@ -2315,6 +2315,37 @@ def test_no_look_follows_an_attempt_past_the_wait(isolated, good, daemon_lock, m
     assert ("docker", "container", "inspect") not in {c[:3] for c in docker.calls}
 
 
+@pytest.mark.parametrize("returns_at", [929.0, 900.0, 899.5])
+def test_no_attempt_follows_a_look_or_poll_that_ends_past_the_wait(
+    isolated, good, daemon_lock, monkeypatch, capsys, returns_at
+):
+    """#282: a look that returns at or past the deadline (929 or 900 against 900), or one
+    whose poll sleep ends there (899.5 + 0.5), starts no other attempt: the command stops."""
+    docker = FakeDocker(good)
+    clock = [0.0]
+
+    def watching(*cmd, capture=False, timeout=None):
+        if cmd[:3] == ("docker", "container", "inspect"):
+            clock[0] = returns_at
+            daemon_lock.other = False  # an attempt now would get the lock
+            return "running\n"
+        return docker(*cmd, capture=capture)
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.time, "sleep", sleep)
+    monkeypatch.setattr(g, "LOCK_WAIT", 900.0)
+    monkeypatch.setattr(g, "LOCK_POLL", 1.0)
+    monkeypatch.setattr(g, "run", watching)
+    daemon_lock.other = True
+    assert g.main(["down", "--ci"]) == 1
+    assert "has held this daemon's PPE lock" in capsys.readouterr().err
+    assert daemon_lock.takes == 1 and docker.compose_verbs() == []
+    assert clock[0] == 900.0 if returns_at < 900 else clock[0] == returns_at
+
+
 def test_a_docker_call_past_its_timeout_is_killed_and_stops():
     """#250 F46: `run` bounds a call, so a stalled lock look cannot outlast the wait."""
     start = time.monotonic()

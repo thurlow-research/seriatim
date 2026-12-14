@@ -847,17 +847,24 @@ def lifecycle_lock():
     image = lock_image()  # once: a wait's retries all start the same image
     deadline = time.monotonic() + LOCK_WAIT  # bounds each attempt and look too (#250 F46)
 
-    def left() -> float:  # the wait left, but at least LOCK_STALE, for Docker to answer
-        return max(deadline - time.monotonic(), LOCK_STALE)
+    def left(now: float | None = None) -> float:  # the wait left, but at least LOCK_STALE
+        return max(deadline - (time.monotonic() if now is None else now), LOCK_STALE)
 
-    while isinstance(got := _take_lock(image, left()), str):
-        if "is already in use" not in got:
-            raise GuardError(f"cannot take the PPE lock: {got}")
-        if time.monotonic() >= deadline:  # no look past it
+    def overdue(now: float) -> None:
+        if now >= deadline:
             raise GuardError(
                 f"another ppe command has held this daemon's PPE lock ({LOCK_NAME}) for "
                 f"{LOCK_WAIT:g}s; run this once it ends"
             )
+
+    while True:
+        now = time.monotonic()
+        overdue(now)  # no attempt past it, after a late look or the last poll (#282)
+        if not isinstance(got := _take_lock(image, left(now)), str):
+            break
+        if "is already in use" not in got:
+            raise GuardError(f"cannot take the PPE lock: {got}")
+        overdue(time.monotonic())  # no look past it
         state = _lock_state(left()).strip()
         seen = time.monotonic()  # after the look (#250 F47)
         if state not in ("created", "exited", "dead"):  # not a start cut short
