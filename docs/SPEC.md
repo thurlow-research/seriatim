@@ -2949,7 +2949,7 @@ command output, and never just says "tests pass".
       those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
-      Docker call is killed by then, or 30 seconds after; an attempt started before it
+      Docker call, its launch counted, is killed by then, or 30 seconds after; an attempt started before it
       may still take the lock up to 30 seconds after it, and one that says it holds the
       lock any later lets it go and fails; no attempt or look starts at or
       after it, even when the look before it ran late), as does one seen created or exited

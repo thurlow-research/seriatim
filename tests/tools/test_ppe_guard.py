@@ -496,7 +496,7 @@ class FakeDocker:
         self.foreign: dict[str, str] = {}  # name: owner
         self.in_use = False
 
-    def __call__(self, *cmd: str, capture: bool = False, timeout: float | None = None) -> str:
+    def __call__(self, *cmd: str, capture: bool = False, until: float | None = None) -> str:
         self.calls.append(cmd)
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
@@ -2266,9 +2266,9 @@ def test_a_lock_container_that_never_started_stops_the_command(
     states = iter(["created", "running", "created", "removing", "created", "created"])
     looks = []
 
-    def watching(*cmd, capture=False, timeout=None):
+    def watching(*cmd, capture=False, until=None):
         if cmd[:3] == ("docker", "container", "inspect"):
-            looks.append(timeout)
+            looks.append(until)
             ticks[0] += 1  # the look takes a tick: 4 a turn, as each turn reads the clock 3 times
             return next(states, "created") + "\n"
         return docker(*cmd, capture=capture)
@@ -2288,7 +2288,7 @@ def test_a_lock_container_that_never_started_stops_the_command(
     assert daemon_lock.takes == 7
     # #250 F46: each attempt and each look is bounded by the wait left
     assert daemon_lock.untils == [g.LOCK_WAIT] * 7  # the deadline, read at 0
-    assert looks == [g.LOCK_WAIT - 2 - 4 * i for i in range(7)]  # from the checked reading
+    assert looks == [g.LOCK_WAIT] * 7  # #287 F3: the deadline itself, launch included
     assert docker.compose_verbs() == []
 
 
@@ -2302,7 +2302,7 @@ def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatc
         clock[0] += 35 if daemon_lock.takes == 0 else 1
         return take(image, until)
 
-    def watching(*cmd, capture=False, timeout=None):
+    def watching(*cmd, capture=False, until=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             daemon_lock.other = daemon_lock.takes < 2  # free at the third
             clock[0] += 35 if daemon_lock.takes == 1 else 0
@@ -2337,7 +2337,7 @@ def test_no_attempt_follows_a_look_or_poll_that_ends_past_the_wait(
     docker = FakeDocker(good)
     clock = [0.0]
 
-    def watching(*cmd, capture=False, timeout=None):
+    def watching(*cmd, capture=False, until=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             clock[0] = returns_at
             daemon_lock.other = False  # an attempt now would get the lock
@@ -2375,9 +2375,9 @@ def test_a_look_is_timed_from_the_reading_that_cleared_it(
 
     looks = []
 
-    def watching(*cmd, capture=False, timeout=None):
+    def watching(*cmd, capture=False, until=None):
         if cmd[:3] == ("docker", "container", "inspect"):
-            looks.append((last[0], timeout))
+            looks.append((last[0], until))
             return "running\n"
         return docker(*cmd, capture=capture)
 
@@ -2388,7 +2388,7 @@ def test_a_look_is_timed_from_the_reading_that_cleared_it(
     daemon_lock.other = True
     assert g.main(["down", "--ci"]) == 1
     assert "has held this daemon's PPE lock" in capsys.readouterr().err
-    assert looks == [(899.99, g.LOCK_STALE)]  # started on the checked reading, given the floor
+    assert looks == [(899.99, 899.99 + g.LOCK_STALE)]  # from the checked reading, the floor
     assert daemon_lock.takes == 1 and docker.compose_verbs() == []
 
 
@@ -2483,12 +2483,108 @@ def test_a_late_held_lock_runs_no_command(isolated, good, monkeypatch, capsys):
     assert popen.stdin.closed and docker.compose_verbs() == [] and not g._held
 
 
-def test_a_docker_call_past_its_timeout_is_killed_and_stops():
-    """#250 F46: `run` bounds a call, so a stalled lock look cannot outlast the wait."""
+class StalledPopen:
+    """A client on a fake clock: its launch takes `launch` seconds; it prints `first` (or
+    nothing, EOF) and then stalls until killed (#287 F3, F4)."""
+
+    def __init__(self, clock, launch, first="", at=None, err=""):
+        self.clock, self.launch, self.first, self.at, self.err = clock, launch, first, at, err
+        self.reads: list[float] = []  # each communicate's timeout
+        self.killed_at: float | None = None
+
+    def __call__(self, argv, **kw):
+        self.clock[0] += self.launch
+        popen = self
+
+        class Stream:
+            def readline(self):
+                if popen.at is not None:
+                    popen.clock[0] = popen.at  # the line, or EOF, comes then
+                return popen.first
+
+        self.stdout, self.stdin, self.stderr = Stream(), None, None
+        return self
+
+    def kill(self):
+        self.killed_at = self.clock[0]
+
+    def communicate(self, timeout):
+        self.reads.append(timeout)
+        if self.killed_at is None:
+            self.clock[0] += timeout
+            raise subprocess.TimeoutExpired("docker", timeout)
+        return "", self.err
+
+    @property
+    def returncode(self):
+        return -9
+
+
+def test_a_stalled_look_after_a_slow_launch_is_killed_by_its_limit(monkeypatch):
+    """#287 F3: a look at 899.99 with its limit at 929.99, a 1s launch, then a stalled
+    client: it is killed at 929.99, not 30s after the launch, and reaped after the kill."""
+    clock = [899.99]
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", popen := StalledPopen(clock, 1.0))
+    assert g._lock_state(929.99) == ""
+    assert popen.killed_at == pytest.approx(929.99) and popen.killed_at <= 929.99 + 1e-9
+    assert popen.reads == [pytest.approx(29.0), 30]  # the time left after launch, the reap
+
+
+def test_run_until_returns_a_quick_calls_output():
+    """#287 F3: `until` far off: a call that ends in time gives its output, or its error."""
+    far = time.monotonic() + 30
+    assert g.run(sys.executable, "-c", "print('ok')", capture=True, until=far).strip() == "ok"
+    with pytest.raises(g.GuardError, match="exited 3: no"):
+        code = "import sys; sys.stderr.write('no'); sys.exit(3)"
+        g.run(sys.executable, "-c", code, capture=True, until=far)
+
+
+def test_a_real_call_past_until_is_killed_and_stops():
+    """#287 F3: a stalled call is killed at `until`, a monotonic time."""
     start = time.monotonic()
-    with pytest.raises(g.GuardError, match=r"took over 0\.2s"):
-        g.run(sys.executable, "-c", "import time; time.sleep(30)", timeout=0.2)
+    with pytest.raises(g.GuardError, match="ran past its limit"):
+        g.run(sys.executable, "-c", "import time; time.sleep(30)", until=start + 0.2)
     assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("first", ["", "Unable to find image\n"])
+def test_a_stalled_attempt_after_another_line_is_killed_by_its_limit(monkeypatch, first):
+    """#287 F4: an attempt at 899.99 with its limit at 929.99, whose client gives EOF or a
+    line other than `held` at 929.90 and then stalls, is killed at 929.99: the error read
+    gets only the 0.09s left, with no floor, and the reap comes after the kill."""
+    clock = [899.99]
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", popen := StalledPopen(clock, 0.0, first, 929.90))
+    got = g._take_lock(PIN, 929.99)
+    assert got == "its container seriatim-ppe-lock did not start within the wait for it"
+    assert popen.killed_at == pytest.approx(929.99) and popen.killed_at <= 929.99 + 1e-9
+    assert popen.reads == [pytest.approx(0.09), 30]
+
+
+def test_a_call_interrupted_before_its_limit_is_killed(monkeypatch):
+    """#287 self-review: Ctrl-C during a bounded call ends the call too, then goes on up."""
+    popen = StalledPopen([0.0], 0.0)
+
+    def interrupted(timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(popen, "communicate", interrupted)
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    with pytest.raises(KeyboardInterrupt):
+        g.run("docker", "container", "inspect", capture=True, until=time.monotonic() + 30)
+    assert popen.killed_at is not None
+
+
+def test_dockers_error_at_the_limit_is_kept(monkeypatch):
+    """#287 self-review: EOF just at the limit leaves a read of 0, which times out even for
+    a client that has exited; its error, read in the reap after the kill, is still given."""
+    clock = [899.99]
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    popen = StalledPopen(clock, 0.0, "", 929.99, CONFLICT + "\n")
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    assert g._take_lock(PIN, 929.99) == CONFLICT
+    assert popen.reads == [0, 30]
 
 
 def test_a_lock_container_gone_at_each_look_is_waited_for(
@@ -2497,7 +2593,7 @@ def test_a_lock_container_gone_at_each_look_is_waited_for(
     """Gone between the conflict and the look: a holder that let go, so wait on."""
     docker = FakeDocker(good)
 
-    def watching(*cmd, capture=False, timeout=None):
+    def watching(*cmd, capture=False, until=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             raise g.GuardError("docker container inspect ... exited 1")
         return docker(*cmd, capture=capture)

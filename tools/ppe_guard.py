@@ -596,15 +596,30 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
             )
 
 
-def run(*cmd: str, capture: bool = False, timeout: float | None = None) -> str:
-    try:
-        r = subprocess.run(cmd, check=False, capture_output=capture, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise GuardError(f"{' '.join(cmd[:4])} ... took over {timeout:g}s") from None
-    if r.returncode != 0:
-        detail = f": {r.stderr.strip()}" if capture and r.stderr else ""
-        raise GuardError(f"{' '.join(cmd[:4])} ... exited {r.returncode}{detail}")
-    return r.stdout if capture else ""
+def run(*cmd: str, capture: bool = False, until: float | None = None) -> str:
+    """Run `cmd`, stopping on failure. `until`, a monotonic time, bounds it with its launch
+    counted: it is killed by then, and given 30 seconds after the kill to exit (#287 F3)."""
+    if until is None:
+        r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
+        code, out, err = r.returncode, r.stdout, r.stderr
+    else:
+        pipe = subprocess.PIPE if capture else None
+        proc = subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True)
+        try:
+            out, err = proc.communicate(timeout=max(until - time.monotonic(), 0))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=30)  # the reap, after the kill
+            raise GuardError(f"{' '.join(cmd[:4])} ... ran past its limit") from None
+        except BaseException:  # Ctrl-C, say: end the call too, as subprocess.run does
+            proc.kill()
+            raise
+        code = proc.returncode
+    if code != 0:
+        detail = f": {err.strip()}" if capture and err else ""
+        raise GuardError(f"{' '.join(cmd[:4])} ... exited {code}{detail}")
+    return out if capture else ""
 
 
 def compose(*args: str, file: Path = COMPOSE_FILE, capture: bool = False) -> str:
@@ -819,22 +834,23 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
         return f"its container {LOCK_NAME} took it after the wait for it, so it was let go"
     if line == ["held\n"]:
         return proc
-    try:  # another line: Docker's error, given the time left, or a few seconds (#250 F46)
-        wait = max(until - time.monotonic(), min(5.0, LOCK_STALE))
-        return proc.communicate(timeout=wait)[1].strip()
-    except subprocess.TimeoutExpired:
+    try:  # another line: Docker's error, given only the time left (#250 F46, #287 F4)
+        return proc.communicate(timeout=max(until - time.monotonic(), 0))[1].strip()
+    except subprocess.TimeoutExpired:  # past the limit, or exited as it came (timeout 0)
         proc.kill()
+        err = ""
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.communicate(timeout=30)
-        return late
+            err = proc.communicate(timeout=30)[1] or ""  # the reap, after the kill
+        return err.strip() or late  # Docker's error, if it gave one by then
 
 
-def _lock_state(timeout: float) -> str:
-    """The lock container's status, or "" once it is gone (or past `timeout`, #250 F46)."""
+def _lock_state(until: float) -> str:
+    """The lock container's status, or "" once it is gone (or past `until`, a monotonic
+    time its launch counts against: #250 F46, #287 F3)."""
     try:
         status = "{{.State.Status}}"
         argv = ("docker", "container", "inspect", "-f", status, LOCK_NAME)
-        return run(*argv, capture=True, timeout=timeout)
+        return run(*argv, capture=True, until=until)
     except GuardError:
         return ""
 
@@ -880,7 +896,7 @@ def lifecycle_lock():
             raise GuardError(f"cannot take the PPE lock: {got}")
         now = time.monotonic()
         overdue(now)  # no look past it, and the look is timed from this checked reading
-        state = _lock_state(left(now)).strip()
+        state = _lock_state(now + left(now)).strip()  # its launch included (#287 F3)
         seen = time.monotonic()  # after the look (#250 F47)
         if state not in ("created", "exited", "dead"):  # not a start cut short
             stuck = None
