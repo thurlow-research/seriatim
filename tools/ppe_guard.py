@@ -44,8 +44,8 @@ refuses to start if any of these holds:
   socket.
 `up` writes the configuration it checked, with the resolved bind sources, to a file of mode
 0600 in a fresh private temporary directory, checks the file's hash again just before
-`compose up`, and starts the PPE from that file. Docker therefore gets the real paths the guard
-checked, not paths a symlink could redirect after the check. The file differs from the checked
+`compose create`, and starts the PPE from that file. Docker therefore gets the real paths the
+guard checked, not paths a symlink could redirect after the check. The file differs from the checked
 configuration only in `state-a`: an external volume of the same name, which `up` itself
 creates from the checked driver (`starting_config`).
 
@@ -54,10 +54,9 @@ node-a's state directory is the named volume `state-a`, in Docker's own storage 
 F33). `up` creates it with a first-init label and a pending mark (#250 F17, F19), and after
 `compose create`, with no container started, one run with node-a's container's mounts (#250
 F18) runs `seriatim-node init-state` and writes the record `.ppe-initialised` in the volume
-(#250 F12-F15, F30) unless it is there; only then does `compose up` start the sidecar, so
-no admin write races init-state (#284). `purge` deletes
-the volume and the project's marks (#250 F34). Volumes not the project's are never taken
-(#250 F23, F24, F28).
+(#250 F12-F15, F30) unless it is there; only then does `compose start` start the containers
+`up` checked, so no admin write races init-state (#284). `purge` deletes the volume and the
+project's marks (#250 F34). Volumes not the project's are never taken (#250 F23, F24, F28).
 
 **The lock** (#250 F35, F37, F39-F46). `up`, `down` and `purge` hold the daemon's PPE lock,
 a running container (`lifecycle_lock`; SPEC §8.3), and pin the endpoint they checked.
@@ -76,18 +75,18 @@ source), `up` refuses before it writes anything. Until the keys are written, a k
 of ppe/node.toml stands in when node.toml is missing or a symlink, so the bind source exists
 when the guard resolves it.
 
-The keys are written last, after the guard and the hash check, just before `compose up`: an
-`up` refused by either changes neither file's keys, so a running PPE keeps the keys keys.json holds.
-node.toml is written before keys.json. Each is written to a new temporary file beside it and
-renamed over the old one, so a symlink left there is replaced, never followed, and a failed
+The keys are written last, after the guard and the hash check, just before `compose create`: an
+`up` refused by either changes neither file's keys, so a running PPE keeps the keys keys.json
+holds. node.toml is written before keys.json. Each is written to a new temporary file beside it
+and renamed over the old one, so a symlink left there is replaced, never followed, and a failed
 write removes its temporary file and leaves the file it was to replace as it was. If keys.json
-fails after node.toml was replaced, a running node-a still has the old keys (it reads them
-only when it starts) and keys.json still holds them, so the two match until node-a next
-starts. `up` recreates the containers (`compose create --force-recreate`), so node-a reads the
-new keys. A `compose up` that fails
-part-way can leave the new keys in both files while an old node-a still runs on the old ones;
-the next successful `up` repairs that, with new keys and recreated containers. `--remove-orphans`
-removes containers of this project that the file no longer has (an older PPE's fwd-a).
+fails after node.toml was replaced, a running node-a still has the old keys (it reads them only
+when it starts) and keys.json still holds them, so the two match until node-a next starts. `up`
+recreates the containers (`compose create --force-recreate`), so node-a reads the new keys. An
+`up` that fails part-way can leave the new keys in both files while an old node-a still runs on
+the old ones; the next successful `up` repairs that, with new keys and recreated containers.
+`--remove-orphans` removes containers of this project that the file no longer has (an older
+PPE's fwd-a).
 """
 
 from __future__ import annotations
@@ -715,7 +714,7 @@ def pending_marks() -> set[str]:
 
 def starting_config(config: dict) -> dict:
     """The checked configuration as `up` starts it: node-a's state volume external, by its
-    name, so `compose up` fails on a missing one rather than make one unlabelled (#250 F17)."""
+    name, so `compose create` fails on a missing one rather than make one unlabelled (#250 F17)."""
     config = copy.deepcopy(config)
     config.setdefault("volumes", {})[STATE_VOLUME] = {"external": True, "name": STATE_NAME}
     return config
@@ -732,38 +731,84 @@ def node_a_container(effective: Path) -> str:
     return out[0]
 
 
-def first_init_run(container: str, arg: str) -> tuple[str, ...]:
-    """The one-off `docker run` of FIRST_INIT with node-a's mounts, image and environment,
-    taken from its container, which is created and not started, so no sidecar can write the
-    state while init-state runs (#284; init-state is an install step for a stopped sidecar).
+# One `NAME=value` line of a `docker run --env-file`: Docker's parser trims a line's leading
+# space, splits at the first `=`, refuses a name with space in it and skips a `#` line.
+ENV_LINE = re.compile(r"[^\s=#\ufeff][^\s=]*=[^\n\r\0]*")
+INSPECT_FORMAT = "\t".join(
+    ("{{.Image}}", "{{.HostConfig.NanoCpus}}", "{{.HostConfig.Memory}}", "{{json .Config.Env}}")
+)
+LIVE_STATES = ("running", "restarting", "paused", "removing")  # docker ps's .State values
+RUN_LABEL = "org.seriatim.ppe.first-init-run"  # on the first-init container, PROJECT its value
+DIGITS = re.compile(r"[0-9]+")
+
+
+def clear_stale_first_init() -> None:
+    """Remove a first-init container that is not running: one whose client was cut short
+    between Docker's create and start never runs, so `--rm` never removes it, and its name
+    would stop every later `up` (#284 F3). One still running, from an `up` killed while its
+    step ran, stops this `up` rather than racing it; plain `docker rm` refuses one that has
+    started meanwhile. A container of that name without RUN_LABEL is not the PPE's: it is
+    never removed, and it stops this command, as a name proves nothing (#250 F23)."""
+    out = run(
+        "docker", "ps", "--all", "--filter", f"name=^/?{FIRST_INIT_NAME}$",
+        "--format", "{{.State}}\t{{.Label " + f'"{RUN_LABEL}"' + "}}", capture=True,
+    )  # fmt: skip
+    found = [line.partition("\t") for line in out.splitlines() if line.strip()]
+    if any(label != PROJECT for _, _, label in found):
+        raise GuardError(
+            f"a container named {FIRST_INIT_NAME} exists that is not the PPE's first-init "
+            "step; rename or remove it"
+        )
+    if any(state in LIVE_STATES for state, _, _ in found):
+        raise GuardError(
+            f"a first-init step is still running in {FIRST_INIT_NAME}, from an earlier `up`; "
+            "run the command again once it has ended"
+        )
+    if found:
+        run("docker", "rm", FIRST_INIT_NAME, capture=True)
+
+
+def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
+    """The one-off `docker run` of FIRST_INIT with node-a's mounts, image, environment and
+    CPU and memory limits, taken from its container, which is created and not started, so no
+    sidecar can write the state while init-state runs (#284; init-state is an install step
+    for a stopped sidecar), and the step stays inside node-a's checked budget (#284 F1).
     `--volumes-from` names the container, so the run fails once it is gone (#250 F18). It has
     no network and no capabilities, and is removed when it ends. The image's entrypoint is
     cleared, as `docker exec` ignored it. Its fixed name means a second one, from an `up`
-    that overlaps a killed one's still-running step, fails rather than racing it."""
-    out = run(
-        "docker",
-        "inspect",
-        "--format",
-        "{{.Image}}\t{{json .Config.Env}}",
-        container,
-        capture=True,
-    )
-    image, _, env_json = out.strip().partition("\t")
-    try:
-        env = json.loads(env_json)
-    except ValueError:
-        env = None
-    if not image or not isinstance(env, list):
-        env = None
-    elif not all(isinstance(e, str) and "=" in e for e in env):
-        env = None  # `--env NAME` alone would copy the guard's own value of NAME
-    if env is None:
-        raise GuardError(f"node-a's container {container} was inspected as {out!r}")
-    flags = [arg for e in env for arg in ("--env", e)]
+    that overlaps a killed one's still-running step, fails rather than racing it. The
+    environment goes in a 0600 file in `private`, never in the arguments, where any process
+    could read its values, and a malformed answer is never echoed (#284 F4)."""
+    out = run("docker", "inspect", "--format", INSPECT_FORMAT, container, capture=True)
+    fields = out.strip().split("\t")
+    env = None
+    if (
+        len(fields) == 4
+        and fields[0]
+        and DIGITS.fullmatch(fields[1])
+        and DIGITS.fullmatch(fields[2])
+    ):
+        with contextlib.suppress(ValueError):
+            env = json.loads(fields[3])
+    # A list here means the fields above were checked. An entry with no `=` would copy the
+    # guard's own value of the name.
+    ok = isinstance(env, list) and all(isinstance(e, str) and ENV_LINE.fullmatch(e) for e in env)
+    if not ok or not int(fields[1]) or not int(fields[2]):
+        raise GuardError(
+            f"node-a's container {container} was inspected as something other than an image, "
+            "a CPU and a memory limit and an environment of NAME=value entries "
+            f"({len(out)} characters, not shown: the environment may hold secrets)"
+        )
+    env_file = private / "first-init.env"
+    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(f"{e}\n" for e in env))
     return (
-        "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--entrypoint", "",
+        "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--label", f"{RUN_LABEL}={PROJECT}",
+        "--entrypoint", "",
         "--network", "none", "--cap-drop", "ALL",
-        "--volumes-from", container, *flags, image, *FIRST_INIT, arg,
+        "--cpus", str(int(fields[1]) / 1e9), "--memory", fields[2],
+        "--volumes-from", container, "--env-file", str(env_file), fields[0], *FIRST_INIT, arg,
     )  # fmt: skip
 
 
@@ -1241,7 +1286,7 @@ def _up() -> None:
     (DATA_DIR / "config").mkdir(parents=True, exist_ok=True)
     if node_toml.is_symlink() or not node_toml.is_file():
         # A key-less stand-in, so node-a's bind source exists when it is resolved. The keys
-        # come only just before `compose up` (the module's docstring).
+        # come only just before `compose create` (the module's docstring).
         _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
     problems = refusals(config) + ownership_refusals(config)
@@ -1294,7 +1339,8 @@ def _up() -> None:
         # short before the record is only rechecked. Nothing is rolled back on a failure: the
         # next `up` finishes it (#250 F2).
         args = "new" if new else "existing"
-        out = run(*first_init_run(container, args), capture=True)
+        clear_stale_first_init()
+        out = run(*first_init_run(container, args, effective.parent), capture=True)
         lines = out.strip().splitlines()
         if not lines or lines[-1] not in ("kept", "initialised"):
             raise GuardError(f"the state volume's first-init step printed {out!r}")
@@ -1305,8 +1351,14 @@ def _up() -> None:
             # `up` cut short between the two leaves the record, and the next `up` removes it.
             run("docker", "volume", "rm", "--force", PENDING_MARK + nonce, capture=True)
         # The containers just created start now, node-a's sidecar reading the state that is
-        # there. If this is cut short, the next `up` recreates them.
-        compose("up", "-d", "--wait", "--no-recreate", "--remove-orphans", file=effective)
+        # there. If this is cut short, the next `up` recreates them. node-a's must still be
+        # the one checked above, and `compose start`, unlike `up`, makes none, so no sidecar
+        # starts on a volume nothing checked (#284 F5).
+        if node_a_container(effective) != container:
+            raise GuardError(
+                f"node-a's container {container}, checked above, was replaced before its start"
+            )
+        compose("start", "--wait", file=effective)
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
@@ -1383,6 +1435,9 @@ def purge(ci: bool) -> None:
 
 
 def _purge() -> None:
+    # A first-init container left unstarted holds the state volume, which is not Compose's to
+    # remove, so the volume would stay; one still running stops the purge (#284).
+    clear_stale_first_init()
     config = checked_down("--volumes")
     # Compose only warns about a volume in use, and exits 0, so a volume left is reported
     # rather than taken for gone. A purge that failed stops there: ppe/data/ (the model cache)

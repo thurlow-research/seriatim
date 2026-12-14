@@ -2894,8 +2894,8 @@ command output, and never just says "tests pass".
   **No gap between the check and the start.** The guard resolves every bind source to its
   real path once, before it checks. It writes the configuration it checked, with those real
   paths, to a file of mode 0600 in a fresh private temporary directory, checks the file's
-  hash again just before `compose up`, and starts the PPE from that file. Docker gets the
-  path the guard checked, so a symlink swapped in afterwards can't redirect a mount. The
+  hash again just before `compose create`, and starts the PPE from that file. Docker gets
+  the path the guard checked, so a symlink swapped in afterwards can't redirect a mount. The
   file differs from the checked configuration in one way: `state-a` is an external volume
   of the same name, which `up` itself creates from the checked driver.
 
@@ -2940,13 +2940,20 @@ command output, and never just says "tests pass".
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
       starts online. `up` creates the containers with none started, runs the first-init step
-      in a one-off container (`seriatim-ppe-first-init`) with node-a's mounts, image and
-      environment, no network and no capabilities, and only then starts them, so no sidecar
-      runs, and no admin write can land, between `init-state`'s check and its write. Its
-      mounts come by `--volumes-from`, which cannot copy a tmpfs mount, so node-a's tmpfs
-      lock directory uses Compose's `tmpfs` key and a tmpfs `volumes` entry on node-a is
-      refused; `purge` deletes the volume. `up`, `down` and `purge` each take the Docker
-      daemon's PPE lock just after their endpoint check and hold it to their end, so one
+      in a one-off container (`seriatim-ppe-first-init`) with node-a's mounts, image,
+      environment and CPU and memory limits, no network and no capabilities, and only then
+      starts them, so no sidecar runs, and no admin write can land, between `init-state`'s
+      check and its write. The environment reaches it in a private 0600 file, never in its
+      arguments, and an unreadable answer about node-a's container is never echoed. A
+      first-init container left unstarted, by an `up` cut short between Docker's create and
+      start, is removed by the next `up` or `purge`; one still running stops either, and a
+      container of that name without the PPE's label is never removed. `up` then starts the
+      containers it created and checked with `compose start`, which makes none, and stops if
+      node-a's is gone or replaced. The step's mounts come by `--volumes-from`, which cannot
+      copy a tmpfs mount, so node-a's tmpfs lock directory uses Compose's `tmpfs` key and a
+      tmpfs `volumes` entry on node-a is refused; `purge` deletes the volume. `up`, `down`
+      and `purge` each take the Docker daemon's PPE lock just after their endpoint check
+      and hold it to their end, so one
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
       rendered configuration; if Docker lacks it, the first local python image, such as an
