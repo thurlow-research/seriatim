@@ -772,12 +772,217 @@ LOCK_WAIT = 900.0  # seconds a command waits for another's lock before it stops
 LOCK_POLL = 1.0  # seconds between attempts
 LOCK_STALE = 30.0  # seconds the lock's container may sit created or exited (a start cut short)
 _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentrant)
+LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Python 3 only)
+LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
+LOCK_TRIAL = 10.0  # seconds a trial of a cached image is given at least, if left (#288)
+
+
+LOCK_LINE = 4096  # characters kept of a client's first line, and of its stderr (#288 F7, F10)
+LOCK_SETTLE = 1.0  # seconds a trial's client must keep running after `held`, stdin open (F9)
+
+
+class _Client:
+    """A started `_lock_client`: its process; its first line, read once `said` is set (none
+    if its stdout failed first); the first LOCK_LINE characters of its stderr; and the two
+    threads reading them, which read each stream to its end, so a client never blocks on a
+    full pipe (#288 F7, F10), and then close it, so a reader that outlasts its grace still
+    closes its pipe once that ends (#288 F16)."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.proc, self.said, self.ended = proc, threading.Event(), False
+        self.line: list[str] = []
+        self.err: list[str] = []
+        self.readers: list[threading.Thread] = []
+
+    def read_out(self) -> None:
+        stdout = cast(IO[str], self.proc.stdout)
+        try:
+            try:
+                with contextlib.suppress(OSError, ValueError):  # a pipe we closed
+                    self.line.append(stdout.readline(LOCK_LINE))
+            finally:
+                self.said.set()
+            with contextlib.suppress(OSError, ValueError):
+                while stdout.read(LOCK_LINE):  # the rest, unkept
+                    pass
+        finally:
+            with contextlib.suppress(OSError):
+                stdout.close()  # its reader closes it, at its end (#288 F16)
+
+    def read_err(self) -> None:
+        stderr, size = cast(IO[str], self.proc.stderr), 0
+        try:
+            with contextlib.suppress(OSError, ValueError):
+                while chunk := stderr.read(LOCK_LINE):
+                    if size < LOCK_LINE:
+                        self.err.append(chunk[: LOCK_LINE - size])
+                    size += len(chunk)
+        finally:
+            with contextlib.suppress(OSError):
+                stderr.close()  # its reader closes it, at its end (#288 F16)
+
+    def error(self) -> str:
+        """What it wrote to stderr (kept), once its readers are done: Docker's error."""
+        return "".join(self.err).strip()
+
+    def release(self) -> None:
+        """End its stdin, as the lock's release does: the container then exits."""
+        if (stdin := self.proc.stdin) is not None:
+            with contextlib.suppress(OSError):
+                stdin.close()
+
+
+def _lock_client(name: str, image: str) -> _Client:
+    """`docker run` of the lock's container, named `name`: the handshake, then a read of its
+    stdin, our pipe, until that ends; in the lock's limits; its output read as UTF-8, any
+    undecodable byte replaced, and its stderr read alongside, bounded. The lock and each
+    trial of its image start it alike, so a trial proves what the lock needs (#288 F2, F6,
+    F10). A Ctrl-C once it is launched, before or as its readers start, ends it too (#288
+    F12)."""
+    argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", name]
+    argv += [*LOCK_RUN, image, "python", "-c", f"{LOCK_HELLO}; sys.stdin.read()"]
+    pipe = subprocess.PIPE
+    proc: subprocess.Popen[str] | None = None
+    client: _Client | None = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=pipe,
+            stdout=pipe,
+            stderr=pipe,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        client = _Client(proc)
+        for target in (client.read_out, client.read_err):
+            reader = threading.Thread(target=target, daemon=True)
+            client.readers.append(reader)
+            reader.start()
+    except BaseException:
+        if proc is not None:  # launched: end it, whether or not its client was made (F12)
+            _end(client if client is not None else _Client(proc))
+        raise
+    return client
+
+
+def _close(client: _Client) -> None:
+    """Close a client's pipes once it has ended or been killed: its stdin; its
+    stdout and stderr by their readers, at their end (the kill ends our pipes), each given
+    5 s more to stop, or here if their reader never started. An interrupted join still
+    closes what it can (#288 F12, F16)."""
+    proc = client.proc
+    try:
+        for reader in client.readers:
+            if reader.ident is not None:  # started
+                reader.join(5)
+    finally:
+        readers = [*client.readers, None, None][:2]  # None: never started
+        streams = [proc.stdin] + [
+            stream
+            for stream, reader in zip((proc.stdout, proc.stderr), readers, strict=True)
+            if reader is None or reader.ident is None
+        ]
+        for stream in streams:
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+
+def _end(client: _Client) -> None:
+    """Kill a client if it is still running, reap it for up to 30 s after the kill, and
+    close its pipes, even if the reap is interrupted (#288 F12); once only, so a Ctrl-C in
+    the reap gives no second (#288 F14). A Ctrl-C before the kill is sent, as it is checked
+    whether to kill, still sends it and reaps the client, then goes on (#288 F17). Every
+    path that finishes with a client ends here."""
+    if client.ended:
+        return
+    interrupted: BaseException | None = None
+    try:
+        try:
+            running = client.proc.poll() is None
+            if running:  # killed at once, with no wait before the kill (#287 F5)
+                client.proc.kill()
+        except BaseException as exc:  # before the kill was sent: send it still (#288 F17)
+            interrupted, running = exc, True
+            with contextlib.suppress(OSError):
+                client.proc.kill()  # nothing, once it has been reaped
+        client.ended = True  # killed, or reaped already: a Ctrl-C from here gives no second
+        if running:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                client.proc.wait(timeout=30)  # the reap, after the kill: once only
+        if interrupted is not None:
+            raise interrupted
+    finally:
+        _close(client)
+
+
+def _runs_the_lock(image: str, until: float, stalled: list[str]) -> bool:
+    """Whether `image`, started as the lock is (`_lock_client`), gives the lock's handshake
+    as its first line, read as `_take_lock` reads it, and then, its stdin ended as the lock's
+    release ends it, exits 0 (#283: a cached Python 2 image cannot; #288 F1, F2, F6). Only a
+    run that ends by `until`, a monotonic time its launch counts against, counts: one still
+    going then, or ending after it, proves nothing (#288 F4, F11). A client still going is
+    killed and reaped and its container left in `stalled`, for removal (#288 F5); the name
+    is put there before the launch and taken out only once the client has ended by itself,
+    so a Ctrl-C at any point leaves it named, and ends the client too (#288 F8, F12). After
+    the handshake the client must keep running for LOCK_SETTLE, its stdin still open, as a
+    held lock does: one that exits first would hold nothing (#288 F9). Only the first
+    LOCK_LINE characters of the first line, and of stderr, are kept; the rest is read and
+    dropped, as for the lock (#288 F7, F10)."""
+    name = f"seriatim-ppe-trial-{secrets.token_hex(6)}"  # never the lock's own name
+    stalled.append(name)
+    client: _Client | None = None
+    try:
+        client = _lock_client(name, image)
+        ended = _trial(client, until)
+        if ended is None:  # still going at `until`
+            _end(client)
+            return False
+        stalled.remove(name)
+        _end(client)  # it has ended: only its pipes are left
+        return ended
+    except BaseException:  # a Ctrl-C, its ending too: end the client, if made (#288 F17)
+        if client is not None:
+            _end(client)
+        raise
+
+
+def _trial(client: _Client, until: float) -> bool | None:
+    """`_runs_the_lock`'s verdict on a started client, None if it is still going at `until`."""
+    proc = client.proc
+
+    def left() -> float:
+        return max(until - time.monotonic(), 0)
+
+    if not client.said.wait(left()):
+        return None
+    held = client.line == ["held\n"]
+    if held:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=min(LOCK_SETTLE, left()))
+            return False  # it ended with its stdin open: it holds no lock (#288 F9)
+    client.release()  # the lock's release: the container then exits
+    try:
+        proc.wait(timeout=left())
+    except subprocess.TimeoutExpired:
+        return None
+    return held and proc.returncode == 0 and time.monotonic() <= until  # #288 F11
 
 
 def lock_image() -> str:
-    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else a
-    local python image, so a teardown needs no registry (#250 F43; `--all` lists one cached
-    by digest alone); else the pin, pulled."""
+    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else the
+    first local python image whose trial run, started as the lock is, gives the lock's
+    handshake, keeps running LOCK_SETTLE with its stdin open, and then, released, exits 0
+    within its share (`_runs_the_lock`), so a teardown needs no registry (#250 F43; `--all`
+    lists one cached by digest alone; #283; #288 F1, F6, F9, F11); else the pin, pulled.
+    The trials share one
+    LOCK_STALE limit, each given an equal share of what is left of it but at least
+    LOCK_TRIAL of it, so a stalled image leaves time for those after it (#288 F4) and a
+    slow first start still has time to end; none starts past the limit. Then a removal of
+    the containers of trials that stalled, or were interrupted, is tried, in LOCK_STALE
+    (#288 F5)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -786,60 +991,61 @@ def lock_image() -> str:
         run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
         return pin
     listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
-    local = run(*listing, capture=True).split()
-    return local[0] if local else pin
+    local = list(dict.fromkeys(run(*listing, capture=True).split()))  # an id once per tag
+    until = time.monotonic() + LOCK_STALE
+    stalled: list[str] = []
+    try:
+        for i, image in enumerate(local):
+            if (now := time.monotonic()) >= until:
+                break  # no trial starts past the limit (#288 F4)
+            share = max((until - now) / (len(local) - i), min(until - now, LOCK_TRIAL))
+            if _runs_the_lock(image, now + share, stalled):
+                return image
+        return pin
+    finally:
+        if stalled:  # its client killed, a trial's container may still run (#288 F5)
+            rm = ("docker", "rm", "-f", *stalled)
+            with contextlib.suppress(GuardError):  # gone already, or the daemon stalled
+                run(*rm, capture=True, until=time.monotonic() + LOCK_STALE)
 
 
 def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
     Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
     client still starting at `until` (a monotonic time) is killed (#250 F46), and one that
-    says `held` after it, its start having run late, is let go (#282)."""
-    argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
-    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
-    argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
+    says `held` after it, its start having run late, is let go (#282). One that says `held`
+    but has already ended holds nothing, and fails the attempt (#288 F9). Docker's error is
+    read alongside, its readers given 5 s more each once the client has ended (#288 F10)."""
     late = f"its container {LOCK_NAME} did not start within the wait for it"
-    pipe = subprocess.PIPE
-    proc = subprocess.Popen(
-        argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
-    )
-    line: list[str] = []
-    reader = threading.Thread(
-        target=lambda: line.append(cast(IO[str], proc.stdout).readline()), daemon=True
-    )
-    reader.start()
-    reader.join(max(until - time.monotonic(), 0))  # the time left after the launch (#282)
-    if reader.is_alive():
-        proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=30)
-        reader.join(5)  # the kill ends our pipe, so the read returns
-        streams = [proc.stdin, proc.stderr] + ([] if reader.is_alive() else [proc.stdout])
-        for stream in streams:
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
-        return late
-    if line == ["held\n"] and time.monotonic() > until:  # held too late: let it go (#282)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()  # stdin's end removes the container
-        if proc.poll() is None:  # past the limit already: no wait before the kill (#287 F5)
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=30)  # the reap, after the kill
-        return f"its container {LOCK_NAME} took it after the wait for it, so it was let go"
-    if line == ["held\n"]:
-        return proc
-    try:  # another line: Docker's error, given only the time left (#250 F46, #287 F4)
-        return proc.communicate(timeout=max(until - time.monotonic(), 0))[1].strip()
-    except subprocess.TimeoutExpired:  # past the limit, or exited as it came (timeout 0)
-        proc.kill()
-        err = ""
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            err = proc.communicate(timeout=30)[1] or ""  # the reap, after the kill
-        return err.strip() or late  # Docker's error, if it gave one by then
+    client: _Client | None = None
+    try:
+        client = _lock_client(LOCK_NAME, image)
+        proc = client.proc
+        if not client.said.wait(max(until - time.monotonic(), 0)):  # the time left (#282)
+            _end(client)
+            return late
+        held = client.line == ["held\n"]
+        if held and time.monotonic() > until:  # held too late: let it go (#282)
+            client.release()  # its end removes the container
+            _end(client)  # killed at once, no wait first (#287 F5); once only (#288 F14)
+            return f"its container {LOCK_NAME} took it after the wait for it, so it was let go"
+        if held and proc.poll() is None:
+            return proc
+        if held:  # it said `held` and ended, its stdin still open: it holds nothing (#288 F9)
+            _end(client)
+            return f"its container {LOCK_NAME} ended as it took it, so it holds nothing"
+        client.release()  # another line: no lock to hold, so let it end (#288 F15)
+        try:  # Docker's error, given only the time left (#250 F46, #287 F4)
+            proc.wait(timeout=max(until - time.monotonic(), 0))
+        except subprocess.TimeoutExpired:  # past the limit, or exited as it came (timeout 0)
+            _end(client)
+            return client.error() or late  # Docker's error, if it gave one by then
+        _end(client)
+        return client.error()
+    except BaseException:  # a Ctrl-C: end the client too, if it was made (#288 F12)
+        if client is not None:
+            _end(client)
+        raise
 
 
 def _lock_state(until: float) -> str:
@@ -911,6 +1117,7 @@ def lifecycle_lock():
         time.sleep(min(LOCK_POLL, max(deadline - seen, 0)))
     _held.append(got)
     try:
+        lock_kept()  # one that has ended already holds nothing: no command runs (#288 F9)
         yield
         lock_kept()
     finally:

@@ -2942,16 +2942,36 @@ command output, and never just says "tests pass".
       daemon's PPE lock just after their endpoint check and hold it to their end, so one
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
-      rendered configuration; if Docker lacks it, a local python image, such as an older
-      checkout's node-a's, tagged or cached by digest alone, so a teardown needs no
-      registry; else pulled; no network or
-      capabilities), so exactly
-      those who can use the daemon can take it. Its stdin is the
+      rendered configuration; if Docker lacks it, the first local python image, such as an
+      older checkout's node-a's, tagged or cached by digest alone, whose trial run, started
+      as the lock is (the same invocation, pipes and output decoding, under a name of its
+      own), prints the lock's handshake as its first line, as the lock reads it, keeps
+      running for 1 s more with its stdin open, as a held lock does, then, its stdin ended
+      as the lock's release ends it, exits 0 within its share, a Python 2 image being passed
+      over, so a teardown needs no registry; the trial and the lock each read stderr
+      alongside stdout, so neither blocks on a full pipe, and keep at most 4096 characters
+      of each (the first line; Docker's error); else the pin, pulled; no network or
+      capabilities; the trials, before the wait
+      and outside its 15 minutes, share one 30 s limit, their launches counted, each given
+      an equal share of what is left of it, but at least 10 s of it, and none started past
+      it; a trial still running at its share, or ending after it, or interrupted at any
+      point once its launch returns, proves nothing: a client still running is killed, given 30
+      seconds after the kill to exit, once only, even if that is interrupted, its stdin
+      closed, and each output pipe closed by its reader once that pipe ends (by the guard if
+      its reader never started), its readers given 5 seconds more each to stop (as after any
+      trial, and as for each attempt at the lock), and, once the
+      trials end, a removal of its container, which has a name of its own, is tried,
+      bounded by 30 s; a lock whose client has already ended when it is taken, or before
+      the command starts, is no lock, and the command fails), so
+      exactly those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
-      Docker call, its launch counted, is killed by then, or 30 seconds after; an attempt started before it
+      Docker call, its launch counted, is killed by then, or 30 seconds after, an attempt's
+      output readers given 5 seconds more each once its client ends; an attempt started before it
       may still take the lock up to 30 seconds after it, and one that says it holds the
-      lock any later lets it go at once, its client killed if still running, and fails; no attempt or look starts at or
+      lock any later lets it go at once, its client killed if still running, and fails; one whose
+      first line is not the handshake has its stdin ended at once and is given only the time
+      left for Docker's error; no attempt or look starts at or
       after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
