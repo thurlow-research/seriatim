@@ -811,10 +811,13 @@ class _Client:
                 stdout.close()  # its reader closes it, at its end (#288 F16)
 
     def read_err(self) -> None:
+        """Read by line, not by LOCK_LINE characters: a line is kept as soon as it is
+        written, even while a helper process keeps the pipe open, where a read of a fixed
+        size would wait for more, or the end, and keep nothing (#291)."""
         stderr, size = cast(IO[str], self.proc.stderr), 0
         try:
             with contextlib.suppress(OSError, ValueError):
-                while chunk := stderr.read(LOCK_LINE):
+                while chunk := stderr.readline(LOCK_LINE):
                     if size < LOCK_LINE:
                         self.err.append(chunk[: LOCK_LINE - size])
                     size += len(chunk)

@@ -2421,7 +2421,11 @@ class LateHeldPopen:
                 self.closed = True
                 popen.events.append("close")
 
-        self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
+        class Err(Stream):
+            def readline(self, size):  # stderr is read by line (#291): nothing on it
+                return ""
+
+        self.stdin, self.stdout, self.stderr = Stream(), Stream(), Err()
         return self
 
     def poll(self):  # running until its stdin ends, or, if `stuck`, until killed
@@ -2531,7 +2535,7 @@ class StalledPopen:
             def __init__(self):
                 self.left = popen.err
 
-            def read(self, size):
+            def readline(self, size=-1):  # stderr is read by line (#291)
                 out, self.left = self.left, ""
                 return out
 
@@ -2748,29 +2752,45 @@ def test_a_lock_not_taken_with_no_error_says_why(monkeypatch, out, said):
 
 
 class HeldOpen(io.StringIO):
-    """A stderr whose writer a helper process still holds: its read waits for more, or
-    the end, and gets neither until `free` is set (#291)."""
+    """A stderr whose writer a helper process still holds: its lines, if any, and then a
+    read that waits for more, or the end, and gets neither until `free` is set; `waiting`
+    is set once it waits (#291)."""
 
-    def __init__(self):
-        super().__init__()
-        self.free = threading.Event()
+    def __init__(self, lines=""):
+        super().__init__(lines)
+        self.free, self.waiting = threading.Event(), threading.Event()
 
-    def read(self, size=-1):
-        self.free.wait(10)
+    def readline(self, size=-1):
+        if line := super().readline(size):
+            return line
+        self.waiting.set()
+        self.free.wait(60)
         return ""
 
 
-def test_a_lock_not_taken_with_stderr_held_open_says_why(monkeypatch):
-    """#291: the client exits, but its stderr reader is still waiting when its grace (spent
-    at once here) ends, as when a helper keeps the pipe open: the reason is still given,
-    and the reader closes the pipe once it ends."""
-    popen, stderr = FakePopen("starting\n"), HeldOpen()
-    real = popen.__call__
+@pytest.mark.parametrize(
+    ("lines", "reason"),
+    [
+        (CONFLICT + "\n", CONFLICT),  # read as written: the wait for the lock goes on
+        ("", "its container seriatim-ppe-lock exited 125, its first line 'starting', without"),
+    ],
+)
+def test_a_lock_not_taken_with_stderr_held_open(monkeypatch, lines, reason):
+    """#291: the client exits, but a helper keeps its stderr open, so the reader is still
+    waiting when its grace (spent at once here) ends: a line already written is still
+    Docker's error, and with none the reason is still given; the reader closes the pipe
+    once it ends."""
+    popen, stderr = FakePopen("starting\n"), HeldOpen(lines)
+    real, real_wait = popen.__call__, popen.wait
 
     def started(argv, **kw):
         real(argv, **kw)
         popen.stderr = stderr
         return popen
+
+    def wait(timeout):  # it exits once its stderr reader has read what was written
+        assert stderr.waiting.wait(10)
+        return real_wait(timeout)
 
     class Spent(threading.Thread):
         def join(self, timeout=None):
@@ -2779,15 +2799,35 @@ def test_a_lock_not_taken_with_stderr_held_open_says_why(monkeypatch):
             super().join(timeout)
 
     monkeypatch.setattr(g.subprocess, "Popen", started)
+    monkeypatch.setattr(popen, "wait", wait)
     monkeypatch.setattr(g.threading, "Thread", Spent)
-    got = g._take_lock(PIN, time.monotonic() + 5.0)
-    assert got.startswith("its container seriatim-ppe-lock exited 125, its first line")
-    assert not stderr.closed  # left to its reader
-    stderr.free.set()  # the helper ends: the reader returns and closes the pipe
+    try:
+        assert g._take_lock(PIN, time.monotonic() + 5.0).startswith(reason)
+        assert not stderr.closed  # left to its reader
+    finally:
+        stderr.free.set()  # the helper ends: the reader returns and closes the pipe
     deadline = time.monotonic() + 10
     while not stderr.closed and time.monotonic() < deadline:
         time.sleep(0.01)
     assert stderr.closed
+
+
+def test_a_stderr_line_is_kept_while_its_pipe_stays_open():
+    """#291: on a real pipe whose writer stays open, a line of stderr is kept as soon as it
+    is written; a read of LOCK_LINE characters would wait for more, or the end."""
+    err_r, err_w = os.pipe()
+    proc = types.SimpleNamespace(stderr=open(err_r, encoding="utf-8"))  # noqa: SIM115
+    client = g._Client(proc)
+    reader = threading.Thread(target=client.read_err, daemon=True)
+    reader.start()
+    os.write(err_w, (CONFLICT + "\n").encode())
+    deadline = time.monotonic() + 10
+    while not client.err and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert client.error() == CONFLICT and reader.is_alive()  # kept, the pipe still open
+    os.close(err_w)  # the pipe ends: its reader closes it
+    reader.join(10)
+    assert not reader.is_alive() and proc.stderr.closed
 
 
 class SilentPopen:
@@ -2813,7 +2853,11 @@ class SilentPopen:
             def close(self):
                 self.closed = True
 
-        self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
+        class Err(Stream):
+            def readline(self, size):  # stderr is read by line (#291): open until killed
+                return killed.wait(30) and ""
+
+        self.stdin, self.stdout, self.stderr = Stream(), Stream(), Err()
         return self
 
     def poll(self):  # open until killed
