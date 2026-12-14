@@ -2943,13 +2943,13 @@ command output, and never just says "tests pass".
       in a one-off container (`seriatim-ppe-first-init`) with node-a's mounts, image,
       environment and CPU and memory limits, no network and no capabilities, and only then
       starts them, so no sidecar runs, and no admin write can land, between `init-state`'s
-      check and its write. The environment reaches it in a private 0600 file, never in its
-      arguments, as one ASCII JSON object, cut into numbered lines of at most 60,000
-      characters (under Docker's 64 KiB env-file line), that the step joins and gives
-      `init-state` as its whole environment, so any value Compose allows, a multiline one
-      too, arrives as it is, however long the environment; an unreadable answer about
-      node-a's container is never echoed. A first-init container left unstarted, by an `up`
-      cut short between Docker's create and start, is removed by the next `up` or `purge`,
+      check and its write. The environment reaches it on its standard input, never in its
+      arguments or its own environment, as one JSON object that the step gives `init-state`
+      as its whole environment, so any value Compose allows, a multiline one too, arrives as
+      it is, however long the environment, with no image default mixed in; an unreadable
+      answer about node-a's container is never echoed. A first-init container left
+      unstarted, by an `up` cut short between Docker's create and start, is removed by the
+      next `up` or `purge`,
       by the id whose label and state were checked; one still running stops either, and a
       container of that name whose label is not exactly the PPE's is never removed. `up`
       then starts the other containers it created with `compose start`, which makes none
@@ -2958,8 +2958,10 @@ command output, and never just says "tests pass".
       and waits, by that id, for it to run and, if its image has a health check, to be
       healthy, as `compose up --wait` did; a service that depends on
       node-a, by `depends_on` or `network_mode`, is refused, as `compose start` would start
-      node-a with it. The step's mounts come by `--volumes-from`, which cannot copy a tmpfs
-      mount, so node-a's tmpfs lock directory uses Compose's `tmpfs` key and a tmpfs
+      node-a with it, and so is a node-a dependency on a service completing
+      (`service_completed_successfully`), which `compose start --wait`, not seeing node-a,
+      would wait for as one that stays running. The step's mounts come by
+      `--volumes-from`, which cannot copy a tmpfs mount, so node-a's tmpfs lock directory uses Compose's `tmpfs` key and a tmpfs
       `volumes` entry on node-a is refused; `purge` deletes the volume. `up`, `down`
       and `purge` each take the Docker daemon's PPE lock just after their endpoint check
       and hold it to their end, so one

@@ -177,6 +177,17 @@ S = "services"
             lambda c: c[S]["cap-a"].update(depends_on={"node-a": {"condition": "service_started"}}),
             "cap-a: depends on node-a, which `up` starts last",
         ),
+        # #284 F15: node-a starts outside Compose's wait, which would wait for a one-shot it
+        # depends on to stay running.
+        (
+            lambda c: c[S]["node-a"].update(
+                depends_on={
+                    "ollama-a": {"condition": "service_started"},
+                    "dbg-a": {"condition": "service_completed_successfully"},
+                }
+            ),
+            "node-a: waits for dbg-a to complete;",
+        ),
         (
             lambda c: c[S]["dbg-a"].update(network_mode="service:dbg-a"),
             "dbg-a: network_mode: service:dbg-a; only service:",
@@ -511,12 +522,16 @@ class FakeDocker:
         self.running = False  # node-a's sidecar has been started
         self.helpers: list[str] = []  # the states of first-init containers left over
         self.helper_label = g.PROJECT  # their RUN_LABEL
-        self.env_lines: list[str] = []  # the first-init run's environment file
+        self.env_input: str | None = None  # the first-init run's standard input (#284 F13)
         self.env: dict = {}  # the environment it gives init-state (#284 F7)
         self.started_answers: list[str] = []  # node-a's state after its start (#284 F9)
 
-    def __call__(self, *cmd: str, capture: bool = False, until: float | None = None) -> str:
+    def __call__(
+        self, *cmd: str, capture: bool = False, until: float | None = None, input=None
+    ) -> str:
         self.calls.append(cmd)
+        # Only the first-init run gets an input: node-a's environment (#284 F13).
+        assert (input is not None) == (cmd[:2] == ("docker", "run"))
         if cmd[:3] == ("docker", "context", "inspect"):
             return self.context + "\n"
         if cmd[:2] == ("docker", "info"):
@@ -607,17 +622,10 @@ class FakeDocker:
             # generation's, and a run with the mounts of one that went with its volume fails.
             assert cmd[-1 - len(g.FIRST_INIT) : -1] == g.FIRST_INIT
             assert not self.helpers  # the name is free (#284 F3)
-            env_file = Path(cmd[cmd.index("--env-file") + 1])
-            if os.name != "nt":  # Windows has no POSIX modes
-                assert env_file.stat().st_mode & 0o777 == 0o600
-            self.env_lines = env_file.read_text(encoding="ascii").splitlines()
-            parts = [line.partition("=") for line in self.env_lines]
-            # Numbered parts, each under Docker's env-file line (#284 F10).
-            assert [n for n, _, _ in parts] == [
-                f"{g.FIRST_INIT_ENV}_{i}" for i in range(len(parts))
-            ]
-            assert all(len(v) <= g.ENV_FILE_LINE for _, _, v in parts)
-            self.env = json.loads("".join(v for _, _, v in parts))
+            # On standard input, never in an env file or the run's own environment (#284 F13).
+            assert "-i" in cmd and not {"--env-file", "--env", "-e"} & set(cmd)
+            self.env_input = input
+            self.env = json.loads(input)
             container = cmd[cmd.index("--volumes-from") + 1]
             if container != f"node-a-{self.generation}":
                 raise g.GuardError(f"docker run ... exited 125: No such container: {container}")
@@ -774,17 +782,15 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     inspect = next(c for c in docker.calls if c[:3] == ("docker", "volume", "inspect"))
     first_init = next(c for c in docker.calls if c[:2] == ("docker", "run"))
     up = next(c for c in docker.calls if c[6:7] == ("start",))
-    started_dir = docker.started["path"].parent
     order = [docker.calls.index(c) for c in (create, ps, inspect, first_init, up)]
     assert order == sorted(order)
-    # node-a's CPU and memory limits bound it (#284 F1); its environment comes in a private
-    # file, never in the arguments (#284 F4), as one JSON line (#284 F7).
-    env_file = str(started_dir / "first-init.env")
+    # node-a's CPU and memory limits bound it (#284 F1); its environment comes on standard
+    # input, never in the arguments (#284 F4, F13), as one JSON object (#284 F7).
     assert first_init == (
-        "docker", "run", "--rm", "--name", "seriatim-ppe-first-init",
+        "docker", "run", "--rm", "-i", "--name", "seriatim-ppe-first-init",
         "--label", f"{g.RUN_LABEL}={g.PROJECT}", "--entrypoint", "",
         "--network", "none", "--cap-drop", "ALL", "--cpus", "0.5", "--memory", str(MEMORY),
-        "--volumes-from", "node-a-1", "--env-file", env_file, IMAGE_ID, *g.FIRST_INIT, "new",
+        "--volumes-from", "node-a-1", IMAGE_ID, *g.FIRST_INIT, "new",
     )  # fmt: skip
     assert docker.env == dict(e.split("=", 1) for e in NODE_ENV)
     assert not set(NODE_ENV) & set(first_init)
@@ -893,46 +899,43 @@ def test_a_malformed_inspect_answer_never_shows_the_environment(
 
 
 def test_the_environment_stays_out_of_the_first_init_arguments(isolated, good, monkeypatch):
-    """#284 F4: a value from node-a's environment reaches the run in a 0600 file (FakeDocker
-    checks its mode), never in its arguments; F7: any value Compose allows, a line break in
-    it too, reaches it as it is, on the file's one line."""
+    """#284 F4: a value from node-a's environment reaches the run on its standard input,
+    never in its arguments; F7: any value Compose allows, a line break in it too, reaches it
+    as it is."""
     docker = FakeDocker(good)
     real = docker.__call__
     env = [*NODE_ENV, "SERIATIM_TOKEN=dummy-secret-value", "EMPTY=", "SPACED=  a b = c"]
     env += ["MULTI=line one\nline two\r\n", "MY NAME=x", "#HASH=y", "UNI=\u00e9"]
 
-    def inspecting(*cmd, capture=False, until=None):
+    def inspecting(*cmd, capture=False, until=None, input=None):
         if cmd[:4] == ("docker", "inspect", "--format", g.INSPECT_FORMAT):
             return f"{IMAGE_ID}\t1500000000\t{MEMORY}\t" + json.dumps(env) + "\n"
-        return real(*cmd, capture=capture, until=until)
+        return real(*cmd, capture=capture, until=until, input=input)
 
     monkeypatch.setattr(g, "run", inspecting)
     assert g.main(["up", "--ci"]) == 0
     run = next(c for c in docker.calls if c[:2] == ("docker", "run"))
     assert not any("dummy-secret-value" in a for a in run) and "--env" not in run
-    assert docker.env == dict(e.split("=", 1) for e in env) and len(docker.env_lines) == 1
+    assert docker.env == dict(e.split("=", 1) for e in env)
     assert run[run.index("--cpus") + 1] == "1.5"
 
 
-def test_an_environment_longer_than_an_env_file_line_reaches_the_run(isolated, good, monkeypatch):
-    """#284 F10: a valid environment whose JSON passes Docker's env-file line, here a 20 KB
-    UTF-8 value whose ASCII JSON is 48,000 characters, goes in numbered parts, each under it,
-    and arrives whole; `up` goes on."""
+def test_a_large_environment_reaches_the_run_whole(isolated, good, monkeypatch):
+    """#284 F10, F13: an environment far past Docker's 64 KiB env-file line, here 20 UTF-8
+    values of 60,000 bytes (about 3.6 MB as ASCII JSON), goes to the run on its standard
+    input, in no environment variable, and arrives whole; `up` goes on."""
     docker = FakeDocker(good)
     real = docker.__call__
-    env = [*NODE_ENV, "BIG=" + "é中" * 4000, "PLAIN=" + "y" * (g.ENV_FILE_LINE + 7)]
+    env = [*NODE_ENV, *(f"BIG{i}=" + "\u00e9" * 30_000 for i in range(20))]
 
-    def inspecting(*cmd, capture=False, until=None):
+    def inspecting(*cmd, capture=False, until=None, input=None):
         if cmd[:4] == ("docker", "inspect", "--format", g.INSPECT_FORMAT):
             return f"{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t" + json.dumps(env) + "\n"
-        return real(*cmd, capture=capture, until=until)
+        return real(*cmd, capture=capture, until=until, input=input)
 
     monkeypatch.setattr(g, "run", inspecting)
     assert g.main(["up", "--ci"]) == 0
-    carried = len(json.dumps(dict(e.split("=", 1) for e in env)))
-    assert carried > g.ENV_FILE_LINE + 40_000  # BIG's 20 KB is 48,000 ASCII characters
-    # FakeDocker checks the names, order and lengths.
-    assert len(docker.env_lines) == -(-carried // g.ENV_FILE_LINE) == 2
+    assert len(docker.env_input) > 2 * 1024**2  # past Linux's 2 MiB for an environment
     assert docker.env == dict(e.split("=", 1) for e in env) and docker.running
 
 
@@ -982,7 +985,7 @@ def test_node_a_never_ready_times_out(monkeypatch):
     monkeypatch.setattr(g.time, "sleep", lambda s: None)
     calls = []
 
-    def inspect(*cmd, capture=False, until=None):
+    def inspect(*cmd, capture=False, until=None, input=None):
         calls.append(until)
         return "running\tstarting\n"
 
@@ -1063,7 +1066,7 @@ def test_a_first_init_label_like_the_ppe_s_is_never_removed(
     docker.helpers = ["exited"]
     real = docker.__call__
 
-    def listing(*cmd, capture=False):
+    def listing(*cmd, capture=False, input=None):
         if cmd[:3] == ("docker", "ps", "--all"):
             real(*cmd, capture=capture)  # FakeDocker checks the arguments
             raw = json.dumps(label) if label is not None else g.PROJECT
@@ -1082,8 +1085,8 @@ def test_a_first_init_with_a_short_id_is_never_removed(isolated, good, monkeypat
     docker.helpers = ["exited"]
     real = docker.__call__
 
-    def listing(*cmd, capture=False):
-        out = real(*cmd, capture=capture)
+    def listing(*cmd, capture=False, input=None):
+        out = real(*cmd, capture=capture, input=input)
         return out.replace(HELPER_ID, HELPER_ID[:12]) if cmd[:2] == ("docker", "ps") else out
 
     monkeypatch.setattr(g, "run", listing)
@@ -1115,8 +1118,8 @@ def test_node_a_s_container_replaced_before_its_start_stops_up(
     docker = FakeDocker(good)
     real = docker.__call__
 
-    def replacing(*cmd, capture=False):
-        out = real(*cmd, capture=capture)
+    def replacing(*cmd, capture=False, input=None):
+        out = real(*cmd, capture=capture, input=input)
         hook = ("docker", "run") if at == "after-first-init" else ("docker", "compose")
         if cmd[: len(hook)] == hook and (at != "during-start" or cmd[6:7] == ("start",)):
             docker.generation += 1  # node-a-1 gone; node-a-2, unchecked, in its place
@@ -1146,8 +1149,8 @@ def test_node_a_alone_starts_only_by_its_checked_id(isolated, good, monkeypatch,
     docker.calls.clear()
     real = docker.__call__
 
-    def replacing(*cmd, capture=False):
-        out = real(*cmd, capture=capture)
+    def replacing(*cmd, capture=False, input=None):
+        out = real(*cmd, capture=capture, input=input)
         if cmd[:2] == ("docker", "run"):
             docker.generation += 1  # node-a-2, unchecked, in node-a-1's place
         return out
@@ -1170,7 +1173,8 @@ def test_the_record_is_in_the_state_volume():
 @pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW and symlinks are POSIX; node-a is Linux")
 def test_the_first_init_program_does_what_it_says(tmp_path):
     """`up`'s program in node-a with a stand-in init-state (#250 F14, F16), which gets the
-    environment the JSON parts hold, joined, a line break in a value too (#284 F7, F10)."""
+    environment the JSON on standard input holds, a line break in a value too (#284 F7), and
+    nothing of the program's own environment (#284 F13, F14)."""
     state = tmp_path / "state"
     state.mkdir()
     record = state / ".ppe-initialised"
@@ -1179,22 +1183,21 @@ def test_the_first_init_program_does_what_it_says(tmp_path):
         "import os, pathlib, sys; "
         "os.environ.get('MULTI') == 'a\\nb' or sys.exit('MULTI lost'); "
         "os.environ.get('LONG') == 'z' * 9 or sys.exit('LONG lost'); "
-        f"any(k.startswith({g.FIRST_INIT_ENV!r}) for k in os.environ) "
-        "and sys.exit('the carrier leaked'); "
+        "'IMAGE_DEFAULT' in os.environ and sys.exit('an image default leaked'); "
         f"pathlib.Path({str(runs)!r}).open('a').write('x'); "
         f"pathlib.Path({str(state / 'node-state.json')!r}).write_text('{{}}'); "
         "sys.exit(int(sys.argv[1]))"
     )
 
-    def py(arg: str, init_exit: int = 0) -> subprocess.CompletedProcess:
+    def py(arg: str, init_exit: int = 0, carried: str = "") -> subprocess.CompletedProcess:
         code = g.first_init_script(str(state), ("-c", stand_in, str(init_exit)))
-        carried = json.dumps({**os.environ, "MULTI": "a\nb", "LONG": "z" * 9})
-        # Cut into parts of 7 characters, as `up` cuts at ENV_FILE_LINE (#284 F10).
-        parts = [carried[i : i + 7] for i in range(0, len(carried), 7)]
-        env = {**os.environ, **{f"{g.FIRST_INIT_ENV}_{i}": p for i, p in enumerate(parts)}}
+        carried = carried or json.dumps({**os.environ, "MULTI": "a\nb", "LONG": "z" * 9})
+        # An image default, as Docker merges into the run's environment (#284 F14).
+        env = {**os.environ, "IMAGE_DEFAULT": "x"}
         return subprocess.run(
-            [sys.executable, "-c", code, arg], capture_output=True, text=True, env=env
-        )
+            [sys.executable, "-c", code, arg], capture_output=True, text=True, env=env,
+            input=carried,
+        )  # fmt: skip
 
     def inits() -> int:
         return len(runs.read_text()) if runs.exists() else 0
@@ -1208,6 +1211,10 @@ def test_the_first_init_program_does_what_it_says(tmp_path):
     assert record.is_file() and not record.is_symlink() and inits() == 2
     r = py("existing")
     assert (r.returncode, r.stdout, inits()) == (0, "kept\n", 2)
+    # Anything but an object of strings on standard input stops it before init-state.
+    for bad in ("[]", '{"A": 1}'):
+        r = py("new", carried=bad)
+        assert r.returncode != 0 and "not an object of strings" in r.stderr and inits() == 2
     # A malformed record: anything but a regular file stops it, and init-state is not run.
     for make in (record.mkdir, lambda: record.symlink_to(tmp_path / "elsewhere")):
         record.unlink() if record.is_symlink() or record.is_file() else record.rmdir()
@@ -1361,8 +1368,8 @@ def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
     docker.marks.add(g.PENDING_MARK + "1" * 16)
     real = docker.__call__
 
-    def overlapping(*cmd, capture=False):
-        out = real(*cmd, capture=capture)
+    def overlapping(*cmd, capture=False, input=None):
+        out = real(*cmd, capture=capture, input=input)
         if cmd[:3] == ("docker", "volume", "ls") == docker.calls[-2][:3]:
             docker.volumes.add(g.STATE_NAME)
             out += f"{g.STATE_NAME}\t{g.PROJECT}\n"
@@ -2337,6 +2344,20 @@ def test_run_reports_a_failed_command():
     assert g.run(sys.executable, "-c", "print('ok')", capture=True).strip() == "ok"
 
 
+def test_run_gives_its_input_on_standard_input():
+    """#284 F13: the first-init run's environment goes on standard input."""
+    echo = (sys.executable, "-c", "import sys; print(sys.stdin.read()[::-1])")
+    assert g.run(*echo, capture=True, input="abc").strip() == "cba"
+
+
+@pytest.mark.parametrize("condition", ["service_started", "service_healthy", None])
+def test_node_a_may_wait_for_a_service_started_or_healthy(good, ppe, condition):
+    """#284 F15: only a one-shot dependency of node-a is refused."""
+    how = {"condition": condition} if condition else None
+    good["services"]["node-a"]["depends_on"] = {"ollama-a": how}
+    assert not g.refusals(good, ppe)
+
+
 def test_wait_for_ollama_times_out(monkeypatch):
     monkeypatch.setattr(g, "OLLAMA_URL", "http://127.0.0.1:9")
     monkeypatch.setattr(g.time, "sleep", lambda s: None)
@@ -2388,12 +2409,12 @@ def test_node_a_s_config_exists_key_less_when_the_configuration_is_rendered(
     docker = FakeDocker(good)
     seen = []
 
-    def run(*cmd, capture=False, until=None):
+    def run(*cmd, capture=False, until=None, input=None):
         if "config" in cmd:
             path = isolated / "data" / "config" / "node.toml"
             seen.append((path.is_file(), path.read_text(encoding="utf-8")))
             assert not (isolated / "data" / "keys.json").exists()
-        return docker(*cmd, capture=capture, until=until)
+        return docker(*cmd, capture=capture, until=until, input=input)
 
     monkeypatch.setattr(g, "run", run)
     assert g.main(["up", "--ci"]) == 0
@@ -2665,10 +2686,10 @@ def test_one_ppe_command_at_a_time_on_a_daemon(
     docker.marks.add(g.PENDING_MARK + "1" * 16)
     seen = []
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[: len(at)] == at:
             seen.append(daemon_lock.mine)
-        return docker(*cmd, capture=capture, until=until)
+        return docker(*cmd, capture=capture, until=until, input=input)
 
     monkeypatch.setattr(g, "run", watching)
     assert g.main([command, "--ci"]) == 0
@@ -2757,7 +2778,7 @@ def test_a_lock_container_that_never_started_stops_the_command(
     states = iter(["created", "running", "created", "removing", "created", "created"])
     looks = []
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             looks.append(until)
             ticks[0] += 1  # the look takes a tick: 4 a turn, as each turn reads the clock 3 times
@@ -2793,7 +2814,7 @@ def test_a_slow_attempt_is_no_time_stuck(isolated, good, daemon_lock, monkeypatc
         clock[0] += 35 if daemon_lock.takes == 0 else 1
         return take(image, until)
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             daemon_lock.other = daemon_lock.takes < 2  # free at the third
             clock[0] += 35 if daemon_lock.takes == 1 else 0
@@ -2828,7 +2849,7 @@ def test_no_attempt_follows_a_look_or_poll_that_ends_past_the_wait(
     docker = FakeDocker(good)
     clock = [0.0]
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             clock[0] = returns_at
             daemon_lock.other = False  # an attempt now would get the lock
@@ -2866,7 +2887,7 @@ def test_a_look_is_timed_from_the_reading_that_cleared_it(
 
     looks = []
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             looks.append((last[0], until))
             return "running\n"
@@ -3128,7 +3149,7 @@ def test_a_lock_container_gone_at_each_look_is_waited_for(
     """Gone between the conflict and the look: a holder that let go, so wait on."""
     docker = FakeDocker(good)
 
-    def watching(*cmd, capture=False, until=None):
+    def watching(*cmd, capture=False, until=None, input=None):
         if cmd[:3] == ("docker", "container", "inspect"):
             raise g.GuardError("docker container inspect ... exited 1")
         return docker(*cmd, capture=capture)
@@ -3584,7 +3605,7 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
 
-    def fake(*cmd, capture=False, until=None):
+    def fake(*cmd, capture=False, until=None, input=None):
         if "config" in cmd:
             return json.dumps(config)
         if cmd[1] == "rm":
@@ -3982,7 +4003,7 @@ def test_each_trial_s_share_and_a_failed_removal(good, monkeypatch, local, limit
     monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
 
-    def fake(*cmd, capture=False, until=None):
+    def fake(*cmd, capture=False, until=None, input=None):
         if "config" in cmd:
             return json.dumps(config)
         if cmd[2:4] == ("inspect", "-f"):
@@ -4020,7 +4041,7 @@ def test_a_failed_trial_cleanup_keeps_the_outcome(good, monkeypatch, fault, inte
 
     monkeypatch.setattr(g.subprocess, "Popen", popen)
 
-    def fake(*cmd, capture=False, until=None):
+    def fake(*cmd, capture=False, until=None, input=None):
         if "config" in cmd:
             return json.dumps(config)
         if cmd[2:4] == ("inspect", "-f"):

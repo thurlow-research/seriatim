@@ -140,31 +140,26 @@ PENDING_MARK = f"{STATE_NAME}-first-init-"
 PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
 FIRST_INIT_NAME = f"{PROJECT}-first-init"  # the one-off first-init container (#284)
-# The prefix of the first-init run's environment-file variables: node-a's whole environment,
-# as one ASCII JSON object cut into numbered parts (`_0`, `_1`, ...), each on its own line,
-# so a value with a line break in it, which Compose allows and a `--env-file` line cannot
-# hold, reaches init-state as it is (#284 F7), and an environment longer than Docker's
-# env-file line does too (#284 F10).
-FIRST_INIT_ENV = "SERIATIM_PPE_FIRST_INIT_ENV"
 
 
-def first_init_script(
-    state_dir: str, init_args: tuple[str, ...], env_name: str = FIRST_INIT_ENV
-) -> str:
+def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
     """The program `up` runs with node-a's mounts, in one run, so the record lands in the volume
     init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
     created and whose pending mark exists. It prints `kept` (the record is there) or
     `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
     file (#250 F16), on a volume with no state and no pending mark (an older volume, #250 F14,
     or one whose first initialisation finished, #250 F30), or when init-state fails.
-    init-state runs with the JSON object in `env_name`'s numbered parts, joined in order, as
-    its whole environment: node-a's, as its sidecar has it (#284 F7, F10)."""
+    init-state runs with the JSON object read from its standard input as its whole
+    environment: node-a's, as its sidecar has it (#284 F7, F10). Nothing of it passes
+    through this program's own environment, so no image default can join it and it adds
+    nothing to the size of an environment (#284 F13, F14)."""
     return f"""\
-import itertools, json, os, stat, subprocess, sys
-parts = itertools.takewhile(
-    lambda v: v is not None, (os.environ.get(f"{env_name}_{{i}}") for i in itertools.count())
-)
-env = json.loads("".join(parts))
+import json, os, stat, subprocess, sys
+env = json.loads(sys.stdin.read())
+if not isinstance(env, dict) or not all(
+    isinstance(k, str) and isinstance(v, str) for k, v in env.items()
+):
+    sys.exit("first-init: the environment on standard input is not an object of strings")
 d = {state_dir!r}
 record = os.path.join(d, ".ppe-initialised")
 def kind(p):
@@ -325,6 +320,21 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
         # the container id `up` checked (#284 F5).
         if name != "node-a" and (mode == "service:node-a" or "node-a" in _depends_on(svc)):
             out.append(f"{name}: depends on node-a, which `up` starts last, by its checked id")
+        # node-a is outside `compose start --wait`'s selection, so Compose never sees its
+        # dependencies' conditions: a service it waits on to exit successfully would be
+        # waited for as one that stays running, and fail the wait once it exits (#284 F15).
+        deps = svc.get("depends_on")
+        if name == "node-a" and isinstance(deps, dict):
+            for dep, how in sorted(deps.items()):
+                if (
+                    isinstance(how, dict)
+                    and how.get("condition") == "service_completed_successfully"
+                ):
+                    out.append(
+                        f"node-a: waits for {dep} to complete; `up` starts node-a by its "
+                        "checked id, outside Compose's wait, so only service_started or "
+                        "service_healthy is allowed"
+                    )
         added = {str(c).upper().removeprefix("CAP_") for c in svc.get("cap_add") or []}
         dropped = {str(c).upper() for c in svc.get("cap_drop") or []}
         if name.startswith("cap-"):
@@ -638,15 +648,19 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
             )
 
 
-def run(*cmd: str, capture: bool = False, until: float | None = None) -> str:
-    """Run `cmd`, stopping on failure. `until`, a monotonic time, bounds it with its launch
+def run(
+    *cmd: str, capture: bool = False, until: float | None = None, input: str | None = None
+) -> str:
+    """Run `cmd`, stopping on failure, with `input`, if given, as its standard input (#284
+    F13; an unbounded call only). `until`, a monotonic time, bounds it with its launch
     counted: once the launch returns, it is killed by then (a launch that stalls is not cut
     short), and given 30 seconds after the kill to exit (#287 F3, #292 F1)."""
     if until is None:
-        r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
+        r = subprocess.run(cmd, check=False, capture_output=capture, text=True, input=input)
         code, out, err = r.returncode, r.stdout, r.stderr
     else:
         pipe = subprocess.PIPE if capture else None
+        assert input is None, "a bounded call takes no input"  # nosec B101 # a caller's slip
         proc = subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True)
         try:
             out, err = proc.communicate(timeout=max(until - time.monotonic(), 0))
@@ -757,7 +771,6 @@ def node_a_container(effective: Path) -> str:
     return out[0]
 
 
-ENV_FILE_LINE = 60_000  # a part's characters: under the 64 KiB line Docker's env file takes
 INSPECT_FORMAT = "\t".join(
     ("{{.Image}}", "{{.HostConfig.NanoCpus}}", "{{.HostConfig.Memory}}", "{{json .Config.Env}}")
 )
@@ -807,7 +820,7 @@ def clear_stale_first_init() -> None:
         run("docker", "rm", cid, capture=True)
 
 
-def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
+def first_init_run(container: str, arg: str) -> tuple[tuple[str, ...], str]:
     """The one-off `docker run` of FIRST_INIT with node-a's mounts, image, environment and
     CPU and memory limits, taken from its container, which is created and not started, so no
     sidecar can write the state while init-state runs (#284; init-state is an install step
@@ -815,13 +828,13 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
     `--volumes-from` names the container, so the run fails once it is gone (#250 F18). It has
     no network and no capabilities, and is removed when it ends. The image's entrypoint is
     cleared, as `docker exec` ignored it. Its fixed name means a second one, from an `up`
-    that overlaps a killed one's still-running step, fails rather than racing it. The
-    environment goes in a 0600 file in `private`, never in the arguments, where any process
-    could read its values, and a malformed answer is never echoed (#284 F4). It goes as one
-    ASCII JSON object, cut into FIRST_INIT_ENV's numbered parts of at most ENV_FILE_LINE
-    characters, one a line, which FIRST_INIT joins and gives init-state as its whole
-    environment, so any value Compose allows arrives as it is (#284 F7), however long the
-    environment (#284 F10)."""
+    that overlaps a killed one's still-running step, fails rather than racing it. Returned
+    with the command: node-a's environment, as one JSON object, for the run's standard input
+    (`-i`), never its arguments, where any process could read its values, and a malformed
+    answer is never echoed (#284 F4). FIRST_INIT gives it to init-state as its whole
+    environment, so any value Compose allows arrives as it is (#284 F7), with no line or
+    size limit of an env file (#284 F10), nothing added to the size of an environment
+    (#284 F13) and no image default mixed in (#284 F14)."""
     out = run("docker", "inspect", "--format", INSPECT_FORMAT, container, capture=True)
     fields = out.strip().split("\t")
     env = None
@@ -844,21 +857,15 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
             "a CPU and a memory limit and an environment of NAME=value entries "
             f"({len(out)} characters, not shown: the environment may hold secrets)"
         )
-    # ASCII (json.dumps escapes the rest), so a part's characters are its bytes, and with no
-    # control character, so each part stays on its line.
-    carried = json.dumps(dict(e.split("=", 1) for e in env))
-    parts = [carried[i : i + ENV_FILE_LINE] for i in range(0, len(carried), ENV_FILE_LINE)]
-    env_file = private / "first-init.env"
-    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii", newline="\n") as f:
-        f.writelines(f"{FIRST_INIT_ENV}_{i}={part}\n" for i, part in enumerate(parts))
-    return (
-        "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--label", f"{RUN_LABEL}={PROJECT}",
-        "--entrypoint", "",
+    cmd = (
+        "docker", "run", "--rm", "-i", "--name", FIRST_INIT_NAME,
+        "--label", f"{RUN_LABEL}={PROJECT}", "--entrypoint", "",
         "--network", "none", "--cap-drop", "ALL",
         "--cpus", str(int(fields[1]) / 1e9), "--memory", fields[2],
-        "--volumes-from", container, "--env-file", str(env_file), fields[0], *FIRST_INIT, arg,
+        "--volumes-from", container, fields[0], *FIRST_INIT, arg,
     )  # fmt: skip
+    # ASCII, so the run reads it whole in any locale its image has.
+    return cmd, json.dumps(dict(e.split("=", 1) for e in env), ensure_ascii=True)
 
 
 def state_volume_labels() -> dict:
@@ -1416,7 +1423,8 @@ def _up() -> None:
         # next `up` finishes it (#250 F2).
         args = "new" if new else "existing"
         clear_stale_first_init()
-        out = run(*first_init_run(container, args, effective.parent), capture=True)
+        cmd, env = first_init_run(container, args)
+        out = run(*cmd, capture=True, input=env)
         lines = out.strip().splitlines()
         if not lines or lines[-1] not in ("kept", "initialised"):
             raise GuardError(f"the state volume's first-init step printed {out!r}")

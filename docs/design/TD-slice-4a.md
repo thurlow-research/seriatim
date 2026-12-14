@@ -933,13 +933,23 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
     mounts. Last, `compose start --wait` starts the other services (with none, no `compose
     start` runs, as one naming none would start node-a too) and `docker start`
     starts `node-a`'s container by the id `up` checked, and `up` waits for it to run (and be
-    healthy, if its image has a health check). A `compose create` that fails part-way can
-    still leave an old `node-a` on the old keys, as above; a failure after it has finished
-    and before `node-a`'s start leaves `node-a` recreated and stopped, with any other service
-    `compose start` had started running. A failure after that
-    start (an unready `node-a`, Ollama not answering, a failed model pull) leaves the
-    containers it started running, `node-a` on the new keys. Either way the next successful
-    `up` repairs it.
+    healthy, if its image has a health check). What a failure leaves (#284 F12):
+    - a `compose create` that fails part-way: an old `node-a` may still run on the old keys,
+      as above;
+    - a state volume `up` does not own, or a label it never writes, read just after the
+      create: `node-a`'s container removed, the volume left as it is, and nothing started;
+    - a failed `compose ps` of `node-a`, label read or first-init step: every container
+      recreated and stopped;
+    - a failure in `compose start`, or a `node-a` container gone or replaced before its
+      start: `node-a` recreated and stopped (a replacement never started), with any other
+      service `compose start` had started running;
+    - a `node-a` that starts and then exits, dies, pauses or turns unhealthy, or is not
+      ready in time, or whose inspect stalls: `node-a` in that state (an exited or dead one stopped), the other
+      services running;
+    - Ollama not answering, or a failed model pull: every container running, `node-a`
+      ready on the new keys.
+
+    In each case the next successful `up` repairs it.
 - **compose.yaml.** `node-a` sets `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT:
   "11436"`, drops `ALLOW_UNAUTHENTICATED`, and mounts `./data/config/node.toml` read-only
   where it mounted `./node.toml`. `fwd-a` is gone, and its 0.1 CPU and 64 MiB are left free,
