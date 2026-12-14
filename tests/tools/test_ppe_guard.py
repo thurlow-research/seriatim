@@ -2766,17 +2766,18 @@ PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 class _Trial:
     """A trial run's Docker client (#283, #288) for `docker run ... <image> python -c ...`,
-    on the fake `clock`: each image ends after 4 s, except `slow`, which stalls past any
+    on the fake `clock`: each image ends after 4 s, except `slow*`, which stalls past any
     limit until killed, and `late`, which exits 1 as the clock reaches the shared limit.
     `py2` fails on its syntax; `odd` prints nothing; `noisy` a line before the handshake;
-    `after` one after it (#288 F2); `latin` an undecodable line (#288 F3)."""
+    `after` one after it, each line ended by a lone or paired CR (#288 F2); `latin` an
+    undecodable line (#288 F3)."""
 
     OUT = {
         "py2": b"",
         "late": b"",
         "odd": b"",
         "noisy": b"Python 3.9 warning\nheld\n",
-        "after": b"held\r\nexiting\n",
+        "after": b"held\rexiting\r\n",
         "latin": b"\xe9t\xe9\n",
     }
 
@@ -2792,7 +2793,7 @@ class _Trial:
             return b"", None
         self.limit = self.clock[0] + timeout
         tail = self.image[7:]
-        if tail == "slow":
+        if tail.startswith("slow"):
             self.clock[0] = self.limit
             raise subprocess.TimeoutExpired(self.argv, timeout)
         self.clock[0] = 1000.0 + g.LOCK_STALE if tail == "late" else self.clock[0] + 4
@@ -2870,8 +2871,9 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         assert names[-1].startswith("seriatim-ppe-trial-") and t.limit <= 1000 + g.LOCK_STALE
     assert len(set(names)) == len(names)  # each trial's own container
     assert removed == [n for t, n in zip(seen, names, strict=True) if t.killed]  # #288 F5
-    if tried:  # an equal share of the limit at the first launch
-        assert seen[0].limit == 1000 + g.LOCK_STALE / len(dict.fromkeys(local.split()))
+    if tried:  # an equal share of the limit at the first launch, but at least LOCK_TRIAL
+        share = max(g.LOCK_STALE / len(dict.fromkeys(local.split())), g.LOCK_TRIAL)
+        assert seen[0].limit == 1000 + share
 
 
 def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
@@ -2890,11 +2892,20 @@ def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
     monkeypatch.setattr(_Trial, "communicate", interrupted)
     with pytest.raises(KeyboardInterrupt):
         g._runs_the_lock("sha256:new", 1010.0, stalled)
-    assert seen[1].killed and len(stalled) == 1
+    assert seen[1].killed and stalled[1] == seen[1].argv[seen[1].argv.index("--name") + 1]
 
 
-def test_a_failed_removal_of_stalled_trials_is_no_error(good, monkeypatch):
-    """#288 F5: the removal is bounded and its failure leaves the image chosen."""
+@pytest.mark.parametrize(
+    ("local", "limits", "image"),
+    [
+        ("slow new", [1015, 1030], "sha256:new"),  # equal shares: new has its own
+        ("slow py2 odd new", [1010, 1020, 1024, 1030], "sha256:new"),  # LOCK_TRIAL at least
+        ("slow slow2 slow3 new", [1010, 1020, 1030], PIN),  # none started past the limit
+    ],
+)
+def test_each_trial_s_share_and_a_failed_removal(good, monkeypatch, local, limits, image):
+    """#288 F4: each trial is given an equal share of what is left of the limit, but at
+    least LOCK_TRIAL of it; F5: a failed removal of stalled trials leaves the image chosen."""
     config = copy.deepcopy(good)
     config["services"]["node-a"]["image"] = PIN
     clock, seen = [1000.0], []
@@ -2908,10 +2919,11 @@ def test_a_failed_removal_of_stalled_trials_is_no_error(good, monkeypatch):
             raise g.GuardError("docker image inspect ... exited 1: No such image")
         if cmd[1] == "rm":
             raise g.GuardError("docker rm -f ... ran past its limit")
-        return "sha256:slow\nsha256:new\n"
+        return "".join(f"sha256:{x}\n" for x in local.split())
 
     monkeypatch.setattr(g, "run", fake)
-    assert g.lock_image() == "sha256:new"
+    assert g.lock_image() == image
+    assert [t.limit for t in seen] == limits
 
 
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):

@@ -2948,9 +2948,10 @@ command output, and never just says "tests pass".
       2 image being passed over, so a teardown needs no registry; else the pin, pulled; no
       network or capabilities; the trials, before the wait and outside its 15 minutes,
       share one 30 s limit, their launches counted, each given an equal share of what is
-      left of it and none started past it; a trial still running at its share proves
-      nothing: its client is killed, given 30 seconds after the kill to exit, and, once the
-      trials end, its container, which has a name of its own, is removed within 30 s), so
+      left of it, but at least 10 s of it, and none started past it; a trial still running
+      at its share proves nothing: its client is killed, given 30 seconds after the kill to
+      exit, and, once the trials end, a removal of its container, which has a name of its
+      own, is tried, bounded by 30 s), so
       exactly those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled

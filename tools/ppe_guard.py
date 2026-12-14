@@ -774,6 +774,7 @@ LOCK_STALE = 30.0  # seconds the lock's container may sit created or exited (a s
 _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentrant)
 LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Python 3 only)
 LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
+LOCK_TRIAL = 10.0  # seconds a trial of a cached image is given at least, if left (#288)
 
 
 def _runs_the_lock(image: str, until: float, stalled: list[str]) -> bool:
@@ -790,16 +791,17 @@ def _runs_the_lock(image: str, until: float, stalled: list[str]) -> bool:
     try:
         out, _ = proc.communicate(timeout=max(until - time.monotonic(), 0))
     except subprocess.TimeoutExpired:
+        stalled.append(name)  # first: a Ctrl-C in the reap leaves it named
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.communicate(timeout=30)  # the reap, after the kill
-        stalled.append(name)
         return False
-    except BaseException:  # Ctrl-C, say: end the client too
+    except BaseException:  # Ctrl-C, say: end the client too, and remove its container
+        stalled.append(name)
         proc.kill()
         raise
-    text = out.decode("utf-8", "replace").replace("\r\n", "\n")  # as text mode reads it
-    return text.startswith("held\n")
+    text = out.decode("utf-8", "replace").replace("\r", "\n")  # each a line end in text mode
+    return text.startswith("held\n")  # the first line, as `_take_lock` reads it
 
 
 def lock_image() -> str:
@@ -807,9 +809,10 @@ def lock_image() -> str:
     first local python image whose trial run ends having given the lock's handshake, so a
     teardown needs no registry (#250 F43; `--all` lists one cached by digest alone; #283);
     else the pin, pulled. The trials share one LOCK_STALE limit, each given an equal share
-    of what is left of it, so a stalled image leaves time for those after it (#288 F4); none
-    starts past the limit. Then the containers of trials that stalled are removed, in
-    LOCK_STALE (#288 F5)."""
+    of what is left of it but at least LOCK_TRIAL of it, so a stalled image leaves time for
+    those after it (#288 F4) and a slow first start still has time to end; none starts past
+    the limit. Then a removal of the containers of trials that stalled, or were interrupted,
+    is tried, in LOCK_STALE (#288 F5)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -825,7 +828,8 @@ def lock_image() -> str:
         for i, image in enumerate(local):
             if (now := time.monotonic()) >= until:
                 break  # no trial starts past the limit (#288 F4)
-            if _runs_the_lock(image, now + (until - now) / (len(local) - i), stalled):
+            share = max((until - now) / (len(local) - i), min(until - now, LOCK_TRIAL))
+            if _runs_the_lock(image, now + share, stalled):
                 return image
         return pin
     finally:
