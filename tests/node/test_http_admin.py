@@ -739,14 +739,17 @@ STEPS = (
 
 
 class PausingFs(state.RealFs):
-    """The real file system, paused at the step `pause_at` names until `release` is set."""
+    """The real file system, paused at the step `pause_at` names until `release` is set.
+    `trail` records when each step began, to show where a write that never paused stalled."""
 
     def __init__(self) -> None:
         self.pause_at: str | None = None
         self.paused = threading.Event()
         self.release = threading.Event()
+        self.trail: list[tuple[str, float]] = []
 
     def _step(self, name: str) -> None:
+        self.trail.append((name, time.monotonic()))
         if name == self.pause_at:
             self.paused.set()
             assert self.release.wait(WAIT_S)
@@ -804,11 +807,20 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         return result
 
     gate.try_acquire = recording  # type: ignore[method-assign]
+    write = switch._write
+
+    def timed_write(new: state.AdminState) -> state.WriteResult:
+        fs.trail.append(("_write", time.monotonic()))  # the worker thread has started
+        return write(new)
+
+    switch._write = timed_write  # type: ignore[method-assign]
     # Each step paused once in an `offline` call and once in the `online` call after it.
     runs = [(step, going_offline) for step in STEPS for going_offline in (True, False)]
     for i, (step, going_offline) in enumerate(runs):
         before = switch.state.revision
         fs.pause_at, fs.paused, fs.release = step, threading.Event(), threading.Event()
+        fs.trail.clear()
+        began = time.monotonic()
         replies: list[httpx.Response] = []
         path = OFFLINE if going_offline else ONLINE
         worker = threading.Thread(
@@ -817,7 +829,8 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
             )
         )
         worker.start()
-        assert fs.paused.wait(WAIT_S), step
+        # On a miss, the steps reached and when (#254's Windows run 49191853444).
+        assert fs.paused.wait(WAIT_S), (step, [(n, round(t - began, 3)) for n, t in fs.trail])
         want_during = "NODE_OFFLINE" if not going_offline else None
         probe = chat if want_during is None else refused_chat
         during = probe(car, f"as3-during-{i}", keys.infer)
