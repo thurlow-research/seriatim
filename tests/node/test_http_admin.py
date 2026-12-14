@@ -15,6 +15,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import anyio
@@ -616,18 +617,22 @@ def test_only_the_tracked_windows_reset_is_retried(monkeypatch, platform, os_err
     assert _windows_reset(exc) is retried
 
 
-def refused_chat(car, rid: str, key: str) -> httpx.Response:
+def refused(send: Callable[[], httpx.Response], rid: str) -> httpx.Response:
     """For a request that should be refused: a refusal sent before the body is read can
     reach a Windows client as a reset (#122), which alone is retried, as #114's ruling A
     does, and printed; any other lost reply fails (#250 F9)."""
     for _ in range(2):
         try:
-            return chat(car, rid, key)
+            return send()
         except (httpx.ReadError, httpx.WriteError) as exc:
             if not _windows_reset(exc):
                 raise
             print(f"chat {rid}: retried after a reset: {exc!r}")
-    return chat(car, rid, key)
+    return send()
+
+
+def refused_chat(car, rid: str, key: str) -> httpx.Response:
+    return refused(lambda: chat(car, rid, key), rid)
 
 
 @pytest.mark.td("AS5")
@@ -831,7 +836,7 @@ def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path, cont
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     try:
         url = f"http://{LOOPBACK}:{server.port}"
-        resp = httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S)
+        resp = refused(lambda: httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S), "as11")
         assert resp.json()["error_code"] == "NODE_OFFLINE"
         status_doc = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()
         contract_schemas["NodeStatus"].validate(status_doc)  # with `date-time` checked
