@@ -2764,13 +2764,47 @@ def test_a_silent_lock_client_is_killed_within_lock_wait(
 PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 
+class _Out:
+    """A trial client's stdout: real UTF-8 decoding, any bad byte replaced, and universal
+    newlines, as `_lock_client`'s; every read is asked for LOCK_LINE at most (#288 F7)."""
+
+    def __init__(self, data):
+        self.wrapped = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
+        self.closed, self.kept = False, []
+
+    def readline(self, size):
+        assert size == g.LOCK_LINE
+        self.kept.append(self.wrapped.readline(size))
+        return self.kept[-1]
+
+    def read(self, size):
+        assert size == g.LOCK_LINE
+        return self.wrapped.read(size)
+
+    def close(self):
+        self.closed = True
+
+
+class _Pipe:
+    """A trial client's stdin: its close is the lock's release, which the container waits on."""
+
+    def __init__(self):
+        self.closed, self.released = False, threading.Event()
+
+    def close(self):
+        self.closed = True
+        self.released.set()
+
+
 class _Trial:
-    """A trial run's Docker client (#283, #288) for `docker run ... <image> python -c ...`,
-    on the fake `clock`: each image ends after 4 s, except `slow*`, which stalls past any
-    limit until killed, and `late`, which exits 1 as the clock reaches the shared limit.
-    `py2` fails on its syntax; `odd` prints nothing; `noisy` a line before the handshake;
-    `after` one after it, each line ended by a lone or paired CR (#288 F2); `latin` an
-    undecodable line (#288 F3)."""
+    """A trial run's Docker client (#283, #288), the lock's own invocation, on the fake
+    `clock`: each image ends after 4 s with its exit code (0 unless in CODE), except `slow*`,
+    which stalls past any limit until killed, and `late`, which exits 1 as the clock reaches
+    the shared limit. `py2` fails on its syntax; `odd` prints nothing; `noisy` a line before
+    the handshake; `after` one after it, each line ended by a lone or paired CR (#288 F2);
+    `latin` an undecodable line (#288 F3); `tail` an undecodable byte after the handshake in
+    the same write, which the lock reads alike (#288 F2); `fails` the handshake, then exits 1
+    (#288 F1); `flood` a first line longer than LOCK_LINE (#288 F7)."""
 
     OUT = {
         "py2": b"",
@@ -2779,28 +2813,50 @@ class _Trial:
         "noisy": b"Python 3.9 warning\nheld\n",
         "after": b"held\rexiting\r\n",
         "latin": b"\xe9t\xe9\n",
+        "tail": b"held\n\xff\n",
+        "flood": b"held" * 4096 + b"\n",
     }
+    CODE = {"py2": 1, "late": 1, "fails": 1}
 
-    def __init__(self, argv, clock, seen, *, stdin, stdout, stderr):
-        assert (stdin, stdout, stderr) == (subprocess.DEVNULL, subprocess.PIPE, subprocess.DEVNULL)
-        self.argv, self.clock, self.killed = argv, clock, False
+    def __init__(self, argv, clock, seen, **kw):
+        assert kw == LOCK_CLIENT | {"stderr": subprocess.DEVNULL}
+        self.argv, self.clock, self.killed, self.waits = argv, clock, False, []
         self.image = argv[argv.index("python") - 1]
+        self.tail = self.image[7:]
+        self.stdin, self.stdout, self.stderr = (
+            _Pipe(),
+            _Out(self.OUT.get(self.tail, b"held\n")),
+            None,
+        )
         seen.append(self)
 
-    def communicate(self, timeout):
+    def wait(self, timeout):
+        self.waits.append(timeout)
         if self.killed:
             assert timeout == 30  # the reap, after the kill
-            return b"", None
+            return -9
         self.limit = self.clock[0] + timeout
-        tail = self.image[7:]
-        if tail.startswith("slow"):
+        if self.tail.startswith("slow"):
             self.clock[0] = self.limit
             raise subprocess.TimeoutExpired(self.argv, timeout)
-        self.clock[0] = 1000.0 + g.LOCK_STALE if tail == "late" else self.clock[0] + 4
-        return self.OUT.get(tail, b"held\n"), None
+        if self.OUT.get(self.tail, b"held\n"):  # it waits in sys.stdin.read() (#288 F6)
+            assert self.stdin.released.wait(2), "stdin is ended before the wait for the exit"
+        self.clock[0] = 1000.0 + g.LOCK_STALE if self.tail == "late" else self.clock[0] + 4
+        self.returncode = self.CODE.get(self.tail, 0)
+        return self.returncode
 
     def kill(self):
         self.killed = True
+
+
+LOCK_CLIENT = {  # how `_lock_client` starts the lock and each trial, bar stderr (#288 F2, F6)
+    "stdin": subprocess.PIPE,
+    "stdout": subprocess.PIPE,
+    "text": True,
+    "encoding": "utf-8",
+    "errors": "replace",
+    "start_new_session": True,
+}
 
 
 @pytest.mark.parametrize(
@@ -2823,6 +2879,12 @@ class _Trial:
         (False, "sha256:after\nsha256:new\n", "sha256:after", ["sha256:after"]),
         # #288 F1, F4: a failure as the shared limit ends is no pass, and starts no trial.
         (False, "sha256:late\nsha256:new\n", PIN, ["sha256:late"]),
+        # #288 F1: the handshake, then a failed exit, is no pass.
+        (False, "sha256:fails\nsha256:new\n", "sha256:new", ["sha256:fails", "sha256:new"]),
+        # #288 F2: a bad byte after the handshake fails neither the trial nor the lock.
+        (False, "sha256:tail\nsha256:new\n", "sha256:tail", ["sha256:tail"]),
+        # #288 F7: a first line past LOCK_LINE is kept only that far, and is no handshake.
+        (False, "sha256:flood\nsha256:new\n", "sha256:new", ["sha256:flood", "sha256:new"]),
         # #288 F4: a stall at its share leaves the rest to the image after it.
         (False, "sha256:slow\nsha256:new\n", "sha256:new", ["sha256:slow", "sha256:new"]),
         (False, "sha256:slow\n", PIN, ["sha256:slow"]),
@@ -2865,10 +2927,13 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     names = []
     for t in seen:
         at = t.argv.index("--name")
-        assert t.argv[:at] == ["docker", "run", "--rm", "--quiet"]
-        assert t.argv[at + 2 :] == [*g.LOCK_RUN, t.image, "python", "-c", g.LOCK_HELLO]
+        assert t.argv[:at] == ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false"]
+        hello = [t.image, "python", "-c", f"{g.LOCK_HELLO}; sys.stdin.read()"]
+        assert t.argv[at + 2 :] == [*g.LOCK_RUN, *hello]  # the lock's own (#288 F6)
         names.append(t.argv[at + 1])
         assert names[-1].startswith("seriatim-ppe-trial-") and t.limit <= 1000 + g.LOCK_STALE
+        assert t.stdin.closed and t.stdout.closed  # released, as the lock is, and closed
+        assert all(len(kept) <= g.LOCK_LINE for kept in t.stdout.kept)  # #288 F7
     assert len(set(names)) == len(names)  # each trial's own container
     assert removed == [n for t, n in zip(seen, names, strict=True) if t.killed]  # #288 F5
     if tried:  # an equal share of the limit at the first launch, but at least LOCK_TRIAL
@@ -2885,14 +2950,21 @@ def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
     stalled = []
     assert not g._runs_the_lock("sha256:slow", 1010.0, stalled)
     assert seen[0].killed and stalled == [seen[0].argv[seen[0].argv.index("--name") + 1]]
+    assert seen[0].waits == [10.0, 30] and seen[0].stdin.closed and seen[0].stdout.closed
+    real_wait = _Trial.wait
 
     def interrupted(self, timeout):
-        raise KeyboardInterrupt
+        if not self.killed:
+            self.waits.append(timeout)
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)
 
-    monkeypatch.setattr(_Trial, "communicate", interrupted)
+    monkeypatch.setattr(_Trial, "wait", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        g._runs_the_lock("sha256:new", 1010.0, stalled)
+        g._runs_the_lock("sha256:new", 1020.0, stalled)  # 10 s after the stall
     assert seen[1].killed and stalled[1] == seen[1].argv[seen[1].argv.index("--name") + 1]
+    # #288 F8: the interrupted client is reaped, its pipes closed, before the Ctrl-C goes on
+    assert seen[1].waits == [10.0, 30] and seen[1].stdin.closed and seen[1].stdout.closed
 
 
 @pytest.mark.parametrize(
@@ -2927,22 +2999,42 @@ def test_each_trial_s_share_and_a_failed_removal(good, monkeypatch, local, limit
 
 
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
-    """#283: the lock's container runs the handshake its image was tried with."""
+    """#283, #288 F2, F6: the lock's container is started as its image's trial was, bar its
+    name and stderr: the same invocation, stdin, decoding and limits."""
     seen = []
 
     class Proc:
-        stdin = stdout = stderr = None
-
-        def __init__(self, argv, **_):
-            seen.append(argv)
+        def __init__(self, argv, **kw):
+            seen.append((argv, kw))
             raise OSError("no docker here")
 
     monkeypatch.setattr(g.subprocess, "Popen", Proc)
     with pytest.raises(OSError):
         g._take_lock("sha256:new", time.monotonic() + 1)
-    (argv,) = seen
-    assert argv[-4:] == ["sha256:new", "python", "-c", f"{g.LOCK_HELLO}; sys.stdin.read()"]
-    assert argv[argv.index("--name") + 2 : -4] == list(g.LOCK_RUN)
+    with pytest.raises(OSError):
+        g._runs_the_lock("sha256:new", time.monotonic() + 1, [])
+    (lock, lock_kw), (trial, trial_kw) = seen
+    at = lock.index("--name")
+    assert lock[at + 1] == g.LOCK_NAME and trial[at + 1].startswith("seriatim-ppe-trial-")
+    assert lock[:at] + lock[at + 2 :] == trial[:at] + trial[at + 2 :]
+    assert lock[-4:] == ["sha256:new", "python", "-c", f"{g.LOCK_HELLO}; sys.stdin.read()"]
+    assert lock[at + 2 : -4] == list(g.LOCK_RUN)
+    assert lock_kw == LOCK_CLIENT | {"stderr": subprocess.PIPE}
+    assert trial_kw == LOCK_CLIENT | {"stderr": subprocess.DEVNULL}
+
+
+def test_a_bad_byte_after_the_handshake_still_holds_the_lock(monkeypatch):
+    """#288 F2: the lock reads its first line as the trial does, so a bad byte after the
+    handshake, in the same write, neither stops the lock nor passes only the trial."""
+
+    class Proc:
+        def __init__(self, argv, **kw):
+            raw = io.BytesIO(b"held\n\xff\n")
+            self.stdout = io.TextIOWrapper(raw, encoding=kw["encoding"], errors=kw["errors"])
+            self.stdin = self.stderr = None
+
+    monkeypatch.setattr(g.subprocess, "Popen", Proc)
+    assert isinstance(g._take_lock(PIN, time.monotonic() + 5.0), Proc)
 
 
 def test_every_docker_call_uses_the_endpoint_checked(isolated, good, monkeypatch):

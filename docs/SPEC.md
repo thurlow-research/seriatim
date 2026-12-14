@@ -2943,15 +2943,18 @@ command output, and never just says "tests pass".
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
       rendered configuration; if Docker lacks it, the first local python image, such as an
-      older checkout's node-a's, tagged or cached by digest alone, whose trial run ends
-      having printed the lock's handshake as its first line, as the lock reads it, a Python
-      2 image being passed over, so a teardown needs no registry; else the pin, pulled; no
-      network or capabilities; the trials, before the wait and outside its 15 minutes,
-      share one 30 s limit, their launches counted, each given an equal share of what is
-      left of it, but at least 10 s of it, and none started past it; a trial still running
-      at its share proves nothing: its client is killed, given 30 seconds after the kill to
-      exit, and, once the trials end, a removal of its container, which has a name of its
-      own, is tried, bounded by 30 s), so
+      older checkout's node-a's, tagged or cached by digest alone, whose trial run, started
+      as the lock is (the same invocation, stdin pipe and output decoding, under a name of
+      its own), prints the lock's handshake as its first line, as the lock reads it, then,
+      its stdin ended as the lock's release ends it, exits 0, a Python 2 image being passed
+      over, so a teardown needs no registry; a trial keeps at most 4096 characters of its
+      output; else the pin, pulled; no network or capabilities; the trials, before the wait
+      and outside its 15 minutes, share one 30 s limit, their launches counted, each given
+      an equal share of what is left of it, but at least 10 s of it, and none started past
+      it; a trial still running at its share, or interrupted, proves nothing: its client is
+      killed, given 30 seconds after the kill to exit, and its pipes closed, its reader
+      given 5 seconds more to stop (as after any trial), and, once the trials end, a removal
+      of its container, which has a name of its own, is tried, bounded by 30 s), so
       exactly those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
