@@ -617,11 +617,11 @@ def test_only_the_tracked_windows_reset_is_retried(monkeypatch, platform, os_err
     assert _windows_reset(exc) is retried
 
 
-def refused(send: Callable[[], httpx.Response], rid: str) -> httpx.Response:
+def refused(send: Callable[[], httpx.Response], rid: str, retries: int = 2) -> httpx.Response:
     """For a request that should be refused: a refusal sent before the body is read can
-    reach a Windows client as a reset (#122), which alone is retried, as #114's ruling A
-    does, and printed; any other lost reply fails (#250 F9)."""
-    for _ in range(2):
+    reach a Windows client as a reset (#122), which alone is retried, up to `retries` times,
+    as #114's ruling A does, and printed; any other lost reply fails (#250 F9)."""
+    for _ in range(retries):
         try:
             return send()
         except (httpx.ReadError, httpx.WriteError) as exc:
@@ -629,6 +629,28 @@ def refused(send: Callable[[], httpx.Response], rid: str) -> httpx.Response:
                 raise
             print(f"chat {rid}: retried after a reset: {exc!r}")
     return send()
+
+
+@pytest.mark.parametrize(("resets", "retries", "answered"), [(1, 1, True), (2, 1, False)])
+def test_refused_retries_at_most_its_budget(monkeypatch, resets, retries, answered):
+    """#254 F3: with one retry, one tracked Windows reset is retried and two fail."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls = []
+
+    def send() -> httpx.Response:
+        calls.append(1)
+        if len(calls) <= resets:
+            exc = httpx.ReadError("lost")
+            exc.__cause__ = ConnectionResetError(10054, "reset")
+            raise exc
+        return httpx.Response(503)
+
+    if answered:
+        assert refused(send, "f3", retries=retries).status_code == 503
+    else:
+        with pytest.raises(httpx.ReadError):
+            refused(send, "f3", retries=retries)
+    assert len(calls) == min(resets + 1, retries + 1)
 
 
 def refused_chat(car, rid: str, key: str) -> httpx.Response:
@@ -836,7 +858,9 @@ def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path, cont
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     try:
         url = f"http://{LOOPBACK}:{server.port}"
-        resp = refused(lambda: httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S), "as11")
+        resp = refused(  # one tracked retry (#254 F3)
+            lambda: httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S), "as11", retries=1
+        )
         assert resp.json()["error_code"] == "NODE_OFFLINE"
         status_doc = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()
         contract_schemas["NodeStatus"].validate(status_doc)  # with `date-time` checked

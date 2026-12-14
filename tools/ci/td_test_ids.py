@@ -14,7 +14,7 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
 - **Enforcement.** Each TD carries exactly one line `Enforced: yes` or `Enforced: no` in its
   first 20 lines; a missing line or any other value fails. The TD's slice comes from its file
   name (`TD-slice-1.md` is S1) and must have a row in ADR-001 §10's slice-plan table (a
-  row elsewhere in the ADR doesn't count). For an enforced TD, every ID
+  row in another table, elsewhere or in a fenced block doesn't count). For an enforced TD, every ID
   needs a passing test; for one that isn't, the job prints a notice.
 - **Discharge by execution.** IDs are read from every JUnit file given: in CI, the ubuntu
   `test` leg's (`junit-test-ubuntu`) and the `ppe` job's (`junit-ppe`), from the same run.
@@ -65,8 +65,8 @@ TD_NAME_RE = re.compile(r"^TD-slice-(?P<slice>[0-9]+[a-z]?)\.md$")
 ID_RE = re.compile(r"^[A-Z]{1,4}(?:-[A-Z]{1,6})?[0-9]{1,3}[a-z]?$")
 ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
-ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*", re.M)
-ADR_PLAN_RE = re.compile(r"^## 10\. .*?(?=^## |\Z)", re.M | re.S)
+ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -143,12 +143,47 @@ def check_unique(tds: list[TD]) -> None:
             seen[tid] = td.name
 
 
+def unfenced(text: str) -> list[str]:
+    """The document's lines, with each fenced code block's lines (fences too) blanked."""
+    out, fence = [], ""
+    for line in text.splitlines():
+        m = FENCE_RE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = ""
+            out.append("")
+        elif m:
+            fence = m.group(1)
+            out.append("")
+        else:
+            out.append(line)
+    return out
+
+
 def plan_slices(adr_text: str) -> set[str]:
-    """The slices with a row in ADR-001 §10 (the slice plan), and nowhere else."""
-    m = ADR_PLAN_RE.search(adr_text)
-    if not m:
+    """The slices with a row in the slice-plan table of ADR-001 §10, and nowhere else.
+
+    Headings and tables inside a fenced code block don't count (#254 F2), and only the one
+    table in §10 whose header starts '| slice |' supplies rows (#254 F1).
+    """
+    lines = unfenced(adr_text)
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("## 10. ")), None)
+    if start is None:
         raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
-    return set(ADR_ROW_RE.findall(m.group(0)))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), None)
+    section = lines[start + 1 : end]
+    heads = [i for i, ln in enumerate(section) if ln.startswith("|") and cells(ln)[0] == "slice"]
+    if len(heads) != 1:
+        raise CheckError(
+            f"ADR-001 §10 needs exactly one slice-plan table ('| slice |'), has {len(heads)}"
+        )
+    slices, i = set(), heads[0] + 2
+    while i < len(section) and section[i].startswith("|"):
+        m = ADR_ROW_RE.match(section[i])
+        if m:
+            slices.add(m.group(1))
+        i += 1
+    return slices
 
 
 def load_tds(td_dir: Path, adr: Path) -> list[TD]:

@@ -138,6 +138,43 @@ def test_load_tds_reads_slice_rows_from_section_10_only(tmp_path):
         td_test_ids.load_tds(design, adr)
 
 
+def test_plan_slices_reads_only_the_slice_plan_table(tmp_path):
+    # #254 F1: another table inside §10 supplies no slices.
+    design, adr = (
+        tmp_path / "docs" / "design",
+        tmp_path / "docs" / "adr" / "ADR-001-architecture.md",
+    )
+    deps = "| depends on | x |\n|---|---|\n| **S99** Dependency row | x |\n\n"
+    before = ADR.replace("| slice |", deps + "| slice |")
+    after = ADR.replace("\n\n## App", "\n\n" + deps + "## App")
+    for text in (before, after):
+        assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
+        write_docs(tmp_path, {"TD-slice-99.md": td_text(["Z1"])}, adr=text)
+        with pytest.raises(td_test_ids.CheckError, match="S99 has no row"):
+            td_test_ids.load_tds(design, adr)
+    table = ADR[ADR.index("| slice") : ADR.index("\n\n## App")]
+    no_plan = ADR.replace("| slice |", "| step |")
+    two_plans = ADR.replace("\n\n## App", f"\n\n{table}\n\n## App")
+    for text, n in ((no_plan, 0), (two_plans, 2)):
+        with pytest.raises(td_test_ids.CheckError, match=f"exactly one slice-plan table.*has {n}"):
+            td_test_ids.plan_slices(text)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~", "````"])
+def test_plan_slices_ignores_headings_in_fences(fence):
+    # #254 F2: a fenced '## 10.' before the real one doesn't start the section, and a fenced
+    # '## ' inside §10 doesn't end it; nor do fenced slice rows or tables count.
+    early = (
+        f"{fence}md\n## 10. Example heading\n| slice | x |\n|---|---|\n| **S99** x |\n{fence}\n\n"
+    )
+    inside = f"{fence}\n## Example heading\n| **S98** x |\n{fence}\n\n"
+    text = ADR.replace("## 9.", early + "## 9.").replace("| slice |", inside + "| slice |")
+    assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
+    # A fence left open to the end of the file hides everything after it.
+    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+        td_test_ids.plan_slices(f"{fence}\n" + ADR)
+
+
 # --- JUnit --------------------------------------------------------------------------------
 
 
