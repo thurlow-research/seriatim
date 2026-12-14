@@ -2764,27 +2764,56 @@ def test_a_silent_lock_client_is_killed_within_lock_wait(
 PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 
+def _trial(image: str) -> str:
+    """What a trial run of the lock's handshake gives in `image` (#283): a Python 2 image
+    fails on its syntax, a stalled start runs past its limit, `odd` prints something else."""
+    if "py2" in image:
+        raise g.GuardError("docker run --rm --quiet ... exited 1: SyntaxError: invalid syntax")
+    if "slow" in image:
+        raise g.GuardError("docker run --rm --quiet ... ran past its limit")
+    return "" if "odd" in image else "held\n"
+
+
 @pytest.mark.parametrize(
-    ("cached", "local", "image"),
+    ("cached", "local", "image", "tried"),
     [
-        (True, "", PIN),
-        (False, "sha256:old\nsha256:x\n", "sha256:old"),
-        (False, "", PIN),
-        (1, "", "x"),
+        (True, "", PIN, []),
+        (False, "sha256:old\nsha256:x\n", "sha256:old", ["sha256:old"]),
+        (False, "", PIN, []),
+        (1, "", "x", []),
+        # #283: a cached Python 2 image (or one that stalls, or gives no handshake) listed
+        # ahead of a usable one is passed over; an id listed once per tag is tried once.
+        (
+            False,
+            "sha256:py2\nsha256:py2\nsha256:slow\nsha256:odd\nsha256:new\nsha256:z\n",
+            "sha256:new",
+            ["sha256:py2", "sha256:slow", "sha256:odd", "sha256:new"],
+        ),
+        (False, "sha256:py2\nsha256:odd\n", PIN, ["sha256:py2", "sha256:odd"]),  # pulled
     ],
 )
 def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
-    good, monkeypatch, cached, local, image
+    good, monkeypatch, cached, local, image, tried
 ):
     """#250 F43, F44: node-a's rendered pin; if Docker lacks it, a local python image, here
-    cached by digest alone, which the CLI lists only with `--all`."""
+    cached by digest alone, which the CLI lists only with `--all`; #283: the first one whose
+    trial run, in the lock's limits and bounded by LOCK_STALE, gives the lock's handshake."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
     config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
+    trials = []
 
-    def fake(*cmd, capture=False):
+    def fake(*cmd, capture=False, until=None):
         if "config" in cmd:
             return json.dumps(config)
+        if cmd[1] == "run":
+            at = cmd.index("python")
+            assert cmd[: at - 1] == ("docker", "run", "--rm", "--quiet", *g.LOCK_RUN)
+            assert cmd[at:] == ("python", "-c", g.LOCK_HELLO) and capture
+            assert 0 < until - time.monotonic() <= g.LOCK_STALE
+            trials.append(cmd[at - 1])
+            return _trial(cmd[at - 1])
+        assert until is None
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
         assert cmd[-1] == (PIN if cmd[2] == "inspect" else "python")
@@ -2796,6 +2825,26 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
             g.lock_image()
     else:
         assert g.lock_image() == image
+    assert trials == tried
+
+
+def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
+    """#283: the lock's container runs the handshake its image was tried with."""
+    seen = []
+
+    class Proc:
+        stdin = stdout = stderr = None
+
+        def __init__(self, argv, **_):
+            seen.append(argv)
+            raise OSError("no docker here")
+
+    monkeypatch.setattr(g.subprocess, "Popen", Proc)
+    with pytest.raises(OSError):
+        g._take_lock("sha256:new", time.monotonic() + 1)
+    (argv,) = seen
+    assert argv[-4:] == ["sha256:new", "python", "-c", f"{g.LOCK_HELLO}; sys.stdin.read()"]
+    assert argv[argv.index("--name") + 2 : -4] == list(g.LOCK_RUN)
 
 
 def test_every_docker_call_uses_the_endpoint_checked(isolated, good, monkeypatch):

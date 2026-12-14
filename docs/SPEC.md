@@ -2942,9 +2942,10 @@ command output, and never just says "tests pass".
       daemon's PPE lock just after their endpoint check and hold it to their end, so one
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
-      rendered configuration; if Docker lacks it, a local python image, such as an older
-      checkout's node-a's, tagged or cached by digest alone, so a teardown needs no
-      registry; else pulled; no network or
+      rendered configuration; if Docker lacks it, the first local python image, such as an
+      older checkout's node-a's, tagged or cached by digest alone, whose trial run gives the
+      lock's handshake within 30 s (so a cached Python 2 image is passed over), and a
+      teardown needs no registry; else pulled; no network or
       capabilities), so exactly
       those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,

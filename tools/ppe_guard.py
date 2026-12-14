@@ -772,12 +772,25 @@ LOCK_WAIT = 900.0  # seconds a command waits for another's lock before it stops
 LOCK_POLL = 1.0  # seconds between attempts
 LOCK_STALE = 30.0  # seconds the lock's container may sit created or exited (a start cut short)
 _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentrant)
+LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Python 3 only)
+LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
+
+
+def _runs_the_lock(image: str) -> bool:
+    """Whether `image` gives the lock's handshake: a trial run of it, in the lock's limits
+    and bounded by LOCK_STALE, its launch counted (#283: a cached Python 2 image cannot)."""
+    argv = ("docker", "run", "--rm", "--quiet", *LOCK_RUN, image, "python", "-c", LOCK_HELLO)
+    try:
+        return run(*argv, capture=True, until=time.monotonic() + LOCK_STALE) == "held\n"
+    except GuardError:
+        return False
 
 
 def lock_image() -> str:
-    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else a
-    local python image, so a teardown needs no registry (#250 F43; `--all` lists one cached
-    by digest alone); else the pin, pulled."""
+    """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else the
+    first local python image that gives the lock's handshake in a trial run, so a teardown
+    needs no registry (#250 F43; `--all` lists one cached by digest alone; #283); else the
+    pin, pulled."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -786,8 +799,8 @@ def lock_image() -> str:
         run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
         return pin
     listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
-    local = run(*listing, capture=True).split()
-    return local[0] if local else pin
+    local = dict.fromkeys(run(*listing, capture=True).split())  # an id once per tag: once
+    return next((image for image in local if _runs_the_lock(image)), pin)
 
 
 def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
@@ -796,8 +809,7 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
     client still starting at `until` (a monotonic time) is killed (#250 F46), and one that
     says `held` after it, its start having run late, is let go (#282)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
-    argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
-    argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
+    argv += [*LOCK_RUN, image, "python", "-c", f"{LOCK_HELLO}; sys.stdin.read()"]
     late = f"its container {LOCK_NAME} did not start within the wait for it"
     pipe = subprocess.PIPE
     proc = subprocess.Popen(
