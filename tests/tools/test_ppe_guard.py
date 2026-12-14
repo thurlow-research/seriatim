@@ -2400,6 +2400,7 @@ class LateHeldPopen:
         self.clock, self.launch, self.ack, self.stuck = clock, launch, ack, stuck
         self.waits: list[float] = []
         self.killed = False
+        self.stdin_closed_at_kill: bool | None = None
         self.events: list[str] = []  # the order of the closes and the kill
 
     def __call__(self, argv, **kw):
@@ -2429,6 +2430,7 @@ class LateHeldPopen:
     def kill(self):
         assert self.stuck, "a client that has exited by the poll is not killed"
         self.killed, self.killed_at = True, self.clock[0]
+        self.stdin_closed_at_kill = self.stdin.closed
         self.events.append("kill")
 
     def wait(self, timeout):
@@ -2458,8 +2460,11 @@ def test_a_lock_held_after_its_limit_is_let_go(monkeypatch, ack, stuck, held):
     else:
         assert got == LET_GO
         assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
-        assert (popen.waits, popen.killed) == ([30], stuck)
-        assert popen.events == ["close"] + (["kill"] if stuck else []) + ["close"] * 3
+        assert (popen.waits, popen.killed) == ([30] if stuck else [], stuck)
+        # stdin is released before any kill; the readers close their own pipes (#288 F16)
+        # (stdin's release, its close in the cleanup, and each reader's own), and one kill
+        assert sorted(popen.events) == ["close"] * 4 + (["kill"] if stuck else [])
+        assert popen.stdin_closed_at_kill is (True if stuck else None)
         if stuck:
             assert popen.killed_at == 930.25
 
@@ -2532,6 +2537,9 @@ class StalledPopen:
 
         self.stdout, self.stdin, self.stderr = Stream(), None, Err()
         return self
+
+    def poll(self):  # stalled until killed
+        return None if self.killed_at is None else -9
 
     def kill(self):
         self.killed_at = self.clock[0]
@@ -2694,10 +2702,11 @@ class FakePopen:
         return self
 
     def poll(self):
-        return None  # a held lock runs until its stdin ends
+        return getattr(self, "code", None)  # a held lock runs until its stdin ends
 
     def wait(self, timeout):
         assert 0 < timeout <= 5.0  # #250 F46: within the attempt's limit
+        self.code = 125
         return 125
 
 
@@ -2749,6 +2758,9 @@ class SilentPopen:
 
         self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
         return self
+
+    def poll(self):  # open until killed
+        return -9 if self.killed.is_set() else None
 
     def kill(self):
         self.killed.set()
@@ -2876,6 +2888,9 @@ class _Trial:
             self.clock[0] = 1000.0 + g.LOCK_STALE if self.tail == "late" else self.clock[0] + 4
         self.returncode = self.CODE.get(self.tail, 0)
         return self.returncode
+
+    def poll(self):  # its exit code once a wait has seen it end, or once killed
+        return -9 if self.killed else getattr(self, "returncode", None)
 
     def kill(self):
         self.killed = True
@@ -3053,12 +3068,112 @@ def test_a_client_is_ended_once():
     """#288 self-review: a Ctrl-C in `_take_lock`'s reap gives the client no second reap."""
     kills = []
     proc = types.SimpleNamespace(
-        kill=lambda: kills.append(1), wait=lambda timeout: -9, stdin=None, stdout=None, stderr=None
+        kill=lambda: kills.append(1),
+        wait=lambda timeout: -9,
+        poll=lambda: -9 if kills else None,
+        stdin=None,
+        stdout=None,
+        stderr=None,
     )
     client = g._Client(proc)
     g._end(client)
     g._end(client)
     assert kills == [1]
+
+
+def test_a_client_interrupted_as_it_is_made_is_ended(monkeypatch):
+    """#288 F12: a Ctrl-C once the client has launched, as its `_Client` is made and before
+    either reader starts, still kills it, closes its stdin and names its trial for removal."""
+    started, stalled = [], []
+    script = "import sys; print('held', flush=True); sys.stdin.read()"
+    monkeypatch.setattr(g.subprocess, "Popen", _recording(script, started))
+    real, made = g._Client, []
+
+    def interrupted(proc):
+        made.append(proc)
+        if len(made) == 1:  # the first: as it is made; the cleanup's own is let be
+            raise KeyboardInterrupt
+        return real(proc)
+
+    monkeypatch.setattr(g, "_Client", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        g._runs_the_lock("sha256:new", time.monotonic() + 20, stalled)
+    assert started[0].returncode is not None and started[0].stdin.closed
+    assert started[0].stdout.closed and started[0].stderr.closed  # no reader: closed here
+    assert len(stalled) == 1
+
+
+def test_an_interrupted_late_lock_is_reaped_once(monkeypatch):
+    """#288 F14: a Ctrl-C in the reap of a lock held too late gives no second kill or
+    reap: the late branch ends its client through the same one-time cleanup."""
+    clock = [899.5]
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    popen = LateHeldPopen(clock, 1.0, 29.75, stuck=True)
+    kills = []
+
+    def kill():
+        kills.append(clock[0])
+        LateHeldPopen.kill(popen)
+
+    def wait(timeout):
+        popen.waits.append(timeout)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(popen, "kill", kill)
+    monkeypatch.setattr(popen, "wait", wait)
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    with pytest.raises(KeyboardInterrupt):
+        g._take_lock(PIN, 930.0)
+    assert kills == [930.25] and popen.waits == [30]
+    assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
+
+
+STARTUP_THEN_ERROR = (  # a line other than `held`, then, once its stdin ends, an error (F15)
+    "import sys; print('starting', flush=True); sys.stdin.read(); "
+    "sys.stderr.write('no lock here'); sys.exit(125)"
+)
+
+
+def test_another_first_line_releases_the_client_for_its_error(monkeypatch):
+    """#288 F15: a first line other than `held` ends the client's stdin at once, as the
+    lock's release does, so Docker's error comes then, not at the end of the wait."""
+    monkeypatch.setattr(g.subprocess, "Popen", _real_client(STARTUP_THEN_ERROR))
+    start = time.monotonic()
+    assert g._take_lock("sha256:new", start + 20) == "no lock here"
+    assert time.monotonic() - start < 10
+
+
+def test_a_reader_closes_its_own_pipe_at_its_end():
+    """#288 F16: a reader that outlasts its grace in `_close` (its join spent at once here)
+    leaves its pipe open only until that pipe ends, and then closes it itself; `_close`
+    closes stdin, and a pipe whose reader never started."""
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    proc = types.SimpleNamespace(
+        stdin=io.StringIO(),
+        stdout=open(out_r, encoding="utf-8"),  # noqa: SIM115 - the reader closes it
+        stderr=open(err_r, encoding="utf-8"),  # noqa: SIM115 - the reader closes it
+    )
+    client = g._Client(proc)
+
+    class Spent(threading.Thread):
+        def join(self, timeout=None):
+            if timeout == 5:  # the grace, spent: the writer keeps the pipe open
+                return
+            super().join(timeout)
+
+    out = Spent(target=client.read_out, daemon=True)
+    client.readers.append(out)
+    out.start()
+    os.write(out_w, b"held\n")
+    assert client.said.wait(5) and client.line == ["held\n"]
+    g._close(client)
+    assert out.is_alive() and not proc.stdout.closed  # left to its reader
+    assert proc.stdin.closed and proc.stderr.closed  # stderr's reader never started
+    os.close(out_w)  # the pipe ends: its reader closes it
+    out.join(10)  # a real wait, past the spent grace
+    assert not out.is_alive() and proc.stdout.closed
+    os.close(err_w)
 
 
 def _real_client(script):

@@ -2955,9 +2955,11 @@ command output, and never just says "tests pass".
       and outside its 15 minutes, share one 30 s limit, their launches counted, each given
       an equal share of what is left of it, but at least 10 s of it, and none started past
       it; a trial still running at its share, or ending after it, or interrupted at any
-      point from its launch, proves nothing: a client still running is killed, given 30
-      seconds after the kill to exit, and its pipes closed, even if that is interrupted,
-      its readers given 5 seconds more each to stop (as after any trial), and, once the
+      point once its launch returns, proves nothing: a client still running is killed, given 30
+      seconds after the kill to exit, once only, even if that is interrupted, its stdin
+      closed, and each output pipe closed by its reader once that pipe ends (by the guard if
+      its reader never started), its readers given 5 seconds more each to stop (as after any
+      trial, and as for each attempt at the lock), and, once the
       trials end, a removal of its container, which has a name of its own, is tried,
       bounded by 30 s; a lock whose client has already ended when it is taken, or before
       the command starts, is no lock, and the command fails), so
@@ -2967,7 +2969,9 @@ command output, and never just says "tests pass".
       Docker call, its launch counted, is killed by then, or 30 seconds after, an attempt's
       output readers given 5 seconds more each once its client ends; an attempt started before it
       may still take the lock up to 30 seconds after it, and one that says it holds the
-      lock any later lets it go at once, its client killed if still running, and fails; no attempt or look starts at or
+      lock any later lets it go at once, its client killed if still running, and fails; one whose
+      first line is not the handshake has its stdin ended at once and is given only the time
+      left for Docker's error; no attempt or look starts at or
       after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
