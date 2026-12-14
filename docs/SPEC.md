@@ -3006,8 +3006,8 @@ command output, and never just says "tests pass".
       capability dropped, can neither use nor change. The sidecar must mount it, writable
       and whole, at its state directory, with nothing else mounted there or below it, so the volume
       whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
-      external, so if it is removed outside the lock before `compose create`, `compose create` fails
-      instead of making one without the label. If it is removed after Compose's
+      external, so if it is removed outside the lock before `compose create`, `compose
+      create` fails instead of making one without the label. If it is removed after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
       at all. A volume's name alone says nothing of where it came from, so a volume or
       network with no labels, or another Compose project's, is never taken as the
