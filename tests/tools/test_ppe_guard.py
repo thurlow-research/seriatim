@@ -2976,8 +2976,9 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         assert set(t.stdout.sizes) | set(t.stderr.sizes) == {g.LOCK_LINE}
     assert len(set(names)) == len(names)  # each trial's own container
     assert removed == [n for t, n in zip(seen, names, strict=True) if t.killed]  # #288 F5
-    if tried and seen[0].tail != "detached":  # an equal share at the first launch, but at
-        # least LOCK_TRIAL
+    if tried and seen[0].tail == "detached":  # ended in its settle, the one wait (#288 F9)
+        assert seen[0].waits == [g.LOCK_SETTLE]
+    elif tried:  # an equal share of the limit at the first launch, but at least LOCK_TRIAL
         share = max(g.LOCK_STALE / len(dict.fromkeys(local.split())), g.LOCK_TRIAL)
         assert seen[0].limit == 1000 + share
 
@@ -3046,6 +3047,18 @@ def test_a_trial_interrupted_as_it_starts_or_in_its_reap_is_ended(monkeypatch, a
     assert trial.killed and stalled == [_name(trial)]
     assert trial.stdin.closed and trial.stdout.closed and trial.stderr.closed
     assert trial.waits[-1] == 30
+
+
+def test_a_client_is_ended_once():
+    """#288 self-review: a Ctrl-C in `_take_lock`'s reap gives the client no second reap."""
+    kills = []
+    proc = types.SimpleNamespace(
+        kill=lambda: kills.append(1), wait=lambda timeout: -9, stdin=None, stdout=None, stderr=None
+    )
+    client = g._Client(proc)
+    g._end(client)
+    g._end(client)
+    assert kills == [1]
 
 
 def _real_client(script):

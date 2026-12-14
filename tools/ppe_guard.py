@@ -788,7 +788,7 @@ class _Client:
     full pipe (#288 F7, F10)."""
 
     def __init__(self, proc: subprocess.Popen[str]) -> None:
-        self.proc, self.said = proc, threading.Event()
+        self.proc, self.said, self.ended = proc, threading.Event(), False
         self.line: list[str] = []
         self.err: list[str] = []
         self.readers: list[threading.Thread] = []
@@ -873,7 +873,10 @@ def _close(client: _Client) -> None:
 
 def _end(client: _Client) -> None:
     """Kill a client, reap it for up to 30 s after the kill, and close its pipes, even if
-    the reap is interrupted (#288 F12)."""
+    the reap is interrupted (#288 F12); once only, so a Ctrl-C in the reap gives no second."""
+    if client.ended:
+        return
+    client.ended = True
     try:
         client.proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -936,8 +939,10 @@ def _trial(client: _Client, until: float) -> bool | None:
 def lock_image() -> str:
     """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else the
     first local python image whose trial run, started as the lock is, gives the lock's
-    handshake and then exits 0, so a teardown needs no registry (#250 F43; `--all` lists one
-    cached by digest alone; #283; #288 F1, F6); else the pin, pulled. The trials share one
+    handshake, keeps running LOCK_SETTLE with its stdin open, and then, released, exits 0
+    within its share (`_runs_the_lock`), so a teardown needs no registry (#250 F43; `--all`
+    lists one cached by digest alone; #283; #288 F1, F6, F9, F11); else the pin, pulled.
+    The trials share one
     LOCK_STALE limit, each given an equal share of what is left of it but at least
     LOCK_TRIAL of it, so a stalled image leaves time for those after it (#288 F4) and a
     slow first start still has time to end; none starts past the limit. Then a removal of
@@ -973,7 +978,9 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
     Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
     client still starting at `until` (a monotonic time) is killed (#250 F46), and one that
-    says `held` after it, its start having run late, is let go (#282)."""
+    says `held` after it, its start having run late, is let go (#282). One that says `held`
+    but has already ended holds nothing, and fails the attempt (#288 F9). Docker's error is
+    read alongside, its readers given 5 s more each once the client has ended (#288 F10)."""
     late = f"its container {LOCK_NAME} did not start within the wait for it"
     client = _lock_client(LOCK_NAME, image)
     proc = client.proc
