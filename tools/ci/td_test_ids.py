@@ -67,11 +67,12 @@ ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
 ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then its info string
-# CommonMark: a heading's level, a setext underline, and a fence opened in a list item or
-# an indented block, which the gate refuses rather than guesses at (#254 F3).
+# ADR-001's Markdown subset (#254): ATX headings, fences at column 0, comments as the only
+# HTML. A setext underline, a fence in a list item or indented, or other HTML fails closed.
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-NESTED_FENCE_RE = re.compile(r"^(?:\s*(?:[-*+]|[0-9]{1,9}[.)])\s+|\s{4,}|\t)\s*(?:`{3,}|~{3,})")
+NESTED_FENCE_RE = re.compile(r"^(?:\s*(?:[-*+]|[0-9]{1,9}[.)])\s+|\s+)(?:`{3,}|~{3,})")
+HTML_RE = re.compile(r"^<[A-Za-z/?!]")
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -157,41 +158,43 @@ def top_level(line: str) -> str:
 def blocks(text: str) -> list[str]:
     """ADR-001's lines, with fenced code blocks and HTML comment blocks blanked.
 
-    The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3): a
-    fence in a list item or an indented block, or an HTML comment that doesn't start its
-    line, raises rather than being guessed at. A closing fence uses the opener's character,
-    is at least as long and has nothing after it; a backtick opener's info string has no
-    backtick. A comment block runs to the line holding '-->', or to the end of the file.
+    The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3):
+    outside a fence, a fence that doesn't start at column 0, an HTML block other than a
+    comment, a comment that doesn't start its line, or a setext heading underline raises
+    rather than being guessed at. A closing fence uses the opener's character, is at least
+    as long and has nothing after it; a backtick opener's info string has no backtick. A
+    comment block runs to the line holding '-->', or to the end of the file. Lines split at
+    LF, CRLF or CR only, as CommonMark's do.
     """
-    out, fence, comment = [], "", False
-    for n, line in enumerate(text.splitlines(), 1):
+    out: list[str] = []
+    fence, comment = "", False
+    for n, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
         m = FENCE_RE.match(line)
+        block = top_level(line)
         if fence:
-            closer = m and not m.group(2).strip() and m.group(1)[0] == fence[0]
-            if closer and len(m.group(1)) >= len(fence):
-                fence = ""
+            if m and not m.group(2).strip() and m.group(1)[0] == fence[0]:
+                fence = "" if len(m.group(1)) >= len(fence) else fence
             line = ""
         elif comment:
             comment, line = "-->" not in line, ""
-        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+        elif m and line[0] in "`~" and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence, line = m.group(1), ""
         elif NESTED_FENCE_RE.match(line):
-            raise CheckError(f"ADR-001:{n}: a fence in a list item or indented block (REQ-63)")
-        elif top_level(line).startswith("<!--"):
-            comment, line = "-->" not in top_level(line)[4:], ""
-        elif "<!--" in line:
-            raise CheckError(f"ADR-001:{n}: an HTML comment must start its line (REQ-63)")
+            raise CheckError(f"ADR-001:{n}: a fence must start at column 0 (REQ-63)")
+        elif block.startswith("<!--"):
+            comment, line = "-->" not in block[2:], ""
+        elif HTML_RE.match(block) or "<!--" in line:
+            raise CheckError(f"ADR-001:{n}: the only HTML allowed is a comment block (REQ-63)")
+        elif SETEXT_RE.match(line) and out and out[-1].strip():
+            raise CheckError(f"ADR-001:{n}: a setext heading; use '#' or '##' (REQ-63)")
         out.append(line)
     return out
 
 
-def ends_section(lines: list[str], i: int) -> bool:
-    """Whether line i is a heading of level 1 or 2, ATX or setext (#254 F2)."""
-    m = HEADING_RE.match(lines[i])
-    if m:
-        return len(m.group(1)) <= 2
-    above = top_level(lines[i - 1])
-    return bool(SETEXT_RE.match(lines[i])) and bool(above) and not above.startswith(("|", "#"))
+def level(line: str) -> int:
+    """An ATX heading's level, or 0 for any other line."""
+    m = HEADING_RE.match(line)
+    return len(m.group(1)) if m else 0
 
 
 def plan_slices(adr_text: str) -> set[str]:
@@ -206,7 +209,7 @@ def plan_slices(adr_text: str) -> set[str]:
     start = next((i for i, ln in enumerate(lines) if ln.startswith("## 10. ")), None)
     if start is None:
         raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
-    end = next((i for i in range(start + 1, len(lines)) if ends_section(lines, i)), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if 0 < level(lines[i]) <= 2), len(lines))
     section = [top_level(ln) for ln in lines[start + 1 : end]]
     heads = [
         i

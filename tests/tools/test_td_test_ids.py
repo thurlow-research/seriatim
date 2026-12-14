@@ -199,33 +199,61 @@ def test_plan_slices_reads_only_a_real_gfm_table():
     assert td_test_ids.plan_slices(code) == set()
 
 
-@pytest.mark.parametrize("heading", ["# Archive\n\n", "Archive\n=======\n\n", "Archive\n---\n\n"])
-def test_plan_slices_stops_at_any_level_1_or_2_heading(heading):
-    # #254 F2 (round 2): an H1 (or setext H1/H2) between §10 and the plan ends §10.
+def test_plan_slices_stops_at_any_level_1_or_2_heading():
+    # #254 F2 (round 2): an H1 between §10 and the plan ends §10.
     with pytest.raises(td_test_ids.CheckError, match="exactly one slice-plan table.*has 0"):
-        td_test_ids.plan_slices(ADR.replace("| slice |", heading + "| slice |"))
+        td_test_ids.plan_slices(ADR.replace("| slice |", "# Archive\n\n| slice |"))
     # A level-3 heading and a thematic break after a blank line don't.
     other = "### 10.1 Detail\n\nx\n\n---\n\n"
     assert td_test_ids.plan_slices(ADR.replace("| slice |", other + "| slice |")) == {"S0a", "S1"}
 
 
+@pytest.mark.parametrize(
+    "above, under",
+    [("Archive", "======="), ("#254 Appendix", "---"), ("- a note", "---"), ("| x |", "-")],
+)
+def test_plan_slices_refuses_setext_underlines(above, under):
+    # Readers may see a setext heading, or a break: the gate refuses to guess (#254).
+    text = ADR.replace("| slice |", f"{above}\n{under}\n\n| slice |")
+    with pytest.raises(td_test_ids.CheckError, match="a setext heading"):
+        td_test_ids.plan_slices(text)
+
+
 def test_plan_slices_ignores_comments_and_refuses_nested_fences():
     # #254 F3 (round 2): a commented-out plan doesn't count; a one-line comment hides
-    # nothing after it; a fence in a list item, an indented fence or a mid-line comment
-    # fails closed.
+    # nothing after it; a fence that doesn't start at column 0, other HTML, or a mid-line
+    # comment fails closed.
     table = ADR[ADR.index("| slice") : ADR.index("\n\n## App")]
     commented = ADR.replace(table, "<!--\n" + table + "\n-->")
     with pytest.raises(td_test_ids.CheckError, match="has 0"):
         td_test_ids.plan_slices(commented)
     with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
         td_test_ids.plan_slices("<!-- open to the end\n" + ADR)
-    note = ADR.replace("| slice |", "<!-- a note --> x\n\n| slice |")
-    assert td_test_ids.plan_slices(note) == {"S0a", "S1"}
-    for nested in ("- ```\n  ## 10. x\n  ```\n", "1. ~~~\n", "    ```\n", "\t```\n"):
-        with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: a fence in a list"):
-            td_test_ids.plan_slices("# ADR\n\n" + nested + ADR)
-    with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: an HTML comment must start"):
-        td_test_ids.plan_slices("# ADR\n\ntext <!-- x -->\n" + ADR)
+    for note in ("<!-- a note --> x", "<!-->", "<!--->"):
+        text = ADR.replace("| slice |", note + "\n\n| slice |")
+        assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
+    nested = ("- ```\n", "1. ~~~\n", "    ```\n", "\t```\n", "- step\n\n  ~~~\n")
+    for bad in nested:
+        with pytest.raises(td_test_ids.CheckError, match=r"ADR-001:\d+: a fence must start"):
+            td_test_ids.plan_slices("# ADR\n\n" + bad + ADR)
+    for bad in ("text <!-- x -->\n", "<pre>\n", "<details>\n", "</div>\n", "<?x\n"):
+        with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: the only HTML"):
+            td_test_ids.plan_slices("# ADR\n\n" + bad + ADR)
+
+
+def test_plan_slices_reads_a_slice_data_row_as_data():
+    # #254 F1 (round 2): a 'slice' data row followed by a delimiter-shaped row is not a
+    # second plan header.
+    terms = "| term | meaning |\n|---|---|\n| slice | x |\n|---|---|\n\n"
+    assert td_test_ids.plan_slices(ADR.replace("| slice |", terms + "| slice |")) == {"S0a", "S1"}
+
+
+def test_plan_slices_splits_lines_as_commonmark_does():
+    # U+2028 and friends don't end a line, so this '## 10.' is paragraph text; CR does.
+    fake = "note\u2028## 10. Plan\u2028| slice | x |\u2028|---|---|\u2028| **S99** | x |\n\n"
+    assert td_test_ids.plan_slices(fake + ADR) == {"S0a", "S1"}
+    assert td_test_ids.plan_slices(ADR.replace("\n", "\r\n")) == {"S0a", "S1"}
+    assert td_test_ids.plan_slices(ADR.replace("\n", "\r")) == {"S0a", "S1"}
 
 
 # --- JUnit --------------------------------------------------------------------------------
