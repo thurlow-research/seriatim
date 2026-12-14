@@ -155,8 +155,7 @@ def test_plan_slices_reads_only_the_marked_table():
     deps = "| slice | x |\n|---|---|\n| **S99** Dependency row | x |\n| slice | y |\n\n"
     after = ADR.replace("\n\n## App", "\n\n" + deps + "## App")
     for text in (above(deps), after, ADR.replace("| slice |", "| Slice |")):
-        assert td_test_ids.plan_slices(text) in ({"S0a", "S1"}, set())
-    assert td_test_ids.plan_slices(above(deps)) == {"S0a", "S1"}
+        assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
     one = "exactly one '<!-- slice-plan -->' line"
     for text in (
         ADR.replace(MARK, "<!-- plan -->"),
@@ -180,7 +179,14 @@ def test_plan_slices_reads_only_the_marked_table():
 
 def test_plan_slices_needs_one_section_10_heading():
     # #254 F2: any heading reading '10.' counts, at any level or indent; it must be '## 10. '.
-    for extra in ("## 10. Again", "  ## 10. Again", "##\t10. Again", "### 10. Note"):
+    for extra in (
+        "## 10. Again",
+        "  ## 10. Again",
+        "##\t10. Again",
+        "### 10. Note",
+        "- ## 10. In a list",
+        "> ## 10. In a quote",
+    ):
         with pytest.raises(td_test_ids.CheckError, match="exactly one '10.' heading.*has 2"):
             td_test_ids.plan_slices(ADR + f"\n{extra}\n")
     with pytest.raises(td_test_ids.CheckError, match="spelled '## 10. ' \\(has 1"):
@@ -237,6 +243,11 @@ def test_plan_slices_ignores_headings_in_fences(fence):
     assert td_test_ids.plan_slices(above(inside)) == td_test_ids.plan_slices(text) == {"S0a", "S1"}
     with pytest.raises(td_test_ids.CheckError, match="exactly one '10.' heading.*has 0"):
         td_test_ids.plan_slices(f"{fence}\n" + ADR)
+    # Self-review (#254): only spaces and tabs may follow a closing fence; after a
+    # no-break space the fence stays open to the end, hiding the marker.
+    fake = ADR.replace(MARK, f"{fence}text\n{fence}\u00a0\n{MARK}")
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '<!-- slice-plan"):
+        td_test_ids.plan_slices(fake)
 
 
 @pytest.mark.parametrize(
@@ -260,8 +271,8 @@ def test_plan_slices_reads_comments_strictly():
         td_test_ids.plan_slices("<!-- open to the end\n" + ADR)
     for note in ("<!-- a note --> x", "<!-->", "<!--->", "<!--\nmore\n--> x"):
         assert td_test_ids.plan_slices(above(note + "\n\n")) == {"S0a", "S1"}
-    for note in ("<!-- note --> <!-- more\n\n-->", "<!--\nnote\n--> <!-- more\n-->"):
-        with pytest.raises(td_test_ids.CheckError, match="a '<!--' after a comment's '-->'"):
+    for note in ("<!-- a --> <!-- b\n\n-->", "<!--\na\n--> <!-- b\n-->", "<!-- a --> <details>"):
+        with pytest.raises(td_test_ids.CheckError, match="a '<' after a comment's '-->'"):
             td_test_ids.plan_slices("# ADR\n\n" + note + "\n\n" + ADR)
 
 
@@ -282,7 +293,7 @@ def test_plan_slices_refuses_nested_fences_and_other_html():
             td_test_ids.plan_slices("# ADR\n\n" + bad + ADR)
     html = ("text <!-- x -->", "<pre>", "<details>", "</div>", "<?x", "<https://x.test>")
     for bad in html + ("    <!-- example -->",):
-        with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: a line starting '<'"):
+        with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: an HTML tag or autolink"):
             td_test_ids.plan_slices("# ADR\n\n" + bad + "\n" + ADR)
 
 

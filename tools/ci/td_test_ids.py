@@ -71,7 +71,9 @@ FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then
 # ADR-001's Markdown subset (#254): ATX headings, fences at column 0, comments as the only
 # HTML. A setext underline, a fence in a list item, quote or indent, or other HTML fails closed.
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
-SECTION_10_RE = re.compile(r"^\s*#{1,6}[ \t]+10\.")  # any spelling counts (#254 F2)
+SECTION_10_RE = re.compile(  # any spelling, container or indent counts (#254 F2)
+    r"^(?:[ \t]|>|(?:[-*+]|[0-9]{1,9}[.)])[ \t])*#{1,6}[ \t]+10\."
+)
 PLAN_MARK = "<!-- slice-plan -->"
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 NESTED_FENCE_RE = re.compile(r"^(?:[ \t]+|>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)+(?:`{3,}|~{3,})")
@@ -168,11 +170,11 @@ def gfm_cells(line: str) -> list[str]:
 
 def still_open(rest: str, n: int) -> bool:
     """Whether a comment stays open after a line whose text from the comment on is `rest`.
-    A second '<!--' after the '-->' fails: GitHub's HTML would hide what follows (#254 F4)."""
+    HTML after the '-->' fails: GitHub's output could hide what follows (#254 F4)."""
     if "-->" not in rest:
         return True
-    if "<!--" in rest.split("-->", 1)[1]:
-        raise CheckError(f"ADR-001:{n}: a '<!--' after a comment's '-->'; one per line (REQ-63)")
+    if "<" in rest.split("-->", 1)[1]:
+        raise CheckError(f"ADR-001:{n}: a '<' after a comment's '-->' (REQ-63)")
     return False
 
 
@@ -182,8 +184,8 @@ def blocks(text: str) -> list[str]:
 
     The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3):
     outside a fence, a fence that doesn't start at column 0 (indented, in a list item or in
-    a quote), a line starting '<' other than a comment (an HTML block or an autolink), a
-    '<!--' anywhere but the start of a line, a second '<!--' after a comment's '-->', or
+    a quote), an HTML tag or autolink starting a line other than a comment, a '<!--'
+    anywhere but the start of a line, a '<' after a comment's '-->', or
     '---' or '===' straight under a line of text raises rather than being guessed at. A
     closing fence uses the opener's character, is at least as long and has nothing after
     it; a backtick opener's info string has no backtick. A comment block runs to the line
@@ -196,7 +198,7 @@ def blocks(text: str) -> list[str]:
         m = FENCE_RE.match(line)
         block = top_level(line)
         if fence:
-            if m and not m.group(2).strip() and m.group(1)[0] == fence[0]:
+            if m and not m.group(2).strip(" \t") and m.group(1)[0] == fence[0]:
                 fence = "" if len(m.group(1)) >= len(fence) else fence
             line = ""
         elif comment:
@@ -209,7 +211,7 @@ def blocks(text: str) -> list[str]:
             comment, line = still_open(block[2:], n), line if line == PLAN_MARK else ""
         elif HTML_RE.match(block) or "<!--" in line:
             raise CheckError(
-                f"ADR-001:{n}: a line starting '<' or holding '<!--' other than a comment "
+                f"ADR-001:{n}: an HTML tag or autolink, or a '<!--' other than a comment "
                 "block, outside the Markdown the gate reads (REQ-63)"
             )
         elif SETEXT_RE.match(line) and out and out[-1].strip() and not level(out[-1]):
@@ -234,9 +236,10 @@ def plan_slices(adr_text: str) -> set[str]:
     line: a '| slice |' header and a delimiter row with as many cells (#254 F1), with rows
     up to a blank line or the end. A line at column 0 starts a top-level block unless an
     open fence or comment holds it, and the gate rejects other HTML blocks, so no list,
-    quote or section end needs guessing. Only one heading may read '10.', at any level or
-    indent, and it is '## 10. ' at column 0 (#254 F2); none of level 1 or 2 may lie between
-    it and the marker. Fenced code and HTML comments don't count.
+    quote or section end needs guessing. Only one line may read as a '10.' heading, at any
+    level, indent or in a list or quote, and it is '## 10. ' at column 0 (#254 F2); none of
+    level 1 or 2 may lie between it and the marker. Fenced code and HTML comments don't
+    count, and a one-line comment reads as a blank line.
     """
     lines = blocks(adr_text)
     heads = [i for i, ln in enumerate(lines) if SECTION_10_RE.match(ln)]
@@ -253,7 +256,7 @@ def plan_slices(adr_text: str) -> set[str]:
     rows = lines[mark + 1 :] + ["", "", ""]  # the end of the file reads as blank lines
     header = gfm_cells(rows[1]) if rows[1].startswith("|") else [""]
     if (
-        rows[0].strip()
+        rows[0].strip(" \t")
         or header[0].lower() != "slice"
         or not rows[2].startswith("|")
         or len(gfm_cells(rows[2])) != len(header)
@@ -269,7 +272,7 @@ def plan_slices(adr_text: str) -> set[str]:
         if m:
             slices.add(m.group(1))
         i += 1
-    if rows[i].strip():
+    if rows[i].strip(" \t"):
         raise CheckError(f"ADR-001:{mark + 2 + i}: the slice plan must end at a blank line")
     return slices
 
