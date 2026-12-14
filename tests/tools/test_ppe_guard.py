@@ -2409,9 +2409,12 @@ class LateHeldPopen:
         class Stream:
             closed = False
 
-            def readline(self):
+            def readline(self, size):
                 popen.clock[0] += popen.ack
                 return "held\n"
+
+            def read(self, size):
+                return ""
 
             def close(self):
                 self.closed = True
@@ -2420,8 +2423,8 @@ class LateHeldPopen:
         self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
         return self
 
-    def poll(self):
-        return None if self.stuck and not self.killed else 0
+    def poll(self):  # running until its stdin ends, or, if `stuck`, until killed
+        return None if not self.killed and (self.stuck or not self.stdin.closed) else 0
 
     def kill(self):
         assert self.stuck, "a client that has exited by the poll is not killed"
@@ -2456,7 +2459,7 @@ def test_a_lock_held_after_its_limit_is_let_go(monkeypatch, ack, stuck, held):
         assert got == LET_GO
         assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
         assert (popen.waits, popen.killed) == ([30], stuck)
-        assert popen.events == ["close"] * 3 + (["kill"] if stuck else [])
+        assert popen.events == ["close"] + (["kill"] if stuck else []) + ["close"] * 3
         if stuck:
             assert popen.killed_at == 930.25
 
@@ -2508,22 +2511,40 @@ class StalledPopen:
         popen = self
 
         class Stream:
-            def readline(self):
+            def readline(self, size=-1):
                 if popen.at is not None:
                     popen.clock[0] = popen.at  # the line, or EOF, comes then
                 return popen.first
 
-        self.stdout, self.stdin, self.stderr = Stream(), None, None
+            def read(self, size):
+                return ""
+
+            def close(self):
+                pass
+
+        class Err(Stream):
+            def __init__(self):
+                self.left = popen.err
+
+            def read(self, size):
+                out, self.left = self.left, ""
+                return out
+
+        self.stdout, self.stdin, self.stderr = Stream(), None, Err()
         return self
 
     def kill(self):
         self.killed_at = self.clock[0]
 
-    def communicate(self, timeout):
+    def wait(self, timeout):
         self.reads.append(timeout)
         if self.killed_at is None:
             self.clock[0] += timeout
             raise subprocess.TimeoutExpired("docker", timeout)
+        return -9
+
+    def communicate(self, timeout):
+        self.wait(timeout)
         return "", self.err
 
     @property
@@ -2669,12 +2690,15 @@ class FakePopen:
 
     def __call__(self, argv, **kw):
         self.argv, self.kw = argv, kw
-        self.stdout = io.StringIO(self.out)
+        self.stdin, self.stdout, self.stderr = None, io.StringIO(self.out), io.StringIO(self.err)
         return self
 
-    def communicate(self, timeout):
+    def poll(self):
+        return None  # a held lock runs until its stdin ends
+
+    def wait(self, timeout):
         assert 0 < timeout <= 5.0  # #250 F46: within the attempt's limit
-        return self.stdout.read(), self.err
+        return 125
 
 
 def test_the_lock_is_a_container_tied_to_this_process(monkeypatch):
@@ -2714,8 +2738,11 @@ class SilentPopen:
         class Stream:
             closed = False
 
-            def readline(self):
+            def readline(self, size):
                 return first or (killed.wait(30) and "")
+
+            def read(self, size):
+                return killed.wait(30) and ""
 
             def close(self):
                 self.closed = True
@@ -2728,14 +2755,8 @@ class SilentPopen:
 
     def wait(self, timeout):
         self.waits.append(timeout)
-
-    def communicate(self, timeout):
-        self.waits.append(timeout)
         if not self.killed.wait(timeout):
             raise subprocess.TimeoutExpired("docker", timeout)
-        for stream in (self.stdin, self.stdout, self.stderr):
-            stream.close()
-        return "", ""
 
 
 @pytest.mark.parametrize("first", ["", "Unable to find image\n"])
@@ -2766,19 +2787,20 @@ PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 class _Out:
     """A trial client's stdout: real UTF-8 decoding, any bad byte replaced, and universal
-    newlines, as `_lock_client`'s; every read is asked for LOCK_LINE at most (#288 F7)."""
+    newlines, as `_lock_client`'s. It is read on the client's reader threads, so the size of
+    each read is recorded for the test's own thread to check (#288 F7, F13)."""
 
     def __init__(self, data):
         self.wrapped = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace")
-        self.closed, self.kept = False, []
+        self.closed, self.kept, self.sizes = False, [], []
 
     def readline(self, size):
-        assert size == g.LOCK_LINE
+        self.sizes.append(size)
         self.kept.append(self.wrapped.readline(size))
         return self.kept[-1]
 
     def read(self, size):
-        assert size == g.LOCK_LINE
+        self.sizes.append(size)
         return self.wrapped.read(size)
 
     def close(self):
@@ -2804,7 +2826,10 @@ class _Trial:
     the handshake; `after` one after it, each line ended by a lone or paired CR (#288 F2);
     `latin` an undecodable line (#288 F3); `tail` an undecodable byte after the handshake in
     the same write, which the lock reads alike (#288 F2); `fails` the handshake, then exits 1
-    (#288 F1); `flood` a first line longer than LOCK_LINE (#288 F7)."""
+    (#288 F1); `flood` a first line longer than LOCK_LINE (#288 F7); `detached` the handshake,
+    then exits 0 with its stdin still open (#288 F9); `overdue` exits 0 on its release, but
+    0.12 s past its limit (#288 F11). An image that gives the handshake runs on until its
+    stdin ends, as a held lock does: a wait before that spends the wait (#288 F9)."""
 
     OUT = {
         "py2": b"",
@@ -2819,14 +2844,14 @@ class _Trial:
     CODE = {"py2": 1, "late": 1, "fails": 1}
 
     def __init__(self, argv, clock, seen, **kw):
-        assert kw == LOCK_CLIENT | {"stderr": subprocess.DEVNULL}
+        assert kw == LOCK_CLIENT
         self.argv, self.clock, self.killed, self.waits = argv, clock, False, []
         self.image = argv[argv.index("python") - 1]
         self.tail = self.image[7:]
         self.stdin, self.stdout, self.stderr = (
             _Pipe(),
             _Out(self.OUT.get(self.tail, b"held\n")),
-            None,
+            _Out(b""),
         )
         seen.append(self)
 
@@ -2839,9 +2864,16 @@ class _Trial:
         if self.tail.startswith("slow"):
             self.clock[0] = self.limit
             raise subprocess.TimeoutExpired(self.argv, timeout)
-        if self.OUT.get(self.tail, b"held\n"):  # it waits in sys.stdin.read() (#288 F6)
-            assert self.stdin.released.wait(2), "stdin is ended before the wait for the exit"
-        self.clock[0] = 1000.0 + g.LOCK_STALE if self.tail == "late" else self.clock[0] + 4
+        if not self.stdin.closed:  # waiting in sys.stdin.read() (#288 F6, F9)
+            if self.tail == "detached":
+                self.returncode = 0
+                return 0
+            self.clock[0] = self.limit
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        if self.tail == "overdue":
+            self.clock[0] = self.limit + 0.12
+        else:
+            self.clock[0] = 1000.0 + g.LOCK_STALE if self.tail == "late" else self.clock[0] + 4
         self.returncode = self.CODE.get(self.tail, 0)
         return self.returncode
 
@@ -2849,9 +2881,10 @@ class _Trial:
         self.killed = True
 
 
-LOCK_CLIENT = {  # how `_lock_client` starts the lock and each trial, bar stderr (#288 F2, F6)
+LOCK_CLIENT = {  # how `_lock_client` starts the lock and each trial (#288 F2, F6, F10)
     "stdin": subprocess.PIPE,
     "stdout": subprocess.PIPE,
+    "stderr": subprocess.PIPE,
     "text": True,
     "encoding": "utf-8",
     "errors": "replace",
@@ -2888,6 +2921,10 @@ LOCK_CLIENT = {  # how `_lock_client` starts the lock and each trial, bar stderr
         # #288 F4: a stall at its share leaves the rest to the image after it.
         (False, "sha256:slow\nsha256:new\n", "sha256:new", ["sha256:slow", "sha256:new"]),
         (False, "sha256:slow\n", PIN, ["sha256:slow"]),
+        # #288 F9: the handshake, then an exit with stdin still open, holds no lock.
+        (False, "sha256:detached\nsha256:new\n", "sha256:new", ["sha256:detached", "sha256:new"]),
+        # #288 F11: a success past the trial's limit proves nothing.
+        (False, "sha256:overdue\nsha256:new\n", "sha256:new", ["sha256:overdue", "sha256:new"]),
     ],
 )
 def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
@@ -2932,11 +2969,15 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         assert t.argv[at + 2 :] == [*g.LOCK_RUN, *hello]  # the lock's own (#288 F6)
         names.append(t.argv[at + 1])
         assert names[-1].startswith("seriatim-ppe-trial-") and t.limit <= 1000 + g.LOCK_STALE
-        assert t.stdin.closed and t.stdout.closed  # released, as the lock is, and closed
+        assert t.stdin.closed and t.stdout.closed and t.stderr.closed  # released, closed
         assert all(len(kept) <= g.LOCK_LINE for kept in t.stdout.kept)  # #288 F7
+        # #288 F13: every read, made on a reader thread, is checked here, on the test's own
+        assert t.stdout.sizes and t.stderr.sizes
+        assert set(t.stdout.sizes) | set(t.stderr.sizes) == {g.LOCK_LINE}
     assert len(set(names)) == len(names)  # each trial's own container
     assert removed == [n for t, n in zip(seen, names, strict=True) if t.killed]  # #288 F5
-    if tried:  # an equal share of the limit at the first launch, but at least LOCK_TRIAL
+    if tried and seen[0].tail != "detached":  # an equal share at the first launch, but at
+        # least LOCK_TRIAL
         share = max(g.LOCK_STALE / len(dict.fromkeys(local.split())), g.LOCK_TRIAL)
         assert seen[0].limit == 1000 + share
 
@@ -2950,7 +2991,8 @@ def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
     stalled = []
     assert not g._runs_the_lock("sha256:slow", 1010.0, stalled)
     assert seen[0].killed and stalled == [seen[0].argv[seen[0].argv.index("--name") + 1]]
-    assert seen[0].waits == [10.0, 30] and seen[0].stdin.closed and seen[0].stdout.closed
+    # #288 F9: LOCK_SETTLE with its stdin open, then the rest of its share once released
+    assert seen[0].waits == [1.0, 9.0, 30] and seen[0].stdin.closed and seen[0].stdout.closed
     real_wait = _Trial.wait
 
     def interrupted(self, timeout):
@@ -2964,7 +3006,142 @@ def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
         g._runs_the_lock("sha256:new", 1020.0, stalled)  # 10 s after the stall
     assert seen[1].killed and stalled[1] == seen[1].argv[seen[1].argv.index("--name") + 1]
     # #288 F8: the interrupted client is reaped, its pipes closed, before the Ctrl-C goes on
-    assert seen[1].waits == [10.0, 30] and seen[1].stdin.closed and seen[1].stdout.closed
+    assert seen[1].waits == [1.0, 30] and seen[1].stdin.closed and seen[1].stdout.closed
+
+
+def _name(trial):
+    return trial.argv[trial.argv.index("--name") + 1]
+
+
+@pytest.mark.parametrize("at", ["start", "reap"])
+def test_a_trial_interrupted_as_it_starts_or_in_its_reap_is_ended(monkeypatch, at):
+    """#288 F12: a Ctrl-C as the client's readers start, or in the reap after a stall,
+    still leaves the client killed, its container named for removal and its pipes closed;
+    a trial that ends by itself leaves no name."""
+    clock, seen, stalled = [1000.0], [], []
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
+    assert g._runs_the_lock("sha256:new", 1010.0, stalled) and stalled == []
+    if at == "start":
+        real = g.threading.Thread
+
+        class Interrupted(real):
+            def start(self):
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(g.threading, "Thread", Interrupted)
+    else:
+        real_wait = _Trial.wait
+
+        def reap_interrupted(self, timeout):
+            if self.killed:
+                self.waits.append(timeout)
+                raise KeyboardInterrupt
+            return real_wait(self, timeout)
+
+        monkeypatch.setattr(_Trial, "wait", reap_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        g._runs_the_lock("sha256:slow", 1020.0, stalled)
+    trial = seen[-1]
+    assert trial.killed and stalled == [_name(trial)]
+    assert trial.stdin.closed and trial.stdout.closed and trial.stderr.closed
+    assert trial.waits[-1] == 30
+
+
+def _real_client(script):
+    """A Popen that runs `script` in this Python for the Docker client, with the pipes and
+    decoding `_lock_client` asks for: real pipes, so a full one blocks (#288 F9, F10)."""
+    real = subprocess.Popen
+
+    def popen(argv, **kw):
+        return real([sys.executable, "-c", script], **kw)
+
+    return popen
+
+
+NOISY = (  # 4 MiB on stderr before the handshake, then a read of stdin to its end (F10)
+    "import sys; sys.stderr.write('w' * (4 << 20)); sys.stderr.flush(); "
+    "print('held', flush=True); sys.stdin.read()"
+)
+DETACHED = "print('held', flush=True)"  # the handshake, then an exit, stdin open (F9)
+
+
+def test_startup_diagnostics_block_neither_the_trial_nor_the_lock(monkeypatch):
+    """#288 F10: a client that fills its stderr pipe before the handshake passes the trial
+    and takes the lock alike, each reading stderr alongside, keeping only LOCK_LINE of it."""
+    monkeypatch.setattr(g.subprocess, "Popen", _real_client(NOISY))
+    stalled = []
+    assert g._runs_the_lock("sha256:new", time.monotonic() + 20, stalled) and stalled == []
+    got = g._take_lock("sha256:new", time.monotonic() + 20)
+    assert not isinstance(got, str) and got.poll() is None
+    got.stdin.close()
+    assert got.wait(timeout=20) == 0
+
+
+def test_dockers_error_is_kept_to_lock_line(monkeypatch):
+    """#288 F10: Docker's error, read alongside, is kept to LOCK_LINE characters."""
+    flood = "import sys; sys.stderr.write('e' * 100000); sys.exit(125)"
+    monkeypatch.setattr(g.subprocess, "Popen", _real_client(flood))
+    assert g._take_lock("sha256:new", time.monotonic() + 20) == "e" * g.LOCK_LINE
+
+
+def test_a_client_that_acknowledges_and_exits_holds_no_lock(isolated, good, monkeypatch, capsys):
+    """#288 F9: a client that says `held` and exits with its stdin still open fails its
+    trial; one taken as the lock that has ended by then runs no command."""
+    monkeypatch.setattr(g.subprocess, "Popen", _real_client(DETACHED))
+    assert not g._runs_the_lock("sha256:new", time.monotonic() + 20, [])
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    monkeypatch.setattr(g, "lock_image", lambda: PIN)
+    ended = types.SimpleNamespace(stdin=io.StringIO(), wait=lambda timeout: 0, poll=lambda: 0)
+    monkeypatch.setattr(g, "_take_lock", lambda *_: ended)
+    assert g.main(["down", "--ci"]) == 1
+    assert "ended during this command" in capsys.readouterr().err
+    assert docker.compose_verbs() == [] and not g._held
+
+
+def _recording(script, started):
+    real = _real_client(script)
+
+    def popen(argv, **kw):
+        started.append(real(argv, **kw))
+        return started[-1]
+
+    return popen
+
+
+def test_a_trial_silent_at_its_share_is_killed(monkeypatch):
+    """#288 F4: no first line by its share: the client is killed and named for removal."""
+    started, stalled = [], []
+    monkeypatch.setattr(g.subprocess, "Popen", _recording("import time; time.sleep(30)", started))
+    assert not g._runs_the_lock("sha256:new", time.monotonic() + 0.2, stalled)
+    assert len(stalled) == 1 and started[0].returncode is not None
+
+
+def test_a_lock_attempt_interrupted_ends_its_client(monkeypatch):
+    """#288 F12: a Ctrl-C during an attempt on the lock ends its client before going on."""
+    started = []
+    script = "import sys; print('held', flush=True); sys.stdin.read()"
+    monkeypatch.setattr(g.subprocess, "Popen", _recording(script, started))
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    until = time.monotonic() + 20
+    monkeypatch.setattr(g.time, "monotonic", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        g._take_lock("sha256:new", until)
+    assert started[0].returncode is not None and started[0].stdin.closed
+
+
+def test_a_lock_that_ends_as_it_is_taken_is_no_lock(monkeypatch):
+    """#288 F9: `held`, then an exit by the time it is checked: the lock is not taken."""
+    popen = FakePopen("held\n")
+    monkeypatch.setattr(popen, "poll", lambda: 0)
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+    assert g._take_lock(PIN, time.monotonic() + 5.0) == (
+        "its container seriatim-ppe-lock ended as it took it, so it holds nothing"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2999,8 +3176,8 @@ def test_each_trial_s_share_and_a_failed_removal(good, monkeypatch, local, limit
 
 
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
-    """#283, #288 F2, F6: the lock's container is started as its image's trial was, bar its
-    name and stderr: the same invocation, stdin, decoding and limits."""
+    """#283, #288 F2, F6, F10: the lock's container is started as its image's trial was, bar
+    its name: the same invocation, pipes, decoding and limits."""
     seen = []
 
     class Proc:
@@ -3019,8 +3196,7 @@ def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
     assert lock[:at] + lock[at + 2 :] == trial[:at] + trial[at + 2 :]
     assert lock[-4:] == ["sha256:new", "python", "-c", f"{g.LOCK_HELLO}; sys.stdin.read()"]
     assert lock[at + 2 : -4] == list(g.LOCK_RUN)
-    assert lock_kw == LOCK_CLIENT | {"stderr": subprocess.PIPE}
-    assert trial_kw == LOCK_CLIENT | {"stderr": subprocess.DEVNULL}
+    assert lock_kw == trial_kw == LOCK_CLIENT  # stderr read alike, too (#288 F10)
 
 
 def test_a_bad_byte_after_the_handshake_still_holds_the_lock(monkeypatch):
@@ -3031,7 +3207,10 @@ def test_a_bad_byte_after_the_handshake_still_holds_the_lock(monkeypatch):
         def __init__(self, argv, **kw):
             raw = io.BytesIO(b"held\n\xff\n")
             self.stdout = io.TextIOWrapper(raw, encoding=kw["encoding"], errors=kw["errors"])
-            self.stdin = self.stderr = None
+            self.stdin, self.stderr = None, io.StringIO()
+
+        def poll(self):
+            return None  # running, its stdin open
 
     monkeypatch.setattr(g.subprocess, "Popen", Proc)
     assert isinstance(g._take_lock(PIN, time.monotonic() + 5.0), Proc)
