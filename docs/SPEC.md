@@ -3121,12 +3121,17 @@ command output, and never just says "tests pass".
       list or quote, between `## 10. ` and it). Then come one blank line (spaces and tabs
       only, or a one-line comment), the `| slice |` header and a GFM delimiter row with as
       many cells, with only spaces and tabs around each cell's dashes, all at column 0, and
-      the rows end at a blank line or the end of the file. A row names its slice by a first
-      cell that, trimmed of spaces and tabs, starts `**S<N>**`. Exactly one line reads as a
-      `10.` heading, at any level or indent or in a list or quote, and it is `## 10. ` at
+      the rows end at a blank line or the end of the file. Both blanks are read as written:
+      after the marker only a one-line comment may stand for the blank line, after the rows
+      a fence or any comment fails, and so does a line of only `|` (with spaces, tabs,
+      `\v` or `\f`), which ends a GFM table early. A row names its slice by a first cell
+      that, trimmed of spaces and tabs, starts `**S<N>**`. Exactly one line reads as a
+      `10.` heading (`10.` then a space, a tab or the line's end, so `10.1` is another
+      section), at any level or indent or in a list or quote, and it is `## 10. ` at
       column 0. The check reads a strict subset of Markdown and fails closed outside it:
       outside a fence, a fence that doesn't start at column 0 (indented, in a list item or
-      in a quote), an HTML tag or autolink starting a line other than a comment, `<!--`
+      in a quote; a backtick run with a backtick after it is inline code, not a fence), an
+      HTML tag or autolink starting a line other than a comment, `<!--`
       anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
       straight under a line of text fails; the tag and underline rules read a line after
       any indent, quote or list marker, so they hold in a list or quote too.

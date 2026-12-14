@@ -198,6 +198,11 @@ def test_plan_slices_needs_one_section_10_heading():
             td_test_ids.plan_slices(ADR + f"\n{extra}\n")
     with pytest.raises(td_test_ids.CheckError, match="spelled '## 10. ' \\(has 1"):
         td_test_ids.plan_slices(ADR.replace("## 10.", " ## 10."))
+    # #254 round 5 F4: a '10.1' subsection is another section; '10.' at the line's end isn't.
+    sub = ADR.replace("Rules.\n\n", "Rules.\n\n### 10.1 Details\n\n- ### 10.2 More\n\n")
+    assert td_test_ids.plan_slices(sub) == {"S0a", "S1"}
+    with pytest.raises(td_test_ids.CheckError, match="exactly one '10.' heading.*has 2"):
+        td_test_ids.plan_slices(ADR + "\n### 10.\n")
 
 
 def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
@@ -210,7 +215,14 @@ def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
     snug = ADR.replace("| **S0a**", "|**S0a**").replace("| **S1**", "|  \t**S1**")
     for text in (tabs, short, padded, snug, ADR[: ADR.index("\n\n## App") + 1]):
         assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
-    # A cell that holds the ID after other text is no row.
+    # A cell that holds the ID after other text is no row; '||' is a row with no ID.
+    empty_row = ADR.replace("| **S1** Gate", "||\n| **S1** Gate")
+    assert td_test_ids.plan_slices(empty_row) == {"S0a", "S1"}
+    # #254 round 5: a one-line comment may stand for the blank after the marker.
+    assert td_test_ids.plan_slices(ADR.replace(f"{MARK}\n\n", f"{MARK}\n<!-- x -->\n")) == {
+        "S0a",
+        "S1",
+    }
     assert td_test_ids.plan_slices(ADR.replace("| **S1** Gate |", "| x **S1** |")) == {"S0a"}
     for text in (
         ADR.replace(f"{MARK}\n\n", f"{MARK}\n"),
@@ -223,6 +235,9 @@ def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
         ADR.replace("| slice |", "  | slice |"),
         ADR.replace("|---|", "  |---|"),
         ADR.replace(TABLE, "| term | x |\n|---|---|"),
+        # #254 round 5 F2: a fence or a longer comment isn't the blank line.
+        ADR.replace(f"{MARK}\n\n", f"{MARK}\n```\nx\n```\n"),
+        ADR.replace(f"{MARK}\n\n", f"{MARK}\n<!--\nx -->\n"),
         ADR[: ADR.index(MARK) + len(MARK)],
     ):
         with pytest.raises(td_test_ids.CheckError, match=BAD_PLAN):
@@ -231,6 +246,16 @@ def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
         ADR.replace("|\n\n## App", "|\n## App"),
         ADR.replace("| **S1** Gate | `node/` |\n", "| **S1** x |\n**S2** | x\n"),
         ADR.replace("| **S1**", "  | **S1**"),
+        # #254 round 5 F1: GitHub ends the table at a lone '|'; the later line is a paragraph.
+        ADR.replace("| **S1** Gate", "|\n| **S1** Gate"),
+        ADR.replace("| **S1** Gate", " \t|\t\n| **S1** Gate"),
+        ADR.replace("| **S1** Gate", "|\t\n| **S1** Gate"),
+        ADR.replace("| **S1** Gate", "|\v\n| **S1** Gate"),
+        ADR.replace("| **S1** Gate", "| \f\n| **S1** Gate"),
+        # #254 round 5 F2: a fence or a comment straight after the rows isn't a blank line.
+        ADR.replace("|\n\n## App", "|\n```\nx\n```\n\n## App"),
+        ADR.replace("|\n\n## App", "|\n<!--\nx\n-->\n\n## App"),
+        ADR.replace("|\n\n## App", "|\n<!-- x -->\n\n## App"),
     ):
         with pytest.raises(td_test_ids.CheckError, match="the slice plan must end at a blank"):
             td_test_ids.plan_slices(text)
@@ -315,6 +340,9 @@ def test_plan_slices_refuses_nested_fences_and_other_html():
     for bad in nested:
         with pytest.raises(td_test_ids.CheckError, match=r"ADR-001:\d+: a fence must start"):
             td_test_ids.plan_slices("# ADR\n\n" + bad + ADR)
+    # #254 round 5 F3: GitHub renders these as inline code in a list, quote or paragraph.
+    for code in ("- ```x``` y\n", "> ```x``` y\n", "  ```x``` y\n", "1. ```` a`b ````\n"):
+        assert td_test_ids.plan_slices("# ADR\n\n" + code + "\n" + ADR) == {"S0a", "S1"}
     html = ("text <!-- x -->", "<pre>", "<details>", "</div>", "<?x", "<https://x.test>")
     html += ("> <h2>Aside</h2>", "- <h1>Aside</h1>")  # self-review (#254 F4): in containers
     for bad in html + ("    <!-- example -->",):
@@ -566,8 +594,9 @@ def test_a_long_multibyte_body_is_read_whole(base_repo, monkeypatch, capsys):
     repo, base = base_repo
     write_docs(repo, {"TD-slice-1.md": td_text(["C1"], "yes")})
     body = "€" * 45000 + "\nTD-ID-REMOVED: C2 - merged into C1\n"
-    got, _ = run(repo, monkeypatch, capsys, PASSING[:1], "pull_request", BASE_SHA=base,
-                 PR_BODY=body)  # fmt: skip
+    got, _ = run(
+        repo, monkeypatch, capsys, PASSING[:1], "pull_request", BASE_SHA=base, PR_BODY=body
+    )
     assert got == 0
 
 
@@ -575,8 +604,9 @@ def test_a_long_multibyte_body_is_read_whole(base_repo, monkeypatch, capsys):
 def test_an_unreadable_body_file_fails(base_repo, monkeypatch, capsys):
     repo, base = base_repo
     missing = str(repo / "no-such-body.txt")
-    got, out = run(repo, monkeypatch, capsys, PASSING, "pull_request", BASE_SHA=base,
-                   PR_BODY_FILE=missing)  # fmt: skip
+    got, out = run(
+        repo, monkeypatch, capsys, PASSING, "pull_request", BASE_SHA=base, PR_BODY_FILE=missing
+    )
     assert got == 1 and "PR_BODY_FILE" in out and "FileNotFoundError" in out
 
 
@@ -601,10 +631,15 @@ def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
         "td-test-ids"
     ]["steps"]
     script = next(s["run"] for s in steps if s.get("name", "").startswith("Every TD test ID"))
-    env = {"PATH": os.environ["PATH"], "RUNNER_TEMP": str(temp), "EVENT": "pull_request",
-           "BASE_SHA": base}  # fmt: skip
-    r = subprocess.run(["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True,
-                       text=True, check=False)  # fmt: skip
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUNNER_TEMP": str(temp),
+        "EVENT": "pull_request",
+        "BASE_SHA": base,
+    }
+    r = subprocess.run(
+        ["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True, text=True, check=False
+    )
     assert r.returncode == 0, r.stdout + r.stderr
     assert "every check passed" in r.stdout
 

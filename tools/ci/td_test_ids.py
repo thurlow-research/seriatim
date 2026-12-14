@@ -74,13 +74,14 @@ HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
 # Any indent, quote or list-item prefix, one character or marker at a time: no run of it
 # can be matched two ways, so a failed match can't backtrack exponentially (#254 F1).
 PREFIX = r"(?:[ \t]|>|(?:[-*+]|[0-9]{1,9}[.)])[ \t])"
-SECTION_10_RE = re.compile(f"^{PREFIX}*#{{1,6}}[ \\t]+10\\.")  # any container (#254 F2)
+# Any container (#254 F2); "10.1" is another section, not a second "10." (round 5 F4).
+SECTION_10_RE = re.compile(f"^{PREFIX}*#{{1,6}}[ \\t]+10\\.(?:[ \\t]|$)")
 # An H1 or H2 at any indent or in any container ends §10 for the marker (#254 F4).
 H1_H2_RE = re.compile(f"^{PREFIX}*#{{1,2}}(?:[ \\t]|$)")
 PREFIX_RE = re.compile(f"^{PREFIX}*")
 PLAN_MARK = "<!-- slice-plan -->"
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-NESTED_FENCE_RE = re.compile(f"^{PREFIX}+(?:`{{3,}}|~{{3,}})")
+NESTED_FENCE_RE = re.compile(f"^{PREFIX}+(`{{3,}}|~{{3,}})(.*)$")
 HTML_RE = re.compile(r"^<[A-Za-z/?!]")
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 # A GFM delimiter cell: spaces and tabs only around it, not other Unicode spaces (#254 F2).
@@ -196,13 +197,14 @@ def blocks(text: str) -> list[str]:
     '<' after a comment's '-->', or '---' or '===' straight under a line of text, in a
     container or not, raises rather than being guessed at. A
     closing fence uses the opener's character, is at least as long and has nothing after
-    it; a backtick opener's info string has no backtick. A comment block runs to the line
+    it; a backtick opener's info string has no backtick, and a backtick run with a backtick
+    after it is inline code, in a container or not. A comment block runs to the line
     holding '-->', or to the end of the file. Lines split at LF, CRLF or CR only, as
     CommonMark's do.
     """
     out: list[str] = []
     fence, comment = "", False
-    for n, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+    for n, line in enumerate(physical(text), 1):
         m = FENCE_RE.match(line)
         block = top_level(line)
         if fence:
@@ -211,9 +213,9 @@ def blocks(text: str) -> list[str]:
             line = ""
         elif comment:
             comment, line = still_open(line, n), ""
-        elif m and line[0] in "`~" and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+        elif m and line[0] in "`~" and opens_fence(m):
             fence, line = m.group(1), ""
-        elif NESTED_FENCE_RE.match(line):
+        elif (nested := NESTED_FENCE_RE.match(line)) and opens_fence(nested):
             raise CheckError(f"ADR-001:{n}: a fence must start at column 0 (REQ-63)")
         elif block.startswith("<!--"):
             comment, line = still_open(block[2:], n), line if line == PLAN_MARK else ""
@@ -229,6 +231,22 @@ def blocks(text: str) -> list[str]:
             )
         out.append(line)
     return out
+
+
+def physical(text: str) -> list[str]:
+    """The text's lines, split at LF, CRLF or CR only, as CommonMark's are."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def opens_fence(m: re.Match[str]) -> bool:
+    """Whether a fence-shaped run opens a fence: after a backtick run, a backtick makes the
+    line inline code instead, in a container or not (#254 round 5 F3)."""
+    return not (m.group(1)[0] == "`" and "`" in m.group(2))
+
+
+def blank(line: str) -> bool:
+    """Whether a line is blank as GFM reads one: spaces and tabs only."""
+    return not line.strip(" \t")
 
 
 def inner(line: str) -> str:
@@ -252,15 +270,18 @@ def plan_slices(adr_text: str) -> set[str]:
     """The slices with a row in ADR-001's slice-plan table, and nowhere else.
 
     The plan is the GFM table after the one line '<!-- slice-plan -->' in §10 and one blank
-    line: a '| slice |' header and a delimiter row with as many cells (#254 F1), with rows
-    up to a blank line or the end. A line at column 0 starts a top-level block unless an
+    line (or a one-line comment): a '| slice |' header and a delimiter row with as many
+    cells (#254 F1), with rows up to a blank line or the end. Both blanks are read as
+    written: a fence or a longer comment after the marker fails, after the rows a fence or
+    any comment does, and so does a line of only '|', which ends the table early (round 5
+    F1, F2). A line at column 0 starts a top-level block unless an
     open fence or comment holds it, and the gate rejects other HTML blocks, so no list,
     quote or section end needs guessing. Only one line may read as a '10.' heading, at any
     level, indent or in a list or quote, and it is '## 10. ' at column 0 (#254 F2); no
     heading of level 1 or 2, read the same way, may lie between it and the marker (F4). A
     row counts if its first cell, trimmed of spaces and tabs, starts '**S<N>**' (F3), and
     the delimiter's cells may hold only spaces and tabs around the dashes (F2). Fenced code
-    and HTML comments don't count, and a one-line comment reads as a blank line.
+    and HTML comments don't count. A '10.1' heading is another section (round 5 F4).
     """
     lines = blocks(adr_text)
     heads = [i for i, ln in enumerate(lines) if SECTION_10_RE.match(ln)]
@@ -275,9 +296,11 @@ def plan_slices(adr_text: str) -> set[str]:
     if mark < head or any(H1_H2_RE.match(ln) for ln in lines[head + 1 : mark]):
         raise CheckError(f"ADR-001:{mark + 1}: '{PLAN_MARK}' must be in §10")
     rows = lines[mark + 1 :] + ["", "", ""]  # the end of the file reads as blank lines
+    # blocks() blanks a fence or a comment; the boundaries need the line as written (F2).
+    source = physical(adr_text)[mark + 1 :] + ["", "", ""]
     header = gfm_cells(rows[1]) if rows[1].startswith("|") else [""]
     if (
-        rows[0].strip(" \t")
+        not (blank(source[0]) or one_line_comment(source[0]))
         or header[0].strip(" \t").lower() != "slice"
         or not rows[2].startswith("|")
         or len(gfm_cells(rows[2])) != len(header)
@@ -288,14 +311,21 @@ def plan_slices(adr_text: str) -> set[str]:
             "header and a delimiter row with as many cells, at column 0"
         )
     slices, i = set(), 3
-    while rows[i].startswith("|"):
+    # A line of only '|' ends a GFM table; '||' is still a row (#254 round 5 F1). cmark-gfm
+    # may end a cell at '\v' or '\f' too, so '|' with those ends the plan and fails.
+    while rows[i].startswith("|") and rows[i].strip(" \t\v\f") != "|":
         m = SLICE_CELL_RE.fullmatch(gfm_cells(rows[i])[0].strip(" \t"))
         if m:
             slices.add(m.group(1))
         i += 1
-    if rows[i].strip(" \t"):
+    if not blank(source[i]):
         raise CheckError(f"ADR-001:{mark + 2 + i}: the slice plan must end at a blank line")
     return slices
+
+
+def one_line_comment(line: str) -> bool:
+    """Whether a line is a comment that opens at column 0 and closes on the same line."""
+    return line.startswith("<!--") and "-->" in line[2:]
 
 
 def load_tds(td_dir: Path, adr: Path) -> list[TD]:
