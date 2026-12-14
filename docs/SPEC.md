@@ -3114,15 +3114,18 @@ command output, and never just says "tests pass".
       those IDs, or a single-PR slice that adds files its ADR-001 §10 row names while the
       TD still says `no`. The TD's slice comes from
       its file name (`TD-slice-1.md` is S1), and a TD whose slice has no row in §10's
-      slice-plan table (the one table in §10 headed `| slice |`) fails; a row in another
-      table, elsewhere in the ADR, in a fenced code block or in an HTML comment doesn't
-      count, and §10 without exactly one such table fails the check (#254). §10 ends at
-      the next heading of level 1 or 2, and the ADR has exactly one `## 10.`. The plan
-      table needs its delimiter row, with as many cells as GFM counts in the header, and a
-      blank line before and after it. The check reads a strict subset of Markdown and fails
-      closed outside it: outside a fence, a fence that doesn't start at column 0, HTML other
-      than a comment block, a setext heading underline, or a `| slice |` table in a list,
-      quote or indented block fails.
+      slice-plan table fails; a row in another table, elsewhere in the ADR, in a fenced
+      code block or in an HTML comment doesn't count (#254). The plan table is the one
+      after the line `<!-- slice-plan -->`, which the ADR holds exactly once, at column 0,
+      outside code and comments, in §10 (no heading of level 1 or 2 between `## 10. ` and
+      it). Then come one blank line, the `| slice |` header and a GFM delimiter row with as
+      many cells, all at column 0, and the rows end at a blank line or the end of the file.
+      Exactly one heading reads `10.`, at any level or indent, and it is `## 10. ` at
+      column 0. The check reads a strict subset of Markdown and fails closed outside it:
+      outside a fence, a fence that doesn't start at column 0 (indented, in a list item or
+      in a quote), a line starting `<` other than a comment (an HTML block or an
+      autolink), `<!--` anywhere but the start of a line, a second `<!--` after a
+      comment's `-->`, or `---` or `===` straight under a line of text fails.
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
       `tests/conftest.py`: the ubuntu `test` leg

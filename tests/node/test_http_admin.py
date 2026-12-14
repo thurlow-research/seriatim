@@ -842,19 +842,33 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         fs.trail.clear()
         began = time.perf_counter()
         replies: list[httpx.Response] = []
-        path = OFFLINE if going_offline else ONLINE
-        worker = threading.Thread(
-            target=lambda p=path, n=i, r=replies: r.append(
-                call(car, "POST", p, f"as3-{n}", keys.admin)
-            )
-        )
+        errors: list[httpx.HTTPError] = []  # kept for the message, not raised in the thread
+
+        def run(
+            p: str = OFFLINE if going_offline else ONLINE,
+            n: int = i,
+            r: list[httpx.Response] = replies,
+            e: list[httpx.HTTPError] = errors,
+        ) -> None:
+            try:
+                r.append(call(car, "POST", p, f"as3-{n}", keys.admin))
+            except httpx.HTTPError as exc:
+                e.append(exc)
+
+        worker = threading.Thread(target=run)
         worker.start()
         if not fs.paused.wait(WAIT_S):
-            # Where the call stalled (Windows run 49191853444), read again after one more
-            # wait so a slow step shows apart from a hung one.
+            # Where the call stalled (Windows run 49191853444): wait again on the file system's
+            # side, not the client's (#254 F5), so a late pause shows apart from a hung step.
             first = trail()
+            late = fs.paused.wait(WAIT_S)
+            second = trail()
+            fs.release.set()
             worker.join(WAIT_S)
-            pytest.fail(f"{step}: no pause in {WAIT_S}s: {first}; {WAIT_S}s later: {trail()}")
+            pytest.fail(
+                f"{step}: no pause in {WAIT_S}s: {first}; paused {late} {WAIT_S}s later: "
+                f"{second}; client: {errors}"
+            )
         want_during = "NODE_OFFLINE" if not going_offline else None
         probe = chat if want_during is None else refused_chat
         during = probe(car, f"as3-during-{i}", keys.infer)
@@ -866,7 +880,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
             assert during.json()["error_code"] == want_during, step
         fs.release.set()
         worker.join(WAIT_S)
-        assert replies and replies[0].status_code == 200, (step, trail())
+        assert replies and replies[0].status_code == 200, (step, trail(), errors)
         assert switch.state.revision == before + 1
         after = (refused_chat if going_offline else chat)(car, f"as3-after-{i}", keys.infer)
         if going_offline:

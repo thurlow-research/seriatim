@@ -69,14 +69,13 @@ ENFORCED_WITHIN = 20
 ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then its info string
 # ADR-001's Markdown subset (#254): ATX headings, fences at column 0, comments as the only
-# HTML. A setext underline, a fence in a list item or indented, or other HTML fails closed.
+# HTML. A setext underline, a fence in a list item, quote or indent, or other HTML fails closed.
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
+SECTION_10_RE = re.compile(r"^\s*#{1,6}[ \t]+10\.")  # any spelling counts (#254 F2)
+PLAN_MARK = "<!-- slice-plan -->"
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-NESTED_FENCE_RE = re.compile(r"^(?:\s*(?:[-*+]|[0-9]{1,9}[.)])\s+|\s+)(?:`{3,}|~{3,})")
+NESTED_FENCE_RE = re.compile(r"^(?:[ \t]+|>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)+(?:`{3,}|~{3,})")
 HTML_RE = re.compile(r"^<[A-Za-z/?!]")
-NESTED_PLAN_RE = re.compile(
-    r"^[\s>]*(?:(?:[-*+]|[0-9]{1,9}[.)])\s+)*\|\s*slice\s*\|", re.IGNORECASE
-)
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -167,16 +166,29 @@ def gfm_cells(line: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", body)]
 
 
+def still_open(rest: str, n: int) -> bool:
+    """Whether a comment stays open after a line whose text from the comment on is `rest`.
+    A second '<!--' after the '-->' fails: GitHub's HTML would hide what follows (#254 F4)."""
+    if "-->" not in rest:
+        return True
+    if "<!--" in rest.split("-->", 1)[1]:
+        raise CheckError(f"ADR-001:{n}: a '<!--' after a comment's '-->'; one per line (REQ-63)")
+    return False
+
+
 def blocks(text: str) -> list[str]:
-    """ADR-001's lines, with fenced code blocks and HTML comment blocks blanked.
+    """ADR-001's lines, with fenced code blocks and HTML comment blocks blanked; the
+    PLAN_MARK line is kept.
 
     The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3):
-    outside a fence, a fence that doesn't start at column 0, an HTML block other than a
-    comment, a comment that doesn't start its line, or a setext heading underline raises
-    rather than being guessed at. A closing fence uses the opener's character, is at least
-    as long and has nothing after it; a backtick opener's info string has no backtick. A
-    comment block runs to the line holding '-->', or to the end of the file. Lines split at
-    LF, CRLF or CR only, as CommonMark's do.
+    outside a fence, a fence that doesn't start at column 0 (indented, in a list item or in
+    a quote), a line starting '<' other than a comment (an HTML block or an autolink), a
+    '<!--' anywhere but the start of a line, a second '<!--' after a comment's '-->', or
+    '---' or '===' straight under a line of text raises rather than being guessed at. A
+    closing fence uses the opener's character, is at least as long and has nothing after
+    it; a backtick opener's info string has no backtick. A comment block runs to the line
+    holding '-->', or to the end of the file. Lines split at LF, CRLF or CR only, as
+    CommonMark's do.
     """
     out: list[str] = []
     fence, comment = "", False
@@ -188,17 +200,23 @@ def blocks(text: str) -> list[str]:
                 fence = "" if len(m.group(1)) >= len(fence) else fence
             line = ""
         elif comment:
-            comment, line = "-->" not in line, ""
+            comment, line = still_open(line, n), ""
         elif m and line[0] in "`~" and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence, line = m.group(1), ""
         elif NESTED_FENCE_RE.match(line):
             raise CheckError(f"ADR-001:{n}: a fence must start at column 0 (REQ-63)")
         elif block.startswith("<!--"):
-            comment, line = "-->" not in block[2:], ""
+            comment, line = still_open(block[2:], n), line if line == PLAN_MARK else ""
         elif HTML_RE.match(block) or "<!--" in line:
-            raise CheckError(f"ADR-001:{n}: the only HTML allowed is a comment block (REQ-63)")
-        elif SETEXT_RE.match(line) and out and out[-1].strip():
-            raise CheckError(f"ADR-001:{n}: a setext heading; use '#' or '##' (REQ-63)")
+            raise CheckError(
+                f"ADR-001:{n}: a line starting '<' or holding '<!--' other than a comment "
+                "block, outside the Markdown the gate reads (REQ-63)"
+            )
+        elif SETEXT_RE.match(line) and out and out[-1].strip() and not level(out[-1]):
+            raise CheckError(
+                f"ADR-001:{n}: '---' or '===' straight under text (a setext heading or a "
+                "break); put a blank line above it (REQ-63)"
+            )
         out.append(line)
     return out
 
@@ -210,46 +228,49 @@ def level(line: str) -> int:
 
 
 def plan_slices(adr_text: str) -> set[str]:
-    """The slices with a row in the slice-plan table of ADR-001 §10, and nowhere else.
+    """The slices with a row in ADR-001's slice-plan table, and nowhere else.
 
-    §10 runs from '## 10. ' to the next heading of level 1 or 2. Its plan is the one GFM
-    table whose header starts '| slice |' and is followed by a delimiter row with as many
-    cells (#254 F1); it ends at the first line that doesn't start with '|'. Fenced code and
-    HTML comments don't count (#254 F2, F3).
+    The plan is the GFM table after the one line '<!-- slice-plan -->' in §10 and one blank
+    line: a '| slice |' header and a delimiter row with as many cells (#254 F1), with rows
+    up to a blank line or the end. A line at column 0 starts a top-level block unless an
+    open fence or comment holds it, and the gate rejects other HTML blocks, so no list,
+    quote or section end needs guessing. Only one heading may read '10.', at any level or
+    indent, and it is '## 10. ' at column 0 (#254 F2); none of level 1 or 2 may lie between
+    it and the marker. Fenced code and HTML comments don't count.
     """
     lines = blocks(adr_text)
-    starts = [i for i, ln in enumerate(lines) if ln.startswith("## 10. ")]
-    if len(starts) != 1:
+    heads = [i for i, ln in enumerate(lines) if SECTION_10_RE.match(ln)]
+    if len(heads) != 1 or not lines[heads[0]].startswith("## 10. "):
         raise CheckError(
-            f"ADR-001 needs exactly one '## 10.' section (the plan), has {len(starts)}"
+            f"ADR-001 needs exactly one '10.' heading, spelled '## 10. ' (has {len(heads)})"
         )
-    start = starts[0]
-    end = next((i for i in range(start + 1, len(lines)) if 0 < level(lines[i]) <= 2), len(lines))
-    section = [top_level(ln) for ln in lines[start + 1 : end]]
-    for n, (raw, ln) in enumerate(zip(lines[start + 1 : end], section, strict=True), start + 2):
-        if NESTED_PLAN_RE.match(raw) and not ln.startswith("|"):
-            raise CheckError(f"ADR-001:{n}: a '| slice |' table in a list, quote or code block")
-    heads = [
-        i
-        for i in range(len(section) - 1)
-        if section[i].startswith("|")
-        and gfm_cells(section[i])[0].lower() == "slice"
-        and SEPARATOR_RE.match(section[i + 1])
-        and len(gfm_cells(section[i + 1])) == len(gfm_cells(section[i]))
-        and (i == 0 or section[i - 1] == "")
-    ]
-    if len(heads) != 1:
+    marks = [i for i, ln in enumerate(lines) if ln == PLAN_MARK]
+    if len(marks) != 1 or adr_text.count(PLAN_MARK) != 1:
+        raise CheckError(f"ADR-001 needs exactly one '{PLAN_MARK}' line, outside code and comments")
+    head, mark = heads[0], marks[0]
+    if mark < head or any(0 < level(ln) <= 2 for ln in lines[head + 1 : mark]):
+        raise CheckError(f"ADR-001:{mark + 1}: '{PLAN_MARK}' must be in §10")
+    rows = lines[mark + 1 :] + ["", "", ""]  # the end of the file reads as blank lines
+    header = gfm_cells(rows[1]) if rows[1].startswith("|") else [""]
+    if (
+        rows[0].strip()
+        or header[0].lower() != "slice"
+        or not rows[2].startswith("|")
+        or len(gfm_cells(rows[2])) != len(header)
+        or not all(re.fullmatch(r":?-+:?", c) for c in gfm_cells(rows[2]))
+    ):
         raise CheckError(
-            f"ADR-001 §10 needs exactly one slice-plan table ('| slice |'), has {len(heads)}"
+            f"ADR-001:{mark + 2}: '{PLAN_MARK}' needs a blank line, then the '| slice |' "
+            "header and a delimiter row with as many cells, at column 0"
         )
-    slices, i = set(), heads[0] + 2
-    while i < len(section) and section[i].startswith("|"):
-        m = ADR_ROW_RE.match(section[i])
+    slices, i = set(), 3
+    while rows[i].startswith("|"):
+        m = ADR_ROW_RE.match(rows[i])
         if m:
             slices.add(m.group(1))
         i += 1
-    if i < len(section) and section[i] != "":
-        raise CheckError(f"ADR-001:{start + 2 + i}: the slice plan must end at a blank line")
+    if rows[i].strip():
+        raise CheckError(f"ADR-001:{mark + 2 + i}: the slice plan must end at a blank line")
     return slices
 
 
