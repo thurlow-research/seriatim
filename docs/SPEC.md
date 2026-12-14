@@ -2961,7 +2961,11 @@ command output, and never just says "tests pass".
       its reader never started), its readers given 5 seconds more each to stop (as after any
       trial, and as for each attempt at the lock), and, once the
       trials end, a removal of its container, which has a name of its own, is tried,
-      bounded by 30 s; a lock whose client has already ended when it is taken, or before
+      with a deadline of 30 s measured from before its launch and enforced once the launch
+      returns (a launch that itself stalls is not cut short), and 30 s more for the reap
+      after a kill at that deadline, its failure (Docker's error, a failed
+      launch, an undecodable error) changing neither the image chosen nor an error
+      already raised; a lock whose client has already ended when it is taken, or before
       the command starts, is no lock, and the command fails), so
       exactly those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,

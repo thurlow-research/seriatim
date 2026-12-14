@@ -598,7 +598,8 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
 
 def run(*cmd: str, capture: bool = False, until: float | None = None) -> str:
     """Run `cmd`, stopping on failure. `until`, a monotonic time, bounds it with its launch
-    counted: it is killed by then, and given 30 seconds after the kill to exit (#287 F3)."""
+    counted: once the launch returns, it is killed by then (a launch that stalls is not cut
+    short), and given 30 seconds after the kill to exit (#287 F3, #292 F1)."""
     if until is None:
         r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
         code, out, err = r.returncode, r.stdout, r.stderr
@@ -982,7 +983,8 @@ def lock_image() -> str:
     LOCK_TRIAL of it, so a stalled image leaves time for those after it (#288 F4) and a
     slow first start still has time to end; none starts past the limit. Then a removal of
     the containers of trials that stalled, or were interrupted, is tried, in LOCK_STALE
-    (#288 F5)."""
+    (#288 F5); its failure (Docker's error, a failed launch, an undecodable error) changes
+    neither the image chosen nor an exception already raised (#290)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -1005,7 +1007,10 @@ def lock_image() -> str:
     finally:
         if stalled:  # its client killed, a trial's container may still run (#288 F5)
             rm = ("docker", "rm", "-f", *stalled)
-            with contextlib.suppress(GuardError):  # gone already, or the daemon stalled
+            # Best effort: gone already, the daemon stalled, Docker not launched (OSError) or
+            # its error undecodable (ValueError) leaves the image chosen, or the exception in
+            # flight, as it was (#290)
+            with contextlib.suppress(GuardError, OSError, ValueError):
                 run(*rm, capture=True, until=time.monotonic() + LOCK_STALE)
 
 
