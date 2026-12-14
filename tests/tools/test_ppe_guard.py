@@ -3368,6 +3368,49 @@ def test_each_trial_s_share_and_a_failed_removal(good, monkeypatch, local, limit
     assert [t.limit for t in seen] == limits
 
 
+_CLEANUP_FAULTS = [
+    OSError("docker: not found"),  # the removal's client failed to launch
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),  # its error undecodable
+]
+
+
+@pytest.mark.parametrize("fault", _CLEANUP_FAULTS, ids=["launch", "decode"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["chosen", "in-flight"])
+def test_a_failed_trial_cleanup_keeps_the_outcome(good, monkeypatch, fault, interrupted):
+    """#290: after a stalled trial, a removal that fails to launch, or whose error cannot be
+    decoded, leaves the image chosen as it was, and an exception already raised (a Ctrl-C
+    in the next trial's launch) is the one that reaches the caller."""
+    config = copy.deepcopy(good)
+    config["services"]["node-a"]["image"] = PIN
+    clock, seen, removals = [1000.0], [], []
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+
+    def popen(argv, **kw):
+        if interrupted and seen:  # the trial after the stalled one
+            raise KeyboardInterrupt
+        return _Trial(argv, clock, seen, **kw)
+
+    monkeypatch.setattr(g.subprocess, "Popen", popen)
+
+    def fake(*cmd, capture=False, until=None):
+        if "config" in cmd:
+            return json.dumps(config)
+        if cmd[2:4] == ("inspect", "-f"):
+            raise g.GuardError("docker image inspect ... exited 1: No such image")
+        if cmd[1] == "rm":
+            removals.append(cmd)
+            raise fault
+        return "sha256:slow\nsha256:new\n"
+
+    monkeypatch.setattr(g, "run", fake)
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            g.lock_image()
+    else:
+        assert g.lock_image() == "sha256:new"
+    assert seen[0].killed and len(removals) == 1  # the stalled trial's removal was tried
+
+
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
     """#283, #288 F2, F6, F10: the lock's container is started as its image's trial was, bar
     its name: the same invocation, pipes, decoding and limits."""
