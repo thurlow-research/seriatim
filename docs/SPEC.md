@@ -2978,8 +2978,10 @@ command output, and never just says "tests pass".
       left for Docker's error, which is read by line, so a line is kept as soon as it is
       written even while a helper process keeps stderr open, and one that ends with none
       read by the end of its readers' 5 seconds each fails naming the lock, its Docker
-      client's exit status and its first line if any, never with a blank reason, and that
-      reason is never read as the lock in use, whatever the line says; no attempt or look
+      client's exit status and, if its first line has any text once its leading and
+      trailing whitespace is stripped, up to the first 200 characters of that text, never
+      with a blank reason, and that reason is never read as the lock in use, whatever the
+      line says; no attempt or look
       starts at or after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and

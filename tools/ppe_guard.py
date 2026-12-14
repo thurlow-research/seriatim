@@ -1066,7 +1066,8 @@ def _no_error(client: _Client) -> _NoError:
     by the end of its readers' grace: a helper process can keep stderr open past the
     client's exit, so its reader has not returned what was written (#291). Names the lock,
     the Docker client's exit status (the `docker run` process, which may end before any
-    container is made: #293 F2) and its first line, if one was read."""
+    container is made: #293 F2) and, if its first line has any text once its leading and
+    trailing whitespace is stripped, up to the first 200 characters of that text (#293 F4)."""
     first = "".join(client.line).strip()
     said = f", its first line {first[:200]!r}," if first else ""
     return _NoError(

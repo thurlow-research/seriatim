@@ -2739,11 +2739,17 @@ def test_a_lock_not_taken_is_dockers_error(monkeypatch):
 
 @pytest.mark.parametrize(
     ("out", "said"),
-    [("", ""), ("starting\n", ", its first line 'starting',")],
+    [
+        ("", ""),
+        ("   \n", ""),  # a first line of whitespace alone is not quoted
+        ("starting\n", ", its first line 'starting',"),
+        ("  " + "x" * 250 + "  \n", f", its first line {'x' * 200!r},"),  # #293 F4
+    ],
 )
 def test_a_lock_not_taken_with_no_error_says_why(monkeypatch, out, said):
     """#291: a client that ends without the lock and with no error read gives a reason
-    naming its exit status (and its first line, if any), never a blank one."""
+    naming its exit status (and up to the first 200 characters of its first line's text,
+    leading and trailing whitespace stripped, if it has any), never a blank one."""
     monkeypatch.setattr(g.subprocess, "Popen", FakePopen(out, ""))
     assert g._take_lock(PIN, time.monotonic() + 5.0) == (
         f"the Docker client starting its container seriatim-ppe-lock exited 125{said} "
