@@ -2943,13 +2943,15 @@ command output, and never just says "tests pass".
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
       rendered configuration; if Docker lacks it, the first local python image, such as an
-      older checkout's node-a's, tagged or cached by digest alone, whose trial run prints
-      the lock's handshake, a Python 2 image being passed over, so a teardown needs no
-      registry; else the pin, pulled; no network or capabilities; the trials, before the
-      wait and outside its 15 minutes, share one 30 s limit, their launches counted, and a
-      trial still running then is killed, given 30 seconds after the kill to exit, and its
-      image used, as a daemon that slow would start the pin no sooner), so exactly
-      those who can use the daemon can take it. Its stdin is the
+      older checkout's node-a's, tagged or cached by digest alone, whose trial run ends
+      having printed the lock's handshake as its first line, as the lock reads it, a Python
+      2 image being passed over, so a teardown needs no registry; else the pin, pulled; no
+      network or capabilities; the trials, before the wait and outside its 15 minutes,
+      share one 30 s limit, their launches counted, each given an equal share of what is
+      left of it and none started past it; a trial still running at its share proves
+      nothing: its client is killed, given 30 seconds after the kill to exit, and, once the
+      trials end, its container, which has a name of its own, is removed within 30 s), so
+      exactly those who can use the daemon can take it. Its stdin is the
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
       Docker call, its launch counted, is killed by then, or 30 seconds after; an attempt started before it

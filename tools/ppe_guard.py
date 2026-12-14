@@ -776,24 +776,40 @@ LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Py
 LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
 
 
-def _runs_the_lock(image: str, until: float) -> bool | None:
-    """Whether `image` gives the lock's handshake in a trial run in the lock's limits (#283:
-    a cached Python 2 image cannot), or None if the run is still going at `until`, a
-    monotonic time its launch counts against: a stall says nothing of the image."""
-    argv = ("docker", "run", "--rm", "--quiet", *LOCK_RUN, image, "python", "-c", LOCK_HELLO)
+def _runs_the_lock(image: str, until: float, stalled: list[str]) -> bool:
+    """Whether `image`, in a trial run in the lock's limits, ends having given the lock's
+    handshake as its first line, the one `_take_lock` reads (#283: a cached Python 2 image
+    cannot; #288 F2). Only a run that ends counts: one still going at `until`, a monotonic
+    time its launch counts against, proves nothing (#288 F1, F4), so its client is killed
+    and its container's name added to `stalled`, for removal (#288 F5). Its diagnostics go
+    unread and its output is read as bytes, so no undecodable text ends the search (#288 F3)."""
+    name = f"seriatim-ppe-trial-{secrets.token_hex(6)}"  # never the lock's own name
+    argv = ["docker", "run", "--rm", "--quiet", "--name", name, *LOCK_RUN, image, "python"]
+    quiet, pipe = subprocess.DEVNULL, subprocess.PIPE  # a failed image's diagnostic: unread
+    proc = subprocess.Popen([*argv, "-c", LOCK_HELLO], stdin=quiet, stdout=pipe, stderr=quiet)
     try:
-        return run(*argv, capture=True, until=until) == "held\n"
-    except GuardError:
-        return None if time.monotonic() >= until else False
+        out, _ = proc.communicate(timeout=max(until - time.monotonic(), 0))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=30)  # the reap, after the kill
+        stalled.append(name)
+        return False
+    except BaseException:  # Ctrl-C, say: end the client too
+        proc.kill()
+        raise
+    text = out.decode("utf-8", "replace").replace("\r\n", "\n")  # as text mode reads it
+    return text.startswith("held\n")
 
 
 def lock_image() -> str:
     """The lock's image: node-a's rendered digest pin (#250 F44) if Docker has it; else the
-    first local python image that gives the lock's handshake in a trial run, so a teardown
-    needs no registry (#250 F43; `--all` lists one cached by digest alone; #283); else the
-    pin, pulled. The trials share one LOCK_STALE limit, so they take at most that and the
-    30 s reap whatever the cache holds; one still running at the limit ends them and its
-    image is used, as a slow daemon would start the pin no sooner (#283)."""
+    first local python image whose trial run ends having given the lock's handshake, so a
+    teardown needs no registry (#250 F43; `--all` lists one cached by digest alone; #283);
+    else the pin, pulled. The trials share one LOCK_STALE limit, each given an equal share
+    of what is left of it, so a stalled image leaves time for those after it (#288 F4); none
+    starts past the limit. Then the containers of trials that stalled are removed, in
+    LOCK_STALE (#288 F5)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
     if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
@@ -802,12 +818,21 @@ def lock_image() -> str:
         run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
         return pin
     listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
-    local = dict.fromkeys(run(*listing, capture=True).split())  # an id once per tag: once
+    local = list(dict.fromkeys(run(*listing, capture=True).split()))  # an id once per tag
     until = time.monotonic() + LOCK_STALE
-    for image in local:
-        if (ok := _runs_the_lock(image, until)) is None or ok:
-            return image
-    return pin
+    stalled: list[str] = []
+    try:
+        for i, image in enumerate(local):
+            if (now := time.monotonic()) >= until:
+                break  # no trial starts past the limit (#288 F4)
+            if _runs_the_lock(image, now + (until - now) / (len(local) - i), stalled):
+                return image
+        return pin
+    finally:
+        if stalled:  # its client killed, a trial's container may still run (#288 F5)
+            rm = ("docker", "rm", "-f", *stalled)
+            with contextlib.suppress(GuardError):  # gone already, or the daemon stalled
+                run(*rm, capture=True, until=time.monotonic() + LOCK_STALE)
 
 
 def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:

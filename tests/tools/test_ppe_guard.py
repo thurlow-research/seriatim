@@ -2764,17 +2764,42 @@ def test_a_silent_lock_client_is_killed_within_lock_wait(
 PIN = "python:3.12-slim@sha256:" + "a" * 64
 
 
-def _trial(image: str, clock: list[float], until: float) -> str:
-    """What a trial run of the lock's handshake gives in `image` (#283), each taking 4 s on
-    `clock`: a Python 2 image fails on its syntax, `slow` is still starting at `until`, `odd`
-    prints nothing and `noisy` a line before the handshake."""
-    clock[0] += 4
-    if "py2" in image:
-        raise g.GuardError("docker run --rm --quiet ... exited 1: SyntaxError: invalid syntax")
-    if "slow" in image:
-        clock[0] = until
-        raise g.GuardError("docker run --rm --quiet ... ran past its limit")
-    return {"odd": "", "noisy": "Python 3.9 warning\nheld\n"}.get(image[7:], "held\n")
+class _Trial:
+    """A trial run's Docker client (#283, #288) for `docker run ... <image> python -c ...`,
+    on the fake `clock`: each image ends after 4 s, except `slow`, which stalls past any
+    limit until killed, and `late`, which exits 1 as the clock reaches the shared limit.
+    `py2` fails on its syntax; `odd` prints nothing; `noisy` a line before the handshake;
+    `after` one after it (#288 F2); `latin` an undecodable line (#288 F3)."""
+
+    OUT = {
+        "py2": b"",
+        "late": b"",
+        "odd": b"",
+        "noisy": b"Python 3.9 warning\nheld\n",
+        "after": b"held\r\nexiting\n",
+        "latin": b"\xe9t\xe9\n",
+    }
+
+    def __init__(self, argv, clock, seen, *, stdin, stdout, stderr):
+        assert (stdin, stdout, stderr) == (subprocess.DEVNULL, subprocess.PIPE, subprocess.DEVNULL)
+        self.argv, self.clock, self.killed = argv, clock, False
+        self.image = argv[argv.index("python") - 1]
+        seen.append(self)
+
+    def communicate(self, timeout):
+        if self.killed:
+            assert timeout == 30  # the reap, after the kill
+            return b"", None
+        self.limit = self.clock[0] + timeout
+        tail = self.image[7:]
+        if tail == "slow":
+            self.clock[0] = self.limit
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        self.clock[0] = 1000.0 + g.LOCK_STALE if tail == "late" else self.clock[0] + 4
+        return self.OUT.get(tail, b"held\n"), None
+
+    def kill(self):
+        self.killed = True
 
 
 @pytest.mark.parametrize(
@@ -2784,47 +2809,45 @@ def _trial(image: str, clock: list[float], until: float) -> str:
         (False, "sha256:old\nsha256:x\n", "sha256:old", ["sha256:old"]),
         (False, "", PIN, []),
         (1, "", "x", []),
-        # #283: a cached Python 2 image, or one that gives no handshake, listed ahead of a
-        # usable one is passed over; an id listed once per tag is tried once.
+        # #283: a cached Python 2 image, or one that gives no handshake as its first line,
+        # listed ahead of a usable one is passed over; an id listed once per tag is tried once.
         (
             False,
-            "sha256:py2\nsha256:py2\nsha256:odd\nsha256:noisy\nsha256:new\nsha256:z\n",
+            "sha256:py2\nsha256:py2\nsha256:odd\nsha256:noisy\nsha256:latin\nsha256:new\n",
             "sha256:new",
-            ["sha256:py2", "sha256:odd", "sha256:noisy", "sha256:new"],
+            ["sha256:py2", "sha256:odd", "sha256:noisy", "sha256:latin", "sha256:new"],
         ),
         (False, "sha256:py2\nsha256:odd\n", PIN, ["sha256:py2", "sha256:odd"]),  # pulled
-        # A trial still running at the shared limit ends the trials: its image is used.
-        (
-            False,
-            "sha256:py2\nsha256:slow\nsha256:new\n",
-            "sha256:slow",
-            ["sha256:py2", "sha256:slow"],
-        ),
+        # #288 F2: a line after the handshake is the lock's rule too.
+        (False, "sha256:after\nsha256:new\n", "sha256:after", ["sha256:after"]),
+        # #288 F1, F4: a failure as the shared limit ends is no pass, and starts no trial.
+        (False, "sha256:late\nsha256:new\n", PIN, ["sha256:late"]),
+        # #288 F4: a stall at its share leaves the rest to the image after it.
+        (False, "sha256:slow\nsha256:new\n", "sha256:new", ["sha256:slow", "sha256:new"]),
+        (False, "sha256:slow\n", PIN, ["sha256:slow"]),
     ],
 )
 def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     good, monkeypatch, cached, local, image, tried
 ):
     """#250 F43, F44: node-a's rendered pin; if Docker lacks it, a local python image, here
-    cached by digest alone, which the CLI lists only with `--all`; #283: the first one whose
-    trial run, in the lock's limits, gives the lock's handshake, the trials sharing one
-    LOCK_STALE limit."""
+    cached by digest alone, which the CLI lists only with `--all`; #283, #288: the first one
+    whose trial run, in the lock's limits, ends having given the lock's handshake, the trials
+    sharing one LOCK_STALE limit, each given an equal share of what is left of it."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
     config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
-    trials, limits, clock = [], set(), [1000.0]
+    seen, removed, clock = [], [], [1000.0]
     monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
 
     def fake(*cmd, capture=False, until=None):
         if "config" in cmd:
             return json.dumps(config)
-        if cmd[1] == "run":
-            at = cmd.index("python")
-            assert cmd[: at - 1] == ("docker", "run", "--rm", "--quiet", *g.LOCK_RUN)
-            assert cmd[at:] == ("python", "-c", g.LOCK_HELLO) and capture
-            limits.add(until)
-            trials.append(cmd[at - 1])
-            return _trial(cmd[at - 1], clock, until)
+        if cmd[1] == "rm":
+            assert cmd[2] == "-f" and capture and until == clock[0] + g.LOCK_STALE
+            removed.extend(cmd[3:])
+            return ""
         assert until is None
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
@@ -2837,8 +2860,58 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
             g.lock_image()
     else:
         assert g.lock_image() == image
-    assert trials == tried
-    assert limits == ({1000.0 + g.LOCK_STALE} if tried else set())  # one, from the listing
+    assert [t.image for t in seen] == tried
+    names = []
+    for t in seen:
+        at = t.argv.index("--name")
+        assert t.argv[:at] == ["docker", "run", "--rm", "--quiet"]
+        assert t.argv[at + 2 :] == [*g.LOCK_RUN, t.image, "python", "-c", g.LOCK_HELLO]
+        names.append(t.argv[at + 1])
+        assert names[-1].startswith("seriatim-ppe-trial-") and t.limit <= 1000 + g.LOCK_STALE
+    assert len(set(names)) == len(names)  # each trial's own container
+    assert removed == [n for t, n in zip(seen, names, strict=True) if t.killed]  # #288 F5
+    if tried:  # an equal share of the limit at the first launch
+        assert seen[0].limit == 1000 + g.LOCK_STALE / len(dict.fromkeys(local.split()))
+
+
+def test_a_stalled_or_interrupted_trial_s_client_is_killed(monkeypatch):
+    """#288 F4, F5: a trial still running at its limit fails, its client killed and reaped
+    and its container named for removal; a Ctrl-C during a trial kills its client too."""
+    clock, seen = [1000.0], []
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
+    stalled = []
+    assert not g._runs_the_lock("sha256:slow", 1010.0, stalled)
+    assert seen[0].killed and stalled == [seen[0].argv[seen[0].argv.index("--name") + 1]]
+
+    def interrupted(self, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_Trial, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        g._runs_the_lock("sha256:new", 1010.0, stalled)
+    assert seen[1].killed and len(stalled) == 1
+
+
+def test_a_failed_removal_of_stalled_trials_is_no_error(good, monkeypatch):
+    """#288 F5: the removal is bounded and its failure leaves the image chosen."""
+    config = copy.deepcopy(good)
+    config["services"]["node-a"]["image"] = PIN
+    clock, seen = [1000.0], []
+    monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
+
+    def fake(*cmd, capture=False, until=None):
+        if "config" in cmd:
+            return json.dumps(config)
+        if cmd[2:4] == ("inspect", "-f"):
+            raise g.GuardError("docker image inspect ... exited 1: No such image")
+        if cmd[1] == "rm":
+            raise g.GuardError("docker rm -f ... ran past its limit")
+        return "sha256:slow\nsha256:new\n"
+
+    monkeypatch.setattr(g, "run", fake)
+    assert g.lock_image() == "sha256:new"
 
 
 def test_the_lock_s_handshake_is_the_trial_s(monkeypatch):
