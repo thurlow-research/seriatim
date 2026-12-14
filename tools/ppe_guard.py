@@ -598,7 +598,8 @@ def check_key_files(paths: tuple[Path, ...]) -> None:
 
 def run(*cmd: str, capture: bool = False, until: float | None = None) -> str:
     """Run `cmd`, stopping on failure. `until`, a monotonic time, bounds it with its launch
-    counted: it is killed by then, and given 30 seconds after the kill to exit (#287 F3)."""
+    counted: once the launch returns, it is killed by then (a launch that stalls is not cut
+    short), and given 30 seconds after the kill to exit (#287 F3, #292 F1)."""
     if until is None:
         r = subprocess.run(cmd, check=False, capture_output=capture, text=True)
         code, out, err = r.returncode, r.stdout, r.stderr
