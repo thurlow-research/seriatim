@@ -15,6 +15,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import anyio
@@ -616,18 +617,44 @@ def test_only_the_tracked_windows_reset_is_retried(monkeypatch, platform, os_err
     assert _windows_reset(exc) is retried
 
 
-def refused_chat(car, rid: str, key: str) -> httpx.Response:
+def refused(send: Callable[[], httpx.Response], rid: str, retries: int = 2) -> httpx.Response:
     """For a request that should be refused: a refusal sent before the body is read can
-    reach a Windows client as a reset (#122), which alone is retried, as #114's ruling A
-    does, and printed; any other lost reply fails (#250 F9)."""
-    for _ in range(2):
+    reach a Windows client as a reset (#122), which alone is retried, up to `retries` times,
+    as #114's ruling A does, and printed; any other lost reply fails (#250 F9)."""
+    for _ in range(retries):
         try:
-            return chat(car, rid, key)
+            return send()
         except (httpx.ReadError, httpx.WriteError) as exc:
             if not _windows_reset(exc):
                 raise
             print(f"chat {rid}: retried after a reset: {exc!r}")
-    return chat(car, rid, key)
+    return send()
+
+
+@pytest.mark.parametrize(("resets", "retries", "answered"), [(1, 1, True), (2, 1, False)])
+def test_refused_retries_at_most_its_budget(monkeypatch, resets, retries, answered):
+    """#254 F3: with one retry, one tracked Windows reset is retried and two fail."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls = []
+
+    def send() -> httpx.Response:
+        calls.append(1)
+        if len(calls) <= resets:
+            exc = httpx.ReadError("lost")
+            exc.__cause__ = ConnectionResetError(10054, "reset")
+            raise exc
+        return httpx.Response(503)
+
+    if answered:
+        assert refused(send, "f3", retries=retries).status_code == 503
+    else:
+        with pytest.raises(httpx.ReadError):
+            refused(send, "f3", retries=retries)
+    assert len(calls) == min(resets + 1, retries + 1)
+
+
+def refused_chat(car, rid: str, key: str) -> httpx.Response:
+    return refused(lambda: chat(car, rid, key), rid)
 
 
 @pytest.mark.td("AS5")
@@ -712,17 +739,24 @@ STEPS = (
 
 
 class PausingFs(state.RealFs):
-    """The real file system, paused at the step `pause_at` names until `release` is set."""
+    """The real file system, paused at the step `pause_at` names until `release` is set.
+    `trail` records when each step began, to show where a write that never paused stalled."""
 
     def __init__(self) -> None:
         self.pause_at: str | None = None
         self.paused = threading.Event()
         self.release = threading.Event()
+        self.trail: list[tuple[str, float]] = []
 
     def _step(self, name: str) -> None:
+        self.trail.append((name, time.perf_counter()))
         if name == self.pause_at:
             self.paused.set()
             assert self.release.wait(WAIT_S)
+
+    def exists(self, path):  # type: ignore[no-untyped-def]
+        self._step("exists")  # never a pause point: recorded only
+        return super().exists(path)
 
     def open_excl(self, path, mode):  # type: ignore[no-untyped-def]
         self._step("open_excl")
@@ -777,20 +811,64 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         return result
 
     gate.try_acquire = recording  # type: ignore[method-assign]
+    write, set_offline, set_online = switch._write, switch.set_offline, switch.set_online
+
+    def timed_write(new: state.AdminState) -> state.WriteResult:
+        fs.trail.append(("_write", time.perf_counter()))  # anyio's thread entered _write
+        result = write(new)
+        fs.trail.append((f"_write -> {type(result).__name__}", time.perf_counter()))
+        return result
+
+    async def timed_offline(*args):  # type: ignore[no-untyped-def]
+        fs.trail.append(("set_offline", time.perf_counter()))  # the route called the switch
+        return await set_offline(*args)
+
+    async def timed_online(*args):  # type: ignore[no-untyped-def]
+        fs.trail.append(("set_online", time.perf_counter()))
+        return await set_online(*args)
+
+    switch._write = timed_write  # type: ignore[method-assign]
+    switch.set_offline = timed_offline  # type: ignore[method-assign]
+    switch.set_online = timed_online  # type: ignore[method-assign]
+
+    def trail() -> list[tuple[str, float]]:
+        return [(n, round(t - began, 3)) for n, t in list(fs.trail)]
+
     # Each step paused once in an `offline` call and once in the `online` call after it.
     runs = [(step, going_offline) for step in STEPS for going_offline in (True, False)]
     for i, (step, going_offline) in enumerate(runs):
         before = switch.state.revision
         fs.pause_at, fs.paused, fs.release = step, threading.Event(), threading.Event()
+        fs.trail.clear()
+        began = time.perf_counter()
         replies: list[httpx.Response] = []
-        path = OFFLINE if going_offline else ONLINE
-        worker = threading.Thread(
-            target=lambda p=path, n=i, r=replies: r.append(
-                call(car, "POST", p, f"as3-{n}", keys.admin)
-            )
-        )
+        errors: list[httpx.HTTPError] = []  # kept for the message, not raised in the thread
+
+        def run(
+            p: str = OFFLINE if going_offline else ONLINE,
+            n: int = i,
+            r: list[httpx.Response] = replies,
+            e: list[httpx.HTTPError] = errors,
+        ) -> None:
+            try:
+                r.append(call(car, "POST", p, f"as3-{n}", keys.admin))
+            except httpx.HTTPError as exc:
+                e.append(exc)
+
+        worker = threading.Thread(target=run)
         worker.start()
-        assert fs.paused.wait(WAIT_S), step
+        if not fs.paused.wait(WAIT_S):
+            # Where the call stalled (Windows run 49191853444): wait again on the file system's
+            # side, not the client's (#254 F5), so a late pause shows apart from a hung step.
+            first = trail()
+            late = fs.paused.wait(WAIT_S)
+            second = trail()
+            fs.release.set()
+            worker.join(WAIT_S)
+            pytest.fail(
+                f"{step}: no pause in {WAIT_S}s: {first}; paused {late} {WAIT_S}s later: "
+                f"{second}; client: {errors}"
+            )
         want_during = "NODE_OFFLINE" if not going_offline else None
         probe = chat if want_during is None else refused_chat
         during = probe(car, f"as3-during-{i}", keys.infer)
@@ -802,7 +880,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
             assert during.json()["error_code"] == want_during, step
         fs.release.set()
         worker.join(WAIT_S)
-        assert replies and replies[0].status_code == 200, step
+        assert replies and replies[0].status_code == 200, (step, trail(), errors)
         assert switch.state.revision == before + 1
         after = (refused_chat if going_offline else chat)(car, f"as3-after-{i}", keys.infer)
         if going_offline:
@@ -831,7 +909,9 @@ def test_the_lifespan_reads_the_state_before_serving(fake_ollama, tmp_path, cont
     server = ThreadServer(app, reserve_socket(), lifespan="on").start()
     try:
         url = f"http://{LOOPBACK}:{server.port}"
-        resp = httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S)
+        resp = refused(  # one tracked retry (#254 F3)
+            lambda: httpx.post(url + "/api/chat", content=CHAT, timeout=WAIT_S), "as11", retries=1
+        )
         assert resp.json()["error_code"] == "NODE_OFFLINE"
         status_doc = httpx.get(url + "/seriatim/status", timeout=WAIT_S).json()
         contract_schemas["NodeStatus"].validate(status_doc)  # with `date-time` checked

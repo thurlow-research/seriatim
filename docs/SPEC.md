@@ -3113,7 +3113,28 @@ command output, and never just says "tests pass".
       its §9 row gives it, and the reviewer sends back a PR that doesn't discharge exactly
       those IDs, or a single-PR slice that adds files its ADR-001 §10 row names while the
       TD still says `no`. The TD's slice comes from
-      its file name (`TD-slice-1.md` is S1), and a TD whose slice has no §10 row fails.
+      its file name (`TD-slice-1.md` is S1), and a TD whose slice has no row in §10's
+      slice-plan table fails; a row in another table, elsewhere in the ADR, in a fenced
+      code block or in an HTML comment doesn't count (#254). The plan table is the one
+      after the line `<!-- slice-plan -->`, which the ADR holds exactly once, at column 0,
+      outside code and comments, in §10 (no heading of level 1 or 2, at any indent or in a
+      list or quote, between `## 10. ` and it). Then come one blank line (spaces and tabs
+      only, or a one-line comment), the `| slice |` header and a GFM delimiter row with as
+      many cells, with only spaces and tabs around each cell's dashes, all at column 0, and
+      the rows end at a blank line or the end of the file. Both blanks are read as written:
+      after the marker only a one-line comment may stand for the blank line, after the rows
+      a fence or any comment fails, and so does a line of only `|` (with spaces, tabs,
+      `\v` or `\f`), which ends a GFM table early. A row names its slice by a first cell
+      that, trimmed of spaces and tabs, starts `**S<N>**`. Exactly one line reads as a
+      `10.` heading (`10.` then a space, a tab or the line's end, so `10.1` is another
+      section), at any level or indent or in a list or quote, and it is `## 10. ` at
+      column 0. The check reads a strict subset of Markdown and fails closed outside it:
+      outside a fence, a fence that doesn't start at column 0 (indented, in a list item or
+      in a quote; a backtick run with a backtick after it is inline code, not a fence), an
+      HTML tag or autolink starting a line other than a comment, `<!--`
+      anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
+      straight under a line of text fails; the tag and underline rules read a line after
+      any indent, quote or list marker, so they hold in a list or quote too.
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
       `tests/conftest.py`: the ubuntu `test` leg
@@ -3137,11 +3158,16 @@ command output, and never just says "tests pass".
     - **Obligations can't silently shrink** (pull requests only), against the base commit:
       - an ID that disappears fails unless the PR body has a line
         `TD-ID-REMOVED: <ID> - <reason>`;
+      - so does an ID that an enforced base TD lists and the PR moves into a TD at
+        `Enforced: no`, even while its test passes, since a later PR could drop the test
+        unseen (#254);
       - a TD that is `Enforced: yes` on the base and turns `no`, or is deleted, fails unless
         the PR body has a line `TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>`.
 
       The separator may be ` - ` or ` — `. The human-proxy confirms each waiver at review.
-      The PR body reaches the script only through `env:`. The job reads the pull
+      The PR body reaches the script only as the file `gh api` wrote, whose path the step
+      exports as `PR_BODY_FILE`: never interpolated into a command, and never as an
+      environment value, which a long body overflows (#254). The job reads the pull
       request's current body from the API when it runs, not the event's copy, so after
       adding a waiver line, re-running the failed jobs of the head's run re-checks it
       (`ci.yml` doesn't run on `edited`, so a body edit never starts a second run; #239).
