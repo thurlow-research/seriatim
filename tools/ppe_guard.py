@@ -825,12 +825,10 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()  # stdin's end removes the container
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:  # a client that will not exit: end it
+        if proc.poll() is None:  # past the limit already: no wait before the kill (#287 F5)
             proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=30)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=30)  # the reap, after the kill
         return f"its container {LOCK_NAME} took it after the wait for it, so it was let go"
     if line == ["held\n"]:
         return proc

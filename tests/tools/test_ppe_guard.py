@@ -2400,6 +2400,7 @@ class LateHeldPopen:
         self.clock, self.launch, self.ack, self.stuck = clock, launch, ack, stuck
         self.waits: list[float] = []
         self.killed = False
+        self.events: list[str] = []  # the order of the closes and the kill
 
     def __call__(self, argv, **kw):
         self.clock[0] += self.launch
@@ -2414,17 +2415,23 @@ class LateHeldPopen:
 
             def close(self):
                 self.closed = True
+                popen.events.append("close")
 
         self.stdin, self.stdout, self.stderr = Stream(), Stream(), Stream()
         return self
 
+    def poll(self):
+        return None if self.stuck and not self.killed else 0
+
     def kill(self):
-        assert self.stuck, "a client that said `held` and exits is let go, not killed"
-        self.killed = True
+        assert self.stuck, "a client that has exited by the poll is not killed"
+        self.killed, self.killed_at = True, self.clock[0]
+        self.events.append("kill")
 
     def wait(self, timeout):
         self.waits.append(timeout)
         if self.stuck and not self.killed:
+            self.clock[0] += timeout  # a wait before the kill spends the clock (#287 F5)
             raise subprocess.TimeoutExpired("docker", timeout)
 
 
@@ -2437,7 +2444,8 @@ LET_GO = "its container seriatim-ppe-lock took it after the wait for it, so it w
 def test_a_lock_held_after_its_limit_is_let_go(monkeypatch, ack, stuck, held):
     """#287 F2: an attempt at 899.5 with its limit at 930, a 1s launch, then `held` `ack`s
     into the read: at 930.0 it holds the lock; at 930.25, too late, it is let go (its stdin
-    closed, so the container goes) and the attempt fails. A client `stuck` then is killed."""
+    closed, so the container goes) and the attempt fails. A client `stuck` then is killed
+    at once, at 930.25, with no wait before the kill (#287 F5); the reap comes after it."""
     clock = [899.5]
     monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(g.subprocess, "Popen", popen := LateHeldPopen(clock, 1.0, ack, stuck))
@@ -2447,7 +2455,10 @@ def test_a_lock_held_after_its_limit_is_let_go(monkeypatch, ack, stuck, held):
     else:
         assert got == LET_GO
         assert popen.stdin.closed and popen.stdout.closed and popen.stderr.closed
-        assert (popen.waits, popen.killed) == ([30, 30] if stuck else [30], stuck)
+        assert (popen.waits, popen.killed) == ([30], stuck)
+        assert popen.events == ["close"] * 3 + (["kill"] if stuck else [])
+        if stuck:
+            assert popen.killed_at == 930.25
 
 
 def test_a_slow_launch_leaves_a_silent_client_no_extra_wait(monkeypatch):
