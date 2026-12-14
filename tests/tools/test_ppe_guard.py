@@ -2343,7 +2343,7 @@ def test_no_attempt_follows_a_look_or_poll_that_ends_past_the_wait(
     assert g.main(["down", "--ci"]) == 1
     assert "has held this daemon's PPE lock" in capsys.readouterr().err
     assert daemon_lock.takes == 1 and docker.compose_verbs() == []
-    assert clock[0] == 900.0 if returns_at < 900 else clock[0] == returns_at
+    assert clock[0] == max(returns_at, 900.0)  # stopped where the look or the poll ended
 
 
 def test_a_docker_call_past_its_timeout_is_killed_and_stops():
