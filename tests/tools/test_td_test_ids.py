@@ -218,8 +218,8 @@ def test_plan_slices_reads_a_gfm_table_after_a_blank_line():
         ADR.replace("|---|---|", "|---|"),
         ADR.replace("|---|---|", "|---|-x-|"),
         # #254 F2: GitHub renders a paragraph when a delimiter cell holds U+00A0.
-        ADR.replace("|---|---|", "|--- |---|"),
-        ADR.replace("|---|---|", "| ---|---|"),
+        ADR.replace("|---|---|", "|---\u00a0|---|"),
+        ADR.replace("|---|---|", "|\u00a0---|---|"),
         ADR.replace("| slice |", "  | slice |"),
         ADR.replace("|---|", "  |---|"),
         ADR.replace(TABLE, "| term | x |\n|---|---|"),
@@ -267,7 +267,16 @@ def test_plan_slices_ignores_headings_in_fences(fence):
 
 @pytest.mark.parametrize(
     "over, under",
-    [("Archive", "======="), ("#254 Appendix", "---"), ("- a note", "---"), ("| x |", "-")],
+    [
+        ("Archive", "======="),
+        ("#254 Appendix", "---"),
+        ("- a note", "---"),
+        ("| x |", "-"),
+        # Self-review (#254 F4): an underline in a quote or list item is refused the same way.
+        ("> Aside", "> ---"),
+        ("> Aside", "> ==="),
+        ("- a\n\n  - Aside", "    ---"),
+    ],
 )
 def test_plan_slices_refuses_setext_underlines(over, under):
     # Readers may see a setext heading, or a break: the gate refuses to guess (#254 F6).
@@ -307,6 +316,7 @@ def test_plan_slices_refuses_nested_fences_and_other_html():
         with pytest.raises(td_test_ids.CheckError, match=r"ADR-001:\d+: a fence must start"):
             td_test_ids.plan_slices("# ADR\n\n" + bad + ADR)
     html = ("text <!-- x -->", "<pre>", "<details>", "</div>", "<?x", "<https://x.test>")
+    html += ("> <h2>Aside</h2>", "- <h1>Aside</h1>")  # self-review (#254 F4): in containers
     for bad in html + ("    <!-- example -->",):
         with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: an HTML tag or autolink"):
             td_test_ids.plan_slices("# ADR\n\n" + bad + "\n" + ADR)

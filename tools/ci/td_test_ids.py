@@ -77,6 +77,7 @@ PREFIX = r"(?:[ \t]|>|(?:[-*+]|[0-9]{1,9}[.)])[ \t])"
 SECTION_10_RE = re.compile(f"^{PREFIX}*#{{1,6}}[ \\t]+10\\.")  # any container (#254 F2)
 # An H1 or H2 at any indent or in any container ends §10 for the marker (#254 F4).
 H1_H2_RE = re.compile(f"^{PREFIX}*#{{1,2}}(?:[ \\t]|$)")
+PREFIX_RE = re.compile(f"^{PREFIX}*")
 PLAN_MARK = "<!-- slice-plan -->"
 SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 NESTED_FENCE_RE = re.compile(f"^{PREFIX}+(?:`{{3,}}|~{{3,}})")
@@ -190,9 +191,10 @@ def blocks(text: str) -> list[str]:
 
     The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3):
     outside a fence, a fence that doesn't start at column 0 (indented, in a list item or in
-    a quote), an HTML tag or autolink starting a line other than a comment, a '<!--'
-    anywhere but the start of a line, a '<' after a comment's '-->', or
-    '---' or '===' straight under a line of text raises rather than being guessed at. A
+    a quote), an HTML tag or autolink starting a line (after any indent, quote or list
+    marker) other than a top-level comment, a '<!--' anywhere but the start of a line, a
+    '<' after a comment's '-->', or '---' or '===' straight under a line of text, in a
+    container or not, raises rather than being guessed at. A
     closing fence uses the opener's character, is at least as long and has nothing after
     it; a backtick opener's info string has no backtick. A comment block runs to the line
     holding '-->', or to the end of the file. Lines split at LF, CRLF or CR only, as
@@ -215,18 +217,29 @@ def blocks(text: str) -> list[str]:
             raise CheckError(f"ADR-001:{n}: a fence must start at column 0 (REQ-63)")
         elif block.startswith("<!--"):
             comment, line = still_open(block[2:], n), line if line == PLAN_MARK else ""
-        elif HTML_RE.match(block) or "<!--" in line:
+        elif HTML_RE.match(inner(line)) or "<!--" in line:
             raise CheckError(
                 f"ADR-001:{n}: an HTML tag or autolink, or a '<!--' other than a comment "
                 "block, outside the Markdown the gate reads (REQ-63)"
             )
-        elif SETEXT_RE.match(line) and out and out[-1].strip() and not level(out[-1]):
+        elif SETEXT_RE.match(inner(line)) and out and under_text(out[-1]):
             raise CheckError(
                 f"ADR-001:{n}: '---' or '===' straight under text (a setext heading or a "
                 "break); put a blank line above it (REQ-63)"
             )
         out.append(line)
     return out
+
+
+def inner(line: str) -> str:
+    """The line without any indent, quote or list-item prefix (#254 self-review: a setext
+    underline or HTML in a list item or quote is refused as at the top level)."""
+    return PREFIX_RE.sub("", line, count=1)
+
+
+def under_text(above: str) -> bool:
+    """Whether a '---' or '===' under `above` could underline it as a setext heading."""
+    return bool(inner(above).strip()) and not level(inner(above))
 
 
 def level(line: str) -> int:

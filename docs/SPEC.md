@@ -3128,7 +3128,8 @@ command output, and never just says "tests pass".
       outside a fence, a fence that doesn't start at column 0 (indented, in a list item or
       in a quote), an HTML tag or autolink starting a line other than a comment, `<!--`
       anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
-      straight under a line of text fails.
+      straight under a line of text fails; the tag and underline rules read a line after
+      any indent, quote or list marker, so they hold in a list or quote too.
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
       `tests/conftest.py`: the ubuntu `test` leg
