@@ -1046,11 +1046,24 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
             _end(client)
             return client.error() or late  # Docker's error, if it gave one by then
         _end(client)
-        return client.error()
+        return client.error() or _no_error(client)  # never blank (#291)
     except BaseException:  # a Ctrl-C: end the client too, if it was made (#288 F12)
         if client is not None:
             _end(client)
         raise
+
+
+def _no_error(client: _Client) -> str:
+    """Why an attempt that ended without the lock failed, when no error from Docker was read
+    by the end of its readers' grace: a helper process can keep stderr open past the
+    client's exit, so its reader has not returned what was written (#291). Names the exit
+    status and the first line, if one was read."""
+    first = "".join(client.line).strip()
+    said = f", its first line {first[:200]!r}," if first else ""
+    return (
+        f"its container {LOCK_NAME} exited {client.proc.poll()}{said} without taking "
+        "it, and no error from Docker was read in time"
+    )
 
 
 def _lock_state(until: float) -> str:

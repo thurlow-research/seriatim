@@ -2975,7 +2975,9 @@ command output, and never just says "tests pass".
       may still take the lock up to 30 seconds after it, and one that says it holds the
       lock any later lets it go at once, its client killed if still running, and fails; one whose
       first line is not the handshake has its stdin ended at once and is given only the time
-      left for Docker's error; no attempt or look starts at or
+      left for Docker's error, and one that ends with none read by the end of its readers'
+      5 seconds (a helper can keep stderr open) fails naming its exit status and first
+      line, never with a blank reason; no attempt or look starts at or
       after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and

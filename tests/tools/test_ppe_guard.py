@@ -2733,6 +2733,63 @@ def test_a_lock_not_taken_is_dockers_error(monkeypatch):
     assert g._take_lock(PIN, time.monotonic() + 5.0) == CONFLICT
 
 
+@pytest.mark.parametrize(
+    ("out", "said"),
+    [("", ""), ("starting\n", ", its first line 'starting',")],
+)
+def test_a_lock_not_taken_with_no_error_says_why(monkeypatch, out, said):
+    """#291: a client that ends without the lock and with no error read gives a reason
+    naming its exit status (and its first line, if any), never a blank one."""
+    monkeypatch.setattr(g.subprocess, "Popen", FakePopen(out, ""))
+    assert g._take_lock(PIN, time.monotonic() + 5.0) == (
+        f"its container seriatim-ppe-lock exited 125{said} without taking it, "
+        "and no error from Docker was read in time"
+    )
+
+
+class HeldOpen(io.StringIO):
+    """A stderr whose writer a helper process still holds: its read waits for more, or
+    the end, and gets neither until `free` is set (#291)."""
+
+    def __init__(self):
+        super().__init__()
+        self.free = threading.Event()
+
+    def read(self, size=-1):
+        self.free.wait(10)
+        return ""
+
+
+def test_a_lock_not_taken_with_stderr_held_open_says_why(monkeypatch):
+    """#291: the client exits, but its stderr reader is still waiting when its grace (spent
+    at once here) ends, as when a helper keeps the pipe open: the reason is still given,
+    and the reader closes the pipe once it ends."""
+    popen, stderr = FakePopen("starting\n"), HeldOpen()
+    real = popen.__call__
+
+    def started(argv, **kw):
+        real(argv, **kw)
+        popen.stderr = stderr
+        return popen
+
+    class Spent(threading.Thread):
+        def join(self, timeout=None):
+            if timeout == 5:  # the grace, spent: the helper keeps the pipe open
+                return
+            super().join(timeout)
+
+    monkeypatch.setattr(g.subprocess, "Popen", started)
+    monkeypatch.setattr(g.threading, "Thread", Spent)
+    got = g._take_lock(PIN, time.monotonic() + 5.0)
+    assert got.startswith("its container seriatim-ppe-lock exited 125, its first line")
+    assert not stderr.closed  # left to its reader
+    stderr.free.set()  # the helper ends: the reader returns and closes the pipe
+    deadline = time.monotonic() + 10
+    while not stderr.closed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert stderr.closed
+
+
 class SilentPopen:
     """A `docker run` client that prints `first` (or nothing) and stays open until killed
     (#250 F46)."""
