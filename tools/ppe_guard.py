@@ -811,10 +811,13 @@ class _Client:
                 stdout.close()  # its reader closes it, at its end (#288 F16)
 
     def read_err(self) -> None:
+        """Read by line, not by LOCK_LINE characters: a line is kept as soon as it is
+        written, even while a helper process keeps the pipe open, where a read of a fixed
+        size would wait for more, or the end, and keep nothing (#291)."""
         stderr, size = cast(IO[str], self.proc.stderr), 0
         try:
             with contextlib.suppress(OSError, ValueError):
-                while chunk := stderr.read(LOCK_LINE):
+                while chunk := stderr.readline(LOCK_LINE):
                     if size < LOCK_LINE:
                         self.err.append(chunk[: LOCK_LINE - size])
                     size += len(chunk)
@@ -1046,11 +1049,32 @@ def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
             _end(client)
             return client.error() or late  # Docker's error, if it gave one by then
         _end(client)
-        return client.error()
+        return client.error() or _no_error(client)  # never blank (#291)
     except BaseException:  # a Ctrl-C: end the client too, if it was made (#288 F12)
         if client is not None:
             _end(client)
         raise
+
+
+class _NoError(str):
+    """A reason the guard gave, not Docker's error: whatever it quotes, it never reads as
+    the lock in use, so it never starts a wait for a lock that may be free (#293 F1)."""
+
+
+def _no_error(client: _Client) -> _NoError:
+    """Why an attempt that ended without the lock failed, when no error from Docker was read
+    by the end of its readers' grace: a helper process can keep stderr open past the
+    client's exit, so its reader has not returned what was written (#291). Names the lock,
+    the Docker client's exit status (the `docker run` process, which may end before any
+    container is made: #293 F2) and, if its first line has any text once its leading and
+    trailing whitespace is stripped, up to the first 200 characters of that text (#293 F4)."""
+    first = "".join(client.line).strip()
+    said = f", its first line {first[:200]!r}," if first else ""
+    return _NoError(
+        f"the Docker client starting its container {LOCK_NAME} exited "
+        f"{client.proc.poll()}{said} without taking it, and no error from Docker was read "
+        "in time"
+    )
 
 
 def _lock_state(until: float) -> str:
@@ -1101,7 +1125,7 @@ def lifecycle_lock():
         overdue(now)  # no attempt past it, after a late look or the last poll (#282)
         if not isinstance(got := _take_lock(image, now + left(now)), str):
             break  # held by `now + left(now)`: the deadline, or LOCK_STALE after (#282)
-        if "is already in use" not in got:
+        if isinstance(got, _NoError) or "is already in use" not in got:  # #293 F1
             raise GuardError(f"cannot take the PPE lock: {got}")
         now = time.monotonic()
         overdue(now)  # no look past it, and the look is timed from this checked reading
