@@ -2940,9 +2940,12 @@ command output, and never just says "tests pass".
       creates the volume, when it is missing, with the label `org.seriatim.ppe.first-init`
       and the configured driver, and runs `seriatim-node init-state` in it, so the sidecar
       starts online. `up` creates the containers with none started, runs the first-init step
-      in a one-off container with node-a's mounts, image and environment, no network and no
-      capabilities, and only then starts them, so no sidecar runs, and no admin write can
-      land, between `init-state`'s check and its write; `purge` deletes it. `up`, `down` and `purge` each take the Docker
+      in a one-off container (`seriatim-ppe-first-init`) with node-a's mounts, image and
+      environment, no network and no capabilities, and only then starts them, so no sidecar
+      runs, and no admin write can land, between `init-state`'s check and its write. Its
+      mounts come by `--volumes-from`, which cannot copy a tmpfs mount, so node-a's tmpfs
+      lock directory uses Compose's `tmpfs` key and a tmpfs `volumes` entry on node-a is
+      refused; `purge` deletes the volume. `up`, `down` and `purge` each take the Docker
       daemon's PPE lock just after their endpoint check and hold it to their end, so one
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
@@ -3003,13 +3006,13 @@ command output, and never just says "tests pass".
       capability dropped, can neither use nor change. The sidecar must mount it, writable
       and whole, at its state directory, with nothing else mounted there or below it, so the volume
       whose label `up` reads is the storage the first-init step writes. `up` gives Compose the volume as
-      external, so if it is removed outside the lock before `compose up`, `compose up` fails
+      external, so if it is removed outside the lock before `compose create`, `compose create` fails
       instead of making one without the label. If it is removed after Compose's
       check, Docker makes it again when it creates the sidecar's container, with no labels
       at all. A volume's name alone says nothing of where it came from, so a volume or
       network with no labels, or another Compose project's, is never taken as the
       project's: `up`, `down` and `purge` refuse one that exists when they begin. If the
-      sidecar mounts one after `compose up` (Docker's replacement at the mount, or one
+      sidecar mounts one after `compose create` (Docker's replacement at the mount, or one
       that `docker volume create` reused, as Docker does for an existing name: nothing
       tells the two apart), `up` removes the sidecar's container and stops, and never
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until

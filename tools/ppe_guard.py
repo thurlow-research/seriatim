@@ -139,10 +139,11 @@ NONCE = re.compile(r"[0-9a-f]{16}")  # FIRST_INIT_LABEL's value: one per volume 
 PENDING_MARK = f"{STATE_NAME}-first-init-"
 PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
+FIRST_INIT_NAME = f"{PROJECT}-first-init"  # the one-off first-init container (#284)
 
 
 def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
-    """The program `up` runs in node-a, in one exec, so the record lands in the volume
+    """The program `up` runs with node-a's mounts, in one run, so the record lands in the volume
     init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
     created and whose pending mark exists. It prints `kept` (the record is there) or
     `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
@@ -183,7 +184,7 @@ print("initialised")
 """
 
 
-# Run with `docker exec` in the node-a container `compose ps` named (#250 F18).
+# Run with the mounts of the node-a container `compose ps` named (#250 F18; first_init_run).
 FIRST_INIT = ("python", "-c", first_init_script(STATE_DIR, INIT_STATE_ARGS))
 MODELS = ("qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m")  # no `ollama cp` aliases
 MAX_CPUS = 4.0
@@ -210,6 +211,7 @@ SERVICE_KEYS = frozenset(
         "networks",
         "ports",
         "scale",
+        "tmpfs",  # a fresh in-memory filesystem, no host path; state_mount_refusals checks it
         "volumes",
     }
 )
@@ -424,11 +426,23 @@ def namespace_refusals(config: dict) -> list[str]:
 def state_mount_refusals(config: dict) -> list[str]:
     """node-a must mount the state volume, writable and whole, at its state directory, with
     no other mount there or below it: `up` reads the volume's labels and runs the first-init
-    step in node-a, so the two must be the same storage (#250 F32)."""
+    step with node-a's mounts, so the two must be the same storage (#250 F32). Its tmpfs
+    mounts use the `tmpfs` key, never a `volumes` entry, which `--volumes-from` cannot copy
+    to the first-init step (#284); the key's targets count as mounts here too."""
     node_a = (config.get("services") or {}).get("node-a") or {}
     here = PurePosixPath(STATE_DIR)
+    tmpfs = node_a.get("tmpfs") or []
+    tmpfs = [tmpfs] if isinstance(tmpfs, str) else list(tmpfs)
+    entries = list(node_a.get("volumes") or [])
+    out = []
+    if any(isinstance(v, dict) and v.get("type") == "tmpfs" for v in entries):
+        out.append(
+            "node-a: a tmpfs mount must use the `tmpfs` key, not `volumes`, which "
+            "`docker run --volumes-from` cannot copy to the first-init step"
+        )
+    entries += [{"type": "tmpfs", "target": str(t).partition(":")[0]} for t in tmpfs]
     mounts = []
-    for v in node_a.get("volumes") or []:
+    for v in entries:
         if not isinstance(v, dict):  # short form, `source:target[:mode]` (or a bare target)
             parts = str(v).split(":")
             v = {"type": "bind", "target": parts[1] if len(parts) > 1 else parts[0]}
@@ -448,12 +462,12 @@ def state_mount_refusals(config: dict) -> list[str]:
         and not (mounts[0].get("volume") or {}).get("subpath")
         and STATE_VOLUME in (config.get("volumes") or {})
     )
-    if ok:
-        return []
-    return [
-        f"node-a: it must mount the volume {STATE_VOLUME}, writable and whole, at {STATE_DIR}, "
-        "and nothing else there or below it"
-    ]
+    if not ok:
+        out.append(
+            f"node-a: it must mount the volume {STATE_VOLUME}, writable and whole, at "
+            f"{STATE_DIR}, and nothing else there or below it"
+        )
+    return out
 
 
 def _host_path(what: str, path: str, root: Path, where: str = "ppe/") -> list[str]:
@@ -667,7 +681,7 @@ def create_state_volume(config: dict) -> None:
     """Create node-a's state volume if it is missing, with Compose's labels and
     FIRST_INIT_LABEL, so an `up` cut short before the record leaves a volume the next `up`
     finishes (#250 F14), and the checked driver, no `driver_opts` (#250 F19, F33). Its labels,
-    read after `compose up`, decide what it is, not this call (#250 F23). Its pending mark
+    read after `compose create`, decide what it is, not this call (#250 F23). Its pending mark
     is made first (#250 F30)."""
     name = STATE_NAME
     if name in existing("volume"):
@@ -723,7 +737,9 @@ def first_init_run(container: str, arg: str) -> tuple[str, ...]:
     taken from its container, which is created and not started, so no sidecar can write the
     state while init-state runs (#284; init-state is an install step for a stopped sidecar).
     `--volumes-from` names the container, so the run fails once it is gone (#250 F18). It has
-    no network and no capabilities, and is removed when it ends."""
+    no network and no capabilities, and is removed when it ends. The image's entrypoint is
+    cleared, as `docker exec` ignored it. Its fixed name means a second one, from an `up`
+    that overlaps a killed one's still-running step, fails rather than racing it."""
     out = run(
         "docker",
         "inspect",
@@ -737,11 +753,16 @@ def first_init_run(container: str, arg: str) -> tuple[str, ...]:
         env = json.loads(env_json)
     except ValueError:
         env = None
-    if not image or not isinstance(env, list) or not all(isinstance(e, str) for e in env):
+    if not image or not isinstance(env, list):
+        env = None
+    elif not all(isinstance(e, str) and "=" in e for e in env):
+        env = None  # `--env NAME` alone would copy the guard's own value of NAME
+    if env is None:
         raise GuardError(f"node-a's container {container} was inspected as {out!r}")
     flags = [arg for e in env for arg in ("--env", e)]
     return (
-        "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+        "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--entrypoint", "",
+        "--network", "none", "--cap-drop", "ALL",
         "--volumes-from", container, *flags, image, *FIRST_INIT, arg,
     )  # fmt: skip
 
@@ -1247,11 +1268,9 @@ def _up() -> None:
     try:
         print("ppe: the effective configuration passed the guard", flush=True)
         check_unchanged(effective, digest)
-        # Last before `compose up`, so a refusal above leaves a running PPE's keys and
+        # Last before `compose create`, so a refusal above leaves a running PPE's keys and
         # keys.json as they were.
         write_keys(PPE_DIR, DATA_DIR)
-        # Recreated, so node-a reads the keys just written (it reads them only at its start);
-        # orphans removed, so an older PPE's fwd-a doesn't outlive this file.
         create_state_volume(config)
         # Created, not started: no sidecar runs, so none can write the state, until the first
         # initialisation below has finished (#284). Recreated, so node-a reads the keys just

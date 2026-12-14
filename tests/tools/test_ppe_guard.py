@@ -717,7 +717,8 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     assert order == sorted(order)
     env = [a for e in NODE_ENV for a in ("--env", e)]
     assert first_init == (
-        "docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+        "docker", "run", "--rm", "--name", "seriatim-ppe-first-init", "--entrypoint", "",
+        "--network", "none", "--cap-drop", "ALL",
         "--volumes-from", "node-a-1", *env, IMAGE_ID, *g.FIRST_INIT, "new",
     )  # fmt: skip
     assert docker.recorded and docker.written and docker.labelled
@@ -764,7 +765,15 @@ def test_no_sidecar_runs_while_a_first_init_is_finished(isolated, good, monkeypa
 
 @pytest.mark.parametrize(
     "answer",
-    ["", "\n", f"{IMAGE_ID}\tnot json\n", "\t[]\n", f"{IMAGE_ID}\t[1]\n", f"{IMAGE_ID}\t{{}}\n"],
+    [
+        "",
+        "\n",
+        f"{IMAGE_ID}\tnot json\n",
+        "\t[]\n",
+        f"{IMAGE_ID}\t[1]\n",
+        f"{IMAGE_ID}\t{{}}\n",
+        f'{IMAGE_ID}\t["PATH"]\n',  # `--env PATH` would copy the guard's own PATH
+    ],
 )
 def test_an_unreadable_node_a_container_stops_up(isolated, good, monkeypatch, capsys, answer):
     """#284: the first-init run takes node-a's image and environment from its container; an
@@ -1488,9 +1497,19 @@ def test_node_a_must_mount_the_state_volume_at_its_state_directory(good, ppe, ed
     config = copy.deepcopy(good)
     edit(config[S]["node-a"]["volumes"][0])
     problems = refused(config, ppe)
+    # A tmpfs entry is also refused as a `volumes` entry (#284).
+    tmpfs = config[S]["node-a"]["volumes"][0]["type"] == "tmpfs"
     assert problems == [
+        *(
+            [
+                "node-a: a tmpfs mount must use the `tmpfs` key, not `volumes`, which "
+                "`docker run --volumes-from` cannot copy to the first-init step"
+            ]
+            if tmpfs
+            else []
+        ),
         "node-a: it must mount the volume state-a, writable and whole, at /var/lib/seriatim, "
-        "and nothing else there or below it"
+        "and nothing else there or below it",
     ]
 
 
@@ -1509,6 +1528,36 @@ def test_nothing_else_may_be_mounted_over_the_state_directory(good, ppe, extra):
     config = copy.deepcopy(good)
     config[S]["node-a"]["volumes"].append(extra)
     assert any(p.startswith("node-a: it must mount") for p in refused(config, ppe))
+
+
+@pytest.mark.parametrize(
+    "tmpfs",
+    [
+        "/var/lib/seriatim",
+        ["/run/seriatim", "/var/lib/seriatim/sub:size=1m"],
+        ["//var/lib/seriatim"],
+        ["var/lib/seriatim"],
+    ],
+)
+def test_no_tmpfs_key_may_cover_the_state_directory(good, ppe, tmpfs):
+    """#284: the `tmpfs` key's targets are mounts too (#250 F32)."""
+    config = copy.deepcopy(good)
+    config[S]["node-a"]["tmpfs"] = tmpfs
+    assert any(p.startswith("node-a: it must mount") for p in refused(config, ppe))
+
+
+def test_node_a_s_tmpfs_key_elsewhere_is_allowed(good, ppe):
+    config = copy.deepcopy(good)
+    config[S]["node-a"]["tmpfs"] = ["/run/seriatim", "/tmp:size=1m"]
+    assert refused(config, ppe) == refused(good, ppe)
+
+
+def test_a_tmpfs_volumes_entry_on_node_a_is_refused(good, ppe):
+    """#284: `docker run --volumes-from` cannot copy a tmpfs `volumes` entry ("no such
+    volume"), so the first-init step would fail; node-a must use the `tmpfs` key."""
+    config = copy.deepcopy(good)
+    config[S]["node-a"]["volumes"].append({"type": "tmpfs", "target": "/run/seriatim"})
+    assert any("must use the `tmpfs` key" in p for p in refused(config, ppe))
 
 
 def test_node_a_needs_the_state_volume_declared(good, ppe):
@@ -2154,7 +2203,10 @@ def test_the_committed_compose_file_passes_the_guard():
     assert node_env["SERIATIM_NODE_LOCK_DIR"] == "/run/seriatim"
     assert node_env["SERIATIM_NODE_DRAIN_S"] == "10"
     mounts = {m["target"]: m for m in node["volumes"]}
-    assert mounts["/run/seriatim"]["type"] == "tmpfs"
+    # The lock directory's tmpfs is the `tmpfs` key, which the first-init run need not copy
+    # (#284); no tmpfs is a `volumes` entry.
+    assert node["tmpfs"] == ["/run/seriatim"]
+    assert all(m["type"] != "tmpfs" for m in node["volumes"])
     # The state directory (TD-slice-4c §9): Linux's default, on the named volume, apart from
     # the tmpfs lock directory; no SERIATIM_NODE_STATE_DIR, which is test mode only.
     assert mounts["/var/lib/seriatim"]["type"] == "volume"
