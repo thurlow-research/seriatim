@@ -749,10 +749,14 @@ class PausingFs(state.RealFs):
         self.trail: list[tuple[str, float]] = []
 
     def _step(self, name: str) -> None:
-        self.trail.append((name, time.monotonic()))
+        self.trail.append((name, time.perf_counter()))
         if name == self.pause_at:
             self.paused.set()
             assert self.release.wait(WAIT_S)
+
+    def exists(self, path):  # type: ignore[no-untyped-def]
+        self._step("exists")  # never a pause point: recorded only
+        return super().exists(path)
 
     def open_excl(self, path, mode):  # type: ignore[no-untyped-def]
         self._step("open_excl")
@@ -807,20 +811,36 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
         return result
 
     gate.try_acquire = recording  # type: ignore[method-assign]
-    write = switch._write
+    write, set_offline, set_online = switch._write, switch.set_offline, switch.set_online
 
     def timed_write(new: state.AdminState) -> state.WriteResult:
-        fs.trail.append(("_write", time.monotonic()))  # the worker thread has started
-        return write(new)
+        fs.trail.append(("_write", time.perf_counter()))  # anyio's thread entered _write
+        result = write(new)
+        fs.trail.append((f"_write -> {type(result).__name__}", time.perf_counter()))
+        return result
+
+    async def timed_offline(*args):  # type: ignore[no-untyped-def]
+        fs.trail.append(("set_offline", time.perf_counter()))  # the route called the switch
+        return await set_offline(*args)
+
+    async def timed_online(*args):  # type: ignore[no-untyped-def]
+        fs.trail.append(("set_online", time.perf_counter()))
+        return await set_online(*args)
 
     switch._write = timed_write  # type: ignore[method-assign]
+    switch.set_offline = timed_offline  # type: ignore[method-assign]
+    switch.set_online = timed_online  # type: ignore[method-assign]
+
+    def trail() -> list[tuple[str, float]]:
+        return [(n, round(t - began, 3)) for n, t in list(fs.trail)]
+
     # Each step paused once in an `offline` call and once in the `online` call after it.
     runs = [(step, going_offline) for step in STEPS for going_offline in (True, False)]
     for i, (step, going_offline) in enumerate(runs):
         before = switch.state.revision
         fs.pause_at, fs.paused, fs.release = step, threading.Event(), threading.Event()
         fs.trail.clear()
-        began = time.monotonic()
+        began = time.perf_counter()
         replies: list[httpx.Response] = []
         path = OFFLINE if going_offline else ONLINE
         worker = threading.Thread(
@@ -829,8 +849,12 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
             )
         )
         worker.start()
-        # On a miss, the steps reached and when (#254's Windows run 49191853444).
-        assert fs.paused.wait(WAIT_S), (step, [(n, round(t - began, 3)) for n, t in fs.trail])
+        if not fs.paused.wait(WAIT_S):
+            # Where the call stalled (Windows run 49191853444), read again after one more
+            # wait so a slow step shows apart from a hung one.
+            first = trail()
+            worker.join(WAIT_S)
+            pytest.fail(f"{step}: no pause in {WAIT_S}s: {first}; {WAIT_S}s later: {trail()}")
         want_during = "NODE_OFFLINE" if not going_offline else None
         probe = chat if want_during is None else refused_chat
         during = probe(car, f"as3-during-{i}", keys.infer)
@@ -842,7 +866,7 @@ def test_no_request_is_admitted_after_the_commit_point(fake_ollama, sidecar, key
             assert during.json()["error_code"] == want_during, step
         fs.release.set()
         worker.join(WAIT_S)
-        assert replies and replies[0].status_code == 200, step
+        assert replies and replies[0].status_code == 200, (step, trail())
         assert switch.state.revision == before + 1
         after = (refused_chat if going_offline else chat)(car, f"as3-after-{i}", keys.infer)
         if going_offline:
