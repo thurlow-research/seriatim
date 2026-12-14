@@ -775,14 +775,16 @@ def lock_image() -> str:
     return local[0] if local else pin
 
 
-def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
+def _take_lock(image: str, until: float) -> subprocess.Popen[str] | str:
     """Start the lock's container: the process if it holds the lock, else Docker's error.
     Its stdin is our pipe and it takes no signals, so it goes once we end (SPEC §8.3). A
-    client still starting after `timeout` is killed (#250 F46)."""
+    client still starting at `until` (a monotonic time) is killed (#250 F46), and one that
+    says `held` after it, its start having run late, is let go (#282)."""
     argv = ["docker", "run", "-i", "--rm", "--quiet", "--sig-proxy=false", "--name", LOCK_NAME]
     argv += ["--network", "none", "--cap-drop", "ALL", "--read-only", image, "python"]
     argv += ["-c", "import sys; print('held', flush=True); sys.stdin.read()"]
-    pipe, end = subprocess.PIPE, time.monotonic() + timeout
+    late = f"its container {LOCK_NAME} did not start within the wait for it"
+    pipe = subprocess.PIPE
     proc = subprocess.Popen(
         argv, stdin=pipe, stdout=pipe, stderr=pipe, text=True, start_new_session=True
     )
@@ -791,7 +793,7 @@ def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
         target=lambda: line.append(cast(IO[str], proc.stdout).readline()), daemon=True
     )
     reader.start()
-    reader.join(timeout)
+    reader.join(max(until - time.monotonic(), 0))  # the time left after the launch (#282)
     if reader.is_alive():
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -802,17 +804,29 @@ def _take_lock(image: str, timeout: float) -> subprocess.Popen[str] | str:
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()
-        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
+        return late
+    if line == ["held\n"] and time.monotonic() > until:  # held too late: let it go (#282)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()  # stdin's end removes the container
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:  # a client that will not exit: end it
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=30)
+        return f"its container {LOCK_NAME} took it after the wait for it, so it was let go"
     if line == ["held\n"]:
         return proc
     try:  # another line: Docker's error, given the time left, or a few seconds (#250 F46)
-        wait = max(end - time.monotonic(), min(5.0, LOCK_STALE))
+        wait = max(until - time.monotonic(), min(5.0, LOCK_STALE))
         return proc.communicate(timeout=wait)[1].strip()
     except subprocess.TimeoutExpired:
         proc.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.communicate(timeout=30)
-        return f"its container {LOCK_NAME} did not start within {timeout:g}s"
+        return late
 
 
 def _lock_state(timeout: float) -> str:
@@ -847,8 +861,8 @@ def lifecycle_lock():
     image = lock_image()  # once: a wait's retries all start the same image
     deadline = time.monotonic() + LOCK_WAIT  # bounds each attempt and look too (#250 F46)
 
-    def left(now: float | None = None) -> float:  # the wait left, but at least LOCK_STALE
-        return max(deadline - (time.monotonic() if now is None else now), LOCK_STALE)
+    def left(now: float) -> float:  # the wait left at `now`, but at least LOCK_STALE
+        return max(deadline - now, LOCK_STALE)
 
     def overdue(now: float) -> None:
         if now >= deadline:
@@ -860,12 +874,13 @@ def lifecycle_lock():
     while True:
         now = time.monotonic()
         overdue(now)  # no attempt past it, after a late look or the last poll (#282)
-        if not isinstance(got := _take_lock(image, left(now)), str):
-            break
+        if not isinstance(got := _take_lock(image, now + left(now)), str):
+            break  # held by `now + left(now)`: the deadline, or LOCK_STALE after (#282)
         if "is already in use" not in got:
             raise GuardError(f"cannot take the PPE lock: {got}")
-        overdue(time.monotonic())  # no look past it
-        state = _lock_state(left()).strip()
+        now = time.monotonic()
+        overdue(now)  # no look past it, and the look is timed from this checked reading
+        state = _lock_state(left(now)).strip()
         seen = time.monotonic()  # after the look (#250 F47)
         if state not in ("created", "exited", "dead"):  # not a start cut short
             stuck = None

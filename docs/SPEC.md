@@ -2950,7 +2950,8 @@ command output, and never just says "tests pass".
       command's pipe and it takes no signals, so it is removed once the command ends,
       however it ends. A wait of 15 minutes stops, its attempts and looks included (a stalled
       Docker call is killed by then, or 30 seconds after; an attempt started before it
-      may still take the lock up to 30 seconds after it; no attempt or look starts at or
+      may still take the lock up to 30 seconds after it, and one that says it holds the
+      lock any later lets it go and fails; no attempt or look starts at or
       after it, even when the look before it ran late), as does one seen created or exited
       for 30 seconds from the first such look (a start cut short), naming it; a command whose
       lock is removed meanwhile fails, and a `purge` checks the lock again before it removes pending marks and
