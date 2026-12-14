@@ -66,7 +66,7 @@ ID_RE = re.compile(r"^[A-Z]{1,4}(?:-[A-Z]{1,6})?[0-9]{1,3}[a-z]?$")
 ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
 ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then its info string
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -144,15 +144,20 @@ def check_unique(tds: list[TD]) -> None:
 
 
 def unfenced(text: str) -> list[str]:
-    """The document's lines, with each fenced code block's lines (fences too) blanked."""
+    """The document's lines, with each fenced code block's lines (fences too) blanked.
+
+    As CommonMark: a closing fence uses the opener's character, is at least as long and has
+    nothing after it; a backtick opener's info string has no backtick.
+    """
     out, fence = [], ""
     for line in text.splitlines():
         m = FENCE_RE.match(line)
         if fence:
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+            closer = m and not m.group(2).strip() and m.group(1)[0] == fence[0]
+            if closer and len(m.group(1)) >= len(fence):
                 fence = ""
             out.append("")
-        elif m:
+        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence = m.group(1)
             out.append("")
         else:
@@ -172,7 +177,9 @@ def plan_slices(adr_text: str) -> set[str]:
         raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), None)
     section = lines[start + 1 : end]
-    heads = [i for i, ln in enumerate(section) if ln.startswith("|") and cells(ln)[0] == "slice"]
+    heads = [
+        i for i, ln in enumerate(section) if ln.startswith("|") and cells(ln)[0].lower() == "slice"
+    ]
     if len(heads) != 1:
         raise CheckError(
             f"ADR-001 §10 needs exactly one slice-plan table ('| slice |'), has {len(heads)}"

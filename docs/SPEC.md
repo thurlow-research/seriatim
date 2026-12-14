@@ -3115,7 +3115,8 @@ command output, and never just says "tests pass".
       TD still says `no`. The TD's slice comes from
       its file name (`TD-slice-1.md` is S1), and a TD whose slice has no row in §10's
       slice-plan table (the one table in §10 headed `| slice |`) fails; a row in another
-      table, elsewhere in the ADR or inside a fenced code block doesn't count (#254).
+      table, elsewhere in the ADR or inside a fenced code block doesn't count, and §10
+      without exactly one such table fails the check (#254).
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
       `tests/conftest.py`: the ubuntu `test` leg

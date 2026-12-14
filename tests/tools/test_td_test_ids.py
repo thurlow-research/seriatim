@@ -153,6 +153,7 @@ def test_plan_slices_reads_only_the_slice_plan_table(tmp_path):
         with pytest.raises(td_test_ids.CheckError, match="S99 has no row"):
             td_test_ids.load_tds(design, adr)
     table = ADR[ADR.index("| slice") : ADR.index("\n\n## App")]
+    assert td_test_ids.plan_slices(ADR.replace("| slice |", "| Slice |")) == {"S0a", "S1"}
     no_plan = ADR.replace("| slice |", "| step |")
     two_plans = ADR.replace("\n\n## App", f"\n\n{table}\n\n## App")
     for text, n in ((no_plan, 0), (two_plans, 2)):
@@ -171,6 +172,13 @@ def test_plan_slices_ignores_headings_in_fences(fence):
     text = ADR.replace("## 9.", early + "## 9.").replace("| slice |", inside + "| slice |")
     assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
     # A fence left open to the end of the file hides everything after it.
+    # Nested: a shorter, other-character or info-string fence doesn't close the open block,
+    # and an inline ```code``` line opens none.
+    other = {"```": "~~~", "~~~": "```", "````": "```"}[fence]
+    hidden = f"{fence}\n{other}\n{fence}py\n## Example heading\n| **S98** x |\n{fence}\n\n"
+    inline = "```inline``` code\n\n"
+    text = ADR.replace("| slice |", hidden + inline + "| slice |")
+    assert td_test_ids.plan_slices(text) == {"S0a", "S1"}
     with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
         td_test_ids.plan_slices(f"{fence}\n" + ADR)
 
