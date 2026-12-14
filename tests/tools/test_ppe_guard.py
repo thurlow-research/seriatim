@@ -164,6 +164,19 @@ S = "services"
             lambda c: c[S]["dbg-a"].update(network_mode="service:elsewhere"),
             "dbg-a: network_mode: service:elsewhere; only service:",
         ),
+        # #284 F5: `compose start` of the other services would start node-a by its own lookup.
+        (
+            lambda c: c[S]["dbg-a"].update(network_mode="service:node-a"),
+            "dbg-a: depends on node-a, which `up` starts last",
+        ),
+        (
+            lambda c: c[S]["dbg-a"].update(depends_on=["node-a"]),
+            "dbg-a: depends on node-a, which `up` starts last",
+        ),
+        (
+            lambda c: c[S]["cap-a"].update(depends_on={"node-a": {"condition": "service_started"}}),
+            "cap-a: depends on node-a, which `up` starts last",
+        ),
         (
             lambda c: c[S]["dbg-a"].update(network_mode="service:dbg-a"),
             "dbg-a: network_mode: service:dbg-a; only service:",
@@ -499,6 +512,7 @@ class FakeDocker:
         self.helpers: list[str] = []  # the states of first-init containers left over
         self.helper_label = g.PROJECT  # their RUN_LABEL
         self.env_lines: list[str] = []  # the first-init run's environment file
+        self.env: dict = {}  # the environment it gives init-state (#284 F7)
 
     def __call__(self, *cmd: str, capture: bool = False, until: float | None = None) -> str:
         self.calls.append(cmd)
@@ -567,12 +581,19 @@ class FakeDocker:
             assert cmd[2:4] == ("--format", g.INSPECT_FORMAT)
             return f"{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t" + json.dumps(NODE_ENV) + "\n"
         if cmd[:3] == ("docker", "ps", "--all"):  # a first-init container left over (#284 F3)
-            fmt = "{{.State}}\t{{.Label " + f'"{g.RUN_LABEL}"' + "}}"
-            assert cmd[3:] == ("--filter", f"name=^/?{g.FIRST_INIT_NAME}$", "--format", fmt)
+            fmt = "{{.ID}}\t{{.State}}\t{{.Label " + f'"{g.RUN_LABEL}"' + "}}"
+            assert cmd[3:] == (
+                "--no-trunc",
+                "--filter",
+                f"name=^/?{g.FIRST_INIT_NAME}$",
+                "--format",
+                fmt,
+            )
             label = self.helper_label
-            return "".join(f"{s}\t{label}\n" for s in self.helpers)
-        if cmd[:3] == ("docker", "rm", g.FIRST_INIT_NAME):
-            assert len(cmd) == 3 and self.helpers
+            return "".join(f"{HELPER_ID}\t{s}\t{label}\n" for s in self.helpers)
+        if cmd[:2] == ("docker", "rm") and cmd[2:3] != ("--force",):
+            # By the id checked, never by the name (#284 F6).
+            assert cmd == ("docker", "rm", HELPER_ID) and self.helpers
             if self.helpers[0] in g.LIVE_STATES:  # it started meanwhile: plain rm refuses
                 raise g.GuardError("docker rm seriatim-ppe-first-init exited 1: it is running")
             self.helpers = []
@@ -586,6 +607,9 @@ class FakeDocker:
             if os.name != "nt":  # Windows has no POSIX modes
                 assert env_file.stat().st_mode & 0o777 == 0o600
             self.env_lines = env_file.read_text(encoding="utf-8").splitlines()
+            name, _, value = self.env_lines[0].partition("=")
+            assert len(self.env_lines) == 1 and name == g.FIRST_INIT_ENV
+            self.env = json.loads(value)
             container = cmd[cmd.index("--volumes-from") + 1]
             if container != f"node-a-{self.generation}":
                 raise g.GuardError(f"docker run ... exited 125: No such container: {container}")
@@ -678,7 +702,14 @@ class FakeDocker:
                 "dir_mode": f.parent.stat().st_mode & 0o777,
                 "config": json.loads(f.read_text()),
             }
-            self.running = where == "restart"
+            if where == "restart":  # every service but node-a, which starts by its id (#284 F5)
+                assert "node-a" not in cmd[7:] and cmd[7] == "--wait" and len(cmd) > 8
+        if cmd[:2] == ("docker", "start"):
+            # After ollama-a, whose network namespace node-a's is.
+            assert len(cmd) == 3 and any(c[6:7] == ("start",) for c in self.calls)
+            if cmd[2] != f"node-a-{self.generation}":
+                raise g.GuardError(f"docker start {cmd[2]} exited 1: No such container")
+            self.running = True
         return ""
 
     def compose_verbs(self) -> list[str]:
@@ -703,6 +734,7 @@ def isolated(monkeypatch, ppe):
 
 IMAGE_ID = "sha256:" + "ab" * 32  # node-a's image, as `docker inspect` names it
 NODE_ENV = ["PYTHONPATH=/opt/seriatim", "SERIATIM_NODE_ID=node-a"]
+HELPER_ID = "f1" * 32  # a first-init container left over, as `docker ps` names it
 NANO_CPUS, MEMORY = 500_000_000, 384 * 1024**2  # node-a's limits in ppe/compose.yaml
 DAEMON = "fake-daemon-id"  # what FakeDocker's `docker info` reports
 NODE_TOML = '# limits\n\n[[num_ctx_limits]]\npattern = "qwen2.5:0.5b"\nmax = 32768\n'
@@ -724,7 +756,7 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     # has no record, so one run with node-a's mounts runs init-state and writes the record
     # before any sidecar starts (#284). The run takes its mounts from the container `compose
     # ps` named before the label was read (#250 F18).
-    first = ["config", "create", "ps", "ps", "start"]
+    first = ["config", "create", "ps", "start"]
     assert docker.compose_verbs() == first + ["exec"] * len(g.MODELS)
     made = next(c for c in docker.calls if c[:3] == ("docker", "volume", "create"))
     create = next(c for c in docker.calls if c[6:7] == ("create",))
@@ -737,7 +769,7 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     order = [docker.calls.index(c) for c in (create, ps, inspect, first_init, up)]
     assert order == sorted(order)
     # node-a's CPU and memory limits bound it (#284 F1); its environment comes in a private
-    # file, never in the arguments (#284 F4).
+    # file, never in the arguments (#284 F4), as one JSON line (#284 F7).
     env_file = str(started_dir / "first-init.env")
     assert first_init == (
         "docker", "run", "--rm", "--name", "seriatim-ppe-first-init",
@@ -745,12 +777,15 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
         "--network", "none", "--cap-drop", "ALL", "--cpus", "0.5", "--memory", str(MEMORY),
         "--volumes-from", "node-a-1", "--env-file", env_file, IMAGE_ID, *g.FIRST_INIT, "new",
     )  # fmt: skip
-    assert docker.env_lines == NODE_ENV
+    assert docker.env == dict(e.split("=", 1) for e in NODE_ENV)
     assert not set(NODE_ENV) & set(first_init)
     assert docker.recorded and docker.written and docker.labelled
     # node-a reads the new keys; an older PPE's fwd-a is removed; the created containers start.
     assert create[7:] == ("--force-recreate", "--remove-orphans")
-    assert up[7:] == ("--wait",)  # `compose start` makes no container (#284 F5)
+    # `compose start` makes no container; node-a's starts by the id checked (#284 F5).
+    services = sorted(set(good["services"]) - {"node-a"})
+    assert up[7:] == ("--wait", *services)
+    assert docker.calls[docker.calls.index(up) + 1] == ("docker", "start", "node-a-1")
     started = docker.started
     # The checked configuration, but for node-a's state volume, which is external to Compose,
     # so it makes no unlabelled one (#250 F17). Built here, not with starting_config (F22).
@@ -804,11 +839,10 @@ def test_no_sidecar_runs_while_a_first_init_is_finished(isolated, good, monkeypa
         f"{IMAGE_ID}\t0\t{MEMORY}\t[]\n",
         f"{IMAGE_ID}\t{NANO_CPUS}\t0\t[]\n",
         f"{IMAGE_ID}\t-1\t{MEMORY}\t[]\n",
-        # Entries an environment file cannot hold as they are (#284 F4).
-        f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["TOKEN=a\\nb"]\n',
-        f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["MY TOKEN=x"]\n',
-        f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["#TOKEN=x"]\n',
+        # Entries no environment can hold (#284 F4, F7), or too long for Docker's file.
         f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["=x"]\n',
+        f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["A=x\\u0000y"]\n',
+        f'{IMAGE_ID}\t{NANO_CPUS}\t{MEMORY}\t["A={"x" * g.ENV_FILE_LINE}"]\n',
     ],
 )
 def test_an_unreadable_node_a_container_stops_up(isolated, good, monkeypatch, capsys, answer):
@@ -852,10 +886,12 @@ def test_a_malformed_inspect_answer_never_shows_the_environment(
 
 def test_the_environment_stays_out_of_the_first_init_arguments(isolated, good, monkeypatch):
     """#284 F4: a value from node-a's environment reaches the run in a 0600 file (FakeDocker
-    checks its mode), never in its arguments."""
+    checks its mode), never in its arguments; F7: any value Compose allows, a line break in
+    it too, reaches it as it is, on the file's one line."""
     docker = FakeDocker(good)
     real = docker.__call__
     env = [*NODE_ENV, "SERIATIM_TOKEN=dummy-secret-value", "EMPTY=", "SPACED=  a b = c"]
+    env += ["MULTI=line one\nline two\r\n", "MY NAME=x", "#HASH=y", "UNI=\u00e9"]
 
     def inspecting(*cmd, capture=False):
         if cmd[:2] == ("docker", "inspect"):
@@ -866,7 +902,7 @@ def test_the_environment_stays_out_of_the_first_init_arguments(isolated, good, m
     assert g.main(["up", "--ci"]) == 0
     run = next(c for c in docker.calls if c[:2] == ("docker", "run"))
     assert not any("dummy-secret-value" in a for a in run) and "--env" not in run
-    assert docker.env_lines == env
+    assert docker.env == dict(e.split("=", 1) for e in env) and len(docker.env_lines) == 1
     assert run[run.index("--cpus") + 1] == "1.5"
 
 
@@ -878,7 +914,7 @@ def test_a_first_init_container_left_unstarted_is_removed(isolated, good, monkey
     docker.helpers = [state]
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 0
-    rm = docker.calls.index(("docker", "rm", g.FIRST_INIT_NAME))
+    rm = docker.calls.index(("docker", "rm", HELPER_ID))  # by its id, not its name (#284 F6)
     first_init = next(i for i, c in enumerate(docker.calls) if c[:2] == ("docker", "run"))
     assert rm < first_init and docker.recorded and docker.running
 
@@ -935,29 +971,33 @@ def test_purge_clears_a_first_init_left_unstarted(isolated, good, monkeypatch, s
     docker.helpers = [state]
     assert g.main(["purge", "--ci"]) == code
     assert (g.STATE_NAME in docker.volumes) == bool(code)
-    assert (("docker", "rm", g.FIRST_INIT_NAME) in docker.calls) != bool(code)
+    assert (("docker", "rm", HELPER_ID) in docker.calls) != bool(code)
 
 
-@pytest.mark.parametrize("after", ["", "node-a-other\n"])
-def test_node_a_s_container_gone_before_its_start_stops_up(
-    isolated, good, monkeypatch, capsys, after
+@pytest.mark.parametrize("at", ["after-first-init", "during-start"])
+def test_node_a_s_container_replaced_before_its_start_stops_up(
+    isolated, good, monkeypatch, capsys, at
 ):
-    """#284 F5: the containers started are the ones checked: if node-a's is gone or replaced
-    after the first-init step, `up` stops, and `compose start` would make none anyway."""
+    """#284 F5: node-a's container starts by the id checked, never by a fresh lookup: if it
+    is replaced after the first-init step, or while the other services start (the handoff to
+    startup), `up` stops, and the replacement, on a volume nothing checked, never starts."""
     docker = FakeDocker(good)
     real = docker.__call__
 
     def replacing(*cmd, capture=False):
-        if cmd[6:7] == ("ps",) and any(c[:2] == ("docker", "run") for c in docker.calls):
-            docker.calls.append(cmd)
-            return after
-        return real(*cmd, capture=capture)
+        out = real(*cmd, capture=capture)
+        hook = ("docker", "run") if at == "after-first-init" else ("docker", "compose")
+        if cmd[: len(hook)] == hook and (at != "during-start" or cmd[6:7] == ("start",)):
+            docker.generation += 1  # node-a-1 gone; node-a-2, unchecked, in its place
+        return out
 
     monkeypatch.setattr(g, "run", replacing)
     assert g.main(["up", "--ci"]) == 1
     err = capsys.readouterr().err
-    assert ("named 0 node-a containers" if not after else "was replaced before its start") in err
-    assert docker.compose_verbs() == ["config", "create", "ps", "ps"] and not docker.running
+    assert "node-a's container node-a-1, checked above, did not start" in err
+    assert ("docker", "start", "node-a-1") in docker.calls
+    assert not any(c[:2] == ("docker", "start") and c[2] != "node-a-1" for c in docker.calls)
+    assert docker.compose_verbs() == ["config", "create", "ps", "start"] and not docker.running
 
 
 def test_the_record_is_in_the_state_volume():
@@ -971,13 +1011,16 @@ def test_the_record_is_in_the_state_volume():
 
 @pytest.mark.skipif(os.name == "nt", reason="O_NOFOLLOW and symlinks are POSIX; node-a is Linux")
 def test_the_first_init_program_does_what_it_says(tmp_path):
-    """`up`'s program in node-a with a stand-in init-state (#250 F14, F16)."""
+    """`up`'s program in node-a with a stand-in init-state (#250 F14, F16), which gets the
+    environment the JSON line holds, a line break in a value too (#284 F7)."""
     state = tmp_path / "state"
     state.mkdir()
     record = state / ".ppe-initialised"
     runs = tmp_path / "runs"
     stand_in = (
-        "import pathlib, sys; "
+        "import os, pathlib, sys; "
+        "os.environ.get('MULTI') == 'a\\nb' or sys.exit('MULTI lost'); "
+        f"{g.FIRST_INIT_ENV!r} in os.environ and sys.exit('the carrier leaked'); "
         f"pathlib.Path({str(runs)!r}).open('a').write('x'); "
         f"pathlib.Path({str(state / 'node-state.json')!r}).write_text('{{}}'); "
         "sys.exit(int(sys.argv[1]))"
@@ -985,7 +1028,10 @@ def test_the_first_init_program_does_what_it_says(tmp_path):
 
     def py(arg: str, init_exit: int = 0) -> subprocess.CompletedProcess:
         code = g.first_init_script(str(state), ("-c", stand_in, str(init_exit)))
-        return subprocess.run([sys.executable, "-c", code, arg], capture_output=True, text=True)
+        env = {**os.environ, g.FIRST_INIT_ENV: json.dumps({**os.environ, "MULTI": "a\nb"})}
+        return subprocess.run(
+            [sys.executable, "-c", code, arg], capture_output=True, text=True, env=env
+        )
 
     def inits() -> int:
         return len(runs.read_text()) if runs.exists() else 0
@@ -1031,7 +1077,7 @@ def test_up_leaves_an_initialised_state_volume_alone(isolated, good, monkeypatch
     assert g.main(["up", "--ci"]) == 0
     assert not any("init-state" in c for c in docker.calls)
     assert not docker.written
-    first = ["config", "create", "ps", "ps", "start"]
+    first = ["config", "create", "ps", "start"]
     assert docker.compose_verbs() == first + ["exec"] * len(g.MODELS)
     assert not any(c[:3] == ("docker", "volume", "create") for c in docker.calls)
     assert g.main(["purge", "--ci"]) == 0
@@ -1087,7 +1133,7 @@ def test_a_mark_removed_during_the_first_init_does_not_fail_up(isolated, good, m
     assert g.main(["up", "--ci"]) == 0
     assert docker.recorded and not docker.marks
     assert ("docker", "volume", "rm", "--force", g.PENDING_MARK + docker.nonce) in docker.calls
-    assert docker.compose_verbs()[:5] == ["config", "create", "ps", "ps", "start"]
+    assert docker.compose_verbs()[:4] == ["config", "create", "ps", "start"]
 
 
 def test_purge_removes_only_the_project_s_marks(isolated, good, monkeypatch):

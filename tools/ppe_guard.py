@@ -54,9 +54,10 @@ node-a's state directory is the named volume `state-a`, in Docker's own storage 
 F33). `up` creates it with a first-init label and a pending mark (#250 F17, F19), and after
 `compose create`, with no container started, one run with node-a's container's mounts (#250
 F18) runs `seriatim-node init-state` and writes the record `.ppe-initialised` in the volume
-(#250 F12-F15, F30) unless it is there; only then does `compose start` start the containers
-`up` checked, so no admin write races init-state (#284). `purge` deletes the volume and the
-project's marks (#250 F34). Volumes not the project's are never taken (#250 F23, F24, F28).
+(#250 F12-F15, F30) unless it is there; only then do the containers `up` checked start,
+node-a's by its id (#284 F5), so no admin write races init-state (#284). `purge` deletes the
+volume and the project's marks (#250 F34). Volumes not the project's are never taken (#250
+F23, F24, F28).
 
 **The lock** (#250 F35, F37, F39-F46). `up`, `down` and `purge` hold the daemon's PPE lock,
 a running container (`lifecycle_lock`; SPEC §8.3), and pin the endpoint they checked.
@@ -139,17 +140,26 @@ PENDING_MARK = f"{STATE_NAME}-first-init-"
 PENDING_LABEL = "org.seriatim.ppe.first-init-pending"
 INIT_STATE_ARGS = ("-m", "seriatim_node", "init-state")
 FIRST_INIT_NAME = f"{PROJECT}-first-init"  # the one-off first-init container (#284)
+# The one variable of the first-init run's environment file: node-a's whole environment, as
+# a JSON object on one line, so a value with a line break in it, which Compose allows and a
+# `--env-file` line cannot hold, reaches init-state as it is (#284 F7).
+FIRST_INIT_ENV = "SERIATIM_PPE_FIRST_INIT_ENV"
 
 
-def first_init_script(state_dir: str, init_args: tuple[str, ...]) -> str:
+def first_init_script(
+    state_dir: str, init_args: tuple[str, ...], env_name: str = FIRST_INIT_ENV
+) -> str:
     """The program `up` runs with node-a's mounts, in one run, so the record lands in the volume
     init-state initialised and no other (#250 F15). Its argument is `new` for a volume `up`
     created and whose pending mark exists. It prints `kept` (the record is there) or
     `initialised` last; it exits nonzero, with the reason, on a record that is not a regular
     file (#250 F16), on a volume with no state and no pending mark (an older volume, #250 F14,
-    or one whose first initialisation finished, #250 F30), or when init-state fails."""
+    or one whose first initialisation finished, #250 F30), or when init-state fails.
+    init-state runs with the environment in `env_name`, a JSON object, as its whole
+    environment: node-a's, as its sidecar has it (#284 F7)."""
     return f"""\
-import os, stat, subprocess, sys
+import json, os, stat, subprocess, sys
+env = json.loads(os.environ[{env_name!r}])
 d = {state_dir!r}
 record = os.path.join(d, ".ppe-initialised")
 def kind(p):
@@ -170,7 +180,7 @@ if sys.argv[1] != "new" and kind(os.path.join(d, "node-state.json")) == "absent"
              "before it finished): lost state stays "
              "offline (SPEC REQ-19a); purge the PPE to start it afresh")
 sys.stdout.flush()
-done = subprocess.run([sys.executable, *{init_args!r}])
+done = subprocess.run([sys.executable, *{init_args!r}], env=env)
 if done.returncode:
     sys.exit("init-state exited %d" % done.returncode)
 fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -257,6 +267,12 @@ def _inside(path: str, root: Path) -> bool:
     return real == root or root in real.parents
 
 
+def _depends_on(svc: dict) -> list[str]:
+    """The services `svc`'s `depends_on` names, in its list or its mapping form."""
+    deps = svc.get("depends_on") or []
+    return [str(d) for d in deps] if isinstance(deps, (list, dict)) else []
+
+
 def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
     """Every §8.3 rule the effective configuration breaks; empty when it may start."""
     root = Path(os.path.realpath(ppe_dir or PPE_DIR))
@@ -299,6 +315,11 @@ def refusals(config: dict, ppe_dir: Path | None = None) -> list[str]:
                 f"{name}: network_mode: {mode}; only service:<another service of this "
                 "project> is allowed"
             )
+        # `up` starts every service but node-a with `compose start`, which starts a service's
+        # dependencies too: one on node-a would start node-a by Compose's own lookup, not by
+        # the container id `up` checked (#284 F5).
+        if name != "node-a" and (mode == "service:node-a" or "node-a" in _depends_on(svc)):
+            out.append(f"{name}: depends on node-a, which `up` starts last, by its checked id")
         added = {str(c).upper().removeprefix("CAP_") for c in svc.get("cap_add") or []}
         dropped = {str(c).upper() for c in svc.get("cap_drop") or []}
         if name.startswith("cap-"):
@@ -731,9 +752,7 @@ def node_a_container(effective: Path) -> str:
     return out[0]
 
 
-# One `NAME=value` line of a `docker run --env-file`: Docker's parser trims a line's leading
-# space, splits at the first `=`, refuses a name with space in it and skips a `#` line.
-ENV_LINE = re.compile(r"[^\s=#\ufeff][^\s=]*=[^\n\r\0]*")
+ENV_FILE_LINE = 60_000  # characters: under the 64 KiB line Docker's env-file parser reads
 INSPECT_FORMAT = "\t".join(
     ("{{.Image}}", "{{.HostConfig.NanoCpus}}", "{{.HostConfig.Memory}}", "{{json .Config.Env}}")
 )
@@ -748,24 +767,26 @@ def clear_stale_first_init() -> None:
     would stop every later `up` (#284 F3). One still running, from an `up` killed while its
     step ran, stops this `up` rather than racing it; plain `docker rm` refuses one that has
     started meanwhile. A container of that name without RUN_LABEL is not the PPE's: it is
-    never removed, and it stops this command, as a name proves nothing (#250 F23)."""
+    never removed, and it stops this command, as a name proves nothing (#250 F23). The one
+    removed is named by the id whose label and state were checked, so a container that took
+    the name meanwhile is never removed in its place (#284 F6)."""
     out = run(
-        "docker", "ps", "--all", "--filter", f"name=^/?{FIRST_INIT_NAME}$",
-        "--format", "{{.State}}\t{{.Label " + f'"{RUN_LABEL}"' + "}}", capture=True,
+        "docker", "ps", "--all", "--no-trunc", "--filter", f"name=^/?{FIRST_INIT_NAME}$",
+        "--format", "{{.ID}}\t{{.State}}\t{{.Label " + f'"{RUN_LABEL}"' + "}}", capture=True,
     )  # fmt: skip
-    found = [line.partition("\t") for line in out.splitlines() if line.strip()]
-    if any(label != PROJECT for _, _, label in found):
+    found = [(line.split("\t") + ["", ""])[:3] for line in out.splitlines() if line.strip()]
+    if any(label != PROJECT or not cid for cid, _, label in found):
         raise GuardError(
             f"a container named {FIRST_INIT_NAME} exists that is not the PPE's first-init "
             "step; rename or remove it"
         )
-    if any(state in LIVE_STATES for state, _, _ in found):
+    if any(state in LIVE_STATES for _, state, _ in found):
         raise GuardError(
             f"a first-init step is still running in {FIRST_INIT_NAME}, from an earlier `up`; "
             "run the command again once it has ended"
         )
-    if found:
-        run("docker", "rm", FIRST_INIT_NAME, capture=True)
+    for cid, _, _ in found:
+        run("docker", "rm", cid, capture=True)
 
 
 def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
@@ -778,7 +799,9 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
     cleared, as `docker exec` ignored it. Its fixed name means a second one, from an `up`
     that overlaps a killed one's still-running step, fails rather than racing it. The
     environment goes in a 0600 file in `private`, never in the arguments, where any process
-    could read its values, and a malformed answer is never echoed (#284 F4)."""
+    could read its values, and a malformed answer is never echoed (#284 F4). It goes as one
+    JSON line, FIRST_INIT_ENV, which FIRST_INIT gives init-state as its whole environment, so
+    any value Compose allows arrives as it is (#284 F7)."""
     out = run("docker", "inspect", "--format", INSPECT_FORMAT, container, capture=True)
     fields = out.strip().split("\t")
     env = None
@@ -790,19 +813,23 @@ def first_init_run(container: str, arg: str, private: Path) -> tuple[str, ...]:
     ):
         with contextlib.suppress(ValueError):
             env = json.loads(fields[3])
-    # A list here means the fields above were checked. An entry with no `=` would copy the
-    # guard's own value of the name.
-    ok = isinstance(env, list) and all(isinstance(e, str) and ENV_LINE.fullmatch(e) for e in env)
-    if not ok or not int(fields[1]) or not int(fields[2]):
+    # A list here means the fields above were checked. An entry needs a name and a `=`; no
+    # environment can hold a NUL.
+    ok = isinstance(env, list) and all(
+        isinstance(e, str) and e.find("=") > 0 and "\0" not in e for e in env
+    )
+    line = f"{FIRST_INIT_ENV}=" + json.dumps(dict(e.split("=", 1) for e in env or ())) if ok else ""
+    if not ok or not int(fields[1]) or not int(fields[2]) or len(line) > ENV_FILE_LINE:
         raise GuardError(
             f"node-a's container {container} was inspected as something other than an image, "
-            "a CPU and a memory limit and an environment of NAME=value entries "
+            "a CPU and a memory limit and an environment of NAME=value entries under "
+            f"{ENV_FILE_LINE} characters in all "
             f"({len(out)} characters, not shown: the environment may hold secrets)"
         )
     env_file = private / "first-init.env"
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join(f"{e}\n" for e in env))
+        f.write(line + "\n")
     return (
         "docker", "run", "--rm", "--name", FIRST_INIT_NAME, "--label", f"{RUN_LABEL}={PROJECT}",
         "--entrypoint", "",
@@ -1351,14 +1378,20 @@ def _up() -> None:
             # `up` cut short between the two leaves the record, and the next `up` removes it.
             run("docker", "volume", "rm", "--force", PENDING_MARK + nonce, capture=True)
         # The containers just created start now, node-a's sidecar reading the state that is
-        # there. If this is cut short, the next `up` recreates them. node-a's must still be
-        # the one checked above, and `compose start`, unlike `up`, makes none, so no sidecar
-        # starts on a volume nothing checked (#284 F5).
-        if node_a_container(effective) != container:
+        # there. If this is cut short, the next `up` recreates them. `compose start`, unlike
+        # `up`, makes none, and starts every service but node-a, whose network namespace is
+        # ollama-a's, so that one comes first. node-a's starts by the id checked above, never
+        # by a fresh lookup that could find a replacement, so no sidecar starts on a volume
+        # nothing checked; with that container gone, `up` stops (#284 F5).
+        others = sorted(set(config["services"]) - {"node-a"})
+        compose("start", "--wait", *others, file=effective)
+        try:
+            run("docker", "start", container, capture=True)
+        except GuardError as e:
             raise GuardError(
-                f"node-a's container {container}, checked above, was replaced before its start"
-            )
-        compose("start", "--wait", file=effective)
+                f"node-a's container {container}, checked above, did not start (gone or "
+                f"replaced?): {e}"
+            ) from None
         print(f"ppe: Ollama {wait_for_ollama()} answers on {OLLAMA_URL}", flush=True)
         for model in MODELS:
             # Captured: the progress bars would fill the log. A failure still shows stderr.
