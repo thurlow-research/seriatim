@@ -67,6 +67,11 @@ ENFORCED_RE = re.compile(r"^Enforced:(.*)$")
 ENFORCED_WITHIN = 20
 ADR_ROW_RE = re.compile(r"^\| \*\*(S[0-9]+[a-z]?)\*\*")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")  # CommonMark: a fence, then its info string
+# CommonMark: a heading's level, a setext underline, and a fence opened in a list item or
+# an indented block, which the gate refuses rather than guesses at (#254 F3).
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
+SETEXT_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+NESTED_FENCE_RE = re.compile(r"^(?:\s*(?:[-*+]|[0-9]{1,9}[.)])\s+|\s{4,}|\t)\s*(?:`{3,}|~{3,})")
 SEPARATOR_RE = re.compile(r"^\|(\s*:?-{3,}:?\s*\|)+\s*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 WAIVER_RE = re.compile(r"^(TD-ID-REMOVED|TD-ENFORCEMENT-OFF):\s*(\S+)\s+(?:-|—)\s+(\S.*)$")
@@ -143,42 +148,74 @@ def check_unique(tds: list[TD]) -> None:
             seen[tid] = td.name
 
 
-def unfenced(text: str) -> list[str]:
-    """The document's lines, with each fenced code block's lines (fences too) blanked.
+def top_level(line: str) -> str:
+    """The line without its indent if it is a top-level block line (0-3 spaces), else ''."""
+    stripped = line.lstrip(" ")
+    return stripped if len(line) - len(stripped) <= 3 and stripped[:1] not in ("", "\t") else ""
 
-    As CommonMark: a closing fence uses the opener's character, is at least as long and has
-    nothing after it; a backtick opener's info string has no backtick.
+
+def blocks(text: str) -> list[str]:
+    """ADR-001's lines, with fenced code blocks and HTML comment blocks blanked.
+
+    The gate reads a strict subset of CommonMark and fails closed outside it (#254 F3): a
+    fence in a list item or an indented block, or an HTML comment that doesn't start its
+    line, raises rather than being guessed at. A closing fence uses the opener's character,
+    is at least as long and has nothing after it; a backtick opener's info string has no
+    backtick. A comment block runs to the line holding '-->', or to the end of the file.
     """
-    out, fence = [], ""
-    for line in text.splitlines():
+    out, fence, comment = [], "", False
+    for n, line in enumerate(text.splitlines(), 1):
         m = FENCE_RE.match(line)
         if fence:
             closer = m and not m.group(2).strip() and m.group(1)[0] == fence[0]
             if closer and len(m.group(1)) >= len(fence):
                 fence = ""
-            out.append("")
+            line = ""
+        elif comment:
+            comment, line = "-->" not in line, ""
         elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            fence = m.group(1)
-            out.append("")
-        else:
-            out.append(line)
+            fence, line = m.group(1), ""
+        elif NESTED_FENCE_RE.match(line):
+            raise CheckError(f"ADR-001:{n}: a fence in a list item or indented block (REQ-63)")
+        elif top_level(line).startswith("<!--"):
+            comment, line = "-->" not in top_level(line)[4:], ""
+        elif "<!--" in line:
+            raise CheckError(f"ADR-001:{n}: an HTML comment must start its line (REQ-63)")
+        out.append(line)
     return out
+
+
+def ends_section(lines: list[str], i: int) -> bool:
+    """Whether line i is a heading of level 1 or 2, ATX or setext (#254 F2)."""
+    m = HEADING_RE.match(lines[i])
+    if m:
+        return len(m.group(1)) <= 2
+    above = top_level(lines[i - 1])
+    return bool(SETEXT_RE.match(lines[i])) and bool(above) and not above.startswith(("|", "#"))
 
 
 def plan_slices(adr_text: str) -> set[str]:
     """The slices with a row in the slice-plan table of ADR-001 §10, and nowhere else.
 
-    Headings and tables inside a fenced code block don't count (#254 F2), and only the one
-    table in §10 whose header starts '| slice |' supplies rows (#254 F1).
+    §10 runs from '## 10. ' to the next heading of level 1 or 2. Its plan is the one GFM
+    table whose header starts '| slice |' and is followed by a delimiter row with as many
+    cells (#254 F1); it ends at the first line that doesn't start with '|'. Fenced code and
+    HTML comments don't count (#254 F2, F3).
     """
-    lines = unfenced(adr_text)
+    lines = blocks(adr_text)
     start = next((i for i, ln in enumerate(lines) if ln.startswith("## 10. ")), None)
     if start is None:
         raise CheckError("ADR-001 has no '## 10.' section (the slice plan)")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), None)
-    section = lines[start + 1 : end]
+    end = next((i for i in range(start + 1, len(lines)) if ends_section(lines, i)), len(lines))
+    section = [top_level(ln) for ln in lines[start + 1 : end]]
     heads = [
-        i for i, ln in enumerate(section) if ln.startswith("|") and cells(ln)[0].lower() == "slice"
+        i
+        for i in range(len(section) - 1)
+        if section[i].startswith("|")
+        and cells(section[i])[0].lower() == "slice"
+        and SEPARATOR_RE.match(section[i + 1])
+        and len(cells(section[i + 1])) == len(cells(section[i]))
+        and not (i and section[i - 1].startswith("|"))
     ]
     if len(heads) != 1:
         raise CheckError(

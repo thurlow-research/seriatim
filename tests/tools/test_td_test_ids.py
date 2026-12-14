@@ -183,6 +183,51 @@ def test_plan_slices_ignores_headings_in_fences(fence):
         td_test_ids.plan_slices(f"{fence}\n" + ADR)
 
 
+def test_plan_slices_reads_only_a_real_gfm_table():
+    # #254 F1 (round 2): the header needs its delimiter row, with as many cells; a 'slice'
+    # data cell elsewhere starts no table; a row's indent of up to 3 spaces is allowed.
+    no_delim = ADR.replace("|---|---|", "| text | x |")
+    short_delim = ADR.replace("|---|---|", "|---|")
+    for text in (no_delim, short_delim):
+        with pytest.raises(td_test_ids.CheckError, match="exactly one slice-plan table.*has 0"):
+            td_test_ids.plan_slices(text)
+    terms = "| term | meaning |\n|---|---|\n| slice | a PR series |\n| step | x |\n\n"
+    assert td_test_ids.plan_slices(ADR.replace("| slice |", terms + "| slice |")) == {"S0a", "S1"}
+    indented = ADR.replace("| **S0a**", "  | **S0a**")
+    assert td_test_ids.plan_slices(indented) == {"S0a", "S1"}
+    code = ADR.replace("| **S0a**", "    | **S0a**")  # 4 spaces: not a table row
+    assert td_test_ids.plan_slices(code) == set()
+
+
+@pytest.mark.parametrize("heading", ["# Archive\n\n", "Archive\n=======\n\n", "Archive\n---\n\n"])
+def test_plan_slices_stops_at_any_level_1_or_2_heading(heading):
+    # #254 F2 (round 2): an H1 (or setext H1/H2) between §10 and the plan ends §10.
+    with pytest.raises(td_test_ids.CheckError, match="exactly one slice-plan table.*has 0"):
+        td_test_ids.plan_slices(ADR.replace("| slice |", heading + "| slice |"))
+    # A level-3 heading and a thematic break after a blank line don't.
+    other = "### 10.1 Detail\n\nx\n\n---\n\n"
+    assert td_test_ids.plan_slices(ADR.replace("| slice |", other + "| slice |")) == {"S0a", "S1"}
+
+
+def test_plan_slices_ignores_comments_and_refuses_nested_fences():
+    # #254 F3 (round 2): a commented-out plan doesn't count; a one-line comment hides
+    # nothing after it; a fence in a list item, an indented fence or a mid-line comment
+    # fails closed.
+    table = ADR[ADR.index("| slice") : ADR.index("\n\n## App")]
+    commented = ADR.replace(table, "<!--\n" + table + "\n-->")
+    with pytest.raises(td_test_ids.CheckError, match="has 0"):
+        td_test_ids.plan_slices(commented)
+    with pytest.raises(td_test_ids.CheckError, match="no '## 10.' section"):
+        td_test_ids.plan_slices("<!-- open to the end\n" + ADR)
+    note = ADR.replace("| slice |", "<!-- a note --> x\n\n| slice |")
+    assert td_test_ids.plan_slices(note) == {"S0a", "S1"}
+    for nested in ("- ```\n  ## 10. x\n  ```\n", "1. ~~~\n", "    ```\n", "\t```\n"):
+        with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: a fence in a list"):
+            td_test_ids.plan_slices("# ADR\n\n" + nested + ADR)
+    with pytest.raises(td_test_ids.CheckError, match="ADR-001:3: an HTML comment must start"):
+        td_test_ids.plan_slices("# ADR\n\ntext <!-- x -->\n" + ADR)
+
+
 # --- JUnit --------------------------------------------------------------------------------
 
 
