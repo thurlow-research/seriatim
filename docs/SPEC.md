@@ -879,8 +879,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **The GPU confirmed free** (#306 F13; ruling A on #133). An empty `/api/ps` is not
       enough on a discrete GPU: the driver may not yet have the memory back. Red needs a
       capacity measurement (REQ-16) started after the empty read that proves the release
-      (TD-slice-4c §2.3). Apple's unified memory and a node with no GPU probe (`none`)
-      need only the empty list. On an NVIDIA node the proof comes with #310; until then the
+      (TD-slice-4c §2.3). Apple's unified memory, and a node whose operator pinned
+      `SERIATIM_NODE_CAPACITY_PROBE=none` (their word that it has no GPU), need only the
+      empty list. `auto` finding no probe is no such word: a discrete GPU whose tool is
+      missing reads the same, so that node stays yellow, with the setting named in the
+      reason (#313). On an NVIDIA node the proof comes with #310; until then the
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
       above, and the operator judges from `free_bytes`.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
@@ -1282,7 +1285,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     it (Q14). The check's intervals (300 s and 30 s) are not settings.
   - **The capacity settings** (slice S4b-4; TD-slice-4b §2.6, §6), each read from S4b-4:
     - `SERIATIM_NODE_CAPACITY_PROBE`: `auto` (the default), `nvidia-smi`, `apple-metal` or
-      `none` (Q2);
+      `none` (Q2); a pinned `none` also declares the node has no GPU, so the admin light
+      turns red on the empty list (REQ-19a, #313);
     - `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`: a float, `0 < t ≤ 30`, default 10 (Q3);
     - `SERIATIM_NODE_OLLAMA_SERVICE`: the Ollama service's name, not beginning with `-`,
       default `seriatim-ollama` on Windows, `ollama.service` on Linux and

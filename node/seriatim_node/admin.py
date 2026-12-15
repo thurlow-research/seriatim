@@ -107,18 +107,27 @@ IDENTITY = {"Accept-Encoding": "identity"}  # as status's read; any other is ref
 
 GPU_NOT_CONFIRMED = "GPU memory not confirmed free"
 NO_PROOF = "no proof of release from"
+NO_PROBE_FOUND = (
+    f"{NO_PROOF} 'none': no GPU probe found; "
+    "on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=none"
+)
 
 
 def gpu_held(doc: dict[str, object]) -> str | None:
     """Why a capacity reading taken after the empty list does not prove the GPU free, or
-    None (TD-slice-4c §2.3; ruling A on #133: red needs proof). Apple's unified memory and a
-    node with no GPU probe have nothing to wait for. On a discrete GPU an empty list is no
-    proof (#306 F13), and the proof of release comes in #310, so until then it stays yellow."""
+    None (TD-slice-4c §2.3; ruling A on #133: red needs proof). Apple's unified memory has
+    nothing to wait for. `none` here is `auto` finding no probe, which is no evidence of a
+    node without a GPU (#313): a discrete GPU whose tool is missing reads the same, so it
+    stays yellow; the operator's pinned `none` never takes a reading (`_gpu_free`). On a
+    discrete GPU an empty list is no proof (#306 F13), and the proof of release comes in
+    #310, so until then it stays yellow."""
     source = doc.get("source")
-    if source in ("apple-metal", "none"):
+    if source == "apple-metal":
         return None
     if source == "unavailable":
         return f"{GPU_NOT_CONFIRMED}: {doc.get('error')}"
+    if source == "none":
+        return f"{GPU_NOT_CONFIRMED}: {NO_PROBE_FOUND}"
     return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} {source!r} yet"
 
 
@@ -184,6 +193,9 @@ class AdminSwitch:
         self.ollama = ollama
         self.capacity = capacity
         self.unified_memory = platform == "darwin"  # no discrete GPU to wait for (#306 F21)
+        # The operator pinned SERIATIM_NODE_CAPACITY_PROBE=none: their declaration that the
+        # node has no GPU, so there is nothing to wait for (#313); the lifespan sets it.
+        self.no_gpu = False
         self.recheck_s = recheck_s
         self._clock = clock
         self._sleep = sleep
@@ -535,8 +547,9 @@ class AdminSwitch:
     async def _gpu_free(self) -> str | None:
         """After the empty list, `gpu_held` on a fresh reading. macOS has unified memory, so
         no reading is needed, and a failed Apple budget read can't hold the light (#306 F21).
-        None without a sampler."""
-        if self.capacity is None or self.unified_memory:
+        Nor on a node the operator declared to have no GPU (`no_gpu`, #313). None without a
+        sampler."""
+        if self.capacity is None or self.unified_memory or self.no_gpu:
             return None
         return gpu_held(await self._fresh())
 

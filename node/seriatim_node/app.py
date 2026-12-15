@@ -538,6 +538,8 @@ class _Dispatcher:
             admin.ollama = client
         if admin.capacity is None:  # red waits for a GPU reading (#306 F13)
             admin.capacity = self.capacity
+        if s.capacity_probe == "none":  # the operator's word: no GPU to wait for (#313)
+            admin.no_gpu = True
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)

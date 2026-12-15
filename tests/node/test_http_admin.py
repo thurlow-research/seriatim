@@ -136,7 +136,9 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     empty = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
     fake_ollama.script("GET", "/api/ps", empty)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    car, _ = started(sidecar, fake_ollama, keys)
+    # #313: the operator's pinned `none` declares no GPU; `auto` finding none stays yellow.
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe="none")
+    assert car.app.admin.no_gpu
     resp = call(car, "POST", OFFLINE, "as23-off", keys.control)
     assert resp.status_code == 200
     contract_schemas["AdminState"].validate(resp.json())
@@ -173,6 +175,18 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("probe", ["auto", "nvidia-smi", "apple-metal"])
+def test_only_the_pinned_none_probe_declares_a_node_without_a_gpu(
+    fake_ollama, sidecar, keys, probe
+):
+    """#313: `auto` finding no probe is no word that the node has no GPU, so the lifespan
+    leaves the switch to judge a reading; only a pinned `none` is."""
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe=probe)
+    assert car.app.admin.no_gpu is False
+
+
 async def _new_red(admin: AdminSwitch) -> None:
     """Online, then offline again, inside the app's loop: the unloader reaches a red of
     the new period, a different mark from the last one's. By the control key's id, so a
@@ -188,7 +202,7 @@ def _red_twice(fake_ollama, sidecar, keys):
     """A sidecar offline and red, with status's read and its `admin_state`."""
     fake_ollama.script("GET", "/api/ps", PS_EMPTY)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    car, _ = started(sidecar, fake_ollama, keys, health_probe_timeout_s=10)
+    car, _ = started(sidecar, fake_ollama, keys, health_probe_timeout_s=10, capacity_probe="none")
     call(car, "POST", OFFLINE, "as26-red-off", keys.control)
 
     def shown() -> dict:
