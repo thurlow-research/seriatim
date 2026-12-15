@@ -4936,10 +4936,13 @@ def test_hl8_health_under_load_while_ollama_stalls(
         doc = json.loads(body)
         health_validator.validate(doc)
         assert doc == {"status": "degraded", "reasons": ["ollama_unreachable"]}
-    # Each one is answered within the probe's budget plus the bound, timed in the sidecar
-    # from the handler's start (see TD "Details fixed by the code (S1-13)").
+    # Each one is answered within the probe's budget plus twice the bound, timed in the
+    # sidecar from the handler's start (see TD "Details fixed by the code (S1-13)"). All 200
+    # resume together on one event loop when the probe gives up, so the last waits its turn:
+    # 0.69 s past the budget on a macOS runner (#289). A probe that waited for another's
+    # budget would still fail, as that takes at least 2 * HL8_PROBE_S.
     assert len(handled) == HEALTH_LOAD
-    assert max(handled) < HL8_PROBE_S + TIMING_BOUND_S, max(handled)
+    assert max(handled) < HL8_PROBE_S + 2 * TIMING_BOUND_S, max(handled)
     # From the client, the event loop's queue for 200 requests at once comes on top, but no
     # probe ever waits for another's budget: that would take 200 of them.
     assert max(elapsed for _, _, elapsed, _ in health) < 2 * HL8_PROBE_S + TIMING_BOUND_S
