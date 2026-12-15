@@ -168,6 +168,39 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
+@pytest.mark.td("AS26")
+def test_a_red_reached_while_status_reads_is_kept_but_never_shown_beside_a_model(
+    fake_ollama, sidecar, keys, monkeypatch
+):
+    """#316 self-review 1 and 5: status's read began before red (no mark), and lists a
+    model. That answer is yellow beside it, but the red, which the list may predate, stands:
+    the next read listing nothing shows it again with its own `cleared_at`."""
+    headers = [(b"content-type", b"application/json")]
+    empty = status(200, b'{"models":[]}', headers)
+    one = status(200, b'{"models":[{"name":"m:1","model":"m:1"}]}', headers)
+    fake_ollama.script("GET", "/api/ps", empty)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys)
+    call(car, "POST", OFFLINE, "as26b-off", keys.control)
+
+    def shown() -> dict:
+        return call(car, "GET", "/seriatim/status", "as26b-st", keys.control).json()
+
+    wait_for(lambda: shown()["admin_state"]["light"] == "red")
+    red = shown()["admin_state"]
+    monkeypatch.setattr(car.app.admin, "red_mark", lambda: None)  # the read began before red
+    fake_ollama.script("GET", "/api/ps", one)
+    doc = shown()
+    assert doc["loaded_models"]
+    assert (doc["admin_state"]["light"], doc["admin_state"]["light_reason"]) == (
+        "yellow",
+        "unloading models",
+    )
+    fake_ollama.script("GET", "/api/ps", empty)
+    kept = shown()["admin_state"]
+    assert (kept["light"], kept["cleared_at"]) == ("red", red["cleared_at"])
+
+
 @pytest.mark.td("AS1")
 @pytest.mark.td("AS18")
 def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(

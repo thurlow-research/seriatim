@@ -856,10 +856,12 @@ def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck
             await r.time.advance(1)
             red = r.light()
             assert red.light == "red"
-            assert red.cleared_at is not None
-            r.sw.saw_models("2000-01-01T00:00:00Z")  # another red than this one
+            mark = r.sw.red_mark()
+            assert mark is not None
+            r.sw.saw_models(object())  # another red than this one
             assert r.light() == red
-            r.sw.saw_models(red.cleared_at)
+            r.sw.saw_models(mark)
+            assert r.sw.red_mark() is None
             assert r.light() == Light("yellow", "unloading models", None)
             readings = len(capacity.ps_reads_at)
             reads = ollama.ps_reads()
@@ -878,21 +880,31 @@ def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck
 
 
 @pytest.mark.td("AS26")
-def test_a_model_seen_offline_or_online_changes_nothing(sdir):
-    """`saw_models` acts on red only: before red, and online, the light is its own."""
+def test_a_red_mark_is_of_one_red_only(sdir):
+    """`saw_models` drops only the red its mark names: not green, not a failure, and not a
+    red of a later period, though it has the same `cleared_at` second (#316 self-review 2)."""
     ollama = FakeOllama("llama3:8b")
     ollama.stuck.add("llama3:8b")
 
     async def main() -> None:
         async with rig(sdir, ollama) as r:
-            r.sw.saw_models("2000-01-01T00:00:00Z")
-            assert r.light() == Light("green", None, None)
+            assert r.sw.red_mark() is None  # green
             await r.sw.set_offline(None, "ops")
-            await r.time.advance(3)
-            before = r.light()
-            assert before.light == "yellow"
-            r.sw.saw_models("2000-01-01T00:00:00Z")
-            assert r.light() == before
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
+            failed = r.light()
+            assert failed.reason is not None and failed.reason.startswith("unload failed")
+            assert r.sw.red_mark() is None  # a failure is no red
+            ollama.stuck.clear()
+            await r.time.advance(RECHECK_S)
+            assert r.light().light == "red"
+            old = r.sw.red_mark()
+            await r.sw.set_online("ops")
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            red = r.light()
+            assert red.light == "red"
+            r.sw.saw_models(old)  # the earlier period's red
+            assert r.light() == red
 
     run(main)
 

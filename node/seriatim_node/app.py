@@ -1166,17 +1166,23 @@ class _Dispatcher:
         async def measure() -> None:
             capacity.append(await sampler.get())
 
-        before = self._admin_light()  # the light as the `/api/ps` read starts (#314)
+        from seriatim_node.admin import UNLOADING_MODELS, Light
+
+        admin = self.admin
+        assert admin is not None  # as `_admin_light`
+        mark = admin.red_mark()  # the red, if any, as the `/api/ps` read begins (#314)
         async with anyio.create_task_group() as tg:
             tg.start_soon(read)
             tg.start_soon(measure)
         (version_read, ps_read), report = reads[0], capacity[0]
         models, _ = st.loaded_models(*ps_read)
-        if models and before.cleared_at is not None:
-            # Red, and this read lists a model: never red beside it (TD-slice-4c §2.3).
-            admin = self.admin
-            assert admin is not None  # as `_admin_light`
-            admin.saw_models(before.cleared_at)
+        if models and mark is not None:
+            admin.saw_models(mark)  # yellow until the re-check confirms (TD-slice-4c §2.3)
+        light = self._admin_light()
+        if models and light.light == "red":
+            # A red reached while the read was out: the list may predate it, so this answer
+            # is yellow, and the unloader's red stands (#316 self-review 1).
+            light = Light("yellow", UNLOADING_MODELS, None)
         # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
         # has no keyring, gives None the full view.
         principal = request.scope.get(PRINCIPAL_KEY)
@@ -1194,7 +1200,7 @@ class _Dispatcher:
             full=full,
             capacity=report,
             admin=self._admin_state(),
-            light=self._admin_light(),
+            light=light,
         )
         response = JSONResponse(
             doc,

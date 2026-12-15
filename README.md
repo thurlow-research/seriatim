@@ -137,8 +137,8 @@ yellow with an `HTTP 404` unload failure naming it until the model's keep-alive 
 until you restart Ollama, which is the only way to free one kept loaded indefinitely.
 While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
 yellow and is unloaded again. If a status read lists it first, the light turns yellow then,
-and stays yellow until that check has unloaded it and confirmed the GPU free. Bringing the machine online turns it green and stops the
-unloading.
+and stays yellow until that check has unloaded it and confirmed the GPU free. Bringing the
+machine online turns it green and stops the unloading.
 
 ## How Seriatim handles it
 
