@@ -25,6 +25,8 @@ from harness import (
     probe_case,
     ready_gate,
     sampler_for,
+    status,
+    wait_for,
 )
 
 from seriatim_node import state
@@ -264,6 +266,24 @@ def test_online_on_apple_a_failed_probe_and_no_probe(
 
 
 @pytest.mark.td("AS29")
+@pytest.mark.td("AS23")
+def test_the_running_apps_unloader_waits_for_its_own_sampler_to_show_the_gpu_free(
+    fake_ollama, sidecar
+):
+    """The lifespan gives the switch the app's sampler (#306 F13, self-review R2): with
+    `/api/ps` empty but the probe showing Ollama still holding memory, the light stays
+    yellow after the unloader has read the GPU, where a switch left without a sampler
+    would be red at once."""
+    empty = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
+    fake_ollama.script("GET", "/api/ps", empty)
+    probe = Probe()  # device 0: Ollama holds 300 bytes
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], capacity=counted(probe))
+    assert post(car, OFFLINE).status_code == 200
+    wait_for(lambda: probe.starts >= 2)  # read after an empty list, and read again
+    doc = httpx.get(car.url + STATUS, timeout=WAIT_S).json()["admin_state"]
+    assert (doc["light"], doc["light_reason"]) == ("yellow", "unloading models")
+
+
 def test_online_measures_after_the_commit_though_status_just_cached_a_sample(
     fake_ollama, sidecar, contract_schemas
 ):
