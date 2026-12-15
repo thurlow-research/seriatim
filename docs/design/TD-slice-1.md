@@ -690,14 +690,31 @@ far.
   - **Connections.** The 200 connections are opened one at a time before the burst (macOS's
     listen backlog is 128), then each sends its request at once. The test raises
     `RLIMIT_NOFILE` on POSIX.
-  - **Stalled.** `health_probe_timeout_s` is 1 s. "Within the timeout plus the bound" is timed
-    in the sidecar, from the health handler's start to its response. From the client, the
-    event loop's queue for 200 requests at once comes on top: about 0.1 s locally, and more on
-    a slow runner. That isn't the probe's time, so the client-side check is looser: every
-    answer within twice the timeout plus the bound. No probe waits for another's budget.
+  - **Stalled.** `health_probe_timeout_s` is 1 s. "Within the timeout plus twice the bound"
+    is timed in the sidecar, from the health handler's start to its response. The 200 probes'
+    deadlines fall together, as the handlers start ms apart, so all 200 resume at once on one
+    event loop and finish in turn, and the last can trail the timeout by more than one bound:
+    0.69 s on a macOS runner, against 0.5 s (#289). From the client, the event loop's queue
+    for 200 requests at once comes on top: about 0.1 s locally, and more on a slow runner.
+    That isn't the probe's time, so the client-side check is looser: every answer within
+    twice the timeout plus the bound.
     "A gated `/api/chat` sent meanwhile gets 200" is checked in the sidecar too: the
     dispatcher finishes the chat before any health handler returns. Timed from the client,
     the chat can lose by a few ms to the client's own queue on a slow runner (#105).
+  - **Queued probe.** Neither check above reliably fails a probe that waits out another's
+    budget and then gets its own: a waiter whose handler started late in the burst takes
+    under twice the timeout (#299). A separate check does. It sets `health_probe_timeout_s`
+    to 2 s, and gives its health client a 30 s pool timeout, past the whole test, so httpx's
+    pool timeout (§3.4) can't end B's wait with the expected 503 and hide a fresh budget;
+    only the probe's total deadline can. The test checks the app's client has that pool
+    timeout, and relies on the probe using the client's own timeouts. Probe A holds the health client's one connection
+    while Ollama stalls, and probe B is sent 0.2 s after the fake has A's request. Timed in
+    the sidecar, B's handler starts while A's runs, and less than the timeout minus the bound
+    after A's, both checked rather than assumed; the 2 s timeout leaves the setup over a
+    second for that. B answers 503 within the timeout plus the bound from its own start, so
+    its wait for the connection counted against its budget (§3.4). A fresh budget after A's
+    would take B twice the timeout less its start offset, more than the timeout plus the
+    bound: 3.8 s against 2.5 s with the total deadline removed and the CI bound.
   - **Answering.** The 200 probes queue for the health client's one connection, and each
     probe's budget includes that wait (§3.4). So the case sets `health_probe_timeout_s=20`
     to show that load alone never causes an error. With a slow Ollama and the default 2 s, a
@@ -1391,7 +1408,7 @@ also run on `windows-latest` and `macos-latest`.
 | HL5 | The probe connects, then stalls: once before the headers and once in the middle of the body → 503 `["ollama_unreachable"]` within `health_probe_timeout_s` plus the bound | 18 |
 | HL6 | Several faults at once: upstream down, an overdue lease, a stuck slot and the startup quarantine → `reasons` is exactly `["ollama_unreachable", "slot_overdue", "slot_stuck", "starting"]`. Clearing each fault in turn removes only its reason, and the rest stay in order. A real gate can't be overdue while starting, so this order uses a stub gate. With the real `Gate` (2 slots: one lease overdue, one `stuck()`) and upstream down → `["ollama_unreachable", "slot_overdue", "slot_stuck"]`. Starting Ollama removes only `ollama_unreachable`, and finishing the overdue lease removes only `slot_overdue`. `slot_stuck` stays, because a `STUCK` slot is never freed before a restart. A new real gate reports `["starting"]` | 18 |
 | HL7 | Normal use is not a fault: slots 2, one `HELD` within its limit and one `DRAINING` → 200 `{"status":"ok"}` | 18 |
-| HL8 | Two cases. **Stalled:** 200 concurrent health requests while the fake stalls `/api/version` past `health_probe_timeout_s` → **every** response is 503 `["ollama_unreachable"]` within `health_probe_timeout_s` plus the bound; none is 200 and none is 500. **Not stalled:** 200 concurrent health requests on a fake that answers → every response is 200. In both cases, a gated `/api/chat` sent meanwhile gets 200 | 18 |
+| HL8 | Two cases. **Stalled:** 200 concurrent health requests while the fake stalls `/api/version` past `health_probe_timeout_s` → **every** response is 503 `["ollama_unreachable"]` within `health_probe_timeout_s` plus twice the bound (the 200 handlers resume together on one event loop, #289); none is 200 and none is 500. A probe queued behind a stalled one for the health client's one connection answers 503 within `health_probe_timeout_s` plus the bound from its own start (#299). **Not stalled:** 200 concurrent health requests on a fake that answers → every response is 200. In both cases, a gated `/api/chat` sent meanwhile gets 200 | 18 |
 | HL9 | Health requests are logged at `DEBUG` only: at `LOG_LEVEL=INFO`, 10 health requests add no log line; at `DEBUG`, each adds exactly one (from TD-slice-3's S3-3 with `model: null` after `client`) | 22 |
 | L1 | After H1, B1, E1 and S4: one JSON log line each, with the fields in Appendix A, and from S2 `client` after `known` (null in test mode; TD-slice-2 §2.4), and from TD-slice-3's S3-3 `model` after `client` (the body's `model`, or null where it was never read, as for B1's 429). No line contains the body marker string, the `Authorization` value or the `X-API-Key` value | 22, 13 |
 | L2 | Exactly one log line per request, with the `status`, `outcome`, `bytes_in`, `bytes_out` and `slot_end` of §5, on every path: 400, 404, 405, 413 before and after admission, 408, 429, 503 `NODE_STARTING`, a disconnect while sending the body (E7), `upload_interrupted` (E12), `hold_exceeded` (S7), a stuck close (F4) and a shutdown (S11) | 22 |

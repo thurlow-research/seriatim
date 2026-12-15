@@ -263,14 +263,22 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
         assert resp.status_code == 400 and resp.json()["error_code"] == "BAD_REQUEST_BODY", body
     resp = call(car, "POST", OFFLINE, "as20-large", keys.admin, b" " * 4097)
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
-    # chunked, with no declared length: refused once more than 4 KiB has arrived
-    chunks = iter([b" " * 3000, b" " * 3000])
-    resp = httpx.post(
-        car.url + OFFLINE,
-        headers={"x-request-id": "as20-chunked"} | auth(keys.admin),
-        content=chunks,
-        timeout=WAIT_S,
-    )
+    # chunked, with no declared length: refused once more than 4 KiB has arrived. The 413 goes
+    # out with the rest of the body unread, so a Windows client can see #122's reset instead;
+    # `refused` retries only that. Each attempt has its own id, and the answered one's log line
+    # is checked below.
+    chunked: list[str] = []
+
+    def send_chunked() -> httpx.Response:
+        chunked.append(f"as20-chunked-{len(chunked)}")
+        return httpx.post(
+            car.url + OFFLINE,
+            headers={"x-request-id": chunked[-1]} | auth(keys.admin),
+            content=iter([b" " * 3000, b" " * 3000]),
+            timeout=WAIT_S,
+        )
+
+    resp = refused(send_chunked, "as20-chunked")
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
     assert call(car, "POST", ONLINE, "as20-on", keys.admin).status_code == 200
     # AS33's route half: the refusals are at INFO with the request's method; the 400 and 413
@@ -279,7 +287,7 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
         ("as20-infer", "forbidden"),
         ("as20-bad-0", "rejected"),
         ("as20-large", "rejected"),
-        ("as20-chunked", "rejected"),
+        (chunked[-1], "rejected"),
     ):
         line = log.line(rid)
         assert (line["outcome"], line["level"], line["method"]) == (outcome, "INFO", "POST")

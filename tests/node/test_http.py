@@ -76,6 +76,7 @@ from harness import (
 )
 from openapi_spec_validator import OpenAPIV31SpecValidator, validate
 
+import seriatim_node.app as app_module
 import seriatim_node.proxy as proxy_module
 from seriatim_node.app import (
     ERROR_TABLE,
@@ -4835,6 +4836,9 @@ def test_l3_httpx_would_log_the_query(fake_ollama, sidecar, caplog, monkeypatch)
 
 HEALTH_LOAD = 200  # concurrent health requests (TD §8.3 HL8)
 HL8_PROBE_S = 1.0  # health_probe_timeout_s while Ollama stalls
+HL8_QUEUED_PROBE_S = 2.0  # health_probe_timeout_s in the queued-probe case: room for setup
+HL8_QUEUE_DELAY_S = 0.2  # how long after probe A reaches the fake probe B is sent
+HL8_POOL_S = 30.0  # the queued case's pool timeout: past the test, so it can't end B's wait
 # While Ollama answers, every probe queues for the health client's one connection, and its
 # budget includes that wait (§3.4). A slow runner takes far longer per probe than a local
 # loopback, so the budget is set well beyond the queue: the case shows that load alone never
@@ -4936,18 +4940,92 @@ def test_hl8_health_under_load_while_ollama_stalls(
         doc = json.loads(body)
         health_validator.validate(doc)
         assert doc == {"status": "degraded", "reasons": ["ollama_unreachable"]}
-    # Each one is answered within the probe's budget plus the bound, timed in the sidecar
-    # from the handler's start (see TD "Details fixed by the code (S1-13)").
+    # Each one is answered within the probe's budget plus twice the bound, timed in the
+    # sidecar from the handler's start (see TD "Details fixed by the code (S1-13)"). The 200
+    # probes' deadlines fall together, as the handlers start ms apart, so all 200 resume at
+    # once on one event loop and the last waits its turn: 0.69 s past the budget on a macOS
+    # runner (#289). That a queued probe spends its budget while it waits is the next test's.
     assert len(handled) == HEALTH_LOAD
-    assert max(handled) < HL8_PROBE_S + TIMING_BOUND_S, max(handled)
-    # From the client, the event loop's queue for 200 requests at once comes on top, but no
-    # probe ever waits for another's budget: that would take 200 of them.
+    assert max(handled) < HL8_PROBE_S + 2 * TIMING_BOUND_S, max(handled)
+    # From the client, the event loop's queue for 200 requests at once comes on top.
     assert max(elapsed for _, _, elapsed, _ in health) < 2 * HL8_PROBE_S + TIMING_BOUND_S
     assert chat["status"] == 200  # a gated request is served meanwhile,
     # before any stalled probe gave up. Both are timed in the sidecar, so the client's own
     # queue for 200 responses doesn't count (#105).
     assert len(chat_served) == 1
     assert chat_served[0] < min(handled_at)
+
+
+@pytest.mark.td("HL8")
+def test_hl8_a_probe_queued_behind_a_stalled_one_spends_its_budget_waiting(
+    fake_ollama, sidecar, health_validator, monkeypatch
+):
+    """Probe A holds the health client's one connection while Ollama stalls, and probe B is
+    sent HL8_QUEUE_DELAY_S after the fake has A's request, so B queues behind it. Here the
+    health client's pool timeout is HL8_POOL_S, past the whole test, so only the probe's
+    total deadline can end B's wait: httpx's pool timeout can't answer 503 for it and hide a
+    fresh budget (#299). B still answers within its own budget plus the bound, timed in the
+    sidecar from B's handler start: the wait for the connection counts against B's budget
+    (TD §3.4). A probe that got a fresh budget once A gave up would end 2 * P after A
+    started, and take 2 * P less B's start offset. The budget P is HL8_QUEUED_PROBE_S, so
+    the setup has over a second to start B early enough for that to fail the check. The
+    test measures that offset and the overlap rather than assuming them."""
+    spans: list[tuple[float, float]] = []  # (start, end) of each health handler, in the sidecar
+    inner = _Dispatcher._health
+
+    async def timed(self, request):
+        started = time.perf_counter()
+        try:
+            return await inner(self, request)
+        finally:
+            spans.append((started, time.perf_counter()))
+
+    def health_client(settings):  # the app's health client, but no pool timeout in reach
+        client = new_health_client(settings)
+        t = client.timeout
+        client.timeout = httpx.Timeout(
+            connect=t.connect, read=t.read, write=t.write, pool=HL8_POOL_S
+        )
+        return client
+
+    monkeypatch.setattr(_Dispatcher, "_health", timed)
+    monkeypatch.setattr(app_module, "new_health_client", health_client)
+    fake_ollama.script("GET", "/api/version", stall_headers())
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], health_probe_timeout_s=HL8_QUEUED_PROBE_S)
+    assert car.app.health_client.timeout.pool == HL8_POOL_S  # the override took effect
+    probing = _probing(fake_ollama)
+
+    async def two() -> list[tuple[int, bytes]]:
+        conns = [await asyncio.open_connection("127.0.0.1", car.port) for _ in range(2)]
+
+        async def one(reader, writer) -> tuple[int, bytes]:
+            writer.write(HEALTH_REQUEST)
+            return await asyncio.wait_for(_read_one(reader), 30)
+
+        try:
+            first = asyncio.ensure_future(one(*conns[0]))
+            deadline = time.monotonic() + WAIT_S
+            while not probing() and time.monotonic() < deadline:
+                await asyncio.sleep(0.002)
+            assert probing()  # A's probe holds the connection
+            await asyncio.sleep(HL8_QUEUE_DELAY_S)
+            second = asyncio.ensure_future(one(*conns[1]))
+            return [await first, await second]
+        finally:
+            for _, writer in conns:
+                writer.close()
+
+    for code, body in asyncio.run(two()):
+        assert code == 503
+        doc = json.loads(body)
+        health_validator.validate(doc)
+        assert doc == {"status": "degraded", "reasons": ["ollama_unreachable"]}
+    assert len(spans) == 2
+    (a_start, a_end), (b_start, b_end) = sorted(spans)
+    assert a_start < b_start < a_end  # B was handled while A held the connection
+    # B started early enough that a fresh budget after A's would fail the check below.
+    assert b_start - a_start < HL8_QUEUED_PROBE_S - TIMING_BOUND_S, b_start - a_start
+    assert b_end - b_start < HL8_QUEUED_PROBE_S + TIMING_BOUND_S, b_end - b_start
 
 
 @pytest.mark.td("HL8")
