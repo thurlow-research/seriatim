@@ -117,6 +117,16 @@ error answer) may not: re-send it before restarting the machine. If that state i
 or damaged, the machine starts offline rather than back in service, until someone brings it
 online. Clients that talk to that machine directly are refused too.
 
+Once the running work has finished, the machine's sidecar unloads Ollama's models by itself,
+so the GPU's memory is free for whatever the maintenance needs. The machine's status
+(`/seriatim/status`) and the answer to the offline call carry a traffic light that says when
+to take over: `light` is **green** while it is online, **yellow** while work is finishing or
+models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
+**red** once nothing is running and no model is loaded, with `cleared_at` saying since when.
+While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
+yellow and is unloaded again. Bringing the machine online turns it green and stops the
+unloading.
+
 ## How Seriatim handles it
 
 ```

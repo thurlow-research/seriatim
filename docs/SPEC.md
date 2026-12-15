@@ -875,9 +875,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       them, a `/api/ps` body that is not a list of named models, an encoded answer (each
       call asks for the identity encoding), or any call failing, is `unload failed`, never
       red; any failed call, a re-check's included, is retried after 1 s with
-      the delay doubling up to `SERIATIM_NODE_UNLOAD_RECHECK_S` (REQ-23), logged at
+      the delay doubling up to the re-check interval (30 s), logged at
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
-    - **While red,** `/api/ps` is read every `SERIATIM_NODE_UNLOAD_RECHECK_S`; a model
+    - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again.
     - **`online` cancels** an unload in progress. An unload already sent may still
@@ -1288,10 +1288,6 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, a float from 0 to 1, default 0.10. `online` warns
     of a device whose other programs use above this share of its memory (REQ-19a).
     Anything else is exit code 2 naming it.
-  - **The unload re-check** (slice S4c-3c; TD-slice-4c §2.3, §6):
-    `SERIATIM_NODE_UNLOAD_RECHECK_S`, seconds from 5 to 3600, default 30. While the light
-    is red, `/api/ps` is read this often; it also caps a failed unload's retry delay
-    (REQ-19a). Anything else is exit code 2 naming it.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;

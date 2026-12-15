@@ -73,6 +73,9 @@ class Result:
 
     state: st.AdminState
     changed: bool
+    # The light as the call left it, read at its commit point before the unloader can run,
+    # so a fresh `offline` answers yellow even when the unload ends before the reply (#306 F8).
+    light: Light
     error: str | None = None
 
 
@@ -84,10 +87,14 @@ def _rfc3339(t: float) -> str:
 QUIET_POLL_S = 1.0
 UNLOAD_CONFIRM_S = 15.0
 UNLOAD_TIMEOUT_S = 10.0
+# The re-check while red, and the retry delay's cap: a constant here, the setting
+# `SERIATIM_NODE_UNLOAD_RECHECK_S` in its own PR after #306 (pr-size).
+UNLOAD_RECHECK_S = 30.0
 
 JOBS_FINISHING = "jobs finishing"
 SLOT_STUCK = "slot stuck"
 UNLOADING_MODELS = "unloading models"
+NOT_CONFIRMED = f"not confirmed within {UNLOAD_CONFIRM_S:g} s"
 
 
 BODY_LIMIT = 1 << 20  # as status's `/api/ps` read (TD-slice-4a Q13)
@@ -135,7 +142,7 @@ class AdminSwitch:
         load: Callable[..., st.AdminState | st.Lost] = st.load,
         gate: Gate | None = None,
         ollama: httpx.AsyncClient | None = None,
-        recheck_s: float = 30.0,
+        recheck_s: float = UNLOAD_RECHECK_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     ) -> None:
@@ -160,6 +167,7 @@ class AdminSwitch:
         self._wake = anyio.Event()
         self._pass: anyio.CancelScope | None = None
         self._logged_error: str | None = None
+        self._confirm_by: float | None = None  # the confirmation window's end, while open
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -222,7 +230,7 @@ class AdminSwitch:
             cur = self.state
             if cur.offline:
                 if self._persisted and cur.reason == reason and cur.changed_by == key_id:
-                    return Result(cur, changed=False)
+                    return Result(cur, changed=False, light=self.light())
                 # Keeps `since` (REQ-19a), after a fail-closed start too: the node has been
                 # offline since it started.
                 new = replace(cur, reason=reason, changed_by=key_id, revision=cur.revision + 1)
@@ -241,7 +249,7 @@ class AdminSwitch:
         async with self._lock:
             cur = self.state
             if not cur.offline and self._persisted:
-                return Result(cur, changed=False)
+                return Result(cur, changed=False, light=self.light())
             new = st.AdminState(
                 offline=False,
                 reason=None,
@@ -267,7 +275,7 @@ class AdminSwitch:
             if written.disk_changed:
                 self._persisted = False  # the file may no longer match memory: a call rewrites
             log.error("admin state not changed: %s", written.error)
-            return Result(cur, changed=False, error=written.error)
+            return Result(cur, changed=False, light=self.light(), error=written.error)
         if isinstance(written, st.FailedAfter) and not written.written:
             # In memory only, so a new epoch at revision 0, as a fail-closed start has
             # (#243 F9): kept in the file's epoch, the next start could read a lower revision
@@ -279,6 +287,7 @@ class AdminSwitch:
         self._state = new
         self._persisted = isinstance(written, st.Written)
         self._period_changed(cur, new)
+        light = self.light()  # no await since the publish: the unloader has not run (F8)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
@@ -300,15 +309,15 @@ class AdminSwitch:
                 new.offline,
                 written.error,
             )
-            return Result(new, changed=True, error=written.error)
+            return Result(new, changed=True, light=light, error=written.error)
         if isinstance(written, st.FailedAfter):
             log.error(
                 "admin state changed to offline=%s but may not survive a power loss: %s",
                 new.offline,
                 written.error,
             )
-            return Result(new, changed=True, error=written.error)
-        return Result(new, changed=True)
+            return Result(new, changed=True, light=light, error=written.error)
+        return Result(new, changed=True, light=light)
 
     # --- the traffic light and the unloader (TD-slice-4c §2.3, #133) --------------------------
 
@@ -339,6 +348,9 @@ class AdminSwitch:
         gate = self.gate
         if gate is not None and not gate.quiet():
             return Light("yellow", JOBS_FINISHING, None)
+        if self._confirm_by is not None and self._clock() >= self._confirm_by:
+            # The window has closed while its last read is still out (#306 F5).
+            return Light("yellow", f"unload failed: {NOT_CONFIRMED}", None)
         result = self._unload if self._unload and self._unload.period == self._period else None
         if result is not None and result.error is not None:
             return Light("yellow", f"unload failed: {result.error}", None)
@@ -424,22 +436,29 @@ class AdminSwitch:
                 first = first or e
         if first is not None:
             raise first
-        # The confirmation window bounds its reads and sleeps together: a read that answers
-        # empty only after the window is not a confirmation (#306 F5). Each read keeps its
-        # full timeout: one cut to the window's last moments would time out and blame Ollama
-        # for a model that is merely still loaded (self-review on the F5 fix).
+        # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
+        # out when it closes is cut off, an answer after it is not a confirmation, and the
+        # light reports the failure from the deadline on, whatever is still pending.
         deadline = self._clock() + UNLOAD_CONFIRM_S
+        self._confirm_by = deadline
         listed: list[str] = []
-        while self._clock() < deadline:
-            listed = await self._ps()
-            if self._clock() > deadline:
-                break
-            if not listed:
-                return
-            await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
+        try:
+            with anyio.move_on_after(max(deadline - self._clock(), 0.0)) as window:
+                while self._clock() < deadline:
+                    listed = await self._ps()
+                    if self._clock() >= deadline:
+                        break
+                    if not listed:
+                        return
+                    await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
+        finally:
+            self._confirm_by = None
+        if window.cancelled_caught:
+            # Cut off: an earlier read's list is no longer known to hold (self-review).
+            raise UnloadError(NOT_CONFIRMED)
         if listed:
             raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
-        raise UnloadError(f"not confirmed within {UNLOAD_CONFIRM_S:g} s")
+        raise UnloadError(NOT_CONFIRMED)
 
     async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
         """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's timeout

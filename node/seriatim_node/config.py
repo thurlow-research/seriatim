@@ -145,8 +145,6 @@ class Settings(BaseSettings):
     # TD-slice-4c §2.5, §6: `online` warns of a device whose other programs use above this
     # share of its memory (#134).
     other_use_warn_share: float = Field(0.10, ge=0, le=1)
-    # TD-slice-4c §2.3, §6: while red, `/api/ps` is read again this often (#133).
-    unload_recheck_s: float = Field(30, ge=5, le=3600)
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False

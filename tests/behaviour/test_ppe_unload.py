@@ -61,11 +61,16 @@ def test_the_unload_form_unloads_each_model_type(model: str, kind: str):
     load(model, kind)
     status, answer = post("/api/generate", {"model": model, "keep_alive": 0})
     started = time.monotonic()
-    while model in (listed := loaded()):
-        assert time.monotonic() - started < CONFIRM_S, f"{model} still loaded: {listed}"
+    while True:
+        listed = loaded()
+        took = time.monotonic() - started
+        # Every read, the empty one included, must answer inside the window (#306 F9).
+        assert took < CONFIRM_S, f"{model}: /api/ps answered {listed} after {took:.1f} s"
+        if model not in listed:
+            break
         time.sleep(POLL_S)
     print(
         f"unload capture: {kind} {model}: HTTP {status}, done_reason="
-        f"{answer.get('done_reason')!r}, gone after {time.monotonic() - started:.1f} s"
+        f"{answer.get('done_reason')!r}, gone after {took:.1f} s"
     )
     assert 200 <= status < 300

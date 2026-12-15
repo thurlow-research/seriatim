@@ -535,7 +535,6 @@ class _Dispatcher:
             admin.gate = self.gate
         if admin.ollama is None:
             admin.ollama = client
-            admin.recheck_s = s.unload_recheck_s
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -984,7 +983,7 @@ class _Dispatcher:
             )
             return
         full = self.keyring is None if principal is None else status_doc.full_view(principal)
-        doc = status_doc.admin_doc(result.state, full=full, light=admin.light())
+        doc = status_doc.admin_doc(result.state, full=full, light=result.light)
         if not going_offline:
             try:
                 doc.update(await self._online_gpu())

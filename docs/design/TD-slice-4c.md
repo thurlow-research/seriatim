@@ -86,11 +86,11 @@ reply to overrule).
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
 | 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
 | 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6), `online`'s `gpu` and its warning (`_online_gpu`, §2.5); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
-| 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
+| 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S` (S4c-3d), `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
 | 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share and re-check); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`); `tests/behaviour/test_ppe_unload.py` (new, S4c-3c: the unload form on the PPE's Ollama, §2.3) |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share; its re-check part in S4c-3d); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`); `tests/behaviour/test_ppe_unload.py` (new, S4c-3c: the unload form on the PPE's Ollama, §2.3) |
 
 ## 2. Modules and functions
 
@@ -344,9 +344,11 @@ counts only as a list of entries each naming a model; any other shape is `unload
 GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
 `Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
 (`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
-bounds its reads and sleeps together: a read answered after it is no confirmation (`unload
-failed: not confirmed within 15 s`, or `still loaded after 15 s: <models>`). After any failed call, a red re-check's included, the next waits the backoff's
-delay. The form is checked against the PPE's pinned Ollama for a generation model and an
+bounds its reads and sleeps together: a read still out when it closes is cut off, and from
+then on the light reads `unload failed: not confirmed within 15 s`, as it does for an empty
+answer that came after it; a read that answered after it still listing a model is `unload
+failed: still loaded after 15 s: <models>`. After any failed call, a red re-check's
+included, the next waits the backoff's delay. The form is checked against the PPE's pinned Ollama for a generation model and an
 embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
 (#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
 
@@ -536,15 +538,15 @@ not yet read.
 - The light is derived on every read from the published state, the gate's slots and the
   unloader's last result; it is never persisted, so a restart recomputes it.
 - `online` never loads anything and never waits for the unloader.
-- `offline` returns at once (the 200 carries a yellow light); it never waits for the drain
-  or the unload.
+- `offline` returns at once (from online, the 200 carries a yellow light); it never waits
+  for the drain or the unload.
 
 ## 6. Configuration
 
 | setting | default | rule |
 |---|---|---|
 | `SERIATIM_NODE_STATE_DIR` | the OS's directory (REQ-19a) | test mode only; set outside test mode, startup exits 2 |
-| `SERIATIM_NODE_UNLOAD_RECHECK_S` | 30 | 5 to 3600; outside it, startup exits 2 |
+| `SERIATIM_NODE_UNLOAD_RECHECK_S` | 30 | 5 to 3600; outside it, startup exits 2 (S4c-3d; S4c-3c uses 30 s as a constant) |
 | `SERIATIM_NODE_OTHER_USE_WARN_SHARE` | 0.10 | 0 to 1; outside it, startup exits 2 |
 
 These are node settings, so they are REQ-23's rows. `QUIET_POLL_S` (1 s),
@@ -568,10 +570,9 @@ Each lands in the PR whose code it describes (docs with code):
 - **REQ-16, REQ-17:** `other_used_bytes` (S4c-3a); the `online` response's `gpu` (S4c-3b).
 - **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
   §7.9 (repository settings) needs no change.
-- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c's docs PR,
-  which follows #306 (#306 F7; with README's maintenance section and `.env.example`'s
-  `SERIATIM_NODE_UNLOAD_RECHECK_S`, split from #306 for `pr-size`); the added test IDs
-  (AS21–AS34, P13) in S4c-4.
+- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c, with
+  README's maintenance section (#306 F7); the added test IDs (AS21–AS34, P13) in S4c-4.
+- **`.env.example`:** `SERIATIM_NODE_UNLOAD_RECHECK_S` with the setting, in S4c-3d.
 - **The contract:** `AdminState.light`, `light_reason`, `cleared_at`; `OnlineResult`; the
   `control` scope; `other_used_bytes`.
 
@@ -644,12 +645,13 @@ Each PR branches from `main`; none is stacked.
 | S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3a | `other_used_bytes` in the report, the contract and REQ-16's text; `CapacitySampler.fresh` and its measurement numbers (§2.5) | AS30; AS29's sampler half |
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
-| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28; completes AS34 (its re-check part) |
+| S4c-3c | the light, the unloader (its re-check every 30 s, a constant), their SPEC text, README's maintenance section and ADR-001 §10's S4c scope; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28 |
+| S4c-3d | `SERIATIM_NODE_UNLOAD_RECHECK_S` (§6) in place of S4c-3c's constant, its REQ-23 row and `.env.example` line; split from S4c-3c (#306) to keep `pr-size`'s 15 files | completes AS34 (its re-check part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
 An ID split between PRs is marked by each PR that tests a part of it and completed only by
 the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the
-state directory) and S4c-3b (the share), and completed by S4c-3c (the re-check). In
+state directory) and S4c-3b (the share), and completed by S4c-3d (the re-check). In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
 
@@ -696,6 +698,16 @@ REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
   `control` key waits on, and its errors name no more than `loaded_models` does.
 - **The switch takes the gate and the upstream client in the lifespan,** after the proxy is
   built, and `run_unloader` starts in the app's task group with the exposure monitor.
+- **The confirmation window bounds reads and sleeps together** (#306 F5): a read still
+  out at 15 s is cut off, an answer after it is not a confirmation, and from the deadline
+  on the light reads `unload failed: not confirmed within 15 s` though that read is pending.
+- **The switch's 200 carries the light read at its commit point** (#306 F8), before the
+  unloader can run, so a fresh `offline` answers yellow (§5) even on a node that reaches
+  red at once.
+- **`SERIATIM_NODE_UNLOAD_RECHECK_S` is S4c-3d** (#306 F7): README's maintenance section
+  and ADR-001 §10's scope ship with the behaviour here, and the 15-file `pr-size` limit
+  leaves no room for the setting's three files, so this PR re-checks every 30 s as a
+  constant and S4c-3d makes it the setting, with its REQ-23 row and `.env.example` line.
 
 ## 10. Questions for the maintainer
 

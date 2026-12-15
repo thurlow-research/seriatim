@@ -20,6 +20,7 @@ import anyio.lowlevel
 import httpx
 import pytest
 
+from seriatim_node import admin as admin_module
 from seriatim_node import state
 from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light
 from seriatim_node.gate import Gate, Lease
@@ -81,6 +82,7 @@ class FakeOllama:
         self.failing: set[str] = set()  # their unload answers 500 (#306 F3)
         self.ps_body: bytes | None = None  # a 200 `/api/ps` answers this instead (#306 F1)
         self.on_ps: Callable[[], None] | None = None  # runs as `/api/ps` is read (#306 F5)
+        self.hang: int | None = None  # from this `/api/ps` read on, never answer (#306 F5)
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self._leaving: dict[str, int] = {}
 
@@ -114,6 +116,15 @@ class FakeOllama:
         if name not in self.stuck:
             self._leaving[name] = self.lag
         return httpx.Response(200, json={"done": True})
+
+    async def ahandler(self, request: httpx.Request) -> httpx.Response:
+        """The transport's handler: `hang` holds the `/api/ps` reads from that number on
+        until the test ends, as a stalled Ollama does."""
+        reads = self.ps_reads() + (request.url.path == "/api/ps")
+        if self.hang is not None and request.url.path == "/api/ps" and reads >= self.hang:
+            self.requests.append((request.method, request.url.path, None))
+            await anyio.Event().wait()
+        return self.handler(request)
 
     def unloads(self) -> list[tuple[str, dict[str, object] | None]]:
         return [(p, b) for m, p, b in self.requests if m == "POST"]
@@ -150,7 +161,7 @@ async def rig(
     time = Time()
     gate = Gate(1, 1, DRAIN_S, 100, clock=time)
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(ollama.handler), base_url="http://ollama"
+        transport=httpx.MockTransport(ollama.ahandler), base_url="http://ollama"
     ) as client:
         sw = AdminSwitch(
             sdir,
@@ -464,10 +475,12 @@ def test_an_encoded_answer_is_refused_unread(sdir):
 @pytest.mark.td("AS25")
 def test_an_empty_read_answered_after_the_window_is_not_a_confirmation(sdir):
     """A confirmation read that starts inside the 15 s and answers empty after it is a
-    failure, not red at 23 s (#306 F5)."""
+    failure, not red at 23 s, and the light says so from the deadline on, while that read
+    is still out (#306 F5)."""
     ollama = FakeOllama("llama3:8b")
     ollama.lag = 14  # still listed until the read at about 14 s
     holder: dict[str, Rig] = {}
+    pending: list[Light] = []
 
     def slow_last_read() -> None:
         r = holder.get("r")
@@ -476,7 +489,10 @@ def test_an_empty_read_answered_after_the_window_is_not_a_confirmation(sdir):
             and ollama.loaded == ["llama3:8b"]
             and ollama._leaving.get("llama3:8b") == 0
         ):
-            r.time.now += 9  # this read takes 9 s and answers empty
+            # This read takes 9 s and answers empty; at 16 s it is still out.
+            r.time.now += 2
+            pending.append(r.light())
+            r.time.now += 7
 
     ollama.on_ps = slow_last_read
 
@@ -485,7 +501,62 @@ def test_an_empty_read_answered_after_the_window_is_not_a_confirmation(sdir):
             holder["r"] = r
             await r.sw.set_offline(None, "ops")
             await r.time.advance(14)
+            failed = Light("yellow", "unload failed: not confirmed within 15 s", None)
+            assert pending == [failed]
+            assert r.light() == failed
+
+    run(main)
+
+
+@pytest.mark.td("AS25")
+def test_a_confirmation_read_still_out_at_the_deadline_is_cut_off(sdir, monkeypatch):
+    """A read that never answers is cut off when the window closes (in real time, so the
+    window is shortened here), and the failure is `not confirmed`, not the list an
+    earlier read gave (#306 F5, self-review)."""
+    monkeypatch.setattr(admin_module, "UNLOAD_CONFIRM_S", 0.05)
+    monkeypatch.setattr(admin_module, "QUIET_POLL_S", 0.01)  # a next read inside the window
+    ollama = FakeOllama("llama3:8b")
+    ollama.lag = 1  # the first confirmation read still lists it
+    ollama.hang = 3  # the second never answers
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await settle()
+            assert ollama.ps_reads() == 2
+            await r.time.advance(0.01, step=0.01)
+            with anyio.fail_after(5):
+                while ollama.ps_reads() < 3 or r.sw._confirm_by is not None:
+                    await anyio.sleep(0.01)
             assert r.light() == Light("yellow", "unload failed: not confirmed within 15 s", None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_offline_commit_answers_yellow_though_the_node_is_already_empty(sdir):
+    """The 200 of a fresh `offline` is yellow (TD §5): its light is read at the commit,
+    before the unloader can run, even on a quiet node with nothing loaded, which reaches
+    red at once (#306 F8)."""
+    ollama = FakeOllama()
+    real = admin_module._to_completion
+
+    async def unloader_first(work):  # the commit's task ends; the unloader runs before us
+        value = await real(work)
+        await settle()
+        return value
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(admin_module, "_to_completion", unloader_first)
+                result = await r.sw.set_offline(None, "ops")
+            assert r.light().light == "red"  # the unloader got there before the reply
+            assert result.light == Light("yellow", "unloading models", None)
+            again = await r.sw.set_offline(None, "ops")  # unchanged: the light as it is
+            assert (again.changed, again.light) == (False, r.light())
+            online = await r.sw.set_online("ops")
+            assert online.light == Light("green", None, None)
 
     run(main)
 
