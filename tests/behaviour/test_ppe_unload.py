@@ -33,12 +33,12 @@ def post(path: str, body: dict) -> tuple[int, dict]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as r:  # nosec B310
+    with urllib.request.urlopen(req, timeout=120) as r:  # nosec B310 # PPE loopback URL from CI
         return r.status, json.load(r)
 
 
 def loaded() -> list[str]:
-    with urllib.request.urlopen(f"{BASE_URL}/api/ps", timeout=30) as r:  # nosec B310
+    with urllib.request.urlopen(f"{BASE_URL}/api/ps", timeout=30) as r:  # nosec B310 # PPE loopback URL from CI
         assert r.status == 200
         return [m["name"] for m in json.load(r)["models"]]
 

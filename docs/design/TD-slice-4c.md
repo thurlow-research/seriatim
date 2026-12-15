@@ -568,8 +568,10 @@ Each lands in the PR whose code it describes (docs with code):
 - **REQ-16, REQ-17:** `other_used_bytes` (S4c-3a); the `online` response's `gpu` (S4c-3b).
 - **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
   §7.9 (repository settings) needs no change.
-- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c (#306 F7);
-  the added test IDs (AS21–AS34, P13) in S4c-4.
+- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c's docs PR,
+  which follows #306 (#306 F7; with README's maintenance section and `.env.example`'s
+  `SERIATIM_NODE_UNLOAD_RECHECK_S`, split from #306 for `pr-size`); the added test IDs
+  (AS21–AS34, P13) in S4c-4.
 - **The contract:** `AdminState.light`, `light_reason`, `cleared_at`; `OnlineResult`; the
   `control` scope; `other_used_bytes`.
 
