@@ -123,12 +123,11 @@ so the GPU's memory is free for whatever the maintenance needs. The machine's st
 to take over: `light` is **green** while it is online, **yellow** while work is finishing or
 models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
 **red** once nothing is running, no model is loaded and the GPU's memory is confirmed free,
-with `cleared_at` saying since when. On an NVIDIA machine the sidecar measures the GPU
-before it unloads and again after, and confirms once each card's free memory has risen by
-at least 80% of what Ollama held on it; where it can't tell Ollama's memory from other
-programs', or that first reading failed, the light stays yellow
-(`GPU memory not confirmed free`) and you judge from the status's `free_bytes`. After a
-failed first reading, it stays yellow until the sidecar is restarted.
+with `cleared_at` saying since when. On a Mac, or a machine whose capacity probe is `none`,
+that needs only Ollama's model list to be empty. On an NVIDIA machine the light doesn't go
+red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
+expected there, until the sidecar can prove the memory is back (#310), so judge from the
+status's `free_bytes`.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through

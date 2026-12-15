@@ -877,15 +877,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       to the re-check interval (30 s), logged at `WARNING` when the error first appears or
       changes and at `INFO` when it clears.
     - **The GPU confirmed free** (#306 F13; ruling A on #133). An empty `/api/ps` is not
-      enough on a discrete GPU: the driver may not yet have the memory back. On an NVIDIA
-      node, red also needs a capacity measurement (REQ-16) started after the empty read to
-      show, on every device, `free_bytes` risen by at least 80% of Ollama's share in a
-      baseline measured before the unloads (TD-slice-4c §2.3 gives the rule). A baseline
-      that can't be measured keeps the light yellow until the sidecar restarts or the models
-      are loaded again; so does a node whose sidecar can't link Ollama's processes to the
-      GPU, whose operator judges from `free_bytes`. Unconfirmed after 15 s, the light is
-      `unload failed: GPU memory not confirmed free: <why>`, retried as above. Apple's
-      unified memory and a node with no GPU probe (`none`) need only the empty list.
+      enough on a discrete GPU: the driver may not yet have the memory back. Red needs a
+      capacity measurement (REQ-16) started after the empty read that proves the release
+      (TD-slice-4c §2.3). Apple's unified memory and a node with no GPU probe (`none`)
+      need only the empty list. On an NVIDIA node the proof comes with #310; until then the
+      light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
+      above, and the operator judges from `free_bytes`.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow until its keep-alive ends or
       Ollama is restarted.

@@ -22,15 +22,7 @@ import pytest
 
 from seriatim_node import admin as admin_module
 from seriatim_node import state
-from seriatim_node.admin import (
-    UNLOAD_CONFIRM_S,
-    AdminSwitch,
-    Baseline,
-    Light,
-    gpu_baseline,
-    gpu_held,
-    gpu_recovered,
-)
+from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light, gpu_held
 from seriatim_node.gate import Gate, Lease
 
 POSIX = sys.platform != "win32"
@@ -233,6 +225,7 @@ async def rig(
             clock=time,
             sleep=time.sleep,
         )
+        sw.unified_memory = False  # as on Linux, whatever the host (self-review 1)
         sw.start()
         r = Rig(sw, gate, time, ollama)
         if quarantine_over:
@@ -285,48 +278,15 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
     run(main)
 
 
-# --- AS23: red needs the GPU confirmed free (#306 F13) ------------------------------------
-
-
-@pytest.mark.td("AS23")
-def test_an_empty_list_while_vram_is_still_held_stays_yellow_until_a_reading_shows_it_free(sdir):
-    ollama = FakeOllama("llama3:8b")
-    before = nvidia(device(0), device(512 * MIB, index=1))
-    # The runner has exited: Ollama's share reads 0, but the memory is not back yet (R1).
-    held = nvidia(device(0), device(0, index=1, free=1000 * MIB + 409 * MIB))
-    back = nvidia(device(0), device(0, index=1, free=1000 * MIB + 410 * MIB))
-    capacity = FakeCapacity(ollama, before, held, held, back)
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await settle()
-            assert ollama.loaded == []  # Ollama's list is empty, its memory not yet back
-            assert r.light() == Light("yellow", "unloading models", None)
-            await r.time.advance(1)
-            assert r.light() == Light("yellow", "unloading models", None)
-            await r.time.advance(1)
-            red = r.light()
-            assert (red.light, red.reason) == ("red", None)
-            # The baseline before the unload, then each reading after an empty read.
-            assert len(capacity.ps_reads_at) == 4
-            assert capacity.ps_reads_at[0] == 1  # the list read, before any unload
-            assert ollama.unloads() and capacity.ps_reads_at[1] >= 2
-            assert capacity.ps_reads_at[1:] == sorted(set(capacity.ps_reads_at[1:]))
-
-    run(main)
+# --- AS23: red needs the GPU confirmed free (#306 F13; the NVIDIA proof is #310) ------------
 
 
 @pytest.mark.td("AS23")
 @pytest.mark.parametrize(
     ("doc", "why"),
     [
-        (nvidia(device(512 * MIB)), "410 MiB of Ollama's memory not yet back on device 0"),
-        (nvidia(device(1)), "1 MiB of Ollama's memory not yet back on device 0"),
-        (nvidia(device(0, "free_plus_ps")), "Ollama's share of device 0 unknown"),
-        (nvidia(device(None, "free_only")), "Ollama's share of device 0 unknown"),
-        (nvidia(device(0), transition=True), "GPU memory changing"),
-        (nvidia(), "no device measured"),
+        (nvidia(device(0)), "no proof of release from 'nvidia-smi' yet"),
+        ({"source": "other"}, "no proof of release from 'other' yet"),
         (
             {"source": "unavailable", "error": "capacity probe timed out"},
             "capacity probe timed out",
@@ -335,27 +295,30 @@ def test_an_empty_list_while_vram_is_still_held_stays_yellow_until_a_reading_sho
     ],
 )
 def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
+    """An empty list on a discrete GPU is no proof (#306 F13, F18, F19): Ollama's share reads 0
+    once its runner exits, while the driver may still be freeing the memory. Until #310
+    proves the release, the light stays yellow, whatever the reading says."""
     ollama = FakeOllama("llama3:8b")
     capacity = FakeCapacity(ollama, doc)
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S - 1)
-            assert r.light() == Light("yellow", "unloading models", None)
-            await r.time.advance(2)
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
             reason = f"unload failed: GPU memory not confirmed free: {why}"
             assert r.light() == Light("yellow", reason, None)
+            assert capacity.ps_reads_at[0] == 2  # taken after the empty read, not before
+            if "no proof" in why:  # final: one reading per pass (two reads), not one a second
+                reads = capacity.ps_reads_at
+                assert all(b - a == 2 for a, b in zip(reads, reads[1:], strict=False))
             await r.time.advance(120)  # retried with the backoff, never red
             assert r.light() == Light("yellow", reason, None)
 
     with caplog.at_level(logging.WARNING, logger=admin_module.log.name):
         run(main)
-    assert [m for m in caplog.messages if "GPU memory" in m] == [reason_line(why)]
-
-
-def reason_line(why: str) -> str:
-    return f"unload failed: GPU memory not confirmed free: {why}"
+    assert [m for m in caplog.messages if "GPU memory" in m] == [
+        f"unload failed: GPU memory not confirmed free: {why}"
+    ]
 
 
 @pytest.mark.td("AS23")
@@ -369,7 +332,25 @@ def test_unified_memory_or_no_gpu_probe_is_red_with_the_empty_list(sdir, source)
             await r.sw.set_offline(None, "ops")
             await r.time.advance(1)
             assert r.light().light == "red"
-            assert capacity.ps_reads_at == [1]  # the baseline only: nothing to wait for
+            assert capacity.ps_reads_at == [2]  # one reading, after the empty read
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_failed_apple_reading_never_holds_unified_memory_yellow(sdir):
+    """macOS has unified memory, so no GPU reading is taken there: an Apple probe that can't
+    read its budget (`unavailable`) can't strand the light (#306 F21)."""
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, {"source": "unavailable", "error": "no budget"})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            r.sw.unified_memory = True
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            assert capacity.ps_reads_at == []
 
     run(main)
 
@@ -377,12 +358,11 @@ def test_unified_memory_or_no_gpu_probe_is_red_with_the_empty_list(sdir, source)
 @pytest.mark.td("AS23")
 def test_a_gpu_reading_answered_after_the_window_confirms_nothing(sdir):
     ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, nvidia(device(0)))
+    capacity = FakeCapacity(ollama, {"source": "none", "devices": []})
     rigs: list[Rig] = []
 
     async def late() -> None:
-        if len(capacity.ps_reads_at) > 1:  # not the baseline
-            rigs[0].time.now += UNLOAD_CONFIRM_S  # the measurement outlasts the window
+        rigs[0].time.now += UNLOAD_CONFIRM_S  # the measurement outlasts the window
 
     capacity.before = late
 
@@ -396,84 +376,13 @@ def test_a_gpu_reading_answered_after_the_window_confirms_nothing(sdir):
     run(main)
 
 
-def test_gpu_held_names_an_unknown_source_and_a_device_list_that_is_not_one():
-    assert gpu_held({"source": "other"}) == "GPU memory not confirmed free: capacity source 'other'"
-    assert gpu_held({"source": "nvidia-smi", "devices": None}) == (
-        "GPU memory not confirmed free: no device measured"
-    )
-    assert gpu_held(nvidia(device(0), device(0, index=1))) is None
-    assert gpu_held(nvidia(device((3 << 20) + 1))) == (
-        "GPU memory not confirmed free: Ollama holds 4 MiB on device 0"
-    )
-
-
-def test_the_release_is_measured_against_the_baseline_by_device_uuid():
-    base = gpu_baseline(nvidia(device(100 * MIB), device(10 * MIB, index=1)))
-    assert base == Baseline(
-        {"GPU-0": (0, 1000 * MIB, 100 * MIB), "GPU-1": (1, 1000 * MIB, 10 * MIB)}
-    )
-    up = 1000 * MIB + 80 * MIB
-    assert (
-        gpu_recovered(base, nvidia(device(0, free=up), device(0, index=1, free=1008 * MIB))) is None
-    )
-    assert gpu_recovered(base, nvidia(device(0, free=up - 1), device(0, index=1, free=up))) == (
-        "GPU memory not confirmed free: 1 MiB of Ollama's memory not yet back on device 0"
-    )
-    assert gpu_recovered(base, nvidia(device(0, free=up))) == (
-        "GPU memory not confirmed free: device 1 not measured"
-    )
-    assert gpu_recovered(base, nvidia(device(0, free=up), transition=True)) == (
-        "GPU memory not confirmed free: GPU memory changing"
-    )
-    assert gpu_baseline({"source": "apple-metal"}) == Baseline()
-    assert gpu_recovered(Baseline(), {}) is None
-    bad = dict(device(0), uuid=None)
-    assert (
-        gpu_baseline(nvidia(bad)).error
-        == "GPU memory not confirmed free: device 0 has no free_bytes, uuid or index"
-    )
-    assert gpu_baseline(nvidia(dict(device(0), free_bytes=None))).error is not None
-    assert gpu_baseline(nvidia(dict(device(0), index=None))).error is not None
-    assert gpu_baseline({"source": "unavailable", "error": "x"}) == Baseline(
-        error="GPU memory not confirmed free: x"
-    )
-
-
-@pytest.mark.td("AS23")
-def test_a_retry_after_the_models_are_gone_still_needs_the_baseline(sdir):
-    """The first pass fails (a model listed past 15 s); the retry's first read lists nothing,
-    and with Ollama's share at 0 only the stored baseline keeps the light from red (#306 F13)."""
-    ollama = FakeOllama("llama3:8b")
-    ollama.stuck.add("llama3:8b")
-    held = nvidia(device(0))  # share 0, free not risen
-    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)), held)
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light().reason == "unload failed: still loaded after 15 s: llama3:8b"
-            ollama.loaded.clear()  # it leaves before the retry, which lists nothing
-            await r.time.advance(60)
-            why = "410 MiB of Ollama's memory not yet back on device 0"
-            assert r.light() == Light(
-                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
-            )
-            capacity.docs = [nvidia(device(0, free=1000 * MIB + 410 * MIB))]
-            await r.time.advance(UNLOAD_CONFIRM_S + 30)
-            assert r.light().light == "red"
-            assert capacity.ps_reads_at[0] == 1  # one baseline, before the first unload
-
-    run(main)
-
-
 @pytest.mark.td("AS23")
 def test_a_gpu_reading_before_a_read_that_ends_past_the_window_is_not_the_reason(sdir):
-    """The GPU reading after the first empty read shows memory held; the next `/api/ps` read
-    ends past the deadline. That read confirms nothing, and the earlier reading is not
-    reported as the cause: the reason is the window's own (self-review R3)."""
+    """The GPU reading after the first empty read is no proof; the next `/api/ps` read ends
+    past the deadline. That read confirms nothing, and the earlier reading is not reported
+    as the cause: the reason is the window's own (self-review R3)."""
     ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)), nvidia(device(0)))
+    capacity = FakeCapacity(ollama, {"source": "unavailable", "error": "timed out"})
     rigs: list[Rig] = []
 
     def late() -> None:
@@ -487,188 +396,21 @@ def test_a_gpu_reading_before_a_read_that_ends_past_the_window_is_not_the_reason
             rigs.append(r)
             await r.sw.set_offline(None, "ops")
             await r.time.advance(1)
-            assert capacity.ps_reads_at == [1, 2]
+            assert capacity.ps_reads_at == [2]
             assert r.light() == Light("yellow", "unload failed: not confirmed within 15 s", None)
 
     run(main)
 
 
-@pytest.mark.td("AS23")
-def test_a_failed_baseline_stays_yellow_across_periods_though_later_readings_are_good(sdir):
-    ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, RuntimeError("boom"), nvidia(device(0, free=2000 * MIB)))
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S + 120)
-            why = "GPU memory not confirmed free: capacity probe failed: RuntimeError"
-            assert r.light() == Light("yellow", f"unload failed: {why}", None)
-            assert capacity.ps_reads_at == [1]  # nothing after it can prove the release
-            # Going online and offline again doesn't drop it: only a restart does (F1).
-            await r.sw.set_online("ops")
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", f"unload failed: {why}", None)
-
-    run(main)
+@pytest.mark.parametrize(("platform", "unified"), [("darwin", True), ("linux", False)])
+def test_macos_counts_as_unified_memory(sdir, platform, unified):
+    assert AdminSwitch(sdir, test_mode=True, platform=platform).unified_memory is unified
 
 
-@pytest.mark.td("AS23")
-def test_a_model_found_while_red_takes_a_new_baseline(sdir):
-    ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, nvidia(device(0)))
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(1)
-            assert r.light().light == "red"
-            capacity.docs = [nvidia(device(256 * MIB)), nvidia(device(0))]
-            ollama.loaded.append("qwen3:14b")
-            await r.time.advance(RECHECK_S + UNLOAD_CONFIRM_S + 1)
-            why = "205 MiB of Ollama's memory not yet back on device 0"
-            assert r.light() == Light(
-                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
-            )
-
-    run(main)
-
-
-@pytest.mark.td("AS23")
-def test_online_and_offline_again_while_the_memory_is_freed_is_still_not_red(sdir):
-    """A pending baseline outlives its period (self-review F1): the next period's first read
-    lists nothing, Ollama's share reads 0, yet the memory is not back, so it stays yellow."""
-    ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)), nvidia(device(0)))
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(2)
-            await r.sw.set_online("ops")
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(2)
-            assert r.light() == Light("yellow", "unloading models", None)
-            capacity.docs = [nvidia(device(0, free=1000 * MIB + 410 * MIB))]
-            await r.time.advance(1)
-            assert r.light().light == "red"
-            # Proved, it is consumed: the next period with nothing listed reads the share.
-            capacity.docs = [nvidia(device(0))]
-            await r.sw.set_online("ops")
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(1)
-            assert r.light().light == "red"
-
-    run(main)
-
-
-@pytest.mark.td("AS23")
-def test_a_model_found_while_red_that_leaves_before_the_unload_still_needs_its_release(sdir):
-    """The red re-check measures the GPU when it lists a model (self-review F2), so a model
-    that leaves on its own before the next read is still waited for."""
-    ollama = FakeOllama()
-    capacity = FakeCapacity(ollama, nvidia(device(0)))
-
-    def gone() -> None:
-        if ollama.ps_reads() == 4:  # the read after the re-check (#3)
-            ollama.loaded.clear()
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(1)
-            assert r.light().light == "red"
-            capacity.docs = [nvidia(device(256 * MIB)), nvidia(device(0))]
-            ollama.loaded.append("qwen3:14b")
-            ollama.on_ps = gone
-            await r.time.advance(RECHECK_S + 2)
-            assert ollama.unloads() == []  # it left before any unload of ours
-            assert r.light() == Light("yellow", "unloading models", None)
-
-    run(main)
-
-
-def test_a_new_model_merges_the_higher_target_per_device():
-    old = Baseline({"GPU-0": (0, 1000, 100)}, names=frozenset({"a"}))
-    new = Baseline({"GPU-0": (0, 900, 100), "GPU-1": (1, 50, 0)}, names=frozenset({"b"}))
-    assert old.merged(new) == Baseline(
-        {"GPU-0": (0, 1000, 100), "GPU-1": (1, 50, 0)}, names=frozenset({"a", "b"})
-    )
-    assert Baseline({"GPU-0": (0, 0, 0)}).merged(Baseline({"GPU-0": (0, 1, 0)})).devices == {
-        "GPU-0": (0, 1, 0)
-    }
-    assert old.merged(Baseline(error="x")).error == "x"
-    assert Baseline(error="y").merged(new).error == "y"
-    assert Baseline().merged(new).devices == new.devices
-    assert old.merged(Baseline()).devices == old.devices
-
-
-@pytest.mark.parametrize(
-    ("doc", "why"),
-    [
-        (nvidia(device(0, "free_plus_ps")), "Ollama's share of device 0 unknown"),
-        (nvidia(device(None, "free_only")), "Ollama's share of device 0 unknown"),
-        ({"source": "apple-metal"}, None),
-        ({"source": "none"}, None),
-        (nvidia(device(0), transition=True), "GPU memory changing"),
-    ],
-)
-def test_gpu_held_needs_ollamas_own_share_at_zero(doc, why):
-    expected = None if why is None else f"GPU memory not confirmed free: {why}"
-    assert gpu_held(doc) == expected
-
-
-@pytest.mark.td("AS23")
-def test_a_model_listed_again_in_a_later_period_is_measured_again(sdir):
-    """A pending baseline whose models are all listed again is replaced by a new reading
-    (second self-review 1): the old target, outrun while online, proves nothing now."""
-    ollama = FakeOllama("x")
-    capacity = FakeCapacity(
-        ollama, nvidia(device(1000 * MIB, free=100 * MIB)), nvidia(device(0, free=100 * MIB))
-    )
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(2)
-            await r.sw.set_online("ops")
-            ollama.loaded.append("x")  # reloaded; another program freed 850 MiB meanwhile
-            capacity.docs = [
-                nvidia(device(1000 * MIB, free=950 * MIB)),
-                nvidia(device(0, free=950 * MIB)),
-            ]
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(3)
-            assert r.light() == Light("yellow", "unloading models", None)
-            assert len(capacity.ps_reads_at) >= 3  # period 2's listing read took a reading
-
-    run(main)
-
-
-@pytest.mark.td("AS23")
-def test_a_model_left_while_another_is_listed_keeps_its_higher_target(sdir):
-    """A pending model that has left may still be freeing, so a new reading merges in and
-    the higher target stands (F2)."""
-    ollama = FakeOllama("a")
-    ollama.stuck.add("a")
-    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)))
-
-    async def main() -> None:
-        async with rig(sdir, ollama, capacity=capacity) as r:
-            await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S + 1)  # `a` stays listed: a failure
-            ollama.stuck.clear()
-            ollama.loaded[:] = ["b"]  # `a` left on its own; `b` was loaded
-            # `b`'s reading: free 1000, share 10 MiB; then free meets `b`'s target only.
-            capacity.docs = [nvidia(device(10 * MIB)), nvidia(device(0, free=1100 * MIB))]
-            await r.time.advance(60)
-            why = "310 MiB of Ollama's memory not yet back on device 0"
-            assert r.light() == Light(
-                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
-            )
-
-    run(main)
+def test_gpu_held_frees_unified_memory_and_no_probe_only():
+    assert gpu_held({"source": "apple-metal"}) is None
+    assert gpu_held({"source": "none"}) is None
+    assert gpu_held({"source": "unavailable", "error": "x"}) == ("GPU memory not confirmed free: x")
 
 
 # --- AS24: the unload requests --------------------------------------------------------------
