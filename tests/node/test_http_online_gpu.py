@@ -391,7 +391,7 @@ def test_an_online_cancelled_while_its_probe_runs_logs_one_line(tmp_path, capsys
     async def main():
         await switch.set_offline("hand-over", None)
         task = asyncio.ensure_future(app(scope, receive, send))
-        await anyio.to_thread.run_sync(probe.started.wait, WAIT_S)
+        assert await anyio.to_thread.run_sync(probe.started.wait, WAIT_S)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -408,6 +408,95 @@ def test_an_online_cancelled_while_its_probe_runs_logs_one_line(tmp_path, capsys
         (d["method"], d["outcome"], d["status"], d["level"], d["bytes_in"], d["bytes_out"])
         for d in lines
     ] == [("POST", "cancelled", None, "INFO", 0, 0)]
+
+
+class FsyncPause(state.RealFs):
+    """The real file system, paused at `fsync` until `release` is set."""
+
+    def __init__(self) -> None:
+        self.paused = threading.Event()
+        self.release = threading.Event()
+
+    def fsync(self, fd):  # type: ignore[no-untyped-def]
+        self.paused.set()
+        assert self.release.wait(WAIT_S)
+        super().fsync(fd)
+
+
+@pytest.mark.td("AS33")
+@pytest.mark.parametrize("yields", [False, True], ids=["no-yield", "send-yields-first"])
+def test_a_cancel_scope_during_an_onlines_write_lands_at_its_probe(tmp_path, capsys, yields):
+    """TD-slice-4c §2.6: a cancel scope cancelled while `online`'s fsync is paused is held
+    by the shield until the commit, then lands while `fresh()` awaits the probe, before any
+    `send`. Whatever `send` would do, nothing is sent, the line is `cancelled` with
+    `status: null`, and the node is online."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    fs = FsyncPause()
+    fs.release.set()  # the `offline` below writes unpaused
+    switch = AdminSwitch(directory, test_mode=True, fs=fs)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9")
+    probe = Probe()
+    probe.hold.clear()
+    app = create_app(
+        settings,
+        gate=ready_gate()[0],
+        exposure=passing_monitor(settings),
+        capacity=counted(probe)(settings),
+        admin=switch,
+    )
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": ONLINE,
+        "raw_path": ONLINE.encode(),
+        "query_string": b"",
+        "headers": [(b"host", b"x"), (b"x-request-id", b"as33-online-scope")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [{"type": "http.request", "body": b"", "more_body": False}]
+    sent: list[str] = []
+
+    async def receive():
+        if frames:
+            return frames.pop()
+        await anyio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if yields:
+            await anyio.sleep(0)
+        sent.append(message["type"])
+
+    async def main():
+        await switch.set_offline("hand-over", None)
+        fs.paused.clear()
+        fs.release.clear()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(app, scope, receive, send)
+            assert await anyio.to_thread.run_sync(fs.paused.wait, WAIT_S)
+            tg.cancel_scope.cancel()
+            fs.release.set()
+
+    capsys.readouterr()
+    try:
+        anyio.run(main)
+        assert probe.started.wait(WAIT_S)  # it landed in `fresh()`, not before it
+    finally:
+        probe.hold.set()
+    assert sent == []
+    assert switch.offline is False
+    assert state.load(directory, test_mode=True).offline is False
+    lines = [
+        d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-online-scope"
+    ]
+    assert [(d["method"], d["outcome"], d["status"], d["level"]) for d in lines] == [
+        ("POST", "cancelled", None, "INFO")
+    ]
 
 
 class RaisingSampler:
