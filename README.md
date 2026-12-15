@@ -117,6 +117,28 @@ error answer) may not: re-send it before restarting the machine. If that state i
 or damaged, the machine starts offline rather than back in service, until someone brings it
 online. Clients that talk to that machine directly are refused too.
 
+Once the running work has finished, the machine's sidecar unloads Ollama's models by itself,
+so the GPU's memory is free for whatever the maintenance needs. The machine's status
+(`/seriatim/status`) and the answer to the offline call carry a traffic light that says when
+to take over: `light` is **green** while it is online, **yellow** while work is finishing or
+models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
+**red** once nothing is running, no model is loaded and the GPU's memory is confirmed free,
+with `cleared_at` saying since when. On a Mac, or a machine whose capacity probe is `none`,
+that needs only Ollama's model list to be empty. On an NVIDIA machine the light doesn't go
+red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
+expected there, until the sidecar can prove the memory is back (#310), so judge from the
+status's `free_bytes`.
+A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
+after the models are unloaded, because the sidecar can't prove that work has stopped in
+Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
+its startup quarantine, then goes red once the unload is confirmed), but it doesn't stop
+work still running in Ollama: only restarting Ollama proves the GPU is idle. A model deleted while it was still loaded can't be unloaded: the light stays
+yellow with an `HTTP 404` unload failure naming it until the model's keep-alive ends, or
+until you restart Ollama, which is the only way to free one kept loaded indefinitely.
+While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
+yellow and is unloaded again. Bringing the machine online turns it green and stops the
+unloading.
+
 ## How Seriatim handles it
 
 ```

@@ -86,11 +86,11 @@ reply to overrule).
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
 | 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
 | 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6), `online`'s `gpu` and its warning (`_online_gpu`, §2.5); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
-| 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
+| 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S` (S4c-3d), `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
 | 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled) and the config tests (AS34's share) |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share; its re-check part in S4c-3d); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`); `tests/behaviour/test_ppe_unload.py` (new, S4c-3c: the unload form on the PPE's Ollama, §2.3) |
 
 ## 2. Modules and functions
 
@@ -291,7 +291,7 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 |---|---|---|
 | `green` | `offline` is false | null |
 | `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` |
-| `red` | `offline` is true, every slot is free, and a `/api/ps` read made during this offline period, after its unloads, listed nothing | null |
+| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and a GPU reading after it showed the memory free (below) | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
 
@@ -319,7 +319,8 @@ rule with `ValueError`, so a state it writes is always one the next start can re
    expires drains as `slots()` does). Once quiet, it reads `/api/ps` and sends one unload
    for each listed model, then reads `/api/ps` once a second. Ollama expires a runner
    after the unload answers, so a model still listed is `unloading models` for up to
-   `UNLOAD_CONFIRM_S` (15 s); empty within it: red. A model still listed after it, or any
+   `UNLOAD_CONFIRM_S` (15 s); empty within it,
+   with the GPU then confirmed free (below): red. A model still listed after it, or any
    call failing, is yellow with `unload failed: <error>`, retried every `QUIET_POLL_S`
    with the delay doubling to at most `UNLOAD_RECHECK_S`. The `WARNING` is logged when the
    error first appears or changes, and an `INFO` when it clears, never once per retry.
@@ -332,16 +333,63 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 
 **The unload request** is the sidecar's own call to Ollama on the proxy's upstream client:
 `POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt, 10 s timeout.
-An embedding-only model that Ollama refuses on `/api/generate` with a 400 is retried once
-on `POST /api/embed` with `{"model": <name>, "input": [], "keep_alive": 0}`. It is not a
-client request: it never passes the gate, never takes a slot and is not logged as an access
-line (it is logged at `INFO` as `unload model=<name> result=<…>`). Whether both forms
-unload every model type on the supported Ollama build is checked in the PPE (P13) and by a
-capture before S4c-3c relies on it (#133's recommendation, point 4). The capture also checks
-the two ways the `/api/embed` form could mislead: an empty input that returns before it
-reaches Ollama's scheduler (so unloads nothing), and a model already gone that is loaded
-just to be unloaded. A model type neither form unloads is a finding for this TD, not a
-silent gap.
+It is the one form, for an embedding model too: the pinned build's generate handler
+answers an empty-prompt `keep_alive: 0` request by unloading, before its completion
+capability check, so an embedding model is not refused. There is no `/api/embed` form: its
+handler schedules a runner before its empty-input return, so it could load a model that has
+already gone just to unload it (#306 F2). It is not a client request: it never passes the
+gate, never takes a slot and is not logged as an access line (each request is logged at
+`INFO` as `unload model=<name> path=<route> result=<…>`). Every listed model is sent its
+request even when an earlier one fails; the first failure is the light's. A `/api/ps` read
+counts only as a list of entries each naming a model, parsed by status's own parser
+(status's `_json`: UTF-8 only, no BOM, nothing the outgoing JSON could not encode, #306
+F10); any other body is `unload failed: GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
+`Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
+(`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
+bounds its reads and sleeps together: a read still out when it closes is cut off, and from
+then on the light reads `unload failed: not confirmed within 15 s`, as it does for an empty
+answer that came after it; a read that answered after it still listing a model is `unload
+failed: still loaded after 15 s: <models>`. After any failed call, a red re-check's
+included, the next waits the backoff's delay. The form is checked against the PPE's pinned Ollama for a generation model and an
+embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
+(#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
+
+**The GPU confirmed free** (#306 F13; ruling A on #133: red needs proof). On a discrete
+GPU the pinned scheduler removes a runner from its loaded map, which `/api/ps` reads,
+before the driver has given its memory back, and by then the runner has exited, so
+Ollama's share already reads 0. An empty list, and the share after it, prove nothing. So
+after an empty read, `_gpu_free` takes a capacity measurement through the sampler's
+`fresh()` (TD-slice-4b §2.5; started after the read, never a cached one), and
+`gpu_held(doc)` judges it: `apple-metal` (unified memory) and `none` (no GPU probe) have
+nothing to wait for. On macOS no reading is taken (`unified_memory`), so an Apple budget
+read that fails can't hold the light (#306 F21). Anything else, an NVIDIA reading
+included, is no proof yet, and the light stays yellow: a reading from a source that can't
+prove it (`nvidia-smi` or another) fails the pass at once, so the GPU isn't probed every
+second through the window, while an `unavailable` one is read again. The proof of release on NVIDIA
+(a baseline that survives a runner expiring during the drain, a new allocation, and a
+reload after the scheduler's own recovery timeout: #306 F13, F18, F19) comes with #310.
+Decided: ship the light with red withheld on NVIDIA rather than a proof with known holes,
+because #306 is at `pr-size`'s limit and ruling A keeps the light yellow wherever the
+evidence is inconclusive; reply to overrule. Unconfirmed, the window goes on: `/api/ps`
+and the GPU are read again each `QUIET_POLL_S` until the 15 s close, and then the light is
+`unload failed: GPU memory not confirmed free: <why>`, retried with the backoff. A reading
+that answers after the window confirms nothing, and one taken before a `/api/ps` read that
+ends past the window is not reported as the cause: the window's own `not confirmed within
+15 s` is. A switch built without a sampler (a unit test's) takes no reading; the lifespan
+always gives the app's switch the app's sampler.
+
+**A model deleted while it is loaded** (#306 F14). The sidecar serves `DELETE /api/delete`
+while offline (ungated), and the pinned build's delete removes the manifest without expiring
+the loaded runner; the generate handler looks the manifest up before its unload branch, so
+the unload answers 404 while `/api/ps` still lists the model. The light stays yellow with
+`unload failed: POST /api/generate for <model>: HTTP 404`, retried, and turns red once the
+runner leaves: at the end of its keep-alive, or when the operator restarts Ollama, which is
+the one way to free it under an indefinite keep-alive (the maintenance instructions in the
+README say so). Decided: no other unload is tried, because the pinned API has no request that
+expires a runner without its manifest, and pulling or re-creating the model to unload it
+would write to the model store during maintenance; reply to overrule. The same `ppe` test
+captures this on the pinned build: a copy of the generation model, loaded, deleted, then
+sent the unload, answers 404 and stays listed until its keep-alive ends.
 
 ### 2.4 The `control` scope (#131)
 
@@ -529,15 +577,15 @@ not yet read.
 - The light is derived on every read from the published state, the gate's slots and the
   unloader's last result; it is never persisted, so a restart recomputes it.
 - `online` never loads anything and never waits for the unloader.
-- `offline` returns at once (the 200 carries a yellow light); it never waits for the drain
-  or the unload.
+- `offline` returns at once (from online, the 200 carries a yellow light); it never waits
+  for the drain or the unload.
 
 ## 6. Configuration
 
 | setting | default | rule |
 |---|---|---|
 | `SERIATIM_NODE_STATE_DIR` | the OS's directory (REQ-19a) | test mode only; set outside test mode, startup exits 2 |
-| `SERIATIM_NODE_UNLOAD_RECHECK_S` | 30 | 5 to 3600; outside it, startup exits 2 |
+| `SERIATIM_NODE_UNLOAD_RECHECK_S` | 30 | 5 to 3600; outside it, startup exits 2 (S4c-3d; S4c-3c uses 30 s as a constant) |
 | `SERIATIM_NODE_OTHER_USE_WARN_SHARE` | 0.10 | 0 to 1; outside it, startup exits 2 |
 
 These are node settings, so they are REQ-23's rows. `QUIET_POLL_S` (1 s),
@@ -561,7 +609,9 @@ Each lands in the PR whose code it describes (docs with code):
 - **REQ-16, REQ-17:** `other_used_bytes` (S4c-3a); the `online` response's `gpu` (S4c-3b).
 - **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
   §7.9 (repository settings) needs no change.
-- **ADR-001 §10's S4c row:** the added test IDs (AS21–AS34, P13), in S4c-4.
+- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c, with
+  README's maintenance section (#306 F7); the added test IDs (AS21–AS34, P13) in S4c-4.
+- **`.env.example`:** `SERIATIM_NODE_UNLOAD_RECHECK_S` with the setting, in S4c-3d.
 - **The contract:** `AdminState.light`, `light_reason`, `cleared_at`; `OnlineResult`; the
   `control` scope; `other_used_bytes`.
 
@@ -591,9 +641,9 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |
-| AS24 | unload requests: one `keep_alive: 0` per model listed, no prompt; they never call `try_acquire` and never take a slot; no access line; an embedding model's 400 on `/api/generate` → retried on `/api/embed` | 19a, 7, #133 |
-| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged | 19a, 18, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (§2.3's rule: `apple-metal` and `none`; on macOS no reading, so a failed Apple read can't hold it, #306 F21); an NVIDIA reading, an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
+| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
@@ -603,7 +653,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13); an `online` that succeeds awaits its probe before its send: when `fresh()` awaits a measurement, a cancellation still pending lands there whatever `send` would do (one `cancelled` line, `status: null`, nothing sent, the node online), and when it returns at once (a thread still held, a measurement past its give-up instant, a thread that can't start) the send rules above apply (S4c-3b); a line that can't be written while a cancellation propagates (the `cancelled` line, or an answer's with `client_write_failed`) is dropped and the task still ends cancelled (#301 F3) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
-| P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
+| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`, with a model deleted while loaded answering the unload 404 and staying listed until its keep-alive ends (#306 F14); the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
 AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
 rather than that the node stays as it was. One is `online` refused after the rename,
@@ -634,12 +684,13 @@ Each PR branches from `main`; none is stacked.
 | S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3a | `other_used_bytes` in the report, the contract and REQ-16's text; `CapacitySampler.fresh` and its measurement numbers (§2.5) | AS30; AS29's sampler half |
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
-| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28; completes AS34 (its re-check part) |
+| S4c-3c | the light, the unloader (its re-check every 30 s, a constant), their SPEC text, README's maintenance section and ADR-001 §10's S4c scope; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28 |
+| S4c-3d | `SERIATIM_NODE_UNLOAD_RECHECK_S` (§6) in place of S4c-3c's constant, its REQ-23 row and `.env.example` line; split from S4c-3c (#306) to keep `pr-size`'s 15 files | completes AS34 (its re-check part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
 An ID split between PRs is marked by each PR that tests a part of it and completed only by
 the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the
-state directory) and S4c-3b (the share), and completed by S4c-3c (the re-check). In
+state directory) and S4c-3b (the share), and completed by S4c-3d (the re-check). In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
 
@@ -671,6 +722,29 @@ F1), a lookup failure that is not absence treated as a refusal (#243 F2), a `sin
 state file must hold in the switch's own format (#237 F3), and `AdminSwitch.started`. It
 adds the switch's refused-directory part of AS16 and the `since` cases of AS10, and
 REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
+
+**S4c-3c as built** (Decided, reply to overrule):
+- **The capture of the unload form** (§2.3) runs in this PR, in the `ppe` job against the
+  PPE's pinned Ollama with a generation model and an embedding model (the overseer's
+  decision on #306, F2: the head that enables the unload carries its evidence). The PPE is
+  the supported build, it needs no maintainer machine, and the GPU nodes load no models for
+  a test. The rest of P13, through the sidecar, stays in S4c-4. The fake Ollama of
+  AS23–AS28 answers as the capture found: one form, an embedding model included.
+- **The light's reasons in order:** `jobs finishing`, then `unload failed: <error>`, then
+  `slot stuck`, then `unloading models`. A failure shows before a stuck slot because it is
+  the one the operator can act on.
+- **The light is shown to every key,** `light_reason` included: it is the hand-over signal a
+  `control` key waits on, and its errors name no more than `loaded_models` does.
+- **The switch takes the gate and the upstream client in the lifespan,** after the proxy is
+  built, and `run_unloader` starts in the app's task group with the exposure monitor.
+- **The confirmation window bounds reads and sleeps together** (#306 F5; §2.3).
+- **The switch's 200 carries the light read at its commit point** (#306 F8), before the
+  unloader can run, so a fresh `offline` answers yellow (§5) even on a node that reaches
+  red at once.
+- **Red is withheld on NVIDIA until #310** (#306 F13, F18, F19; §2.3): the proof of release
+  moves to its own PR, since this one is at `pr-size`'s limit.
+- **`SERIATIM_NODE_UNLOAD_RECHECK_S` is S4c-3d** (#306 F7): `pr-size` leaves no room for
+  the setting's files, so this PR re-checks every 30 s as a constant (§7).
 
 ## 10. Questions for the maintainer
 

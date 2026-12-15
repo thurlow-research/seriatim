@@ -25,6 +25,8 @@ from harness import (
     probe_case,
     ready_gate,
     sampler_for,
+    status,
+    wait_for,
 )
 
 from seriatim_node import state
@@ -261,6 +263,27 @@ def test_online_on_apple_a_failed_probe_and_no_probe(
         assert doc["gpu_error"] == capacity["error"]
     else:
         assert doc["gpu_error"] == error
+
+
+@pytest.mark.td("AS23")
+def test_the_running_apps_unloader_waits_for_its_own_sampler_to_show_the_gpu_free(
+    fake_ollama, sidecar
+):
+    """The lifespan gives the switch the app's sampler (#306 F13, self-review R2): with
+    `/api/ps` empty and an NVIDIA probe, the light stays yellow once the unloader has read
+    the GPU (no proof of release until #310), where a switch left without a sampler would
+    be red at once."""
+    empty = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
+    fake_ollama.script("GET", "/api/ps", empty)
+    probe = Probe()  # device 0: Ollama holds 300 bytes
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], capacity=counted(probe))
+    car.app.admin.unified_memory = False  # as on Linux, whatever the host
+    assert post(car, OFFLINE).status_code == 200
+    wait_for(lambda: probe.starts >= 1)  # read after an empty list
+    why = "unload failed: GPU memory not confirmed free: no proof of release from 'nvidia-smi' yet"
+    wait_for(lambda: car.app.admin.light().reason == why)
+    doc = httpx.get(car.url + STATUS, timeout=WAIT_S).json()["admin_state"]
+    assert (doc["light"], doc["light_reason"]) == ("yellow", why)
 
 
 @pytest.mark.td("AS29")
@@ -579,6 +602,9 @@ def test_the_contract_pairs_gpu_error_with_a_null_gpu(contract_schemas):
         "changed_by": None,
         "epoch": "0" * 32,
         "revision": 0,
+        "light": "green",
+        "light_reason": None,
+        "cleared_at": None,
     }
     gpu = {"devices": [], "measured_at": "2026-12-15T06:00:00.000Z"}
     schema = contract_schemas["OnlineResult"]

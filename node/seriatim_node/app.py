@@ -66,7 +66,7 @@ from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw
 from seriatim_node.num_ctx import LimitsError
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
-    from seriatim_node.admin import AdminSwitch, Result
+    from seriatim_node.admin import AdminSwitch, Light, Result
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
 
@@ -528,6 +528,16 @@ class _Dispatcher:
         self.proxy = Proxy(
             s, self.gate, client, self.log, self.errors, self.limits, monitor, self.admin
         )
+        # The light reads the gate, and the unloader calls Ollama on the upstream client and
+        # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
+        # what it was given.
+        admin = self.admin
+        if admin.gate is None:
+            admin.gate = self.gate
+        if admin.ollama is None:
+            admin.ollama = client
+        if admin.capacity is None:  # red waits for a GPU reading (#306 F13)
+            admin.capacity = self.capacity
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -536,6 +546,7 @@ class _Dispatcher:
                 # once the startup has completed, so no request arrives before a first result.
                 await monitor.first_check()
                 tasks.start_soon(monitor.run)
+                tasks.start_soon(admin.run_unloader)
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
         finally:
@@ -846,6 +857,11 @@ class _Dispatcher:
         assert admin is not None  # set at construction or by the lifespan
         return admin.state
 
+    def _admin_light(self) -> Light:
+        admin = self.admin
+        assert admin is not None  # likewise
+        return admin.light()
+
     async def _switch(
         self,
         scope: Scope,
@@ -970,7 +986,7 @@ class _Dispatcher:
             )
             return
         full = self.keyring is None if principal is None else status_doc.full_view(principal)
-        doc = status_doc.admin_doc(result.state, full=full)
+        doc = status_doc.admin_doc(result.state, full=full, light=result.light)
         if not going_offline:
             try:
                 doc.update(await self._online_gpu())
@@ -1171,6 +1187,7 @@ class _Dispatcher:
             full=full,
             capacity=report,
             admin=self._admin_state(),
+            light=self._admin_light(),
         )
         response = JSONResponse(
             doc,

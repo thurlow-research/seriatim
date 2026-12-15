@@ -23,16 +23,22 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import anyio.to_thread
+import httpx
 
 from seriatim_node import state as st
+from seriatim_node.gate import Gate
+from seriatim_node.status import _json as status_json  # status's strict parser (#306 F10)
+
+if TYPE_CHECKING:
+    from seriatim_node.capacity import CapacitySampler
 
 log = logging.getLogger(__name__)
 
@@ -71,11 +77,78 @@ class Result:
 
     state: st.AdminState
     changed: bool
+    # The light as the call left it, read at its commit point before the unloader can run,
+    # so a fresh `offline` answers yellow even when the unload ends before the reply (#306 F8).
+    light: Light
     error: str | None = None
 
 
 def _rfc3339(t: float) -> str:
     return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# TD-slice-4c §6: constants, not settings.
+QUIET_POLL_S = 1.0
+UNLOAD_CONFIRM_S = 15.0
+UNLOAD_TIMEOUT_S = 10.0
+# The re-check while red, and the retry delay's cap: a constant here, the setting
+# `SERIATIM_NODE_UNLOAD_RECHECK_S` in its own PR after #306 (pr-size).
+UNLOAD_RECHECK_S = 30.0
+
+JOBS_FINISHING = "jobs finishing"
+SLOT_STUCK = "slot stuck"
+UNLOADING_MODELS = "unloading models"
+NOT_CONFIRMED = f"not confirmed within {UNLOAD_CONFIRM_S:g} s"
+
+
+BODY_LIMIT = 1 << 20  # as status's `/api/ps` read (TD-slice-4a Q13)
+IDENTITY = {"Accept-Encoding": "identity"}  # as status's read; any other is refused (#306 F4)
+
+
+GPU_NOT_CONFIRMED = "GPU memory not confirmed free"
+NO_PROOF = "no proof of release from"
+
+
+def gpu_held(doc: dict[str, object]) -> str | None:
+    """Why a capacity reading taken after the empty list does not prove the GPU free, or
+    None (TD-slice-4c §2.3; ruling A on #133: red needs proof). Apple's unified memory and a
+    node with no GPU probe have nothing to wait for. On a discrete GPU an empty list is no
+    proof (#306 F13), and the proof of release comes in #310, so until then it stays yellow."""
+    source = doc.get("source")
+    if source in ("apple-metal", "none"):
+        return None
+    if source == "unavailable":
+        return f"{GPU_NOT_CONFIRMED}: {doc.get('error')}"
+    return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} {source!r} yet"
+
+
+class UnloadError(Exception):
+    """An unload or a `/api/ps` read failed, or a model stayed listed past
+    `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
+
+
+def _unload_error(e: Exception) -> str:
+    """The light's text for a failure: an `UnloadError`'s own, or for anything unexpected
+    its type only, so the worker survives it and names no host or path (F1)."""
+    return str(e) if isinstance(e, UnloadError) else f"unexpected {type(e).__name__}"
+
+
+@dataclass(frozen=True)
+class Light:
+    """The traffic light (TD-slice-4c §2.3, #133): derived on every read, never stored."""
+
+    light: str  # green, yellow or red
+    reason: str | None
+    cleared_at: str | None
+
+
+@dataclass
+class _Unload:
+    """The unloader's last result for one offline period."""
+
+    period: int
+    cleared_at: str | None = None  # set while red
+    error: str | None = None  # the current failure, if any
 
 
 class AdminSwitch:
@@ -88,6 +161,12 @@ class AdminSwitch:
         platform: str = sys.platform,
         wall: Callable[[], float] = time.time,
         load: Callable[..., st.AdminState | st.Lost] = st.load,
+        gate: Gate | None = None,
+        ollama: httpx.AsyncClient | None = None,
+        capacity: CapacitySampler | None = None,
+        recheck_s: float = UNLOAD_RECHECK_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     ) -> None:
         self._dir = directory
         self._test_mode = test_mode
@@ -98,6 +177,22 @@ class AdminSwitch:
         self._lock = anyio.Lock()
         self._state: st.AdminState | None = None
         self._persisted = False
+        # The light and the unloader (TD-slice-4c §2.3); the gate, the client and the capacity
+        # sampler join in the lifespan, so a switch built without them reports no light and
+        # runs no unloader. Without a sampler (a unit test's switch) no GPU reading is taken.
+        self.gate = gate
+        self.ollama = ollama
+        self.capacity = capacity
+        self.unified_memory = platform == "darwin"  # no discrete GPU to wait for (#306 F21)
+        self.recheck_s = recheck_s
+        self._clock = clock
+        self._sleep = sleep
+        self._period = 0
+        self._unload: _Unload | None = None
+        self._wake = anyio.Event()
+        self._pass: anyio.CancelScope | None = None
+        self._logged_error: str | None = None
+        self._confirm_by: float | None = None  # the confirmation window's end, while open
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -160,7 +255,7 @@ class AdminSwitch:
             cur = self.state
             if cur.offline:
                 if self._persisted and cur.reason == reason and cur.changed_by == key_id:
-                    return Result(cur, changed=False)
+                    return Result(cur, changed=False, light=self.light())
                 # Keeps `since` (REQ-19a), after a fail-closed start too: the node has been
                 # offline since it started.
                 new = replace(cur, reason=reason, changed_by=key_id, revision=cur.revision + 1)
@@ -179,7 +274,7 @@ class AdminSwitch:
         async with self._lock:
             cur = self.state
             if not cur.offline and self._persisted:
-                return Result(cur, changed=False)
+                return Result(cur, changed=False, light=self.light())
             new = st.AdminState(
                 offline=False,
                 reason=None,
@@ -205,7 +300,7 @@ class AdminSwitch:
             if written.disk_changed:
                 self._persisted = False  # the file may no longer match memory: a call rewrites
             log.error("admin state not changed: %s", written.error)
-            return Result(cur, changed=False, error=written.error)
+            return Result(cur, changed=False, light=self.light(), error=written.error)
         if isinstance(written, st.FailedAfter) and not written.written:
             # In memory only, so a new epoch at revision 0, as a fail-closed start has
             # (#243 F9): kept in the file's epoch, the next start could read a lower revision
@@ -216,6 +311,8 @@ class AdminSwitch:
         # The commit point: one synchronous step, no await between it and the return.
         self._state = new
         self._persisted = isinstance(written, st.Written)
+        self._period_changed(cur, new)
+        light = self.light()  # no await since the publish: the unloader has not run (F8)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
@@ -237,15 +334,253 @@ class AdminSwitch:
                 new.offline,
                 written.error,
             )
-            return Result(new, changed=True, error=written.error)
+            return Result(new, changed=True, light=light, error=written.error)
         if isinstance(written, st.FailedAfter):
             log.error(
                 "admin state changed to offline=%s but may not survive a power loss: %s",
                 new.offline,
                 written.error,
             )
-            return Result(new, changed=True, error=written.error)
-        return Result(new, changed=True)
+            return Result(new, changed=True, light=light, error=written.error)
+        return Result(new, changed=True, light=light)
+
+    # --- the traffic light and the unloader (TD-slice-4c §2.3, #133) --------------------------
+
+    def _period_changed(self, cur: st.AdminState, new: st.AdminState) -> None:
+        """Called at the commit point. Going offline starts a new period, so a red from an
+        earlier one is never shown; going online cancels the pass in progress."""
+        if new.offline == cur.offline:
+            return
+        # A failure logged in the period that ends is cleared with it, so the next period's
+        # first failure is logged again and no period logs a recovery it never needed (F2).
+        if self._logged_error is not None:
+            log.info(
+                "unload error cleared: the node went %s", "offline" if new.offline else "online"
+            )
+            self._logged_error = None
+        self._unload = None
+        # The confirmation window belongs to its period (#306 F11): a read of the old one still
+        # unwinding never lends its deadline to the new period's light.
+        self._confirm_by = None
+        if new.offline:
+            self._period += 1
+            self._wake.set()
+        elif self._pass is not None:
+            self._pass.cancel()
+
+    def light(self) -> Light:
+        """Green online; red once offline, every slot free, a `/api/ps` read of this period
+        listed nothing after its unloads and a GPU reading after it showed the memory free
+        (#306 F13); yellow otherwise, with its reason."""
+        if not self.state.offline:
+            return Light("green", None, None)
+        gate = self.gate
+        if gate is not None and not gate.quiet():
+            return Light("yellow", JOBS_FINISHING, None)
+        if self._confirm_by is not None and self._clock() >= self._confirm_by:
+            # The window has closed while its last read is still out (#306 F5).
+            return Light("yellow", f"unload failed: {NOT_CONFIRMED}", None)
+        result = self._unload if self._unload and self._unload.period == self._period else None
+        if result is not None and result.error is not None:
+            return Light("yellow", f"unload failed: {result.error}", None)
+        if gate is not None and gate.any_stuck():
+            # Decided (TD §2.3): never red with a stuck slot, though the models are unloaded.
+            return Light("yellow", SLOT_STUCK, None)
+        if result is not None and result.cleared_at is not None:
+            return Light("red", None, result.cleared_at)
+        return Light("yellow", UNLOADING_MODELS, None)
+
+    def _record(self, period: int, *, error: str | None = None, cleared: bool = False) -> None:
+        """Keep a result of the current period only; log a failure once, and its clearing."""
+        if period != self._period or not self.state.offline:
+            return
+        self._unload = _Unload(
+            period, cleared_at=_rfc3339(self._wall()) if cleared else None, error=error
+        )
+        if error is not None and error != self._logged_error:
+            log.warning("unload failed: %s", error)
+        elif error is None and self._logged_error is not None:
+            log.info("unload recovered: models unloaded")
+        self._logged_error = error
+
+    async def run_unloader(self) -> None:
+        """Runs for the process's life, in the app's task group (TD §2.3)."""
+        while True:
+            wake = anyio.Event()
+            self._wake = wake
+            if not self.state.offline:
+                await wake.wait()
+                continue
+            period = self._period
+            with anyio.CancelScope() as scope:
+                self._pass = scope
+                try:
+                    await self._offline_pass(period)
+                finally:
+                    self._pass = None
+            # Only `online` cancels this scope; a shutdown's cancel passes through it.
+
+    async def _offline_pass(self, period: int) -> None:
+        delay = QUIET_POLL_S
+        failed = False
+        while True:
+            gate = self.gate
+            while gate is not None and not gate.quiet():
+                await self._sleep(QUIET_POLL_S)
+            if failed:
+                # Every failed call waits before the next, a red re-check's too (#306 F6).
+                await self._sleep(delay)
+                delay = min(delay * 2, self.recheck_s)
+            try:
+                await self._unload_all()
+            except Exception as e:  # noqa: BLE001 - the worker must outlive any failure (F1)
+                self._record(period, error=_unload_error(e))
+                failed = True
+                continue
+            failed = False
+            delay = QUIET_POLL_S
+            self._record(period, cleared=True)
+            # Red: re-check; anything loaded since turns the light yellow and unloads again.
+            while True:
+                await self._sleep(self.recheck_s)
+                try:
+                    listed = await self._ps()
+                except Exception as e:  # noqa: BLE001 - as above
+                    self._record(period, error=_unload_error(e))
+                    failed = True
+                    break
+                if listed:
+                    if period == self._period:
+                        self._unload = None  # yellow, unloading models
+                    break
+
+    async def _unload_all(self) -> None:
+        # Every listed model is tried, so one that keeps failing never keeps another loaded;
+        # the first failure is the one reported (#306 F3).
+        first: UnloadError | None = None
+        names = await self._ps()
+        for name in names:
+            try:
+                await self._unload_one(name)
+            except UnloadError as e:
+                first = first or e
+        if first is not None:
+            raise first
+        # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
+        # out when it closes is cut off, an answer after it is not a confirmation, and the
+        # light reports the failure from the deadline on, whatever is still pending.
+        # An empty list is confirmed by a GPU reading taken after it (#306 F13), in the same
+        # window: until one shows the memory free, the list is read again and so is the GPU.
+        deadline = self._clock() + UNLOAD_CONFIRM_S
+        self._confirm_by = deadline
+        listed: list[str] = []
+        held: str | None = None
+        try:
+            with anyio.move_on_after(max(deadline - self._clock(), 0.0)) as window:
+                while self._clock() < deadline:
+                    held = None
+                    listed = await self._ps()
+                    if self._clock() >= deadline:
+                        break
+                    if not listed:
+                        held = await self._gpu_free()
+                        if self._clock() >= deadline:
+                            held = None  # a reading after the window confirms nothing
+                            break
+                        if held is None:
+                            return
+                        if NO_PROOF in held:
+                            # No later reading can prove it: fail now, so the GPU isn't
+                            # probed each second through the window (self-review 3).
+                            raise UnloadError(held)
+                    await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
+        finally:
+            self._confirm_by = None
+        if window.cancelled_caught:
+            # Cut off: an earlier read's list is no longer known to hold (self-review). A GPU
+            # reading stands only if the cut came in the sleep after it (`held` is reset
+            # before each read).
+            raise UnloadError(held or NOT_CONFIRMED)
+        if listed:
+            raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
+        raise UnloadError(held or NOT_CONFIRMED)
+
+    async def _fresh(self) -> dict[str, object]:
+        """A capacity measurement started now (`fresh()`, never a cached one)."""
+        assert self.capacity is not None
+        try:
+            return await self.capacity.fresh()
+        except Exception as e:  # noqa: BLE001 - no evidence, never a crash (F1)
+            return {"source": "unavailable", "error": f"capacity probe failed: {type(e).__name__}"}
+
+    async def _gpu_free(self) -> str | None:
+        """After the empty list, `gpu_held` on a fresh reading. macOS has unified memory, so
+        no reading is needed, and a failed Apple budget read can't hold the light (#306 F21).
+        None without a sampler."""
+        if self.capacity is None or self.unified_memory:
+            return None
+        return gpu_held(await self._fresh())
+
+    async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
+        """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's timeout
+        bounds each phase only) and its body by `BODY_LIMIT` (F4). It asks for the identity
+        encoding, as status's read does, and refuses any other unread: decoding one could
+        allocate far past the limit before it is checked (#306 F4)."""
+        client = self.ollama
+        assert client is not None
+        try:
+            with anyio.fail_after(UNLOAD_TIMEOUT_S):
+                async with client.stream(method, path, json=body, headers=IDENTITY) as resp:
+                    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding != "identity":
+                        raise UnloadError(f"{method} {path}: refused Content-Encoding")
+                    content = bytearray()
+                    async for chunk in resp.aiter_bytes():  # identity: the bytes as sent, undecoded
+                        content += chunk
+                        if len(content) > BODY_LIMIT:
+                            raise UnloadError(f"{method} {path}: body over {BODY_LIMIT} bytes")
+        except TimeoutError as e:
+            raise UnloadError(f"{method} {path}: no answer within {UNLOAD_TIMEOUT_S:g} s") from e
+        except httpx.HTTPError as e:
+            raise UnloadError(f"{method} {path}: {type(e).__name__}") from e
+        return httpx.Response(resp.status_code, content=bytes(content))
+
+    async def _ps(self) -> list[str]:
+        if self.ollama is None:
+            return []
+        resp = await self._call("GET", "/api/ps", None)
+        if resp.status_code != 200:
+            raise UnloadError(f"GET /api/ps: HTTP {resp.status_code}")
+        # Status's own parser (#306 F10): UTF-8 only, no BOM, and nothing the outgoing JSON
+        # couldn't encode, so a body status calls unreadable never turns the light red and
+        # every name read can be sent back in an unload request.
+        try:
+            models = status_json(resp)["models"]  # type: ignore[index]  # None: TypeError
+            # Only a list of entries each naming a model is read: any other shape, an empty
+            # one included, leaves what is loaded unknown, so never red (#306 F1).
+            if not isinstance(models, list):
+                raise TypeError("models is not a list")
+            names = [m["name"] for m in models]
+            if not all(isinstance(n, str) and n for n in names):
+                raise TypeError("a model's name is not a string")
+            return names
+        except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209
+            raise UnloadError("GET /api/ps: unreadable body") from e
+
+    async def _unload_one(self, name: str) -> None:
+        """The sidecar's own request, not a client's: no gate, no slot, no access line. Each
+        request is logged with its route (F9). `/api/generate` unloads an embedding model
+        too on the supported build (the PPE's capture, #306 F2), so there is no second form:
+        `/api/embed` schedules a runner first and could load a model that has gone."""
+        path = "/api/generate"
+        try:
+            resp = await self._call("POST", path, {"model": name, "keep_alive": 0})
+        except UnloadError as e:
+            log.info("unload model=%s path=%s result=%s", name, path, e)
+            raise UnloadError(f"{e} for {name}") from e
+        log.info("unload model=%s path=%s result=%d", name, path, resp.status_code)
+        if not 200 <= resp.status_code < 300:
+            raise UnloadError(f"POST {path} for {name}: HTTP {resp.status_code}")
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
         # The startup's ownership check again (#237 F1): a directory it refuses is never

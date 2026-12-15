@@ -233,9 +233,12 @@ components:
     AdminState:
       description: The node's admin offline/online switch (SPEC REQ-19a). The sidecar is the source of truth.
       type: object
-      required: [offline, reason, since, changed_by, epoch, revision]
+      required: [offline, reason, since, changed_by, epoch, revision, light, light_reason, cleared_at]
       properties:
         offline: { type: boolean }
+        light: { type: string, enum: [green, yellow, red], description: "derived, never stored (SPEC REQ-19a, #133): green online; red offline with no job left, /api/ps read empty after this offline period's unloads and the GPU then confirmed free (TD-slice-4c §2.3: unified memory or no GPU probe; an NVIDIA node stays yellow until #310); yellow otherwise" }
+        light_reason: { type: [string, 'null'], description: "null unless yellow: jobs finishing, slot stuck, unloading models, or unload failed: <error>; shown to every key" }
+        cleared_at: { type: [string, 'null'], format: date-time, description: the time the light last turned red in this offline period; null unless red }
         epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: new on init-state, on every recovery from lost or unreadable state, and on every offline held in memory only because the ownership check refused the state directory; a restart after such an offline may return to the epoch the file holds (SPEC REQ-19a) }
         revision: { type: integer, minimum: 0, description: persisted with the state, except that the revision-0 state of a fail-closed start from lost or unreadable state, or of an ownership-refused offline, is held in memory only until the next call writes the epoch; starts at 0 in each epoch and increments on every committed change; ordered only within an epoch }
         reason: { type: [string, 'null'], maxLength: 200, description: null for infer and control keys (redacted, SPEC REQ-5) }
@@ -249,9 +252,12 @@ components:
         gpu_error, when that probe fails or the node has no capacity probe. On Apple, devices is
         empty (REQ-16).
       type: object
-      required: [offline, reason, since, changed_by, epoch, revision, gpu]
+      required: [offline, reason, since, changed_by, epoch, revision, light, light_reason, cleared_at, gpu]
       properties:
         offline: { type: boolean }
+        light: { type: string, enum: [green, yellow, red], description: as AdminState's }
+        light_reason: { type: [string, 'null'], description: as AdminState's }
+        cleared_at: { type: [string, 'null'], format: date-time, description: as AdminState's }
         epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: as AdminState's }
         revision: { type: integer, minimum: 0, description: as AdminState's }
         reason: { type: [string, 'null'], maxLength: 200, description: null for infer and control keys (redacted, SPEC REQ-5) }

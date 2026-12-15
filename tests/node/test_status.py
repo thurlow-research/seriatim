@@ -27,6 +27,7 @@ import yaml
 from harness import CONTRACT_PATH, LOOPBACK, TIMING_BOUND_S, exchange_body, timer_slack
 
 import seriatim_node
+from seriatim_node.admin import Light
 from seriatim_node.auth import Principal
 from seriatim_node.capacity import Context, Measured, report, unavailable
 from seriatim_node.exposure import Exposure
@@ -55,6 +56,8 @@ Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 # The switch's published states (TD-slice-4c §2.2): as `init-state` leaves it, and offline.
 ONLINE = AdminState(False, None, None, None, "1" * 32, 0)
 OFFLINE = AdminState(True, "maintenance", "2026-12-11T01:00:00Z", "ops", "2" * 32, 3)
+GREEN = Light("green", None, None)
+RED = Light("red", None, "2026-12-11T01:00:20Z")
 CHUNK = 64 * 1024
 STALL_S = 30.0  # a stalled fake's sleep; the deadline under test cancels it long before
 WALL = calendar.timegm((2026, 12, 5, 10, 0, 0)) + 0.123  # 2026-12-05T10:00:00.123Z
@@ -364,6 +367,7 @@ def document(
     exposure: Exposure = Exposure.LOCAL_ONLY,
     capacity: dict[str, object] = NONE_REPORT,
     admin: AdminState = ONLINE,
+    light: Light | None = None,
 ) -> dict:
     starting = gate.starting()
     slots = gate.slots()
@@ -378,6 +382,7 @@ def document(
         full=full,
         capacity=capacity,
         admin=admin,
+        light=light or (RED if admin.offline else GREEN),
     )
 
 
@@ -634,11 +639,14 @@ def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
         "changed_by": "ops",
         "epoch": OFFLINE.epoch,
         "revision": 3,
+        "light": "red",
+        "light_reason": None,
+        "cleared_at": RED.cleared_at,
     }
     assert document(gate, clock, full=True, admin=OFFLINE)["admin_state"] == shown
     redacted = shown | {"reason": None, "changed_by": None}
     assert document(gate, clock, full=False, admin=OFFLINE)["admin_state"] == redacted
-    assert admin_doc(OFFLINE, full=False) == redacted
+    assert admin_doc(OFFLINE, full=False, light=RED) == redacted
     online = document(gate, clock, full=True)["admin_state"]
     assert online == {
         "offline": False,
@@ -647,7 +655,24 @@ def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
         "changed_by": None,
         "epoch": ONLINE.epoch,
         "revision": 0,
+        "light": "green",
+        "light_reason": None,
+        "cleared_at": None,
     }
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.td("AS32")
+def test_the_light_and_its_reason_are_shown_to_every_key():
+    """The light, its reason and `cleared_at` are never redacted (TD-slice-4c §2.3): the
+    reason of a failed unload is the hand-over signal a `control` key waits on."""
+    failed = Light("yellow", "unload failed: GET /api/ps: HTTP 500", None)
+    doc = admin_doc(OFFLINE, full=False, light=failed)
+    assert (doc["light"], doc["light_reason"], doc["cleared_at"]) == (
+        "yellow",
+        "unload failed: GET /api/ps: HTTP 500",
+        None,
+    )
 
 
 def every_document() -> list[dict]:

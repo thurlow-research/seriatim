@@ -23,7 +23,7 @@ import json
 import math
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx
@@ -33,6 +33,9 @@ from seriatim_node.auth import Principal
 from seriatim_node.exposure import Exposure
 from seriatim_node.gate import Scope, SlotView
 from seriatim_node.state import AdminState
+
+if TYPE_CHECKING:
+    from seriatim_node.admin import Light
 
 VERSION_PATH = "/api/version"
 PS_PATH = "/api/ps"
@@ -162,10 +165,12 @@ def full_view(principal: Principal | None) -> bool:
     return principal is None or principal.scope is Scope.ADMIN
 
 
-def admin_doc(state: AdminState, *, full: bool) -> dict[str, object]:
+def admin_doc(state: AdminState, *, full: bool, light: Light) -> dict[str, object]:
     """The contract's `AdminState` for the published state. An `infer` or a `control` key
     sees `reason` and `changed_by` as null (REQ-5; TD-slice-4c §2.4), on status and on the
-    switch's own 200 alike."""
+    switch's own 200 alike. The traffic light (TD-slice-4c §2.3) is shown to every key: it
+    is the hand-over signal a `control` key waits on, and names no more than
+    `loaded_models` does."""
     return {
         "offline": state.offline,
         "reason": state.reason if full else None,
@@ -173,6 +178,9 @@ def admin_doc(state: AdminState, *, full: bool) -> dict[str, object]:
         "changed_by": state.changed_by if full else None,
         "epoch": state.epoch,
         "revision": state.revision,
+        "light": light.light,
+        "light_reason": light.reason,
+        "cleared_at": light.cleared_at,
     }
 
 
@@ -212,6 +220,7 @@ def build_status(
     full: bool,
     capacity: Mapping[str, object],
     admin: AdminState,
+    light: Light,
 ) -> dict[str, object]:
     """The `NodeStatus` document, in the contract's order. `slots` and `starting` come from the
     gate, `now` from its monotonic clock after them, the reads from `read_ollama`, and
@@ -223,7 +232,7 @@ def build_status(
         "node": node,
         "version": seriatim_node.__version__,
         "starting": starting,
-        "admin_state": admin_doc(admin, full=full),
+        "admin_state": admin_doc(admin, full=full, light=light),
         "slots": [slot_doc(v, now, full=full) for v in slots],
         "capacity": dict(capacity),
         "loaded_models": models,
