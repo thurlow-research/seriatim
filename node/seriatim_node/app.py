@@ -1166,10 +1166,17 @@ class _Dispatcher:
         async def measure() -> None:
             capacity.append(await sampler.get())
 
+        before = self._admin_light()  # the light as the `/api/ps` read starts (#314)
         async with anyio.create_task_group() as tg:
             tg.start_soon(read)
             tg.start_soon(measure)
         (version_read, ps_read), report = reads[0], capacity[0]
+        models, _ = st.loaded_models(*ps_read)
+        if models and before.cleared_at is not None:
+            # Red, and this read lists a model: never red beside it (TD-slice-4c §2.3).
+            admin = self.admin
+            assert admin is not None  # as `_admin_light`
+            admin.saw_models(before.cleared_at)
         # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
         # has no keyring, gives None the full view.
         principal = request.scope.get(PRINCIPAL_KEY)

@@ -841,6 +841,62 @@ def test_a_model_loaded_while_red_is_unloaded_at_the_recheck(sdir):
     run(main)
 
 
+@pytest.mark.td("AS26")
+def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck(sdir):
+    """#314: status's own `/api/ps` read lists a model a local client loaded after red. The
+    light turns yellow at once and stays so though the client drops the model before the
+    re-check: red comes back only after the re-check's empty read and a new GPU reading.
+    A red the read did not start under is left alone."""
+    ollama = FakeOllama()
+    capacity = FakeCapacity(ollama, {"source": "none"})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            red = r.light()
+            assert red.light == "red"
+            assert red.cleared_at is not None
+            r.sw.saw_models("2000-01-01T00:00:00Z")  # another red than this one
+            assert r.light() == red
+            r.sw.saw_models(red.cleared_at)
+            assert r.light() == Light("yellow", "unloading models", None)
+            readings = len(capacity.ps_reads_at)
+            reads = ollama.ps_reads()
+            await r.time.advance(RECHECK_S - 2)  # the client dropped it: the list is empty
+            assert r.light() == Light("yellow", "unloading models", None)
+            assert ollama.ps_reads() == reads
+            await r.time.advance(3)
+            assert r.light().light == "red"
+            # The re-check's read, then the confirming read and a GPU reading after it.
+            assert ollama.ps_reads() >= reads + 2
+            assert len(capacity.ps_reads_at) == readings + 1
+            assert capacity.ps_reads_at[-1] >= reads + 2
+            assert ollama.unloads() == []  # nothing listed, so nothing to unload
+
+    run(main)
+
+
+@pytest.mark.td("AS26")
+def test_a_model_seen_offline_or_online_changes_nothing(sdir):
+    """`saw_models` acts on red only: before red, and online, the light is its own."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.stuck.add("llama3:8b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            r.sw.saw_models("2000-01-01T00:00:00Z")
+            assert r.light() == Light("green", None, None)
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            before = r.light()
+            assert before.light == "yellow"
+            r.sw.saw_models("2000-01-01T00:00:00Z")
+            assert r.light() == before
+
+    run(main)
+
+
 # --- AS27: online during the unload; a stuck slot --------------------------------------------
 
 

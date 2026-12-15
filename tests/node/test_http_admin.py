@@ -158,6 +158,12 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
         "unloading models",
         None,
     )
+    contract_schemas["NodeStatus"].validate(doc)
+    # The client drops it before the re-check: still yellow, until the re-check confirms.
+    fake_ollama.script("GET", "/api/ps", empty)
+    assert light()["light"] == "yellow"
+    again = call(car, "POST", OFFLINE, "as26-off", keys.control).json()
+    assert (again["light"], again["light_reason"]) == ("yellow", "unloading models")
     resp = call(car, "POST", ONLINE, "as23-on", keys.control)
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 

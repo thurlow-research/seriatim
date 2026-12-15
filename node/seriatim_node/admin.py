@@ -122,15 +122,6 @@ def gpu_held(doc: dict[str, object]) -> str | None:
     return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} {source!r} yet"
 
 
-def with_listing(light: Light, models: list[object] | None) -> Light:
-    """The light as a response that has just read `/api/ps` reports it (#314): red beside a
-    nonempty list it read itself would contradict it, so it is yellow `unloading models`, as
-    the re-check will make it. A failed read (None) or an empty list leaves the light as is."""
-    if light.light == "red" and models:
-        return Light("yellow", UNLOADING_MODELS, None)
-    return light
-
-
 class UnloadError(Exception):
     """An unload or a `/api/ps` read failed, or a model stayed listed past
     `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
@@ -399,6 +390,17 @@ class AdminSwitch:
             return Light("red", None, result.cleared_at)
         return Light("yellow", UNLOADING_MODELS, None)
 
+    def saw_models(self, red_at: str) -> None:
+        """Status's own `/api/ps` read, started while the light was red at `red_at`, listed
+        a model (#314): a local client loaded one before the re-check. The light turns yellow
+        `unloading models` and stays so until the re-check has unloaded and confirmed again
+        (an empty read and a GPU reading, then a new `cleared_at`), though the client drops
+        the model meanwhile. Status sends no unload itself. A red reached after that read
+        began (another `cleared_at`) is left alone: the read may predate it. Every switch
+        change clears `_unload`, so a red of an earlier period never matches."""
+        if self._unload is not None and self._unload.cleared_at == red_at:
+            self._unload = None
+
     def _record(self, period: int, *, error: str | None = None, cleared: bool = False) -> None:
         """Keep a result of the current period only; log a failure once, and its clearing."""
         if period != self._period or not self.state.offline:
@@ -458,7 +460,11 @@ class AdminSwitch:
                     self._record(period, error=_unload_error(e))
                     failed = True
                     break
-                if listed:
+                # Status's own read may have listed a model since red (#314, `saw_models`):
+                # the light is already yellow, so unload and confirm again, though this read
+                # lists nothing; a new red needs its own empty read and GPU reading.
+                seen = self._unload is None or self._unload.cleared_at is None
+                if listed or seen:
                     if period == self._period:
                         self._unload = None  # yellow, unloading models
                     break

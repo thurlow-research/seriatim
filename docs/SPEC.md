@@ -889,8 +889,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again. Status reads `/api/ps` itself, so before that re-check a model it
-      lists turns its light yellow `unloading models`: red never stands beside a
-      nonempty `loaded_models` (#314).
+      lists turns the light yellow `unloading models`: red never stands beside a
+      nonempty `loaded_models`. It stays yellow, though the model goes, until the
+      re-check has unloaded and confirmed again, with a new `cleared_at` (#314). Status
+      sends no unload itself.
     - **`online` cancels** an unload in progress. An unload already sent may still
       complete, and may evict a model that a request admitted just after `online` loaded;
       that request waits for a reload, and its answer is unchanged.
@@ -1139,8 +1141,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     model on `/api/generate`, an embedding model too, never through the gate; a failure
     is yellow with its reason, warned of when it first appears or changes (a repeat of
     the same error is not warned of again), retried with a doubling delay and never
-    crashes the worker; a model loaded while red is unloaded at the re-check, and status
-    is yellow beside it before then (#314);
+    crashes the worker; a model loaded while red is unloaded at the re-check, and a status
+    read listing it before then turns the light yellow until the re-check confirms (#314);
     `online` cancels the unload; a stuck slot stays yellow; a restart while offline is
     yellow through the quarantine.
 
