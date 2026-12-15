@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -88,16 +88,22 @@ async def read(client: httpx.AsyncClient, path: str, limit: int = BODY_LIMIT) ->
     return httpx.Response(200, content=bytes(body)), None
 
 
-async def read_ollama(client: httpx.AsyncClient, timeout_s: float) -> tuple[Read, Read]:
+async def read_ollama(
+    client: httpx.AsyncClient, timeout_s: float, before_ps: Callable[[], None] | None = None
+) -> tuple[Read, Read]:
     """`/api/version` and `/api/ps` at the same time, both under one deadline started at the
     same instant (Q13). A read that hasn't finished by then, the wait for a connection
-    included, is `ollama unreachable`; the other keeps its own result."""
+    included, is `ollama unreachable`; the other keeps its own result. `before_ps` runs as
+    the `/api/ps` read begins, after any scheduling delay (status takes the unloader's red
+    mark there, #316 F1)."""
     reads: dict[str, Read] = {
         VERSION_PATH: (None, OLLAMA_UNREACHABLE),
         PS_PATH: (None, OLLAMA_UNREACHABLE),
     }
 
     async def one(path: str) -> None:
+        if path == PS_PATH and before_ps is not None:
+            before_ps()
         reads[path] = await read(client, path)
 
     with anyio.move_on_after(timeout_s):

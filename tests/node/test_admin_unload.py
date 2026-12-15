@@ -882,12 +882,15 @@ def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck
 @pytest.mark.td("AS26")
 def test_a_red_mark_is_of_one_red_only(sdir):
     """`saw_models` drops only the red its mark names: not green, not a failure, and not a
-    red of a later period, though it has the same `cleared_at` second (#316 self-review 2)."""
+    red of a later period, though it has the same `cleared_at` (#316 self-review 2). The wall
+    clock is pinned, so both reds carry one timestamp and only identity tells them apart
+    (#316 F4)."""
     ollama = FakeOllama("llama3:8b")
     ollama.stuck.add("llama3:8b")
 
     async def main() -> None:
         async with rig(sdir, ollama) as r:
+            r.sw._wall = lambda: 1_800_000_000.0  # one second for every red
             assert r.sw.red_mark() is None  # green
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 2)
@@ -896,15 +899,18 @@ def test_a_red_mark_is_of_one_red_only(sdir):
             assert r.sw.red_mark() is None  # a failure is no red
             ollama.stuck.clear()
             await r.time.advance(RECHECK_S)
-            assert r.light().light == "red"
+            first = r.light()
+            assert first.light == "red"
             old = r.sw.red_mark()
             await r.sw.set_online("ops")
             await r.sw.set_offline(None, "ops")
             await r.time.advance(2)
             red = r.light()
-            assert red.light == "red"
+            assert red == first  # the same light, cleared_at included
+            assert r.sw.red_mark() is not old
             r.sw.saw_models(old)  # the earlier period's red
             assert r.light() == red
+            assert r.sw.red_mark() is not None
 
     run(main)
 

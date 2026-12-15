@@ -327,15 +327,20 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 3. While red: every `UNLOAD_RECHECK_S` (30 s) it reads `/api/ps`; anything loaded since (a
    local client on Ollama's loopback port) turns the light yellow (`unloading models`) and
    it unloads again. Before that re-check, status, which reads `/api/ps` itself, may list
-   a model first: if the unloader held a red as its read began (`red_mark()`),
-   `saw_models(mark)` drops that red (#314), so the light is yellow (`unloading models`)
-   beside the list, and stays so though the model goes. The re-check then unloads and
-   confirms again whatever its own read lists, so a new red has its own empty read, GPU
-   reading and `cleared_at`. A red reached while the read was out (another mark) stands,
-   since the list may predate it, but that response is still yellow: red never stands
-   beside a nonempty `loaded_models`. An empty or failed status read changes nothing. Decided: status doesn't wake the unloader early, so a
-   status poll never drives unload traffic; the re-check does it within 30 s. The switch's
-   200 reports the same light once status has seen the model.
+   a model first. Status takes the unloader's red (`red_mark()`) as its `/api/ps` read
+   begins, in that read's own task, after any scheduling delay (#316 F1). If that red
+   stands and the read lists a model, `saw_models(mark)` drops it (#314): the light is
+   yellow (`unloading models`) beside the list, and stays so though the model goes. The
+   re-check then sends an unload for each model its own read lists (none if the model has
+   gone) and confirms again as in step 2: an empty read and the GPU confirmed free by
+   §2.3's rule (on macOS no reading is taken), then a new red with its own `cleared_at`.
+   A red reached while the read was out (another mark) stands, since the list may predate
+   it, but that response is still yellow: red never stands beside a nonempty
+   `loaded_models`, and the next status read listing nothing shows that red with its
+   original `cleared_at`. An empty or failed status read changes nothing. Decided:
+   status doesn't wake the unloader early, so a status poll never drives unload traffic;
+   the re-check does it within 30 s. The switch's 200 reports the same light once status
+   has dropped the red.
 4. `set_online` cancels the pass in progress (its cancel scope). An unload request already
    sent may still complete, and can evict a model that a request admitted just after
    `online` has loaded; that request then waits for a reload, and its answer is unchanged.
@@ -653,7 +658,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (§2.3's rule: `apple-metal` and `none`; on macOS no reading, so a failed Apple read can't hold it, #306 F21); an NVIDIA reading, an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
-| AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read begun under red listing it → yellow `unloading models`, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again with a GPU reading; a red reached while the read was out → that answer yellow, the red kept; an empty or failed read → unchanged (#314) | 19a, #133 |
+| AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS none); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
 | AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`, and a `WARNING` line that can't be written still gives the 200 with its report and the node online, and the next device's line is still attempted; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |

@@ -45,6 +45,7 @@ from harness import (
 )
 
 from seriatim_node import state
+from seriatim_node import status as st
 from seriatim_node.admin import AdminSwitch
 from seriatim_node.app import (
     SWITCH_MEMORY_ONLY,
@@ -62,6 +63,10 @@ from seriatim_node.gate import Gate, Lease
 VERSION_OK = status(200, b'{"version":"0.40.16"}', [(b"content-type", b"application/json")])
 OK = status(200, b'{"ok":true}', [(b"content-type", b"application/json")])
 CHAT = b'{"model":"m","messages":[]}'
+PS_EMPTY = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
+PS_ONE = status(
+    200, b'{"models":[{"name":"m:1","model":"m:1"}]}', [(b"content-type", b"application/json")]
+)
 OFFLINE = "/seriatim/admin/offline"
 ONLINE = "/seriatim/admin/online"
 
@@ -168,37 +173,91 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
-@pytest.mark.td("AS26")
-def test_a_red_reached_while_status_reads_is_kept_but_never_shown_beside_a_model(
-    fake_ollama, sidecar, keys, monkeypatch
-):
-    """#316 self-review 1 and 5: status's read began before red (no mark), and lists a
-    model. That answer is yellow beside it, but the red, which the list may predate, stands:
-    the next read listing nothing shows it again with its own `cleared_at`."""
-    headers = [(b"content-type", b"application/json")]
-    empty = status(200, b'{"models":[]}', headers)
-    one = status(200, b'{"models":[{"name":"m:1","model":"m:1"}]}', headers)
-    fake_ollama.script("GET", "/api/ps", empty)
+async def _new_red(admin: AdminSwitch) -> None:
+    """Online, then offline again, inside the app's loop: the unloader reaches a red of
+    the new period, a different mark from the last one's. By the control key's id, so a
+    later `offline` with that key is a no-op."""
+    await admin.set_online("hand")
+    await admin.set_offline(None, "hand")
+    with anyio.fail_after(WAIT_S):
+        while admin.light().light != "red":
+            await anyio.sleep(0.01)
+
+
+def _red_twice(fake_ollama, sidecar, keys):
+    """A sidecar offline and red, with status's read and its `admin_state`."""
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    car, _ = started(sidecar, fake_ollama, keys)
-    call(car, "POST", OFFLINE, "as26b-off", keys.control)
+    car, _ = started(sidecar, fake_ollama, keys, health_probe_timeout_s=10)
+    call(car, "POST", OFFLINE, "as26-red-off", keys.control)
 
     def shown() -> dict:
-        return call(car, "GET", "/seriatim/status", "as26b-st", keys.control).json()
+        return call(car, "GET", "/seriatim/status", "as26-red-st", keys.control).json()
 
     wait_for(lambda: shown()["admin_state"]["light"] == "red")
-    red = shown()["admin_state"]
-    monkeypatch.setattr(car.app.admin, "red_mark", lambda: None)  # the read began before red
-    fake_ollama.script("GET", "/api/ps", one)
+    return car, shown
+
+
+@pytest.mark.td("AS26")
+def test_a_red_reached_before_status_reads_ps_is_dropped_by_its_listing(
+    fake_ollama, sidecar, keys, monkeypatch
+):
+    """#316 F1: status has begun, but a new red comes before its `/api/ps` read starts. The
+    mark is taken as that read begins, so a listing drops that red: the answer and an
+    immediate no-op `offline` are both yellow while the model may still be loaded."""
+    car, shown = _red_twice(fake_ollama, sidecar, keys)
+    admin = car.app.admin
+    original = st.read_ollama
+
+    async def red_first(client, timeout_s, before_ps=None):
+        await _new_red(admin)
+        fake_ollama.script("GET", "/api/ps", PS_ONE)
+        return await original(client, timeout_s, before_ps)
+
+    monkeypatch.setattr(st, "read_ollama", red_first)
     doc = shown()
+    revision = doc["admin_state"]["revision"]
+    monkeypatch.setattr(st, "read_ollama", original)
     assert doc["loaded_models"]
     assert (doc["admin_state"]["light"], doc["admin_state"]["light_reason"]) == (
         "yellow",
         "unloading models",
     )
-    fake_ollama.script("GET", "/api/ps", empty)
+    again = call(car, "POST", OFFLINE, "as26-red-again", keys.control).json()
+    assert again["revision"] == revision  # a no-op
+    assert (again["light"], again["light_reason"]) == ("yellow", "unloading models")
+
+
+@pytest.mark.td("AS26")
+def test_a_red_reached_while_status_reads_is_kept_but_never_shown_beside_a_model(
+    fake_ollama, sidecar, keys, monkeypatch
+):
+    """#316 self-review 1 and 5: a new red comes while status's `/api/ps` read is out, after
+    its mark. That answer is yellow beside the list, but the red, which the list may
+    predate, stands: the next read listing nothing shows it with its own `cleared_at`."""
+    car, shown = _red_twice(fake_ollama, sidecar, keys)
+    admin = car.app.admin
+    original = st.read
+
+    async def red_meanwhile(client, path):
+        if path == st.PS_PATH:
+            await _new_red(admin)
+            fake_ollama.script("GET", "/api/ps", PS_ONE)
+        return await original(client, path)
+
+    monkeypatch.setattr(st, "read", red_meanwhile)
+    doc = shown()
+    monkeypatch.setattr(st, "read", original)
+    red = admin.light()
+    assert red.light == "red"
+    assert doc["loaded_models"]
+    assert (doc["admin_state"]["light"], doc["admin_state"]["light_reason"]) == (
+        "yellow",
+        "unloading models",
+    )
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
     kept = shown()["admin_state"]
-    assert (kept["light"], kept["cleared_at"]) == ("red", red["cleared_at"])
+    assert (kept["light"], kept["cleared_at"]) == ("red", red.cleared_at)
 
 
 @pytest.mark.td("AS1")
