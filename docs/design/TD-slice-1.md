@@ -703,13 +703,18 @@ far.
     the chat can lose by a few ms to the client's own queue on a slow runner (#105).
   - **Queued probe.** Neither check above reliably fails a probe that waits out another's
     budget and then gets its own: a waiter whose handler started late in the burst takes
-    under twice the timeout (#299). A separate check does: probe A holds the health client's
-    one connection while Ollama stalls, and probe B is sent 0.2 s after the fake has A's
-    request. The delay puts B's own pool deadline (httpx's, §3.4) after A frees the
-    connection, so it can't end B's wait first and hide a fresh budget. Timed in the sidecar, B's handler starts while A's runs, and less than the
-    timeout minus the bound after A's, both checked rather than assumed. B answers 503 within
-    the timeout plus the bound from its own start, so its wait for the connection counted
-    against its budget (§3.4). A fresh budget after A's would take B about twice the timeout.
+    under twice the timeout (#299). A separate check does. It sets `health_probe_timeout_s`
+    to 2 s, and gives its health client a 30 s pool timeout, past the whole test, so httpx's
+    pool timeout (§3.4) can't end B's wait with the expected 503 and hide a fresh budget;
+    only the probe's total deadline can. The test checks the app's client has that pool
+    timeout, and relies on the probe using the client's own timeouts. Probe A holds the health client's one connection
+    while Ollama stalls, and probe B is sent 0.2 s after the fake has A's request. Timed in
+    the sidecar, B's handler starts while A's runs, and less than the timeout minus the bound
+    after A's, both checked rather than assumed; the 2 s timeout leaves the setup over a
+    second for that. B answers 503 within the timeout plus the bound from its own start, so
+    its wait for the connection counted against its budget (§3.4). A fresh budget after A's
+    would take B twice the timeout less its start offset, more than the timeout plus the
+    bound: 3.8 s against 2.5 s with the total deadline removed and the CI bound.
   - **Answering.** The 200 probes queue for the health client's one connection, and each
     probe's budget includes that wait (§3.4). So the case sets `health_probe_timeout_s=20`
     to show that load alone never causes an error. With a slow Ollama and the default 2 s, a
