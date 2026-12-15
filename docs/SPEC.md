@@ -1160,7 +1160,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     cancellation then reaches the answer's send, it is logged that
     second way, with `client_write_failed`, though the client may have received nothing;
     if the answer goes out before it lands, the call is logged as usual (TD-slice-4c
-    §2.6). The change itself is not a request
+    §2.6). An `online` that succeeds awaits its capacity probe (REQ-19a) before it sends:
+    a cancellation, direct or a cancel scope's still pending, that lands while it awaits a
+    measurement is logged `cancelled` at `INFO` with `status` null, nothing is sent, and
+    the change stays committed (the cancellation doesn't undo it). When the probe returns at once (a thread still held, a
+    measurement past its give-up instant, or a thread that can't start), the send rules
+    above apply. A line that can't be written while a cancellation propagates (the
+    `cancelled` line, or an answer's with `client_write_failed`) is dropped, and the task
+    still ends cancelled (TD-slice-4c §2.6, AS33; #302). The change itself is not a request
     line: it is the `WARNING` of REQ-19a, written by the switch as a plain log record (as
     the startup's configuration errors are), and it is the one place the operator's reason
     appears in the log, since that is the record REQ-19a asks for. The key id appears both

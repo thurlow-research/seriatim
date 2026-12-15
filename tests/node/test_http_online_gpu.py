@@ -98,10 +98,27 @@ class Probe:
         )
 
 
+class TimedSampler(CapacitySampler):
+    """A sampler that records how long each `fresh()` call took, so a probe-deadline check
+    is anchored to the probe's own wait: neither the state write before it nor the HTTP
+    round trip after it counts (#303)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fresh_took: list[float] = []
+
+    async def fresh(self) -> dict[str, object]:
+        begun = time.monotonic()
+        try:
+            return await super().fresh()
+        finally:
+            self.fresh_took.append(time.monotonic() - begun)
+
+
 def counted(probe: Probe):
     def build(settings: Settings) -> CapacitySampler:
         log = RequestLog(settings.log_level, settings.id)
-        return CapacitySampler(probe, Context(), log, timeout_s=settings.capacity_probe_timeout_s)
+        return TimedSampler(probe, Context(), log, timeout_s=settings.capacity_probe_timeout_s)
 
     return build
 
@@ -288,8 +305,9 @@ def test_online_measures_after_the_commit_though_status_just_cached_a_sample(
 @pytest.mark.td("AS29")
 def test_online_answers_gpu_null_when_its_probe_times_out(fake_ollama, sidecar, contract_schemas):
     """A probe that passes its give-up instant: `gpu: null` with `capacity probe timed out`,
-    within `timeout_s + GRACE_S`, and the node is online. The next `online` finds the thread
-    held: `gpu: null` again, with no second probe."""
+    the probe's wait within `timeout_s + GRACE_S` (timed around `fresh()` alone, so a slow
+    state write or HTTP round trip can't fail it, #303), and the node is online. The next
+    `online` finds the thread held: `gpu: null` again, with no second probe."""
     probe = Probe(hold_s=6 * WAIT_S)  # held well past both calls
     probe.hold.clear()
     timeout_s = 0.2
@@ -301,17 +319,22 @@ def test_online_answers_gpu_null_when_its_probe_times_out(fake_ollama, sidecar, 
     )
     try:
         assert post(car, OFFLINE).status_code == 200
-        begun = time.monotonic()
         resp = post(car, ONLINE)
-        took = time.monotonic() - begun
         assert resp.status_code == 200
         doc = resp.json()
         contract_schemas["OnlineResult"].validate(doc)
         assert (doc["gpu"], doc["gpu_error"], doc["offline"]) == (None, TIMED_OUT, False)
-        assert took < timeout_s + GRACE_S + 1.0  # 1 s of scheduling margin
+        sampler = car.app.capacity
+        assert isinstance(sampler, TimedSampler)
+        (took,) = sampler.fresh_took  # the one `fresh()` this `online` awaited
+        assert probe.started.is_set()
+        # it waited for the deadline (0.05 s covers a coarse monotonic tick), and no longer
+        # than its give-up instant plus 1 s of scheduling margin
+        assert timeout_s - 0.05 <= took < timeout_s + GRACE_S + 1.0
         held = post(car, ONLINE).json()
         assert (held["gpu"], held["gpu_error"]) == (None, TIMED_OUT)
         assert probe.starts == 1
+        assert len(sampler.fresh_took) == 2 and sampler.fresh_took[1] < 1.0  # held: at once
     finally:
         probe.hold.set()
 
