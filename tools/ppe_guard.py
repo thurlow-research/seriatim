@@ -1311,8 +1311,10 @@ def lifecycle_lock():
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
-    """Ollama's version, answered within `timeout`. An answer after it, from a request (each
-    bounded at 5 s) started before it, is late and stops `up`, as `wait_started`'s does (#298)."""
+    """Ollama's version, answered within `timeout`. The clock is read after each attempt, not
+    before it, so an answer received after the deadline is late and stops `up`, as
+    `wait_started`'s does (#298), whenever its request started. Each request's socket
+    operations time out at 5 s, which does not bound the request as a whole."""
     deadline = time.monotonic() + timeout
     while True:
         answered = False
@@ -1337,8 +1339,9 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
     running and, if its image has a health check, healthy (#284 F9). One that has stopped,
     is unhealthy or is still not ready at `timeout` stops `up`, and so does an inspect the
     daemon stalls. A health check disabled (`NONE`) gives no health state, as no check.
-    Ready means ready by the deadline: an inspect answering ready after it, as one bounded
-    at the deadline and 30 s can, is too late and stops `up` too (#298)."""
+    Ready means seen ready by the deadline: an inspect that returns a ready state after it
+    (its subprocess deadline is the wait's end plus 30 s) is too late and stops `up` too,
+    even if the container was ready earlier (#298)."""
     deadline = time.monotonic() + timeout
     while True:
         out = run(
@@ -1355,7 +1358,7 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
                 return
             raise GuardError(
                 f"node-a's container {container} was not ready in {timeout:g}s: "
-                f"{state}, ready only after it"
+                f"the inspect returned {state} only after the deadline"
             )
         if late:
             raise GuardError(
