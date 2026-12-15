@@ -640,7 +640,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     any other. One measurement runs at a time: requests that arrive while it runs wait for
     it, and none starts a second, so a node measures at most once per 5 s however often
     status is polled. Every report carries `measured_at`, the moment its figures describe.
-  - **Status waits for it, but nothing else does.** Status reads Ollama (REQ-17) and the
+    The one exception is `online` (REQ-19a; TD-slice-4c §2.5, #134): it never reports
+    figures from a measurement that started before the call. It may share an eligible one,
+    a measurement that started after the call: two `online` calls that both arrive while
+    an earlier measurement runs may get the same next report, whether they join it while
+    it runs or find it cached. Still one measurement at a time: a call awaits a
+    measurement that started before it, within that measurement's bound, then starts its
+    own unless an eligible one is running or cached. If the earlier measurement passes its
+    bound, the call answers `capacity probe timed out` and starts no second probe; so does
+    a call that finds a probe thread still held, at once. Its report is cached like any other. So `online` calls
+    that don't overlap measure each time, and the 5 s cache bounds status's requests only.
+  - **Status and `online`'s 200 wait for it, but nothing else does.** Status reads Ollama (REQ-17) and the
     capacity at the same time, so it answers within the larger of
     `SERIATIM_NODE_HEALTH_PROBE_TIMEOUT_S` and the capacity's bound above, never their sum.
     No measurement happens at startup. Capacity is information: no probe outcome changes
@@ -660,7 +670,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   *Tests:* M1–M17 and K-CAP1, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
   with a replayed probe), CP3 (the probe fixture in a real process); ST4 (the document
   against the contract, with a replayed `none` report); P12 (S4b: the real probes' `none` in
-  the PPE, with `default_num_ctx` configured, and the cache).
+  the PPE, with `default_num_ctx` configured, and the cache); TD-slice-4c §8: AS29
+  (`online`'s fresh measurement), AS30 (`other_used_bytes`).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:
   - Ollama's `/api/ps` list, unchanged. If `/api/ps` fails or cannot be parsed, the field is
     `loaded_models: null` with `loaded_models_error`, never an empty list.
@@ -792,10 +803,24 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       below 4 KiB refuses a larger switch body. Above the cap, declared or chunked, the
       route returns 413 `BODY_TOO_LARGE` and the state is unchanged.
 
-    Both return 200 with the resulting state (contract `AdminState`).
+    Both return 200 with the resulting state: `offline` as contract `AdminState`, `online`
+    as contract `OnlineResult`, which adds `gpu` (below).
     - **Going offline** sets `offline: true`, the reason, `since` (now) and `changed_by`.
     - **Going online** sets `offline: false` and `reason: null`, with `since` and
       `changed_by` recording that change.
+    - **`online` reports the GPU** (#134; TD-slice-4c §2.5). After the commit point, or
+      once a no-op is decided, `online` reports a capacity measurement (REQ-16) that
+      started after the call, never one that started before it. That may be a cached
+      report, or one already running, from a measurement that started after the call
+      (REQ-16's eligibility rule). Its 200 carries `gpu`: per device
+      `index`, `other_used_bytes` and `total_bytes`, and the sample's `measured_at`. On
+      Apple `gpu.devices` is empty (REQ-16). A probe that fails or times out, or a node
+      with no capacity probe, gives `gpu: null` with `gpu_error`. The commit is not
+      delayed; only the 200 waits for the probe, at most two of the probe's timeout plus
+      its grace (REQ-16). For each device whose `other_used_bytes` is above
+      `SERIATIM_NODE_OTHER_USE_WARN_SHARE` of its `total_bytes` (REQ-23), `online` logs a
+      `WARNING` (`gpu_other_use`); a warning that can't be written doesn't cost the
+      200. Health doesn't change (REQ-16's Phase 1 rule).
     - **After `init-state`** (below), every field but `offline: false`, `epoch` and
       `revision: 0` is `null`.
     - **Idempotent.** A call that would change no field is a **no-op**: nothing is
@@ -1055,7 +1080,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - state I/O never runs under the gate's lock: with an injected slow fsync during an
     `offline` call, ungated requests and the admission check keep answering;
   - an `infer` key gets 403; a reason that is too long, empty or has a control character
-    gets 400.
+    gets 400;
+  - **AS29** (#134): `online`'s `gpu` comes from a probe started after the commit, though
+    status has just cached a sample, and a no-op `online` measures too; the state is
+    committed while the probe runs; Apple gives empty `devices`, and a failed, timed-out
+    or absent probe `gpu: null` with `gpu_error`; a device above the share is warned of,
+    and a warning that can't be written still leaves the 200.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 
@@ -1204,6 +1234,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `SERIATIM_NODE_STATE_DIR`, a path, default the OS's persistent state directory
     (REQ-19a). It is accepted only with `ALLOW_UNAUTHENTICATED=true`; set outside test mode
     it stops startup with exit code 2 naming it.
+  - **The other-use warning's share** (slice S4c-3b; TD-slice-4c §2.5, §6):
+    `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, a float from 0 to 1, default 0.10. `online` warns
+    of a device whose other programs use above this share of its memory (REQ-19a).
+    Anything else is exit code 2 naming it.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
@@ -1584,16 +1618,23 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **They forward** to that node's sidecar route, with the node's admin key from the
     gateway configuration.
   - **Success only after confirmation.** The gateway returns 200, with the sidecar's
-    `AdminState` and the node id, only after the sidecar has answered 200. It returns:
+    `AdminState` and the node id, only after the sidecar has answered 200. For `online`
+    the sidecar answers `OnlineResult` (REQ-19a): the gateway validates it as such, then
+    takes every field that contract `AdminState` defines (today `offline`, `reason`,
+    `since`, `changed_by`, `epoch` and `revision`; S4c-3c adds the light fields) for both
+    its observation and its own 200's `admin_state`, and drops only `gpu` and
+    `gpu_error`, so the gateway's 200 keeps one shape for both routes. It returns:
     - 404 `NOT_FOUND` for an unknown node id;
     - 502 `UPSTREAM_UNAVAILABLE` when the connection fails, before anything is sent;
     - 502 `UPSTREAM_PROTOCOL_ERROR` when the call was sent but no HTTP answer arrives, as
-      after a 10 s timeout. The outcome is then **unknown**, because the sidecar may have
+      after a 10 s timeout (70 s for `online`, whose 200 waits for up to two capacity
+      probes on the node, each at most 30 s plus 1.5 s; REQ-19a, REQ-16). The outcome is then **unknown**, because the sidecar may have
       committed. The error says so, and the gateway answers at once: it does **not** wait
       for the status refresh it then starts in the background, itself bounded at 10 s.
       Re-sending is still safe, because the call is idempotent;
     - the sidecar's HTTP error, unchanged, when the sidecar answers with one;
-    - 502 `UPSTREAM_PROTOCOL_ERROR` when a 200 body is not a valid `AdminState`.
+    - 502 `UPSTREAM_PROTOCOL_ERROR` when a 200 body is not a valid `AdminState` (for
+      `offline`) or `OnlineResult` (for `online`, REQ-19a).
 
     It never retries on another node.
   - **No state of its own.** The sidecar is the source of truth, and the gateway persists
@@ -1603,7 +1644,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Where it comes from:**
       - **authoritative:** the sidecar's `/seriatim/status`, read with the node's admin key
         every 15 s, including while health is degraded, and the `AdminState` returned by a
-        confirmed admin call. A confirmed call **in the held epoch** is applied at once, so
+        confirmed admin call (for `online`, the `AdminState` fields of its `OnlineResult`,
+        as above). A confirmed call **in the held epoch** is applied at once, so
         routing changes before the next read; one in a new epoch goes through
         reconciliation (below);
       - **hints only:** health saying `offline`, and a `NODE_OFFLINE` answer. Neither

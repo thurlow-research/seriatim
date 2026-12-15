@@ -635,26 +635,32 @@ class _Dispatcher:
             **(envelope or _EnvelopeExtra()),
         )
         sent = SentBytes(send)
+        cancelling = False
         try:
             await _send_response(sent, status, headers + (extra_headers or []), body)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(log_fields, type(exc).__name__)
         except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
             note_write_failed(log_fields, type(exc).__name__)
+            cancelling = True
             raise
         finally:
-            self.log.emit(
-                level=log_level,
-                request_id=request_id,
-                method=method,
-                **log_fields,
-                outcome=outcome,
-                status=status,
-                slot_end="none",
-                **_NO_GATE,
-                bytes_in=bytes_in,
-                bytes_out=sent.count,
-            )
+            try:
+                self.log.emit(
+                    level=log_level,
+                    request_id=request_id,
+                    method=method,
+                    **log_fields,
+                    outcome=outcome,
+                    status=status,
+                    slot_end="none",
+                    **_NO_GATE,
+                    bytes_in=bytes_in,
+                    bytes_out=sent.count,
+                )
+            except Exception:  # a line that can't be written never replaces a cancellation
+                if not cancelling:
+                    raise
 
     async def refuse_auth(
         self,
@@ -964,9 +970,14 @@ class _Dispatcher:
             )
             return
         full = self.keyring is None if principal is None else status_doc.full_view(principal)
-        payload = json.dumps(
-            status_doc.admin_doc(result.state, full=full), separators=(",", ":")
-        ).encode()
+        doc = status_doc.admin_doc(result.state, full=full)
+        if not going_offline:
+            try:
+                doc.update(await self._online_gpu())
+            except anyio.get_cancelled_exc_class():  # committed: still its one line
+                self._cancelled(rid, method, where, len(body))
+                raise
+        payload = json.dumps(doc, separators=(",", ":")).encode()
         response_headers = [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(payload)).encode()),
@@ -976,42 +987,83 @@ class _Dispatcher:
         ]
         sent = SentBytes(send)
         fields: dict[str, object] = {}
+        cancelling = False
         try:
             await _send_response(sent, 200, response_headers, payload)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(fields, type(exc).__name__)
         except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
             note_write_failed(fields, type(exc).__name__)
+            cancelling = True
             raise
         finally:
+            try:
+                self.log.emit(
+                    level="INFO",
+                    request_id=rid,
+                    method=method,
+                    **where,
+                    **fields,
+                    outcome="ok",
+                    status=200,
+                    slot_end="none",
+                    **_NO_GATE,
+                    bytes_in=len(body),
+                    bytes_out=sent.count,
+                )
+            except Exception:  # a line that can't be written never replaces a cancellation
+                if not cancelling:
+                    raise
+
+    async def _online_gpu(self) -> dict[str, object]:
+        """`online`'s `gpu` (and `gpu_error`), from a measurement started after the commit
+        point, or after a no-op was decided (TD-slice-4c §2.5, #134): the commit is not
+        delayed, only the 200 waits for the probe. Logs a `WARNING` for each device whose
+        other programs use above `other_use_warn_share` of its memory; health is unchanged."""
+        from seriatim_node import capacity as cap  # it imports this module
+
+        sampler = self.capacity
+        assert sampler is not None  # set at construction or by the lifespan
+        try:
+            gpu, error = cap.gpu_view(await sampler.fresh())
+        except Exception as exc:  # the change has committed: it still gets its 200 and line
+            gpu, error = None, cap.probe_failed(exc)
+        share = self.settings.other_use_warn_share
+        for d in cap.over_share(gpu, share):
+            try:
+                self.log.event(
+                    "gpu_other_use",
+                    level="WARNING",
+                    index=d["index"],
+                    other_used_bytes=d["other_used_bytes"],
+                    total_bytes=d["total_bytes"],
+                    share=share,
+                )
+            except Exception:  # committed: a line that can't be written never costs the 200
+                continue
+        if error is not None:
+            return {"gpu": None, "gpu_error": error}
+        return {"gpu": gpu}
+
+    def _cancelled(self, rid: str, method: str, where: _Where, bytes_in: int) -> None:
+        """A switch request's one line when its task is cancelled (TD-slice-4c §2.6). Its
+        callers re-raise the cancellation next, so a line that can't be written (a closed
+        stdout) is dropped rather than replace the cancellation (#301 F3)."""
+        try:
             self.log.emit(
                 level="INFO",
                 request_id=rid,
                 method=method,
                 **where,
-                **fields,
-                outcome="ok",
-                status=200,
+                outcome="cancelled",
+                status=None,
                 slot_end="none",
                 **_NO_GATE,
-                bytes_in=len(body),
-                bytes_out=sent.count,
+                bytes_in=bytes_in,
+                bytes_out=0,
             )
-
-    def _cancelled(self, rid: str, method: str, where: _Where, bytes_in: int) -> None:
-        """A switch request's one line when its task is cancelled (TD-slice-4c §2.6)."""
-        self.log.emit(
-            level="INFO",
-            request_id=rid,
-            method=method,
-            **where,
-            outcome="cancelled",
-            status=None,
-            slot_end="none",
-            **_NO_GATE,
-            bytes_in=bytes_in,
-            bytes_out=0,
-        )
+        except Exception:  # the cancellation, not the write's error, ends the task
+            return
 
     async def _probe(self) -> str | None:
         """None if Ollama answers well; otherwise the health reason (TD §3.4)."""

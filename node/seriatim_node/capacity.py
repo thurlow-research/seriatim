@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -153,6 +154,49 @@ def report(m: Measured, context: Context, measured_at: str) -> dict[str, object]
     if m.warnings:
         doc["warnings"] = list(m.warnings)
     return doc
+
+
+NO_PROBE = "no capacity probe on this node"
+
+
+def gpu_view(doc: dict[str, object]) -> tuple[dict[str, object] | None, str | None]:
+    """`online`'s `gpu` and `gpu_error` from a `Capacity` document (TD-slice-4c §2.5, #134):
+    per device `{index, other_used_bytes, total_bytes}` and the sample's `measured_at`. Apple
+    reports no device rows (REQ-16), so its `devices` is empty. A failed probe (`unavailable`)
+    gives `(None, its error)`, and a node with no capacity probe (`none`) `(None, NO_PROBE)`."""
+    source = doc["source"]
+    if source == "unavailable":
+        return None, str(doc["error"])  # `unavailable` always carries its error
+    if source == "none":
+        return None, NO_PROBE
+    rows = doc["devices"]
+    assert isinstance(rows, list)
+    devices = [
+        {
+            "index": d["index"],
+            "other_used_bytes": d["other_used_bytes"],
+            "total_bytes": d["total_bytes"],
+        }
+        for d in rows
+    ]
+    return {"devices": devices, "measured_at": doc["measured_at"]}, None
+
+
+def over_share(gpu: dict[str, object] | None, share: float) -> list[dict[str, object]]:
+    """The devices of `gpu` whose `other_used_bytes` is above `share` of their `total_bytes`
+    (TD-slice-4c §2.5's warning); none where the figure is null. The share is compared as the
+    shortest decimal for its float (`Fraction(str(share))`), in exact arithmetic: a float product
+    such as `0.575 * total` can land below an exact tie and warn at equality."""
+    if gpu is None:
+        return []
+    rows = gpu["devices"]
+    assert isinstance(rows, list)
+    cut = Fraction(str(share))
+    return [
+        d
+        for d in rows
+        if d["other_used_bytes"] is not None and d["other_used_bytes"] > cut * d["total_bytes"]
+    ]
 
 
 def rfc3339(wall: float) -> str:

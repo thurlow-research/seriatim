@@ -51,6 +51,7 @@ from seriatim_node.app import (
     SWITCH_NOT_DURABLE,
     SWITCH_NOT_WRITTEN,
     SWITCH_SAVED_UNCERTAIN,
+    RequestLog,
     create_app,
 )
 from seriatim_node.auth import new_key
@@ -1199,12 +1200,26 @@ def test_a_switch_request_cancelled_while_its_body_arrives_logs_one_line(tmp_pat
         pytest.param(b'{"reason":', "rejected", 400, False, id="an-error-reply"),
     ],
 )
+@pytest.mark.parametrize("log_fails", [False, True], ids=["logged", "log-write-fails"])
 def test_a_switch_request_cancelled_while_its_answer_is_sent_notes_the_failed_write(
-    tmp_path, capsys, body, outcome, status, committed
+    tmp_path, capsys, monkeypatch, body, outcome, status, committed, log_fails
 ):
     """A shutdown while the answer is being sent (#237 F7): the cancellation still propagates,
     and the request's one line carries `client_write_failed` (L2, ruled on #60), for the 200
-    and for an error reply through `reply` alike. Nothing was sent, so `bytes_out` is 0."""
+    and for an error reply through `reply` alike. Nothing was sent, so `bytes_out` is 0. A
+    line that can't be written (a closed stdout) is dropped and the task still ends
+    cancelled, not with the write's error (#301 F3)."""
+    tried: list[object] = []
+    if log_fails:
+        real_emit = RequestLog.emit
+
+        def emit(self, *, level="INFO", **fields):  # type: ignore[no-untyped-def]
+            if fields.get("request_id") == "as33-cancel-send":
+                tried.append(fields["outcome"])
+                raise BrokenPipeError("stdout closed")
+            real_emit(self, level=level, **fields)
+
+        monkeypatch.setattr(RequestLog, "emit", emit)
     directory = tmp_path / "state"
     assert state.init_state(directory, test_mode=True).outcome == "created"
     switch = AdminSwitch(directory, test_mode=True)
@@ -1257,6 +1272,9 @@ def test_a_switch_request_cancelled_while_its_answer_is_sent_notes_the_failed_wr
     assert switch.offline is committed
     assert switch.state.revision == (1 if committed else 0)
     lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as33-cancel-send"]
+    if log_fails:
+        assert (tried, lines) == ([outcome], [])
+        return
     assert len(lines) == 1
     (line,) = lines
     assert (line["method"], line["outcome"], line["status"]) == ("POST", outcome, status)

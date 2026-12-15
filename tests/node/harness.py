@@ -250,9 +250,9 @@ class ContractBodies:
 
 def contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
     """Validators for `ErrorEnvelope`, `StreamErrorRecord`, `Health`, `AdminState` (the
-    switch's 200, TD-slice-4c) and `NodeStatus`, whose
-    local `$ref`s resolve within the contract. `NodeStatus` checks formats too (`date-time`),
-    as ST4 does."""
+    switch's 200, TD-slice-4c), `NodeStatus` and `OnlineResult` (`online`'s 200, §2.5),
+    whose local `$ref`s resolve within the contract. `NodeStatus` and `OnlineResult` check
+    formats too (`date-time`), as ST4 does."""
     contract = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
     components = contract["components"]
     validators = {
@@ -261,10 +261,11 @@ def contract_validators() -> dict[str, jsonschema.Draft202012Validator]:
         )
         for name in ("ErrorEnvelope", "StreamErrorRecord", "Health", "AdminState")
     }
-    validators["NodeStatus"] = jsonschema.Draft202012Validator(
-        {**components["schemas"]["NodeStatus"], "components": components},
-        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
-    )
+    for name in ("NodeStatus", "OnlineResult"):
+        validators[name] = jsonschema.Draft202012Validator(
+            {**components["schemas"][name], "components": components},
+            format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+        )
     return validators
 
 

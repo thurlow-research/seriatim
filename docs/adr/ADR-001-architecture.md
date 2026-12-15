@@ -1065,6 +1065,42 @@ components:
         since: { type: [string, 'null'], format: date-time }
         changed_by: { type: [string, 'null'], description: key id, never the key; null for infer and control keys (redacted, SPEC REQ-5) }
       additionalProperties: false
+    OnlineResult:
+      description: >
+        The online switch's 200 (SPEC REQ-19a, REQ-16; TD-slice-4c §2.5, #134): the AdminState's
+        fields, plus gpu from a capacity measurement started after the call. gpu is null, with
+        gpu_error, when that probe fails or the node has no capacity probe. On Apple, devices is
+        empty (REQ-16).
+      type: object
+      required: [offline, reason, since, changed_by, epoch, revision, gpu]
+      properties:
+        offline: { type: boolean }
+        epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: as AdminState's }
+        revision: { type: integer, minimum: 0, description: as AdminState's }
+        reason: { type: [string, 'null'], maxLength: 200, description: null for infer and control keys (redacted, SPEC REQ-5) }
+        since: { type: [string, 'null'], format: date-time }
+        changed_by: { type: [string, 'null'], description: key id, never the key; null for infer and control keys (redacted, SPEC REQ-5) }
+        gpu:
+          type: [object, 'null']
+          required: [devices, measured_at]
+          properties:
+            devices:
+              type: array
+              items:
+                type: object
+                required: [index, other_used_bytes, total_bytes]
+                properties:
+                  index: { type: integer, minimum: 0 }
+                  other_used_bytes: { type: [integer, 'null'], minimum: 0, description: as Capacity's devices }
+                  total_bytes: { type: integer, minimum: 0 }
+                additionalProperties: false
+            measured_at: { type: string, format: date-time }
+          additionalProperties: false
+        gpu_error: { type: string, description: set only when gpu is null }
+      if: { properties: { gpu: { type: object } } }
+      then: { not: { required: [gpu_error] } }
+      else: { required: [gpu_error] }
+      additionalProperties: false
     AdminOfflineRequest:
       description: >
         No body, {} and {"reason": null} all mean no reason (SPEC REQ-19a). The pattern is a
@@ -1180,7 +1216,10 @@ components:
 
   responses:
     NodeAdminResult:
-      description: The sidecar confirmed the change (SPEC REQ-42a).
+      description: >
+        The sidecar confirmed the change (SPEC REQ-42a). For online, the gateway validates the
+        sidecar's OnlineResult and admin_state is every field AdminState defines; only gpu and gpu_error
+        are dropped.
       content:
         application/json:
           schema:
@@ -1389,7 +1428,7 @@ paths:
       x-seriatim-roles: [sidecar]
       x-seriatim-scope: control
       responses:
-        '200': { description: 'The resulting state. For a control key, reason and changed_by are null (redacted, SPEC REQ-5)', content: { application/json: { schema: { $ref: '#/components/schemas/AdminState' } } } }
+        '200': { description: 'The resulting state, with the GPU measured after the call (TD-slice-4c §2.5). For a control key, reason and changed_by are null (redacted, SPEC REQ-5)', content: { application/json: { schema: { $ref: '#/components/schemas/OnlineResult' } } } }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Error' }

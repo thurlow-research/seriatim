@@ -85,12 +85,12 @@ reply to overrule).
 | 4 | `node/seriatim_node/gate.py` | the two switch routes in the `control` scope; `/seriatim/status` needs `ANY_KEY` (§2.4); `Gate.quiet()` (§2.3) |
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
 | 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
-| 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
+| 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6), `online`'s `gpu` and its warning (`_online_gpu`, §2.5); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
-| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule) and the config tests |
+| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled) and the config tests (AS34's share) |
 
 ## 2. Modules and functions
 
@@ -429,8 +429,19 @@ silent gap.
   because S4b allows one probe thread at a time and a second would double the load on a
   probe that may already be slow. Reply to overrule.
 - **The warning:** `online` logs a `WARNING` naming each device whose `other_used_bytes` is
-  above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1). Health is
-  unchanged (REQ-16's Phase 1 rule).
+  above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1): one
+  `gpu_other_use` line per device, with its `index`, `other_used_bytes`, `total_bytes` and
+  the `share`. A null figure is never warned of. Health is unchanged (REQ-16's Phase 1 rule).
+  The change has committed by then, so a warning line that fails to write (a closed stdout)
+  is dropped, the next device's line is still attempted (a stdout that stays closed drops
+  that one too), and the 200 still goes out with its report.
+- **Where it runs (S4c-3b).** The route (`app.py`'s `_online_gpu`) calls `fresh()` once
+  `set_online` has returned without an error, so after the commit or the no-op; a 500
+  carries no `gpu`. Decided: the dispatcher, not `AdminSwitch`, because the dispatcher
+  already owns the sampler and the switch needs none until the unloader (S4c-3c); reply to
+  overrule. A request cancelled while it awaits the probe has already committed, so it
+  writes its one `cancelled` line (§2.6), which, if it can't be written, is dropped so the
+  task still ends with its cancellation (#301 F3).
 
 ### 2.6 The switch routes' bodies and log lines
 
@@ -447,7 +458,10 @@ silent gap.
   200 is `ok` at `INFO` (the change itself has its own `WARNING`, §2.2). A request whose
   task is cancelled (asyncio's `Task.cancel()`, as a shutdown does) while its body arrives
   or during the write writes one line too, since the write may still have committed
-  (§2.2): `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). A
+  (§2.2): `cancelled` at `INFO`, `status: null`, with the bytes it received (#237 F2). If
+  that line, or the line of an answer cancelled while it is sent (below), can't be written
+  (a closed stdout), it is dropped and the cancellation is re-raised, never the write's
+  error (#301 F3). A
   client that disconnects while its body arrives (`http.disconnect`) gets no answer and
   changes nothing: the switch is never called, and the line is `client_disconnect` at
   `INFO`, `status: null`, with the bytes read so far (#237 F19). A
@@ -456,7 +470,13 @@ silent gap.
   checkpoint (#237 F13). The shield lets the write attempt finish; it does not make it
   succeed: whatever the attempt publishes (the new state after `Written` or either
   `FailedAfter`, nothing after `FailedBefore`, §4) is published before the cancellation
-  lands (#237 F16). If the server's `send`
+  lands (#237 F16). An `online` that returns without an error awaits its probe (`fresh()`,
+  §2.5) before it sends: a cancellation still pending then lands while `fresh()` awaits a
+  measurement, before any `send`, so the line is `cancelled` at `INFO`, `status: null`,
+  nothing is sent, and the change stays committed (S4c-3b). What follows applies to a call
+  that reaches its answer's send: `offline`, an `online` whose write fails (its 500), and
+  an `online` whose `fresh()` returns without awaiting (`TIMED_OUT` for a measurement past
+  its give-up instant or a thread still held, or a thread that can't start). If the server's `send`
   yields before sending (a write-paused transport), that is the answer's send: the line
   is the answer's own (an `ok`/200 or the 500's) with `client_write_failed: true`, though
   the client may have received no bytes of it, as below. If it doesn't (uvicorn with an
@@ -577,11 +597,11 @@ Each lands in the PR whose code it describes (docs with code):
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
-| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
+| AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`, and a `WARNING` line that can't be written still gives the 200 with its report and the node online, and the next device's line is still attempted; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |
 | AS30 | status's capacity carries `other_used_bytes` per device, validated against the contract | 16, 17, #134 |
 | AS31 | health while offline: 503 `status: offline`, `offline_admin` last in `reasons`; with Ollama down as well, both reasons in REQ-18's order; no reason text in the body | 18, 19a |
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
-| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13) (§2.6) | 19a, 22 |
+| AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13); an `online` that succeeds awaits its probe before its send: when `fresh()` awaits a measurement, a cancellation still pending lands there whatever `send` would do (one `cancelled` line, `status: null`, nothing sent, the node online), and when it returns at once (a thread still held, a measurement past its give-up instant, a thread that can't start) the send rules above apply (S4c-3b); a line that can't be written while a cancellation propagates (the `cancelled` line, or an answer's with `client_write_failed`) is dropped and the task still ends cancelled (#301 F3) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
 | P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
@@ -614,7 +634,7 @@ Each PR branches from `main`; none is stacked.
 | S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3a | `other_used_bytes` in the report, the contract and REQ-16's text; `CapacitySampler.fresh` and its measurement numbers (§2.5) | AS30; AS29's sampler half |
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
-| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text | AS23–AS28; completes AS34 (its re-check part) |
+| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28; completes AS34 (its re-check part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
 An ID split between PRs is marked by each PR that tests a part of it and completed only by

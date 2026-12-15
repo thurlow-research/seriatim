@@ -142,6 +142,9 @@ class Settings(BaseSettings):
     ollama_kv_cache_type: str | None = Field(None, pattern=r"^[a-z0-9_]{1,32}$")
     ollama_flash_attention: bool | None = None
     probe_fixture: Path | None = None  # test mode only (TD-slice-4b Q1)
+    # TD-slice-4c §2.5, §6: `online` warns of a device whose other programs use above this
+    # share of its memory (#134).
+    other_use_warn_share: float = Field(0.10, ge=0, le=1)
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
