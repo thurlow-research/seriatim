@@ -640,10 +640,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     any other. One measurement runs at a time: requests that arrive while it runs wait for
     it, and none starts a second, so a node measures at most once per 5 s however often
     status is polled. Every report carries `measured_at`, the moment its figures describe.
-    The one exception is `online` (REQ-19a; TD-slice-4c §2.5, #134): it never takes the
-    cache, but a measurement that started after the call, still one at a time (it awaits a
-    measurement already running, then starts its own), and that report is cached like any
-    other. So repeated `online` calls measure each time.
+    The one exception is `online` (REQ-19a; TD-slice-4c §2.5, #134): it never reports
+    figures from a measurement that started before the call. It may share an eligible one,
+    a measurement that started after the call: two `online` calls that both arrive while
+    an earlier measurement runs may get the same next report, whether they join it while
+    it runs or find it cached. Still one measurement at a time: a call awaits a
+    measurement that started before it, within that measurement's bound, then starts its
+    own unless an eligible one is running or cached. If the earlier measurement passes its
+    bound, the call answers `capacity probe timed out` and starts no second probe; so does
+    a call that finds a probe thread still held, at once. Its report is cached like any other. So `online` calls
+    that don't overlap measure each time, and the 5 s cache bounds status's requests only.
   - **Status and `online`'s 200 wait for it, but nothing else does.** Status reads Ollama (REQ-17) and the
     capacity at the same time, so it answers within the larger of
     `SERIATIM_NODE_HEALTH_PROBE_TIMEOUT_S` and the capacity's bound above, never their sum.
@@ -1608,7 +1614,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **They forward** to that node's sidecar route, with the node's admin key from the
     gateway configuration.
   - **Success only after confirmation.** The gateway returns 200, with the sidecar's
-    `AdminState` and the node id, only after the sidecar has answered 200. It returns:
+    `AdminState` and the node id, only after the sidecar has answered 200. For `online`
+    the sidecar answers `OnlineResult` (REQ-19a): the gateway validates it as such, then
+    takes its six `AdminState` fields (`offline`, `reason`, `since`, `changed_by`, `epoch`,
+    `revision`) for both its observation and its own 200's `admin_state`, and drops `gpu`
+    and `gpu_error`, so the gateway's 200 keeps one shape for both routes. It returns:
     - 404 `NOT_FOUND` for an unknown node id;
     - 502 `UPSTREAM_UNAVAILABLE` when the connection fails, before anything is sent;
     - 502 `UPSTREAM_PROTOCOL_ERROR` when the call was sent but no HTTP answer arrives, as
@@ -1629,7 +1639,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Where it comes from:**
       - **authoritative:** the sidecar's `/seriatim/status`, read with the node's admin key
         every 15 s, including while health is degraded, and the `AdminState` returned by a
-        confirmed admin call. A confirmed call **in the held epoch** is applied at once, so
+        confirmed admin call (for `online`, the `AdminState` fields of its `OnlineResult`,
+        as above). A confirmed call **in the held epoch** is applied at once, so
         routing changes before the next read; one in a new epoch goes through
         reconciliation (below);
       - **hints only:** health saying `offline`, and a `NODE_OFFLINE` answer. Neither

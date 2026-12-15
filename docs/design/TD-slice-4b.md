@@ -562,9 +562,12 @@ give up, and an earlier complete attempt is reported, not lost (§2.2, "The dead
   cached like any other, so a failing node measures at most once per 5 s however often
   status is polled.
 - **One measurement at a time.** Requests that arrive while a measurement runs wait for that
-  one; none starts a second. So a node makes at most one measurement per 5 s, however often
+  one; none starts a second. So `get()` makes at most one measurement per 5 s, however often
   status is polled; one NVIDIA measurement is up to 4 attempts of 3 `nvidia-smi` runs
-  (§2.2).
+  (§2.2). The 5 s rule is `get()`'s: S4c's `fresh()`, which `online` calls, never reports
+  figures from a measurement started before the call, but may share one started after it,
+  still one measurement at a time
+  ([TD-slice-4c §2.5](TD-slice-4c.md#25-reporting-other-programs-memory-134)).
 - **In a thread of its own** (Q6). The probe is synchronous code: it runs in a **daemon**
   thread started for the measurement, which hands its result back with the event loop's
   `call_soon_threadsafe` and never waits for the loop to take it, as S4a's listing does after

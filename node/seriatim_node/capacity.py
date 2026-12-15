@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -183,15 +184,18 @@ def gpu_view(doc: dict[str, object]) -> tuple[dict[str, object] | None, str | No
 
 def over_share(gpu: dict[str, object] | None, share: float) -> list[dict[str, object]]:
     """The devices of `gpu` whose `other_used_bytes` is above `share` of their `total_bytes`
-    (TD-slice-4c §2.5's warning); none where the figure is null."""
+    (TD-slice-4c §2.5's warning); none where the figure is null. The share is compared as the
+    shortest decimal for its float (`Fraction(str(share))`), in exact arithmetic: a float product
+    such as `0.575 * total` can land below an exact tie and warn at equality."""
     if gpu is None:
         return []
     rows = gpu["devices"]
     assert isinstance(rows, list)
+    cut = Fraction(str(share))
     return [
         d
         for d in rows
-        if d["other_used_bytes"] is not None and d["other_used_bytes"] > share * d["total_bytes"]
+        if d["other_used_bytes"] is not None and d["other_used_bytes"] > cut * d["total_bytes"]
     ]
 
 

@@ -158,6 +158,19 @@ def test_over_share_is_strictly_above_and_skips_unknown_figures():
     assert over_share(None, 0.0) == []
 
 
+@pytest.mark.td("AS29")
+def test_over_share_does_not_warn_at_an_exact_decimal_tie():
+    # 0.575 * 12,280 MiB is exactly 7,061 MiB, but the float product is 7403995135.999999:
+    # a device at the cutoff is not above it, and one byte more is.
+    mib = 1024 * 1024
+    total = 12_280 * mib
+    at = {"index": 0, "other_used_bytes": 7_061 * mib, "total_bytes": total}
+    above = {"index": 1, "other_used_bytes": 7_061 * mib + 1, "total_bytes": total}
+    assert 0.575 * total < 7_061 * mib  # the rounding this test guards against
+    gpu = {"devices": [at, above], "measured_at": "x"}
+    assert [d["index"] for d in over_share(gpu, 0.575)] == [1]
+
+
 # --- the route -----------------------------------------------------------------------------
 
 
