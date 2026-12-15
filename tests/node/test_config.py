@@ -102,6 +102,7 @@ def test_defaults():
         "ollama_kv_cache_type": None,
         "ollama_flash_attention": None,
         "probe_fixture": None,
+        "other_use_warn_share": 0.10,  # TD-slice-4c §6
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"
@@ -386,7 +387,7 @@ def test_floats_must_be_finite(field, value):
     refused({P + field.upper(): value}, P + field.upper())
 
 
-def test_float_fields_are_the_nine_in_the_tds():
+def test_float_fields_are_the_ten_in_the_tds():
     assert sorted(FLOAT_FIELDS) == sorted(
         [
             "drain_s",
@@ -398,6 +399,7 @@ def test_float_fields_are_the_nine_in_the_tds():
             "health_probe_timeout_s",
             "exposure_probe_timeout_s",  # TD-slice-4a §2.6
             "capacity_probe_timeout_s",  # TD-slice-4b §2.6
+            "other_use_warn_share",  # TD-slice-4c §6
         ]
     )
 
@@ -924,3 +926,17 @@ def test_main_exits_2_on_a_probe_fixture_outside_test_mode(node_env, monkeypatch
     assert app.main([]) == 2
     assert capsys.readouterr().err.startswith("seriatim-node: SERIATIM_NODE_PROBE_FIXTURE: ")
     assert node_env == [] and app._SINGLETON_FD is None
+
+
+@pytest.mark.td("AS34")
+@pytest.mark.parametrize(("value", "expected"), [("0", 0.0), ("1", 1.0), ("0.25", 0.25)])
+def test_the_other_use_share_accepted(value, expected):
+    """`SERIATIM_NODE_OTHER_USE_WARN_SHARE`, 0 to 1 (TD-slice-4c §6)."""
+    assert load({P + "OTHER_USE_WARN_SHARE": value}).other_use_warn_share == expected
+
+
+@pytest.mark.td("AS34")
+@pytest.mark.parametrize("value", ["-0.1", "1.1", "nan", "ten"])
+def test_the_other_use_share_refused(value):
+    """Outside 0 to 1, startup exits 2 naming the variable (TD-slice-4c §6)."""
+    refused({P + "OTHER_USE_WARN_SHARE": value}, P + "OTHER_USE_WARN_SHARE")

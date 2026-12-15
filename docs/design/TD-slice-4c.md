@@ -85,12 +85,12 @@ reply to overrule).
 | 4 | `node/seriatim_node/gate.py` | the two switch routes in the `control` scope; `/seriatim/status` needs `ANY_KEY` (§2.4); `Gate.quiet()` (§2.3) |
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
 | 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
-| 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
+| 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6), `online`'s `gpu` and its warning (`_online_gpu`, §2.5); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
-| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule) and the config tests |
+| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 through the route) and the config tests (AS34's share) |
 
 ## 2. Modules and functions
 
@@ -429,8 +429,15 @@ silent gap.
   because S4b allows one probe thread at a time and a second would double the load on a
   probe that may already be slow. Reply to overrule.
 - **The warning:** `online` logs a `WARNING` naming each device whose `other_used_bytes` is
-  above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1). Health is
-  unchanged (REQ-16's Phase 1 rule).
+  above `OTHER_USE_WARN_SHARE` of its `total_bytes` (default 0.10, 0 to 1): one
+  `gpu_other_use` line per device, with its `index`, `other_used_bytes`, `total_bytes` and
+  the `share`. A null figure is never warned of. Health is unchanged (REQ-16's Phase 1 rule).
+- **Where it runs (S4c-3b).** The route (`app.py`'s `_online_gpu`) calls `fresh()` once
+  `set_online` has returned without an error, so after the commit or the no-op; a 500
+  carries no `gpu`. Decided: the dispatcher, not `AdminSwitch`, because the dispatcher
+  already owns the sampler and the switch needs none until the unloader (S4c-3c); reply to
+  overrule. A request cancelled while it awaits the probe has already committed, so it
+  writes its one `cancelled` line (§2.6).
 
 ### 2.6 The switch routes' bodies and log lines
 

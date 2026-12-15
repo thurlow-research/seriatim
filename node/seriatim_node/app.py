@@ -964,9 +964,14 @@ class _Dispatcher:
             )
             return
         full = self.keyring is None if principal is None else status_doc.full_view(principal)
-        payload = json.dumps(
-            status_doc.admin_doc(result.state, full=full), separators=(",", ":")
-        ).encode()
+        doc = status_doc.admin_doc(result.state, full=full)
+        if not going_offline:
+            try:
+                doc.update(await self._online_gpu())
+            except anyio.get_cancelled_exc_class():  # committed: still its one line
+                self._cancelled(rid, method, where, len(body))
+                raise
+        payload = json.dumps(doc, separators=(",", ":")).encode()
         response_headers = [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(payload)).encode()),
@@ -997,6 +1002,30 @@ class _Dispatcher:
                 bytes_in=len(body),
                 bytes_out=sent.count,
             )
+
+    async def _online_gpu(self) -> dict[str, object]:
+        """`online`'s `gpu` (and `gpu_error`), from a measurement started after the commit
+        point, or after a no-op was decided (TD-slice-4c §2.5, #134): the commit is not
+        delayed, only the 200 waits for the probe. Logs a `WARNING` for each device whose
+        other programs use above `other_use_warn_share` of its memory; health is unchanged."""
+        from seriatim_node import capacity as cap  # it imports this module
+
+        sampler = self.capacity
+        assert sampler is not None  # set at construction or by the lifespan
+        gpu, error = cap.gpu_view(await sampler.fresh())
+        share = self.settings.other_use_warn_share
+        for d in cap.over_share(gpu, share):
+            self.log.event(
+                "gpu_other_use",
+                level="WARNING",
+                index=d["index"],
+                other_used_bytes=d["other_used_bytes"],
+                total_bytes=d["total_bytes"],
+                share=share,
+            )
+        if error is not None:
+            return {"gpu": None, "gpu_error": error}
+        return {"gpu": gpu}
 
     def _cancelled(self, rid: str, method: str, where: _Where, bytes_in: int) -> None:
         """A switch request's one line when its task is cancelled (TD-slice-4c §2.6)."""

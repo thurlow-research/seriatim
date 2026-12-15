@@ -792,10 +792,21 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       below 4 KiB refuses a larger switch body. Above the cap, declared or chunked, the
       route returns 413 `BODY_TOO_LARGE` and the state is unchanged.
 
-    Both return 200 with the resulting state (contract `AdminState`).
+    Both return 200 with the resulting state: `offline` as contract `AdminState`, `online`
+    as contract `OnlineResult`, which adds `gpu` (below).
     - **Going offline** sets `offline: true`, the reason, `since` (now) and `changed_by`.
     - **Going online** sets `offline: false` and `reason: null`, with `since` and
       `changed_by` recording that change.
+    - **`online` reports the GPU** (#134; TD-slice-4c §2.5). After the commit point, or
+      once a no-op is decided, `online` takes a capacity measurement (REQ-16) that starts
+      after the call, never a cached sample, and its 200 carries `gpu`: per device
+      `index`, `other_used_bytes` and `total_bytes`, and the sample's `measured_at`. On
+      Apple `gpu.devices` is empty (REQ-16). A probe that fails or times out, or a node
+      with no capacity probe, gives `gpu: null` with `gpu_error`. The commit is not
+      delayed; only the 200 waits for the probe, at most two of the probe's timeout plus
+      its grace (REQ-16). For each device whose `other_used_bytes` is above
+      `SERIATIM_NODE_OTHER_USE_WARN_SHARE` of its `total_bytes` (REQ-23), `online` logs a
+      `WARNING` (`gpu_other_use`). Health doesn't change (REQ-16's Phase 1 rule).
     - **After `init-state`** (below), every field but `offline: false`, `epoch` and
       `revision: 0` is `null`.
     - **Idempotent.** A call that would change no field is a **no-op**: nothing is
@@ -1055,7 +1066,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - state I/O never runs under the gate's lock: with an injected slow fsync during an
     `offline` call, ungated requests and the admission check keep answering;
   - an `infer` key gets 403; a reason that is too long, empty or has a control character
-    gets 400.
+    gets 400;
+  - **AS29** (#134): `online`'s `gpu` comes from a probe started after the commit, though
+    status has just cached a sample, and a no-op `online` measures too; the state is
+    committed while the probe runs; Apple gives empty `devices`, and a failed, timed-out
+    or absent probe `gpu: null` with `gpu_error`; a device above the share is warned of.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 
@@ -1204,6 +1219,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `SERIATIM_NODE_STATE_DIR`, a path, default the OS's persistent state directory
     (REQ-19a). It is accepted only with `ALLOW_UNAUTHENTICATED=true`; set outside test mode
     it stops startup with exit code 2 naming it.
+  - **The other-use warning's share** (slice S4c-3b; TD-slice-4c §2.5, §6):
+    `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, a float from 0 to 1, default 0.10. `online` warns
+    of a device whose other programs use above this share of its memory (REQ-19a).
+    Anything else is exit code 2 naming it.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
