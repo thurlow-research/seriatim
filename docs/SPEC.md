@@ -888,7 +888,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       Ollama is restarted.
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
-      unloaded again.
+      unloaded again. Status reads `/api/ps` itself, and red never stands beside a
+      nonempty `loaded_models` in its answer (#314). If its `/api/ps` read began under
+      red and lists a model, the light turns yellow `unloading models` and stays so,
+      though the model goes, until the re-check has unloaded whatever it still lists and
+      confirmed the GPU free again, with a new `cleared_at`. If red came while that read
+      was out, only that answer is yellow: the list may predate the red, so the red
+      stands and the next read listing nothing shows it with its original `cleared_at`.
+      Status sends no unload itself.
     - **`online` cancels** an unload in progress. An unload already sent may still
       complete, and may evict a model that a request admitted just after `online` loaded;
       that request waits for a reload, and its answer is unchanged.
@@ -1135,8 +1142,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **AS23–AS28** (#133): the light goes green, yellow (`jobs finishing`, then `unloading
     models`) and red, and a new offline period starts yellow; one `keep_alive: 0` per
     model on `/api/generate`, an embedding model too, never through the gate; a failure
-    is yellow with its reason, warned of once per period, retried with a doubling delay
-    and never crashes the worker; a model loaded while red is unloaded at the re-check;
+    is yellow with its reason, warned of when it first appears or changes (a repeat of
+    the same error is not warned of again), retried with a doubling delay and never
+    crashes the worker; a model loaded while red is unloaded at the re-check; status never
+    shows red beside a model it lists, and a listing from a read begun under red turns the
+    light yellow until the re-check confirms, while a red reached during the read stands
+    (#314);
     `online` cancels the unload; a stuck slot stays yellow; a restart while offline is
     yellow through the quarantine.
 

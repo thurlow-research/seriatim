@@ -1160,8 +1160,18 @@ class _Dispatcher:
         reads: list[tuple[st.Read, st.Read]] = []
         capacity: list[dict[str, object]] = []
 
+        from seriatim_node.admin import UNLOADING_MODELS, Light
+
+        admin = self.admin
+        assert admin is not None  # as `_admin_light`
+        marks: list[object | None] = []
+
+        def take_mark() -> None:
+            marks.append(admin.red_mark())  # the red, if any, as `/api/ps` is read (#316 F1)
+
         async def read() -> None:
-            reads.append(await st.read_ollama(client, self.settings.health_probe_timeout_s))
+            timeout_s = self.settings.health_probe_timeout_s
+            reads.append(await st.read_ollama(client, timeout_s, before_ps=take_mark))
 
         async def measure() -> None:
             capacity.append(await sampler.get())
@@ -1170,6 +1180,14 @@ class _Dispatcher:
             tg.start_soon(read)
             tg.start_soon(measure)
         (version_read, ps_read), report = reads[0], capacity[0]
+        models, _ = st.loaded_models(*ps_read)
+        if models and marks[0] is not None:  # a listing means the read began, so did its mark
+            admin.saw_models(marks[0])  # yellow until the re-check confirms (TD-slice-4c §2.3)
+        light = self._admin_light()
+        if models and light.light == "red":
+            # A red reached while the read was out: the list may predate it, so this answer
+            # is yellow, and the unloader's red stands (#316 self-review 1).
+            light = Light("yellow", UNLOADING_MODELS, None)
         # Fail closed: with keys, a request left no principal is redacted. Only test mode, which
         # has no keyring, gives None the full view.
         principal = request.scope.get(PRINCIPAL_KEY)
@@ -1187,7 +1205,7 @@ class _Dispatcher:
             full=full,
             capacity=report,
             admin=self._admin_state(),
-            light=self._admin_light(),
+            light=light,
         )
         response = JSONResponse(
             doc,

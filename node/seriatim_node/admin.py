@@ -390,6 +390,22 @@ class AdminSwitch:
             return Light("red", None, result.cleared_at)
         return Light("yellow", UNLOADING_MODELS, None)
 
+    def red_mark(self) -> object | None:
+        """The red the unloader holds now, to hand back to `saw_models`, or None if it holds
+        none (#314). Status takes it before its `/api/ps` read."""
+        result = self._unload
+        return result if result is not None and result.cleared_at is not None else None
+
+    def saw_models(self, mark: object) -> None:
+        """Status's own `/api/ps` read, begun under the red `mark` (`red_mark`), listed a
+        model (#314): a local client loaded one before the re-check. The light turns yellow
+        `unloading models` and stays so until the re-check has unloaded and confirmed again
+        (an empty read and a GPU reading, then a new `cleared_at`), though the client drops
+        the model meanwhile. Status sends no unload itself. Any other red (a later one, or
+        one of another period) is left alone: the read may predate it."""
+        if self._unload is mark:
+            self._unload = None
+
     def _record(self, period: int, *, error: str | None = None, cleared: bool = False) -> None:
         """Keep a result of the current period only; log a failure once, and its clearing."""
         if period != self._period or not self.state.offline:
@@ -449,7 +465,10 @@ class AdminSwitch:
                     self._record(period, error=_unload_error(e))
                     failed = True
                     break
-                if listed:
+                # Status's own read may have listed a model since red (#314, `saw_models`):
+                # the light is already yellow, so unload and confirm again, though this read
+                # lists nothing; a new red needs its own empty read and GPU reading.
+                if listed or self._unload is None:
                     if period == self._period:
                         self._unload = None  # yellow, unloading models
                     break

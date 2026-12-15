@@ -841,6 +841,80 @@ def test_a_model_loaded_while_red_is_unloaded_at_the_recheck(sdir):
     run(main)
 
 
+@pytest.mark.td("AS26")
+def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck(sdir):
+    """#314: status's own `/api/ps` read lists a model a local client loaded after red. The
+    light turns yellow at once and stays so though the client drops the model before the
+    re-check: red comes back only after the re-check's empty read and a new GPU reading.
+    A red the read did not start under is left alone."""
+    ollama = FakeOllama()
+    capacity = FakeCapacity(ollama, {"source": "none"})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            red = r.light()
+            assert red.light == "red"
+            mark = r.sw.red_mark()
+            assert mark is not None
+            r.sw.saw_models(object())  # another red than this one
+            assert r.light() == red
+            r.sw.saw_models(mark)
+            assert r.sw.red_mark() is None
+            assert r.light() == Light("yellow", "unloading models", None)
+            readings = len(capacity.ps_reads_at)
+            reads = ollama.ps_reads()
+            await r.time.advance(RECHECK_S - 2)  # the client dropped it: the list is empty
+            assert r.light() == Light("yellow", "unloading models", None)
+            assert ollama.ps_reads() == reads
+            await r.time.advance(3)
+            assert r.light().light == "red"
+            # The re-check's read, then the confirming read and a GPU reading after it.
+            assert ollama.ps_reads() >= reads + 2
+            assert len(capacity.ps_reads_at) == readings + 1
+            assert capacity.ps_reads_at[-1] >= reads + 2
+            assert ollama.unloads() == []  # nothing listed, so nothing to unload
+
+    run(main)
+
+
+@pytest.mark.td("AS26")
+def test_a_red_mark_is_of_one_red_only(sdir):
+    """`saw_models` drops only the red its mark names: not green, not a failure, and not a
+    red of a later period, though it has the same `cleared_at` (#316 self-review 2). The wall
+    clock is pinned, so both reds carry one timestamp and only identity tells them apart
+    (#316 F4)."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.stuck.add("llama3:8b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            r.sw._wall = lambda: 1_800_000_000.0  # one second for every red
+            assert r.sw.red_mark() is None  # green
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
+            failed = r.light()
+            assert failed.reason is not None and failed.reason.startswith("unload failed")
+            assert r.sw.red_mark() is None  # a failure is no red
+            ollama.stuck.clear()
+            await r.time.advance(RECHECK_S)
+            first = r.light()
+            assert first.light == "red"
+            old = r.sw.red_mark()
+            await r.sw.set_online("ops")
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            red = r.light()
+            assert red == first  # the same light, cleared_at included
+            assert r.sw.red_mark() is not old
+            r.sw.saw_models(old)  # the earlier period's red
+            assert r.light() == red
+            assert r.sw.red_mark() is not None
+
+    run(main)
+
+
 # --- AS27: online during the unload; a stuck slot --------------------------------------------
 
 
