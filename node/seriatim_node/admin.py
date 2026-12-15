@@ -91,6 +91,7 @@ UNLOADING_MODELS = "unloading models"
 
 
 BODY_LIMIT = 1 << 20  # as status's `/api/ps` read (TD-slice-4a Q13)
+IDENTITY = {"Accept-Encoding": "identity"}  # as status's read; any other is refused (#306 F4)
 
 
 class UnloadError(Exception):
@@ -380,17 +381,22 @@ class AdminSwitch:
 
     async def _offline_pass(self, period: int) -> None:
         delay = QUIET_POLL_S
+        failed = False
         while True:
             gate = self.gate
             while gate is not None and not gate.quiet():
                 await self._sleep(QUIET_POLL_S)
+            if failed:
+                # Every failed call waits before the next, a red re-check's too (#306 F6).
+                await self._sleep(delay)
+                delay = min(delay * 2, self.recheck_s)
             try:
                 await self._unload_all()
             except Exception as e:  # noqa: BLE001 - the worker must outlive any failure (F1)
                 self._record(period, error=_unload_error(e))
-                await self._sleep(delay)
-                delay = min(delay * 2, self.recheck_s)
+                failed = True
                 continue
+            failed = False
             delay = QUIET_POLL_S
             self._record(period, cleared=True)
             # Red: re-check; anything loaded since turns the light yellow and unloads again.
@@ -400,6 +406,7 @@ class AdminSwitch:
                     listed = await self._ps()
                 except Exception as e:  # noqa: BLE001 - as above
                     self._record(period, error=_unload_error(e))
+                    failed = True
                     break
                 if listed:
                     if period == self._period:
@@ -407,24 +414,48 @@ class AdminSwitch:
                     break
 
     async def _unload_all(self) -> None:
+        # Every listed model is tried, so one that keeps failing never keeps another loaded;
+        # the first failure is the one reported (#306 F3).
+        first: UnloadError | None = None
         for name in await self._ps():
-            await self._unload_one(name)
+            try:
+                await self._unload_one(name)
+            except UnloadError as e:
+                first = first or e
+        if first is not None:
+            raise first
+        # The confirmation window bounds its reads and sleeps together: a read that answers
+        # empty only after the window is not a confirmation (#306 F5). Each read keeps its
+        # full timeout: one cut to the window's last moments would time out and blame Ollama
+        # for a model that is merely still loaded (self-review on the F5 fix).
         deadline = self._clock() + UNLOAD_CONFIRM_S
-        while listed := await self._ps():
-            if self._clock() >= deadline:
-                raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
-            await self._sleep(QUIET_POLL_S)
+        listed: list[str] = []
+        while self._clock() < deadline:
+            listed = await self._ps()
+            if self._clock() > deadline:
+                break
+            if not listed:
+                return
+            await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
+        if listed:
+            raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
+        raise UnloadError(f"not confirmed within {UNLOAD_CONFIRM_S:g} s")
 
     async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
-        """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's
-        timeout bounds each phase only) and its body by `BODY_LIMIT` (F4)."""
+        """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's timeout
+        bounds each phase only) and its body by `BODY_LIMIT` (F4). It asks for the identity
+        encoding, as status's read does, and refuses any other unread: decoding one could
+        allocate far past the limit before it is checked (#306 F4)."""
         client = self.ollama
         assert client is not None
         try:
             with anyio.fail_after(UNLOAD_TIMEOUT_S):
-                async with client.stream(method, path, json=body) as resp:
+                async with client.stream(method, path, json=body, headers=IDENTITY) as resp:
+                    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding != "identity":
+                        raise UnloadError(f"{method} {path}: refused Content-Encoding")
                     content = bytearray()
-                    async for chunk in resp.aiter_bytes():
+                    async for chunk in resp.aiter_bytes():  # identity: the bytes as sent, undecoded
                         content += chunk
                         if len(content) > BODY_LIMIT:
                             raise UnloadError(f"{method} {path}: body over {BODY_LIMIT} bytes")
@@ -442,31 +473,31 @@ class AdminSwitch:
             raise UnloadError(f"GET /api/ps: HTTP {resp.status_code}")
         try:
             models = resp.json()["models"]
-            return [str(m["name"]) for m in models]
+            # Only a list of entries each naming a model is read: any other shape, an empty
+            # one included, leaves what is loaded unknown, so never red (#306 F1).
+            if not isinstance(models, list):
+                raise TypeError("models is not a list")
+            names = [m["name"] for m in models]
+            if not all(isinstance(n, str) and n for n in names):
+                raise TypeError("a model's name is not a string")
+            return names
         except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209
             raise UnloadError("GET /api/ps: unreadable body") from e
 
     async def _unload_one(self, name: str) -> None:
         """The sidecar's own request, not a client's: no gate, no slot, no access line. Each
-        request is logged with its route (F9)."""
-        resp = await self._unload_via("/api/generate", {"model": name, "keep_alive": 0})
-        if resp.status_code == 400:  # an embedding-only model: once more on /api/embed
-            body: dict[str, object] = {"model": name, "input": [], "keep_alive": 0}
-            resp = await self._unload_via("/api/embed", body)
-
-    async def _unload_via(self, path: str, body: dict[str, object]) -> httpx.Response:
-        name = body["model"]
+        request is logged with its route (F9). `/api/generate` unloads an embedding model
+        too on the supported build (the PPE's capture, #306 F2), so there is no second form:
+        `/api/embed` schedules a runner first and could load a model that has gone."""
+        path = "/api/generate"
         try:
-            resp = await self._call("POST", path, body)
+            resp = await self._call("POST", path, {"model": name, "keep_alive": 0})
         except UnloadError as e:
             log.info("unload model=%s path=%s result=%s", name, path, e)
             raise UnloadError(f"{e} for {name}") from e
         log.info("unload model=%s path=%s result=%d", name, path, resp.status_code)
-        if resp.status_code != 400 and not 200 <= resp.status_code < 300:
+        if not 200 <= resp.status_code < 300:
             raise UnloadError(f"POST {path} for {name}: HTTP {resp.status_code}")
-        if resp.status_code == 400 and path == "/api/embed":
-            raise UnloadError(f"POST {path} for {name}: HTTP 400")
-        return resp
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
         # The startup's ownership check again (#237 F1): a directory it refuses is never

@@ -90,7 +90,7 @@ reply to overrule).
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
 | 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share and re-check); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`) |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share and re-check); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`); `tests/behaviour/test_ppe_unload.py` (new, S4c-3c: the unload form on the PPE's Ollama, §2.3) |
 
 ## 2. Modules and functions
 
@@ -332,17 +332,23 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 
 **The unload request** is the sidecar's own call to Ollama on the proxy's upstream client:
 `POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt, 10 s timeout.
-An embedding-only model that Ollama refuses on `/api/generate` with a 400 is retried once
-on `POST /api/embed` with `{"model": <name>, "input": [], "keep_alive": 0}`. It is not a
-client request: it never passes the gate, never takes a slot and is not logged as an access
-line (each request is logged at `INFO` as `unload model=<name> path=<route> result=<…>`).
-Whether both forms unload every model type on the supported Ollama build is checked by a
-capture in the PPE, as P13's first part in S4c-4 (#133's recommendation, point 4; see §9's
-"S4c-3c as built"). The capture also checks
-the two ways the `/api/embed` form could mislead: an empty input that returns before it
-reaches Ollama's scheduler (so unloads nothing), and a model already gone that is loaded
-just to be unloaded. A model type neither form unloads is a finding for this TD, not a
-silent gap.
+It is the one form, for an embedding model too: the pinned build's generate handler
+answers an empty-prompt `keep_alive: 0` request by unloading, before its completion
+capability check, so an embedding model is not refused. There is no `/api/embed` form: its
+handler schedules a runner before its empty-input return, so it could load a model that has
+already gone just to unload it (#306 F2). It is not a client request: it never passes the
+gate, never takes a slot and is not logged as an access line (each request is logged at
+`INFO` as `unload model=<name> path=<route> result=<…>`). Every listed model is sent its
+request even when an earlier one fails; the first failure is the light's. A `/api/ps` read
+counts only as a list of entries each naming a model; any other shape is `unload failed:
+GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
+`Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
+(`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
+bounds its reads and sleeps together: a read answered after it is no confirmation (`unload
+failed: not confirmed within 15 s`, or `still loaded after 15 s: <models>`). After any failed call, a red re-check's included, the next waits the backoff's
+delay. The form is checked against the PPE's pinned Ollama for a generation model and an
+embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
+(#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
 
 ### 2.4 The `control` scope (#131)
 
@@ -562,7 +568,8 @@ Each lands in the PR whose code it describes (docs with code):
 - **REQ-16, REQ-17:** `other_used_bytes` (S4c-3a); the `online` response's `gpu` (S4c-3b).
 - **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
   §7.9 (repository settings) needs no change.
-- **ADR-001 §10's S4c row:** the added test IDs (AS21–AS34, P13), in S4c-4.
+- **ADR-001 §10's S4c row:** its scope gains the unload and the light in S4c-3c (#306 F7);
+  the added test IDs (AS21–AS34, P13) in S4c-4.
 - **The contract:** `AdminState.light`, `light_reason`, `cleared_at`; `OnlineResult`; the
   `control` scope; `other_used_bytes`.
 
@@ -593,8 +600,8 @@ Each lands in the PR whose code it describes (docs with code):
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
 | AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |
-| AS24 | unload requests: one `keep_alive: 0` per model listed, no prompt; they never call `try_acquire` and never take a slot; no access line; an embedding model's 400 on `/api/generate` → retried on `/api/embed` | 19a, 7, #133 |
-| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged | 19a, 18, #133 |
+| AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
+| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
@@ -604,7 +611,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13); an `online` that succeeds awaits its probe before its send: when `fresh()` awaits a measurement, a cancellation still pending lands there whatever `send` would do (one `cancelled` line, `status: null`, nothing sent, the node online), and when it returns at once (a thread still held, a measurement past its give-up instant, a thread that can't start) the send rules above apply (S4c-3b); a line that can't be written while a cancellation propagates (the `cancelled` line, or an answer's with `client_write_failed`) is dropped and the task still ends cancelled (#301 F3) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
-| P13 | PPE: offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
+| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`; the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
 AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
 rather than that the node stays as it was. One is `online` refused after the rename,
@@ -674,11 +681,12 @@ adds the switch's refused-directory part of AS16 and the `since` cases of AS10, 
 REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
 
 **S4c-3c as built** (Decided, reply to overrule):
-- **The capture of the two unload forms** (§2.3) runs as P13's first part in S4c-4, against
-  the PPE's pinned Ollama with a generation model and an embedding model, rather than as a
-  separate capture before S4c-3c. The PPE is the supported build, it needs no maintainer
-  machine, and the GPU nodes load no models for a test. Until S4c-4 the unloader is tested
-  on a fake Ollama (AS23–AS28); a form P13 finds that does not unload is this TD's finding.
+- **The capture of the unload form** (§2.3) runs in this PR, in the `ppe` job against the
+  PPE's pinned Ollama with a generation model and an embedding model (the overseer's
+  decision on #306, F2: the head that enables the unload carries its evidence). The PPE is
+  the supported build, it needs no maintainer machine, and the GPU nodes load no models for
+  a test. The rest of P13, through the sidecar, stays in S4c-4. The fake Ollama of
+  AS23–AS28 answers as the capture found: one form, an embedding model included.
 - **The light's reasons in order:** `jobs finishing`, then `unload failed: <error>`, then
   `slot stuck`, then `unloading models`. A failure shows before a stuck slot because it is
   the one the operator can act on.

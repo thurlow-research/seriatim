@@ -225,8 +225,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   `model` for routing (REQ-32) (TD-slice-3 Q3). Reading never changes the bytes forwarded.
   The sidecar's own unload requests while offline (REQ-19a; TD-slice-4c §2.3) are not a
   client's: `POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt,
-  or for a model that refuses it with a 400, `POST /api/embed` with
-  `{"model": <name>, "input": [], "keep_alive": 0}`. They never pass the gate, take no slot
+  for an embedding model too (the supported build handles that request before its
+  completion check; the PPE's capture, TD-slice-4c §2.3). They never pass the gate, take no slot
   and write no access line; each request is logged at `INFO` as
   `unload model=<name> path=<route> result=<…>`.
 
@@ -870,8 +870,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **A stuck slot** keeps the light yellow, though the models are still unloaded:
       closing upstream was not proven (REQ-12), so the GPU may still be in use.
     - **The unload.** Once no slot is held or draining, the sidecar reads `/api/ps` and
-      sends one unload per listed model, then reads `/api/ps` once a second. A model still
-      listed after 15 s, or any call failing, is `unload failed`, retried after 1 s with
+      sends one unload per listed model, each tried though another fails, then reads
+      `/api/ps` once a second. A model still listed after 15 s, a read answered only after
+      them, a `/api/ps` body that is not a list of named models, an encoded answer (each
+      call asks for the identity encoding), or any call failing, is `unload failed`, never
+      red; any failed call, a re-check's included, is retried after 1 s with
       the delay doubling up to `SERIATIM_NODE_UNLOAD_RECHECK_S` (REQ-23), logged at
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
     - **While red,** `/api/ps` is read every `SERIATIM_NODE_UNLOAD_RECHECK_S`; a model
@@ -1121,7 +1124,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     and a warning that can't be written still leaves the 200.
   - **AS23–AS28** (#133): the light goes green, yellow (`jobs finishing`, then `unloading
     models`) and red, and a new offline period starts yellow; one `keep_alive: 0` per
-    model, an embedding model retried on `/api/embed`, never through the gate; a failure
+    model on `/api/generate`, an embedding model too, never through the gate; a failure
     is yellow with its reason, warned of once per period, retried with a doubling delay
     and never crashes the worker; a model loaded while red is unloaded at the re-check;
     `online` cancels the unload; a stuck slot stays yellow; a restart while offline is

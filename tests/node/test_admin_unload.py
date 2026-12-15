@@ -66,8 +66,10 @@ async def settle() -> None:
 
 
 class FakeOllama:
-    """`/api/ps`, and the two unload forms: a model leaves `/api/ps` once unloaded, after
-    `lag` more reads; an embedding-only model refuses `/api/generate` with a 400."""
+    """`/api/ps` and the unload: a model leaves `/api/ps` once unloaded, after `lag` more
+    reads. An embedding model answers the `/api/generate` unload as the pinned build does
+    (the PPE's capture, #306 F2): its empty-prompt `keep_alive: 0` request is handled before
+    the completion check, so it unloads; a prompt would get a 400."""
 
     def __init__(self, *loaded: str) -> None:
         self.loaded = list(loaded)
@@ -76,6 +78,9 @@ class FakeOllama:
         self.ps_status = 200
         self.generate_status = 200
         self.lag = 0
+        self.failing: set[str] = set()  # their unload answers 500 (#306 F3)
+        self.ps_body: bytes | None = None  # a 200 `/api/ps` answers this instead (#306 F1)
+        self.on_ps: Callable[[], None] | None = None  # runs as `/api/ps` is read (#306 F5)
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self._leaving: dict[str, int] = {}
 
@@ -83,6 +88,8 @@ class FakeOllama:
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.method, request.url.path, body))
         if request.url.path == "/api/ps":
+            if self.on_ps is not None:
+                self.on_ps()
             if self.ps_status != 200:
                 return httpx.Response(self.ps_status, json={"error": "boom"})
             for name, reads in list(self._leaving.items()):
@@ -92,12 +99,16 @@ class FakeOllama:
                         self.loaded.remove(name)
                 else:
                     self._leaving[name] = reads - 1
+            if self.ps_body is not None:
+                return httpx.Response(200, content=self.ps_body)
             return httpx.Response(200, json={"models": [{"name": n} for n in self.loaded]})
         assert body is not None
         name = str(body["model"])
         if request.url.path == "/api/generate":
-            if name in self.embedding:
+            if name in self.embedding and "prompt" in body:
                 return httpx.Response(400, json={"error": "does not support generate"})
+            if name in self.failing:
+                return httpx.Response(500, json={"error": "boom"})
             if self.generate_status != 200:
                 return httpx.Response(self.generate_status, json={"error": "boom"})
         if name not in self.stuck:
@@ -206,7 +217,7 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
 
 
 @pytest.mark.td("AS24")
-def test_one_keep_alive_zero_per_model_and_an_embedding_model_on_embed(sdir, caplog):
+def test_one_keep_alive_zero_per_model_on_generate_an_embedding_model_too(sdir, caplog):
     ollama = FakeOllama("llama3:8b", "nomic-embed-text:latest")
     ollama.embedding.add("nomic-embed-text:latest")
     caplog.set_level(logging.INFO, logger="seriatim_node.admin")
@@ -227,13 +238,11 @@ def test_one_keep_alive_zero_per_model_and_an_embedding_model_on_embed(sdir, cap
     assert ollama.unloads() == [
         ("/api/generate", {"model": "llama3:8b", "keep_alive": 0}),
         ("/api/generate", {"model": "nomic-embed-text:latest", "keep_alive": 0}),
-        ("/api/embed", {"model": "nomic-embed-text:latest", "input": [], "keep_alive": 0}),
-    ]
+    ]  # no `/api/embed` form: it could load a model that has gone (#306 F2)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("unload model=")]
     assert lines == [  # one line per request, with its route
         "unload model=llama3:8b path=/api/generate result=200",
-        "unload model=nomic-embed-text:latest path=/api/generate result=400",
-        "unload model=nomic-embed-text:latest path=/api/embed result=200",
+        "unload model=nomic-embed-text:latest path=/api/generate result=200",
     ]
 
 
@@ -349,6 +358,158 @@ def test_a_failed_unload_names_its_route_and_model(sdir):
             assert r.light() == Light(
                 "yellow", "unload failed: POST /api/generate for llama3:8b: HTTP 500", None
             )
+
+    run(main)
+
+
+@pytest.mark.td("AS25")
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"models": {}}',
+        b'{"models": ""}',
+        b'{"models": null}',
+        b'{"models": [{"name": 7}]}',
+        b'{"models": [{"name": ""}]}',
+        b'{"models": [{}]}',
+    ],
+)
+def test_a_ps_body_that_is_not_a_list_of_names_is_never_red(sdir, body):
+    """An empty but malformed `models` leaves what is loaded unknown (#306 F1)."""
+    ollama = FakeOllama()
+    ollama.ps_body = body
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light() == Light("yellow", "unload failed: GET /api/ps: unreadable body", None)
+
+    run(main)
+    assert ollama.unloads() == []
+
+
+@pytest.mark.td("AS25")
+def test_a_model_whose_unload_fails_does_not_keep_the_next_loaded(sdir):
+    """Each listed model is tried; the first failure is the light's (#306 F3)."""
+    ollama = FakeOllama("a:1b", "b:1b")
+    ollama.failing.add("a:1b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            assert r.light() == Light(
+                "yellow", "unload failed: POST /api/generate for a:1b: HTTP 500", None
+            )
+            assert ollama.loaded == ["a:1b"]  # b unloaded though a failed
+
+    run(main)
+    assert ("/api/generate", {"model": "b:1b", "keep_alive": 0}) in ollama.unloads()
+
+
+@pytest.mark.td("AS24")
+def test_a_400_on_generate_is_a_failure_and_nothing_goes_to_embed(sdir):
+    """The one unload form: a 400 is not answered with an `/api/embed` request, which could
+    load a model that has gone (#306 F2)."""
+    ollama = FakeOllama("nomic-embed-text:latest")
+    ollama.generate_status = 400
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light() == Light(
+                "yellow",
+                "unload failed: POST /api/generate for nomic-embed-text:latest: HTTP 400",
+                None,
+            )
+
+    run(main)
+    assert all(p == "/api/generate" for p, _ in ollama.unloads())
+
+
+@pytest.mark.td("AS25")
+def test_an_encoded_answer_is_refused_unread(sdir):
+    """A compressed body could decode far past the limit: refused before it is read, and
+    the request asks for the identity encoding (#306 F4)."""
+    seen: list[str | None] = []
+    read: list[bytes] = []
+
+    class Body:
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            read.append(b"x")
+            yield b"x"
+
+    def gzipped(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=Body())  # type: ignore[arg-type]
+
+    ollama = FakeOllama()
+    ollama.handler = gzipped  # type: ignore[method-assign]
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light() == Light(
+                "yellow", "unload failed: GET /api/ps: refused Content-Encoding", None
+            )
+
+    run(main)
+    assert seen and set(seen) == {"identity"}
+    assert read == []
+
+
+@pytest.mark.td("AS25")
+def test_an_empty_read_answered_after_the_window_is_not_a_confirmation(sdir):
+    """A confirmation read that starts inside the 15 s and answers empty after it is a
+    failure, not red at 23 s (#306 F5)."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.lag = 14  # still listed until the read at about 14 s
+    holder: dict[str, Rig] = {}
+
+    def slow_last_read() -> None:
+        r = holder.get("r")
+        if (
+            r is not None
+            and ollama.loaded == ["llama3:8b"]
+            and ollama._leaving.get("llama3:8b") == 0
+        ):
+            r.time.now += 9  # this read takes 9 s and answers empty
+
+    ollama.on_ps = slow_last_read
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            holder["r"] = r
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(14)
+            assert r.light() == Light("yellow", "unload failed: not confirmed within 15 s", None)
+
+    run(main)
+
+
+@pytest.mark.td("AS25")
+def test_a_failed_recheck_waits_before_its_retry(sdir):
+    """A red re-check that fails waits the backoff's first delay before the next call, as
+    any failed call does (#306 F6)."""
+    ollama = FakeOllama()
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            reads = ollama.ps_reads()
+            ollama.ps_status = 500
+            await r.time.advance(RECHECK_S - 1)  # the re-check is due 30 s after red
+            assert r.light() == Light("yellow", "unload failed: GET /api/ps: HTTP 500", None)
+            assert ollama.ps_reads() == reads + 1  # the re-check only: no retry at once
+            ollama.ps_status = 200
+            await r.time.advance(1)
+            assert ollama.ps_reads() > reads + 1
+            assert r.light().light == "red"
 
     run(main)
 
