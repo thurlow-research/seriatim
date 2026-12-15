@@ -121,6 +121,32 @@ def started(car_factory, fake_ollama, keys: Keys, **kw):
 # --- AS1, AS2, AS18: what offline refuses and what it serves ---
 
 
+@pytest.mark.td("AS23")
+def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
+    fake_ollama, sidecar, keys, contract_schemas
+):
+    """The lifespan wires the unloader in (TD-slice-4c §2.3): `offline`'s 200 is yellow at
+    once, status reaches red once `/api/ps` reads empty, and `online` turns it green."""
+    empty = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
+    fake_ollama.script("GET", "/api/ps", empty)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys)
+    resp = call(car, "POST", OFFLINE, "as23-off", keys.control)
+    assert resp.status_code == 200
+    contract_schemas["AdminState"].validate(resp.json())
+    assert (resp.json()["light"], resp.json()["light_reason"]) == ("yellow", "unloading models")
+
+    def light() -> dict:
+        doc = call(car, "GET", "/seriatim/status", "as23-st", keys.control).json()
+        return doc["admin_state"]
+
+    wait_for(lambda: light()["light"] == "red")
+    assert light()["cleared_at"] is not None
+    assert any(r.raw_path == b"/api/ps" for r in fake_ollama.requests)
+    resp = call(car, "POST", ONLINE, "as23-on", keys.control)
+    assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
+
+
 @pytest.mark.td("AS1")
 @pytest.mark.td("AS18")
 def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(

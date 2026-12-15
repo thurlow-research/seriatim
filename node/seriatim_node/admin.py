@@ -90,9 +90,18 @@ SLOT_STUCK = "slot stuck"
 UNLOADING_MODELS = "unloading models"
 
 
+BODY_LIMIT = 1 << 20  # as status's `/api/ps` read (TD-slice-4a Q13)
+
+
 class UnloadError(Exception):
     """An unload or a `/api/ps` read failed, or a model stayed listed past
     `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
+
+
+def _unload_error(e: Exception) -> str:
+    """The light's text for a failure: an `UnloadError`'s own, or for anything unexpected
+    its type only, so the worker survives it and names no host or path (F1)."""
+    return str(e) if isinstance(e, UnloadError) else f"unexpected {type(e).__name__}"
 
 
 @dataclass(frozen=True)
@@ -305,14 +314,21 @@ class AdminSwitch:
     def _period_changed(self, cur: st.AdminState, new: st.AdminState) -> None:
         """Called at the commit point. Going offline starts a new period, so a red from an
         earlier one is never shown; going online cancels the pass in progress."""
-        if new.offline and not cur.offline:
+        if new.offline == cur.offline:
+            return
+        # A failure logged in the period that ends is cleared with it, so the next period's
+        # first failure is logged again and no period logs a recovery it never needed (F2).
+        if self._logged_error is not None:
+            log.info(
+                "unload error cleared: the node went %s", "offline" if new.offline else "online"
+            )
+            self._logged_error = None
+        self._unload = None
+        if new.offline:
             self._period += 1
-            self._unload = None
             self._wake.set()
-        elif cur.offline and not new.offline:
-            self._unload = None
-            if self._pass is not None:
-                self._pass.cancel()
+        elif self._pass is not None:
+            self._pass.cancel()
 
     def light(self) -> Light:
         """Green online; red once offline, every slot free and a `/api/ps` read of this period
@@ -342,7 +358,7 @@ class AdminSwitch:
         if error is not None and error != self._logged_error:
             log.warning("unload failed: %s", error)
         elif error is None and self._logged_error is not None:
-            log.info("unload recovered: %s", "models unloaded" if cleared else "retrying")
+            log.info("unload recovered: models unloaded")
         self._logged_error = error
 
     async def run_unloader(self) -> None:
@@ -370,8 +386,8 @@ class AdminSwitch:
                 await self._sleep(QUIET_POLL_S)
             try:
                 await self._unload_all()
-            except UnloadError as e:
-                self._record(period, error=str(e))
+            except Exception as e:  # noqa: BLE001 - the worker must outlive any failure (F1)
+                self._record(period, error=_unload_error(e))
                 await self._sleep(delay)
                 delay = min(delay * 2, self.recheck_s)
                 continue
@@ -382,8 +398,8 @@ class AdminSwitch:
                 await self._sleep(self.recheck_s)
                 try:
                     listed = await self._ps()
-                except UnloadError as e:
-                    self._record(period, error=str(e))
+                except Exception as e:  # noqa: BLE001 - as above
+                    self._record(period, error=_unload_error(e))
                     break
                 if listed:
                     if period == self._period:
@@ -399,40 +415,58 @@ class AdminSwitch:
                 raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
             await self._sleep(QUIET_POLL_S)
 
-    async def _ps(self) -> list[str]:
+    async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
+        """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's
+        timeout bounds each phase only) and its body by `BODY_LIMIT` (F4)."""
         client = self.ollama
-        if client is None:
-            return []
+        assert client is not None
         try:
-            resp = await client.get("/api/ps", timeout=UNLOAD_TIMEOUT_S)
+            with anyio.fail_after(UNLOAD_TIMEOUT_S):
+                async with client.stream(method, path, json=body) as resp:
+                    content = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        content += chunk
+                        if len(content) > BODY_LIMIT:
+                            raise UnloadError(f"{method} {path}: body over {BODY_LIMIT} bytes")
+        except TimeoutError as e:
+            raise UnloadError(f"{method} {path}: no answer within {UNLOAD_TIMEOUT_S:g} s") from e
         except httpx.HTTPError as e:
-            raise UnloadError(f"GET /api/ps: {type(e).__name__}") from e
+            raise UnloadError(f"{method} {path}: {type(e).__name__}") from e
+        return httpx.Response(resp.status_code, content=bytes(content))
+
+    async def _ps(self) -> list[str]:
+        if self.ollama is None:
+            return []
+        resp = await self._call("GET", "/api/ps", None)
         if resp.status_code != 200:
             raise UnloadError(f"GET /api/ps: HTTP {resp.status_code}")
         try:
             models = resp.json()["models"]
             return [str(m["name"]) for m in models]
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209
             raise UnloadError("GET /api/ps: unreadable body") from e
 
     async def _unload_one(self, name: str) -> None:
-        """The sidecar's own request, not a client's: no gate, no slot, no access line."""
-        client = self.ollama
-        assert client is not None  # `_ps` listed something
-        path = "/api/generate"
-        body: dict[str, object] = {"model": name, "keep_alive": 0}
+        """The sidecar's own request, not a client's: no gate, no slot, no access line. Each
+        request is logged with its route (F9)."""
+        resp = await self._unload_via("/api/generate", {"model": name, "keep_alive": 0})
+        if resp.status_code == 400:  # an embedding-only model: once more on /api/embed
+            body: dict[str, object] = {"model": name, "input": [], "keep_alive": 0}
+            resp = await self._unload_via("/api/embed", body)
+
+    async def _unload_via(self, path: str, body: dict[str, object]) -> httpx.Response:
+        name = body["model"]
         try:
-            resp = await client.post(path, json=body, timeout=UNLOAD_TIMEOUT_S)
-            if resp.status_code == 400:  # an embedding-only model: once more on /api/embed
-                path = "/api/embed"
-                body = {"model": name, "input": [], "keep_alive": 0}
-                resp = await client.post(path, json=body, timeout=UNLOAD_TIMEOUT_S)
-        except httpx.HTTPError as e:
-            log.info("unload model=%s result=%s", name, type(e).__name__)
-            raise UnloadError(f"POST {path} for {name}: {type(e).__name__}") from e
-        log.info("unload model=%s result=%d", name, resp.status_code)
-        if not 200 <= resp.status_code < 300:
+            resp = await self._call("POST", path, body)
+        except UnloadError as e:
+            log.info("unload model=%s path=%s result=%s", name, path, e)
+            raise UnloadError(f"{e} for {name}") from e
+        log.info("unload model=%s path=%s result=%d", name, path, resp.status_code)
+        if resp.status_code != 400 and not 200 <= resp.status_code < 300:
             raise UnloadError(f"POST {path} for {name}: HTTP {resp.status_code}")
+        if resp.status_code == 400 and path == "/api/embed":
+            raise UnloadError(f"POST {path} for {name}: HTTP 400")
+        return resp
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
         # The startup's ownership check again (#237 F1): a directory it refuses is never

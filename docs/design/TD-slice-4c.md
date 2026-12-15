@@ -90,7 +90,7 @@ reply to overrule).
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
 | 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged; `gpu_view` and `over_share` (S4c-3b), `online`'s `gpu` from a report and the devices above the share |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled) and the config tests (AS34's share) |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule, the `OnlineResult` validator), `test_http_online_gpu.py` (new: AS29 and the `online` half of AS33 through the route), `test_http_admin.py` (AS33: a line that fails to write while an answer is cancelled; AS23 through the running app) and the config tests (AS34's share and re-check); `tests/node/test_admin_unload.py` (new, S4c-3c: AS23–AS28 on a fake Ollama and a virtual clock), `test_gate.py` (`Gate.quiet()`) |
 
 ## 2. Modules and functions
 
@@ -335,9 +335,10 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 An embedding-only model that Ollama refuses on `/api/generate` with a 400 is retried once
 on `POST /api/embed` with `{"model": <name>, "input": [], "keep_alive": 0}`. It is not a
 client request: it never passes the gate, never takes a slot and is not logged as an access
-line (it is logged at `INFO` as `unload model=<name> result=<…>`). Whether both forms
-unload every model type on the supported Ollama build is checked in the PPE (P13) and by a
-capture before S4c-3c relies on it (#133's recommendation, point 4). The capture also checks
+line (each request is logged at `INFO` as `unload model=<name> path=<route> result=<…>`).
+Whether both forms unload every model type on the supported Ollama build is checked by a
+capture in the PPE, as P13's first part in S4c-4 (#133's recommendation, point 4; see §9's
+"S4c-3c as built"). The capture also checks
 the two ways the `/api/embed` form could mislead: an empty input that returns before it
 reaches Ollama's scheduler (so unloads nothing), and a model already gone that is loaded
 just to be unloaded. A model type neither form unloads is a finding for this TD, not a

@@ -213,10 +213,14 @@ def test_one_keep_alive_zero_per_model_and_an_embedding_model_on_embed(sdir, cap
 
     async def main() -> None:
         async with rig(sdir, ollama) as r:
+
+            def no_slot(*_a: object) -> object:
+                raise AssertionError("an unload asked the gate for a slot")
+
+            r.gate.try_acquire = no_slot  # type: ignore[method-assign]
             await r.sw.set_offline(None, "ops")
             await r.time.advance(2)
             assert r.light().light == "red"
-            # No unload takes a slot or asks the gate for one.
             assert [v.state.value for v in r.gate.slots()] == ["free"]
 
     run(main)
@@ -226,9 +230,10 @@ def test_one_keep_alive_zero_per_model_and_an_embedding_model_on_embed(sdir, cap
         ("/api/embed", {"model": "nomic-embed-text:latest", "input": [], "keep_alive": 0}),
     ]
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("unload model=")]
-    assert lines == [
-        "unload model=llama3:8b result=200",
-        "unload model=nomic-embed-text:latest result=200",
+    assert lines == [  # one line per request, with its route
+        "unload model=llama3:8b path=/api/generate result=200",
+        "unload model=nomic-embed-text:latest path=/api/generate result=400",
+        "unload model=nomic-embed-text:latest path=/api/embed result=200",
     ]
 
 
@@ -263,6 +268,55 @@ def test_a_failed_ps_read_is_yellow_warned_once_backs_off_and_clears(sdir, caplo
         r.levelno == logging.INFO and r.getMessage().startswith("unload recovered")
         for r in caplog.records
     )
+
+
+@pytest.mark.td("AS25")
+def test_each_offline_period_warns_of_its_own_failure(sdir, caplog):
+    """A failure logged in one period is cleared with it: the next period's same failure
+    is warned of again, and a period that never failed logs no recovery."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.ps_status = 500
+    caplog.set_level(logging.INFO, logger="seriatim_node.admin")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            for _ in range(2):
+                await r.sw.set_offline(None, "ops")
+                await r.time.advance(2)
+                await r.sw.set_online("ops")
+            ollama.ps_status = 200
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            assert r.light().light == "red"
+
+    run(main)
+    unload_lines = [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.getMessage().startswith(("unload failed", "unload recovered", "unload error"))
+    ]
+    failed = (logging.WARNING, "unload failed: GET /api/ps: HTTP 500")
+    cleared = (logging.INFO, "unload error cleared: the node went online")
+    assert unload_lines == [failed, cleared, failed, cleared]
+
+
+@pytest.mark.td("AS25")
+def test_an_unreadable_or_deeply_nested_ps_body_is_a_failure_not_a_crash(sdir):
+    """Whatever answers on Ollama's port can't stop the worker (#209's nesting too)."""
+
+    def nested(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"[" * 200_000 + b"]" * 200_000)
+
+    ollama = FakeOllama()
+    ollama.handler = nested  # type: ignore[method-assign]
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light() == Light("yellow", "unload failed: GET /api/ps: unreadable body", None)
+
+    run(main)
 
 
 @pytest.mark.td("AS25")
@@ -305,6 +359,7 @@ def test_a_failed_unload_names_its_route_and_model(sdir):
 @pytest.mark.td("AS26")
 def test_a_model_loaded_while_red_is_unloaded_at_the_recheck(sdir):
     ollama = FakeOllama()
+    ollama.lag = 2  # still listed for two reads after its unload, so the yellow shows
 
     async def main() -> None:
         async with rig(sdir, ollama) as r:
@@ -312,10 +367,13 @@ def test_a_model_loaded_while_red_is_unloaded_at_the_recheck(sdir):
             await r.time.advance(1)
             assert r.light().light == "red"
             ollama.loaded.append("llama3:8b")  # a local client on Ollama's own port
+            reads = ollama.ps_reads()
             await r.time.advance(RECHECK_S - 2)
-            assert r.light().light == "red"  # not yet re-checked
+            assert ollama.ps_reads() == reads  # not yet re-checked
             await r.time.advance(2)
-            await r.time.advance(2)
+            assert ollama.ps_reads() > reads
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(3)
             assert r.light().light == "red"
             assert ollama.loaded == []
             assert ollama.unloads() == [("/api/generate", {"model": "llama3:8b", "keep_alive": 0})]

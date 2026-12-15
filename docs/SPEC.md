@@ -227,9 +227,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   client's: `POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt,
   or for a model that refuses it with a 400, `POST /api/embed` with
   `{"model": <name>, "input": [], "keep_alive": 0}`. They never pass the gate, take no slot
-  and write no access line; each is logged at `INFO` as `unload model=<name> result=<…>`.
+  and write no access line; each request is logged at `INFO` as
+  `unload model=<name> path=<route> result=<…>`.
 
-  *Tests:* H2, P1; TD-slice-3 §8: N8, P8.
+  *Tests:* H2, P1; TD-slice-3 §8: N8, P8; TD-slice-4c §8: AS24.
 - **REQ-8. `num_ctx` limit (ruling Q2: reject).**
   - An operator MAY set a maximum `num_ctx` per model pattern (exact names or `*` globs). Two
     patterns that can match the same name are a configuration error at startup; S3 defines a
@@ -1118,6 +1119,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     committed while the probe runs; Apple gives empty `devices`, and a failed, timed-out
     or absent probe `gpu: null` with `gpu_error`; a device above the share is warned of,
     and a warning that can't be written still leaves the 200.
+  - **AS23–AS28** (#133): the light goes green, yellow (`jobs finishing`, then `unloading
+    models`) and red, and a new offline period starts yellow; one `keep_alive: 0` per
+    model, an embedding model retried on `/api/embed`, never through the gate; a failure
+    is yellow with its reason, warned of once per period, retried with a doubling delay
+    and never crashes the worker; a model loaded while red is unloaded at the re-check;
+    `online` cancels the unload; a stuck slot stays yellow; a restart while offline is
+    yellow through the quarantine.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 
