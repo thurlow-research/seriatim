@@ -1331,7 +1331,9 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
     """Wait, as `compose up --wait` did, for node-a's container, by the id `up` checked, to be
     running and, if its image has a health check, healthy (#284 F9). One that has stopped,
     is unhealthy or is still not ready at `timeout` stops `up`, and so does an inspect the
-    daemon stalls. A health check disabled (`NONE`) gives no health state, as no check."""
+    daemon stalls. A health check disabled (`NONE`) gives no health state, as no check.
+    Ready means ready by the deadline: an inspect answering ready after it, as one bounded
+    at the deadline and 30 s can, is too late and stops `up` too (#298)."""
     deadline = time.monotonic() + timeout
     while True:
         out = run(
@@ -1339,12 +1341,18 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
             capture=True, until=deadline + 30,
         )  # fmt: skip
         status, _, health = out.rstrip("\r\n").partition("\t")
-        if status == "running" and health in ("", "healthy"):
-            return
         state = " ".join(s for s in (status, health) if s) or "unknown"
         if status not in ("running", "restarting") or health == "unhealthy":
             raise GuardError(f"node-a's container {container} is {state}, not ready")
-        if time.monotonic() > deadline:
+        late = time.monotonic() > deadline  # checked before a ready answer is taken (#298)
+        if status == "running" and health in ("", "healthy"):
+            if not late:
+                return
+            raise GuardError(
+                f"node-a's container {container} was not ready in {timeout:g}s: "
+                f"{state} only after it"
+            )
+        if late:
             raise GuardError(
                 f"node-a's container {container} was not ready in {timeout:g}s: {state}"
             )

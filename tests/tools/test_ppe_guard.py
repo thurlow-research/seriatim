@@ -1019,6 +1019,40 @@ def test_node_a_never_ready_times_out(monkeypatch):
     assert calls == [150] * 3
 
 
+@pytest.mark.parametrize(
+    "answer, state", [("running\thealthy\n", "running healthy"), ("running\t\n", "running")]
+)
+def test_node_a_ready_only_after_the_wait_times_out(monkeypatch, answer, state):
+    """#298: an inspect first answering ready at 121 s, past the 120 s wait (one bounded at
+    the deadline and 30 s can), is too late: `up` stops, as for one never ready."""
+    clock = iter([0, 121])
+    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(g.time, "sleep", lambda s: pytest.fail("no second inspect"))
+    monkeypatch.setattr(g, "run", lambda *cmd, capture=False, until=None, input=None: answer)
+    with pytest.raises(g.GuardError, match=rf"was not ready in 120s: {state} only after it$"):
+        g.wait_started("abc")
+
+
+def test_node_a_ready_at_the_deadline_is_in_time(monkeypatch):
+    """#298: a ready answer at the deadline itself is in time (only past it is late)."""
+    clock = iter([0, 120])
+    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(
+        g, "run", lambda *cmd, capture=False, until=None, input=None: "running\thealthy\n"
+    )
+    g.wait_started("abc")
+
+
+@pytest.mark.parametrize("answer", ["exited\t\n", "running\tunhealthy\n"])
+def test_node_a_stopped_after_the_wait_says_so(monkeypatch, answer):
+    """#298: past the wait, a stopped or unhealthy container still reports its own state."""
+    clock = iter([0, 121])
+    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(g, "run", lambda *cmd, capture=False, until=None, input=None: answer)
+    with pytest.raises(g.GuardError, match=r", not ready$"):
+        g.wait_started("abc")
+
+
 @pytest.mark.parametrize("state", ["created", "exited", "dead"])
 def test_a_first_init_container_left_unstarted_is_removed(isolated, good, monkeypatch, state):
     """#284 F3: an `up` cut short between Docker's create and start of the first-init run
