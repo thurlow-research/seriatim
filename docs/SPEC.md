@@ -819,7 +819,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       delayed; only the 200 waits for the probe, at most two of the probe's timeout plus
       its grace (REQ-16). For each device whose `other_used_bytes` is above
       `SERIATIM_NODE_OTHER_USE_WARN_SHARE` of its `total_bytes` (REQ-23), `online` logs a
-      `WARNING` (`gpu_other_use`). Health doesn't change (REQ-16's Phase 1 rule).
+      `WARNING` (`gpu_other_use`); a warning that can't be written doesn't cost the
+      200. Health doesn't change (REQ-16's Phase 1 rule).
     - **After `init-state`** (below), every field but `offline: false`, `epoch` and
       `revision: 0` is `null`.
     - **Idempotent.** A call that would change no field is a **no-op**: nothing is
@@ -1083,7 +1084,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **AS29** (#134): `online`'s `gpu` comes from a probe started after the commit, though
     status has just cached a sample, and a no-op `online` measures too; the state is
     committed while the probe runs; Apple gives empty `devices`, and a failed, timed-out
-    or absent probe `gpu: null` with `gpu_error`; a device above the share is warned of.
+    or absent probe `gpu: null` with `gpu_error`; a device above the share is warned of,
+    and a warning that can't be written still leaves the 200.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 

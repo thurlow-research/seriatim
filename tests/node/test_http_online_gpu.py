@@ -545,3 +545,72 @@ def test_the_contract_pairs_gpu_error_with_a_null_gpu(contract_schemas):
     for bad in ({**base, "gpu": gpu, "gpu_error": "x"}, {**base, "gpu": None}):
         with pytest.raises(jsonschema.ValidationError):
             schema.validate(bad)
+
+
+@pytest.mark.td("AS29")
+def test_online_still_answers_200_when_its_warning_cannot_be_written(
+    tmp_path, monkeypatch, contract_schemas
+):
+    """The change has committed before the warning, so a `gpu_other_use` line that fails to
+    write (a closed stdout) still leaves a 200 with the report and the node online on disk,
+    and each device over the share still gets its own attempt."""
+    directory = tmp_path / "state"
+    assert state.init_state(directory, test_mode=True).outcome == "created"
+    switch = AdminSwitch(directory, test_mode=True)
+    switch.start()
+    settings = make_settings("http://127.0.0.1:9", other_use_warn_share=0.0)
+    app = create_app(
+        settings,
+        gate=ready_gate()[0],
+        exposure=passing_monitor(settings),
+        capacity=counted(Probe())(settings),
+        admin=switch,
+    )
+    real_event = RequestLog.event
+    tried: list[int] = []
+
+    def event(self, name, *, level, **fields):  # type: ignore[no-untyped-def]
+        if name == "gpu_other_use":
+            tried.append(fields["index"])
+            raise BrokenPipeError("stdout closed")
+        real_event(self, name, level=level, **fields)
+
+    monkeypatch.setattr(RequestLog, "event", event)
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": ONLINE,
+        "raw_path": ONLINE.encode(),
+        "query_string": b"",
+        "headers": [(b"host", b"x"), (b"x-request-id", b"as29-warn-fails")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    frames = [{"type": "http.request", "body": b"", "more_body": False}]
+    sent: list[dict] = []
+
+    async def receive():
+        if frames:
+            return frames.pop()
+        await anyio.sleep(30)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    async def main():
+        await switch.set_offline("hand-over", None)
+        await app(scope, receive, send)
+
+    anyio.run(main)
+    assert tried == [0, 1]  # both are above a share of 0; each line raised in turn
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 200
+    doc = json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
+    contract_schemas["OnlineResult"].validate(doc)
+    assert doc["offline"] is False
+    assert [d["index"] for d in doc["gpu"]["devices"]] == [0, 1, 2]
+    assert switch.offline is False
+    assert state.load(directory, test_mode=True).offline is False

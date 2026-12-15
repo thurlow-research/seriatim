@@ -1018,14 +1018,17 @@ class _Dispatcher:
             gpu, error = None, cap.probe_failed(exc)
         share = self.settings.other_use_warn_share
         for d in cap.over_share(gpu, share):
-            self.log.event(
-                "gpu_other_use",
-                level="WARNING",
-                index=d["index"],
-                other_used_bytes=d["other_used_bytes"],
-                total_bytes=d["total_bytes"],
-                share=share,
-            )
+            try:
+                self.log.event(
+                    "gpu_other_use",
+                    level="WARNING",
+                    index=d["index"],
+                    other_used_bytes=d["other_used_bytes"],
+                    total_bytes=d["total_bytes"],
+                    share=share,
+                )
+            except Exception:  # committed: a line that can't be written never costs the 200
+                continue
         if error is not None:
             return {"gpu": None, "gpu_error": error}
         return {"gpu": gpu}
