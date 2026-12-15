@@ -46,7 +46,7 @@ from harness import (
 
 from seriatim_node import state
 from seriatim_node import status as st
-from seriatim_node.admin import AdminSwitch
+from seriatim_node.admin import NO_PROBE_FOUND, AdminSwitch
 from seriatim_node.app import (
     SWITCH_MEMORY_ONLY,
     SWITCH_NOT_DURABLE,
@@ -185,6 +185,26 @@ def test_only_the_pinned_none_probe_declares_a_node_without_a_gpu(
     fake_ollama.script("GET", "/api/version", VERSION_OK)
     car, _ = started(sidecar, fake_ollama, keys, capacity_probe=probe)
     assert car.app.admin.no_gpu is False
+
+
+@pytest.mark.td("AS23")
+def test_the_running_app_on_auto_finding_no_probe_stays_yellow(fake_ollama, sidecar, keys):
+    """#313: the running app on `auto`, whose sampler replays the `none` case (no probe
+    found), never turns red on the empty list: the light names the setting instead."""
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys)
+    car.app.admin.unified_memory = False  # as a Linux or Windows node, on any test host
+    call(car, "POST", OFFLINE, "as23-auto-off", keys.control)
+
+    def light() -> dict:
+        return call(car, "GET", "/seriatim/status", "as23-auto-st", keys.control).json()[
+            "admin_state"
+        ]
+
+    reason = f"unload failed: GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    wait_for(lambda: light()["light_reason"] == reason)
+    assert (light()["light"], light()["cleared_at"]) == ("yellow", None)
 
 
 async def _new_red(admin: AdminSwitch) -> None:

@@ -520,7 +520,8 @@ measurement, the probe `select` reads from it, run to the deadline (S4b-3's deta
 - **`auto`:** on macOS (`platform == "darwin"`), the Apple probe, which itself decides
   between `apple-metal` and `none` (§2.3). Anywhere else, the NVIDIA probe when `nvidia-smi`
   is on PATH, otherwise `none`. A Linux or Windows host with no `nvidia-smi` is a host with
-  no supported GPU, as REQ-16's `none` describes;
+  no supported GPU, as REQ-16's `none` describes (or one whose `nvidia-smi` is missing from
+  PATH, so REQ-19a treats it as no evidence of a node without a GPU: TD-slice-4c §2.3, #313);
 - **`nvidia-smi` or `apple-metal`:** that probe, always. A pinned NVIDIA probe with no
   `nvidia-smi` on PATH is `unavailable` (`nvidia-smi not found`), never `none`, so an
   operator who pins it learns that a GPU node lost its tool, instead of seeing "no GPU";

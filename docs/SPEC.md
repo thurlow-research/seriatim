@@ -621,7 +621,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **`auto`** (the default): on macOS the Apple probe, which itself reports
       `apple-metal` or `none` (above). Anywhere else the NVIDIA probe when `nvidia-smi` is
       on the sidecar's `PATH`, and otherwise `source: none`: a Linux or Windows host without
-      `nvidia-smi` is a host with no supported GPU.
+      `nvidia-smi` is a host with no supported GPU (or one whose `nvidia-smi` is missing
+      from the sidecar's `PATH`, so REQ-19a treats it as no evidence of a node without a
+      GPU, #313).
     - **`nvidia-smi` or `apple-metal`** pins that probe, which always runs. A pinned NVIDIA
       probe with no `nvidia-smi` on `PATH` is `unavailable` with the error `nvidia-smi not
       found`, never `none`, so a GPU node that lost its tool is not reported as having no
