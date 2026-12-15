@@ -1057,8 +1057,10 @@ def test_node_a_ready_by_the_deadline_is_in_time(monkeypatch, at):
     g.wait_started("abc")
 
 
-@pytest.mark.parametrize("answer", ["exited\t\n", "running\tunhealthy\n"])
-def test_node_a_stopped_after_the_wait_says_so(monkeypatch, answer):
+@pytest.mark.parametrize(
+    "answer, state", [("exited\t\n", "exited"), ("running\tunhealthy\n", "running unhealthy")]
+)
+def test_node_a_stopped_after_the_wait_says_so(monkeypatch, answer, state):
     """#298: past the wait, a stopped or unhealthy container still reports its own state."""
     now = [0]
     monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
@@ -1068,7 +1070,7 @@ def test_node_a_stopped_after_the_wait_says_so(monkeypatch, answer):
         return answer
 
     monkeypatch.setattr(g, "run", inspect)
-    with pytest.raises(g.GuardError, match=r", not ready$"):
+    with pytest.raises(g.GuardError, match=rf"^node-a's container abc is {state}, not ready$"):
         g.wait_started("abc")
 
 
@@ -2443,14 +2445,19 @@ def test_wait_for_ollama_times_out(monkeypatch):
 class _Version(io.BytesIO):
     def __init__(self, now, at):
         super().__init__(b'{"version": "0.40.16"}')
-        now[0] = at  # the answer comes at `at`
+        self._now, self._at = now, at
+
+    def read(self, *args):
+        self._now[0] = self._at  # the body finishes at `at`, after the response opened
+        return super().read(*args)
 
 
 @pytest.mark.parametrize("at, late", [(120, False), (123, True)])
 def test_wait_for_ollama_answer_past_the_wait_is_late(monkeypatch, at, late):
-    """#298: with the wait ending at 120 s, a version request started at 119 s that answers
-    at 123 s is late, as a late ready answer from node-a's container is; one at 120 s is in
-    time. The clock moves only inside the request, so the wait must read it after."""
+    """#298: with the wait ending at 120 s, a version request opened at 119 s whose body
+    finishes at 123 s is late, as a late ready answer from node-a's container is; one at
+    120 s is in time. The clock moves only while the body is read, so the wait must read it
+    after the body, not just after the response opens (#305 F6)."""
     now = [119]
     monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(g.time, "sleep", lambda s: pytest.fail("no second request"))

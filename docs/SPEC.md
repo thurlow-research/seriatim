@@ -3008,8 +3008,10 @@ command output, and never just says "tests pass".
       checked, never by a fresh lookup, so it stops if that container is gone or replaced,
       and waits, by that id, for it to run and, if its image has a health check, to be
       healthy, as `compose up --wait` did, within the readiness wait of 120 s (each inspect's
-      subprocess deadline is the wait's end plus 30 s, after which it is killed and given
-      up to 30 s more to exit, so a stalled inspect can delay `up`'s report past both; a
+      subprocess deadline is the wait's end plus 30 s, enforced once its launch returns (a
+      launch that itself stalls is not cut short, so the first kill can come after the
+      deadline), after which it is killed and given up to 30 s more to exit, so a stalled
+      inspect can delay `up`'s report past both; a
       ready state an inspect returns after the wait is late, and stops `up` as one never
       ready does, as does Ollama's version received after the same wait for it); a
       service that depends on
