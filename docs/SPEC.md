@@ -880,12 +880,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the delay doubling up to the re-check interval (30 s), logged at
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
     - **The GPU confirmed free** (#306 F13). On a discrete GPU, Ollama drops a model from
-      `/api/ps` before the driver has its memory back, so an empty list alone is not red.
-      After it, the sidecar takes a capacity measurement (REQ-16) started after that read:
-      on an NVIDIA node, red needs every device measured with Ollama's own share
-      (`basis: free_plus_ollama`) at 0 bytes. A share that is inferred from `/api/ps` or
-      unknown, a transition, or a probe that fails or times out is no evidence. Within the
-      15 s the list and the GPU are read again each second; after them the light is
+      `/api/ps` before the driver has its memory back, and Ollama's own share then reads
+      0 because its runner has exited, so neither alone is red. Before the period's first
+      unload the sidecar takes a capacity measurement (REQ-16), the baseline: each device's
+      `free_bytes` and Ollama's share (`basis: free_plus_ollama`). After an empty read it
+      takes another, started after that read: on an NVIDIA node, red needs every baseline
+      device (matched by `uuid`) to show `free_bytes` risen by at least 80% of its baseline
+      share, the pinned build's own recovery rule. The baseline is kept across retries and
+      replaced only when a red re-check finds a model loaded again. A share that is
+      inferred from `/api/ps` or unknown, a transition, or a probe that fails or times out
+      is no evidence; in the baseline it leaves the whole offline period yellow, since it
+      can't be taken again once the models are gone (ruling A on #133). With nothing listed
+      at the period's first read, no unload of the sidecar's is in flight, and red needs
+      Ollama's share at 0 bytes on every device. Within the 15 s the list and the GPU are
+      read again each second; after them the light is
       `unload failed: GPU memory not confirmed free: <why>`, retried as above. A node whose
       sidecar can't link Ollama's processes to the GPU so stays yellow, and its operator
       judges from `free_bytes`. Apple's unified memory and a node with no GPU probe (`none`)

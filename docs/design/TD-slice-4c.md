@@ -356,16 +356,32 @@ embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from 
 **The GPU confirmed free** (#306 F13). On a discrete GPU the pinned scheduler removes a
 runner from its loaded map, which `/api/ps` reads, before it finishes waiting for the
 driver to give the memory back, so an empty list alone could be red while the next app finds
-too little VRAM. After an empty read, `_unload_all` takes a capacity measurement through
-the sampler's `fresh()` (TD-slice-4b §2.5; one started after the call, never a cached one)
-and `gpu_held(doc)` judges it: `apple-metal` (unified memory) and `none` (no GPU probe)
-confirm at once; `nvidia-smi` confirms only when every device has `basis:
-free_plus_ollama` and `ollama_used_bytes` 0. A `free_plus_ps` or `free_only` device, a
-transition, no device, or `unavailable` (the probe failed or timed out) is no evidence.
+too little VRAM. By then the runner has exited, so Ollama's per-process share reads 0 while
+the memory is still being freed (self-review R1): the share after the list empties is no
+evidence. So when `_unload_all`'s first `/api/ps` read lists a model and the period has no
+baseline, it first takes one: a capacity measurement through the sampler's `fresh()`
+(TD-slice-4b §2.5; started after the call, never a cached one), kept as
+`gpu_baseline(doc)`, per device (by `uuid`) its `free_bytes` and `ollama_used_bytes`.
+`apple-metal` (unified memory) and `none` (no GPU probe) have nothing to wait for. A
+`free_plus_ps` or `free_only` device, a missing `uuid` or `free_bytes`, a transition, no
+device, or `unavailable` (the probe failed or timed out) is a failed baseline. After an
+empty read, `gpu_recovered(baseline, doc)` judges a new measurement: every baseline device
+must show `free_bytes ≥ baseline free + ⌈0.8 × baseline share⌉`, the pinned build's own
+`waitForVRAMRecovery` rule. The baseline belongs to its offline period and survives
+retries: a retry's first read lists nothing once the models are gone, and only the stored
+baseline can then prove the release. It is replaced only when a red re-check finds a model
+loaded again. A failed baseline can't be taken again once the models are gone, so it keeps
+the period yellow. Decided: strict, because any fallback (the share after the list empties,
+or a fixed settle) can show red with the memory still held, which ruling A on #133 rules
+out; going online and offline again starts a new period. Reply to overrule. With nothing
+listed at the period's first read (no baseline), no unload of ours is in flight and
+`gpu_held(doc)` judges by Ollama's share: every device `free_plus_ollama` at 0 bytes.
 Unconfirmed, the window goes on: `/api/ps` and the GPU are read again each `QUIET_POLL_S`
 until the 15 s close, and then the light is `unload failed: GPU memory not confirmed free:
-<why>` (for example `Ollama holds 512 MiB on device 0`), retried with the backoff. A reading
-that answers after the window confirms nothing. Decided (the overseer on #306, after the
+<why>` (for example `410 MiB of Ollama's memory not yet back on device 0`), retried with the
+backoff. A reading that answers after the window confirms nothing, and one taken before a
+`/api/ps` read that ends past the window is not reported as the cause: the window's own
+`not confirmed within 15 s` is (self-review R3). Decided (the overseer on #306, after the
 question on #133): no fixed settle stands in for evidence, because a delay proves nothing
 about a slow driver; a node where the sidecar can't attribute GPU processes to Ollama
 therefore stays yellow, and its operator judges from `free_bytes`. Reply to overrule. A
@@ -635,7 +651,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (an NVIDIA node's devices at `ollama_used_bytes` 0, `free_plus_ollama`; Apple and `none` at once); an empty list while Ollama still holds VRAM stays `unloading models`, then red once a later reading shows it freed; a share unknown or inferred, a transition or an `unavailable` probe within 15 s → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (on an NVIDIA node each device's `free_bytes` risen by 80% of Ollama's share in the baseline taken before the unloads, matched by `uuid`; with nothing listed at the period's first read, `ollama_used_bytes` 0; Apple and `none` at once); an empty list with Ollama's share at 0 but the memory not yet back stays `unloading models`, then red once a later reading shows it risen; a share unknown or inferred, a transition or an `unavailable` probe within 15 s → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); a retry whose first read lists nothing still needs the baseline; a failed baseline keeps the period yellow; a model found while red takes a new baseline; a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries, or one status would call unreadable (not UTF-8, a BOM, a name the request could not encode), is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
@@ -733,7 +749,8 @@ REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
   built, and `run_unloader` starts in the app's task group with the exposure monitor.
 - **The confirmation window bounds reads and sleeps together** (#306 F5): a read still
   out at 15 s is cut off, an answer after it is not a confirmation, and from the deadline
-  on the light reads `unload failed: not confirmed within 15 s` though that read is pending.
+  on the light reads `unload failed: not confirmed within 15 s` though that read, or a GPU
+  reading, is still pending (self-review R4).
 - **The switch's 200 carries the light read at its commit point** (#306 F8), before the
   unloader can run, so a fresh `offline` answers yellow (§5) even on a node that reaches
   red at once.

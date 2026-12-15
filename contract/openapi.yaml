@@ -236,7 +236,7 @@ components:
       required: [offline, reason, since, changed_by, epoch, revision, light, light_reason, cleared_at]
       properties:
         offline: { type: boolean }
-        light: { type: string, enum: [green, yellow, red], description: "derived, never stored (SPEC REQ-19a, #133): green online; red offline with no job left, /api/ps read empty after this offline period's unloads and the GPU then confirmed free (an NVIDIA node's capacity measurement shows Ollama holding 0 bytes on every device); yellow otherwise" }
+        light: { type: string, enum: [green, yellow, red], description: "derived, never stored (SPEC REQ-19a, #133): green online; red offline with no job left, /api/ps read empty after this offline period's unloads and the GPU then confirmed free (on an NVIDIA node, each device's free memory risen by 80% of Ollama's share before the unloads); yellow otherwise" }
         light_reason: { type: [string, 'null'], description: "null unless yellow: jobs finishing, slot stuck, unloading models, or unload failed: <error>; shown to every key" }
         cleared_at: { type: [string, 'null'], format: date-time, description: the time the light last turned red in this offline period; null unless red }
         epoch: { type: string, pattern: '^[0-9a-f]{32}$', description: new on init-state, on every recovery from lost or unreadable state, and on every offline held in memory only because the ownership check refused the state directory; a restart after such an offline may return to the epoch the file holds (SPEC REQ-19a) }

@@ -24,10 +24,20 @@ import pytest
 # Only against an Ollama named explicitly, as the `ppe` job does (#306 F17): these tests
 # unload models and copy and delete a tag, so a plain run never reaches a local Ollama.
 PPE_URL = os.environ.get("SERIATIM_PPE_URL", "")
-pytestmark = [
-    pytest.mark.behaviour,
-    pytest.mark.skipif(not PPE_URL, reason="SERIATIM_PPE_URL is not set: the PPE capture only"),
-]
+pytestmark = pytest.mark.behaviour
+
+
+@pytest.fixture(autouse=True)
+def _ppe_only() -> None:
+    """Skipped in a plain run; in CI a missing URL fails, so the `ppe` job losing it can't
+    turn the capture into a silent skip (self-review R5). A fixture, not a module-level
+    check, so the CI runs that deselect `behaviour` never meet it."""
+    if PPE_URL:
+        return
+    if os.environ.get("CI"):
+        pytest.fail("SERIATIM_PPE_URL is not set in CI: the unload capture would not run")
+    pytest.skip("SERIATIM_PPE_URL is not set: the PPE capture only")
+
 
 BASE_URL = PPE_URL.rstrip("/")
 CONFIRM_S = 15.0  # the unloader's UNLOAD_CONFIRM_S
