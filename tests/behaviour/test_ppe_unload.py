@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -74,3 +75,60 @@ def test_the_unload_form_unloads_each_model_type(model: str, kind: str):
         f"{answer.get('done_reason')!r}, gone after {took:.1f} s"
     )
     assert 200 <= status < 300
+
+
+def request(method: str, path: str, body: dict) -> int:
+    """The status of a request whose answer is not needed, an error status included."""
+    req = urllib.request.Request(  # nosec B310 # PPE loopback URL from CI
+        f"{BASE_URL}{path}",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:  # nosec B310 # PPE loopback URL from CI
+            return r.status
+    except urllib.error.HTTPError as e:
+        with e:  # its socket is closed, not left to a ResourceWarning
+            return e.code
+
+
+def wait_gone(names: tuple[str, ...], within_s: float) -> float:
+    """Seconds until none of `names` is listed; fails past `within_s`."""
+    started = time.monotonic()
+    while any(n in loaded() for n in names):
+        took = time.monotonic() - started
+        assert took < within_s, f"{names} still listed after {took:.1f} s"
+        time.sleep(POLL_S)
+    return time.monotonic() - started
+
+
+def test_a_model_deleted_while_loaded_answers_404_and_stays_until_its_keep_alive():
+    """TD §2.3's deleted-model case (#306 F14): the delete leaves the runner loaded and the
+    unload's manifest lookup fails, so the light can only turn red when the keep-alive ends
+    (or Ollama restarts). A copy of the generation model shares its blobs, so deleting the
+    copy leaves the model the P-tests use in place; the source is unloaded first, so the copy
+    gets a runner of its own name, and whatever happens nothing is left loaded or copied."""
+    source, copy, keep_s = "qwen2.5:0.5b", "seriatim-deleted:latest", 10.0
+    request("POST", "/api/generate", {"model": source, "keep_alive": 0})
+    wait_gone((source,), CONFIRM_S)
+    try:
+        assert request("POST", "/api/copy", {"source": source, "destination": copy}) == 200
+        body = {"model": copy, "prompt": "Hi", "stream": False, "keep_alive": f"{keep_s:g}s"}
+        body["options"] = {"num_predict": 1}
+        status, _ = post("/api/generate", body)
+        assert status == 200
+        assert copy in loaded()
+        assert request("DELETE", "/api/delete", {"model": copy}) == 200
+        unload = request("POST", "/api/generate", {"model": copy, "keep_alive": 0})
+        still = copy in loaded()
+        took = wait_gone((copy,), keep_s + 60)  # its keep-alive ends it
+        print(
+            f"unload capture: deleted {copy}: HTTP {unload}, listed after it: {still}, "
+            f"gone after {took:.1f} s"
+        )
+        assert unload == 404
+        assert still
+    finally:
+        request("DELETE", "/api/delete", {"model": copy})  # a 404 once deleted: ignored
+        wait_gone((copy, source), keep_s + 60)  # the next tests need the memory

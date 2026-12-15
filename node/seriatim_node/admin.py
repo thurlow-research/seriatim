@@ -35,6 +35,7 @@ import httpx
 
 from seriatim_node import state as st
 from seriatim_node.gate import Gate
+from seriatim_node.status import _json as status_json  # status's strict parser (#306 F10)
 
 log = logging.getLogger(__name__)
 
@@ -334,6 +335,9 @@ class AdminSwitch:
             )
             self._logged_error = None
         self._unload = None
+        # The confirmation window belongs to its period (#306 F11): a read of the old one still
+        # unwinding never lends its deadline to the new period's light.
+        self._confirm_by = None
         if new.offline:
             self._period += 1
             self._wake.set()
@@ -490,8 +494,11 @@ class AdminSwitch:
         resp = await self._call("GET", "/api/ps", None)
         if resp.status_code != 200:
             raise UnloadError(f"GET /api/ps: HTTP {resp.status_code}")
+        # Status's own parser (#306 F10): UTF-8 only, no BOM, and nothing the outgoing JSON
+        # couldn't encode, so a body status calls unreadable never turns the light red and
+        # every name read can be sent back in an unload request.
         try:
-            models = resp.json()["models"]
+            models = status_json(resp)["models"]  # type: ignore[index]  # None: TypeError
             # Only a list of entries each naming a model is read: any other shape, an empty
             # one included, leaves what is loaded unknown, so never red (#306 F1).
             if not isinstance(models, list):

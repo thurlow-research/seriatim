@@ -83,6 +83,7 @@ class FakeOllama:
         self.ps_body: bytes | None = None  # a 200 `/api/ps` answers this instead (#306 F1)
         self.on_ps: Callable[[], None] | None = None  # runs as `/api/ps` is read (#306 F5)
         self.hang: int | None = None  # from this `/api/ps` read on, never answer (#306 F5)
+        self.release: anyio.Event | None = None  # set: the hung read answers then (#306 F11)
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self._leaving: dict[str, int] = {}
 
@@ -123,6 +124,13 @@ class FakeOllama:
         reads = self.ps_reads() + (request.url.path == "/api/ps")
         if self.hang is not None and request.url.path == "/api/ps" and reads >= self.hang:
             self.requests.append((request.method, request.url.path, None))
+            if self.release is not None:
+                # Held past a cancel until released, as a response's shielded cleanup can be
+                # (#306 F11).
+                with anyio.CancelScope(shield=True):
+                    await self.release.wait()
+                self.hang = None
+                return httpx.Response(200, json={"models": [{"name": n} for n in self.loaded]})
             await anyio.Event().wait()
         return self.handler(request)
 
@@ -383,10 +391,16 @@ def test_a_failed_unload_names_its_route_and_model(sdir):
         b'{"models": [{"name": 7}]}',
         b'{"models": [{"name": ""}]}',
         b'{"models": [{}]}',
+        # Status's parser's rules (#306 F10): an empty list that isn't UTF-8, or has a BOM,
+        # and a name the outgoing request couldn't encode, which is never sent.
+        '{"models": []}'.encode("utf-16"),
+        b'\xef\xbb\xbf{"models": []}',
+        b'{"models": [{"name": "\\ud800"}]}',
     ],
 )
 def test_a_ps_body_that_is_not_a_list_of_names_is_never_red(sdir, body):
-    """An empty but malformed `models` leaves what is loaded unknown (#306 F1)."""
+    """An empty but malformed `models` leaves what is loaded unknown (#306 F1), as does a body
+    status would call unreadable (#306 F10)."""
     ollama = FakeOllama()
     ollama.ps_body = body
 
@@ -529,6 +543,39 @@ def test_a_confirmation_read_still_out_at_the_deadline_is_cut_off(sdir, monkeypa
                 while ollama.ps_reads() < 3 or r.sw._confirm_by is not None:
                     await anyio.sleep(0.01)
             assert r.light() == Light("yellow", "unload failed: not confirmed within 15 s", None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_new_offline_period_never_inherits_the_last_ones_confirmation_deadline(sdir):
+    """A confirmation read of one period still unwinding after `online` (held in shielded
+    cleanup) lends its deadline to no later period: a fresh `offline` past that deadline
+    answers `unloading models`, not `not confirmed` (#306 F11)."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.stuck.add("llama3:8b")
+    ollama.hang = 2  # the first confirmation read: held until released
+    ollama.release = anyio.Event()
+
+    async def main() -> None:
+        release = ollama.release
+        assert release is not None
+        async with rig(sdir, ollama) as r:
+            try:
+                await r.sw.set_offline(None, "ops")
+                await settle()
+                assert ollama.ps_reads() == 2
+                assert r.sw._confirm_by is not None
+                await r.sw.set_online("ops")
+                await settle()
+                r.time.now += UNLOAD_CONFIRM_S + 1  # past the old period's deadline
+                result = await r.sw.set_offline(None, "ops")
+                unloading = Light("yellow", "unloading models", None)
+                assert result.light == unloading
+                assert r.light() == unloading
+            finally:
+                release.set()  # a failure still lets the held read, and the rig, end
+                await settle()
 
     run(main)
 

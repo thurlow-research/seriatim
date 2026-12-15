@@ -123,6 +123,13 @@ so the GPU's memory is free for whatever the maintenance needs. The machine's st
 to take over: `light` is **green** while it is online, **yellow** while work is finishing or
 models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
 **red** once nothing is running and no model is loaded, with `cleared_at` saying since when.
+A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
+after the models are unloaded, because the sidecar can't prove that work has stopped in
+Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
+its startup quarantine, then goes red once the unload is confirmed), but it doesn't stop
+work still running in Ollama: only restarting Ollama proves the GPU is idle. A model deleted while it was still loaded can't be unloaded: the light stays
+yellow with an `HTTP 404` unload failure naming it until the model's keep-alive ends, or
+until you restart Ollama, which is the only way to free one kept loaded indefinitely.
 While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
 yellow and is unloaded again. Bringing the machine online turns it green and stops the
 unloading.

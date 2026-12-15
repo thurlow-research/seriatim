@@ -872,11 +872,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **The unload.** Once no slot is held or draining, the sidecar reads `/api/ps` and
       sends one unload per listed model, each tried though another fails, then reads
       `/api/ps` once a second. A model still listed after 15 s, a read answered only after
-      them, a `/api/ps` body that is not a list of named models, an encoded answer (each
+      them, a `/api/ps` body that is not a list of named models or that status would call
+      unreadable (not UTF-8, a BOM, a name the request couldn't encode), an encoded answer (each
       call asks for the identity encoding), or any call failing, is `unload failed`, never
       red; any failed call, a re-check's included, is retried after 1 s with
       the delay doubling up to the re-check interval (30 s), logged at
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
+    - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
+      `/api/ps` still lists it): the light stays yellow until its keep-alive ends or
+      Ollama is restarted.
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again.

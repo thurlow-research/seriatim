@@ -340,8 +340,9 @@ already gone just to unload it (#306 F2). It is not a client request: it never p
 gate, never takes a slot and is not logged as an access line (each request is logged at
 `INFO` as `unload model=<name> path=<route> result=<…>`). Every listed model is sent its
 request even when an earlier one fails; the first failure is the light's. A `/api/ps` read
-counts only as a list of entries each naming a model; any other shape is `unload failed:
-GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
+counts only as a list of entries each naming a model, parsed by status's own parser
+(status's `_json`: UTF-8 only, no BOM, nothing the outgoing JSON could not encode, #306
+F10); any other body is `unload failed: GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
 `Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
 (`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
 bounds its reads and sleeps together: a read still out when it closes is cut off, and from
@@ -351,6 +352,19 @@ failed: still loaded after 15 s: <models>`. After any failed call, a red re-chec
 included, the next waits the backoff's delay. The form is checked against the PPE's pinned Ollama for a generation model and an
 embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
 (#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
+
+**A model deleted while it is loaded** (#306 F14). The sidecar serves `DELETE /api/delete`
+while offline (ungated), and the pinned build's delete removes the manifest without expiring
+the loaded runner; the generate handler looks the manifest up before its unload branch, so
+the unload answers 404 while `/api/ps` still lists the model. The light stays yellow with
+`unload failed: POST /api/generate for <model>: HTTP 404`, retried, and turns red once the
+runner leaves: at the end of its keep-alive, or when the operator restarts Ollama, which is
+the one way to free it under an indefinite keep-alive (the maintenance instructions in the
+README say so). Decided: no other unload is tried, because the pinned API has no request that
+expires a runner without its manifest, and pulling or re-creating the model to unload it
+would write to the model store during maintenance; reply to overrule. The same `ppe` test
+captures this on the pinned build: a copy of the generation model, loaded, deleted, then
+sent the unload, answers 404 and stays listed until its keep-alive ends.
 
 ### 2.4 The `control` scope (#131)
 
@@ -602,9 +616,9 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
-| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
+| AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries, or one status would call unreadable (not UTF-8, a BOM, a name the request could not encode), is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
@@ -614,7 +628,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13); an `online` that succeeds awaits its probe before its send: when `fresh()` awaits a measurement, a cancellation still pending lands there whatever `send` would do (one `cancelled` line, `status: null`, nothing sent, the node online), and when it returns at once (a thread still held, a measurement past its give-up instant, a thread that can't start) the send rules above apply (S4c-3b); a line that can't be written while a cancellation propagates (the `cancelled` line, or an answer's with `client_write_failed`) is dropped and the task still ends cancelled (#301 F3) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
-| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`; the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
+| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`, with a model deleted while loaded answering the unload 404 and staying listed until its keep-alive ends (#306 F14); the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, the light reaches red and `/api/ps` is empty (a generation model and an embedding model); a restart stays offline; `online` → green | 19a, #133 |
 
 AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
 rather than that the node stays as it was. One is `online` refused after the rename,
