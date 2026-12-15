@@ -274,6 +274,9 @@ components:
             measured_at: { type: string, format: date-time }
           additionalProperties: false
         gpu_error: { type: string, description: set only when gpu is null }
+      if: { properties: { gpu: { type: object } } }
+      then: { not: { required: [gpu_error] } }
+      else: { required: [gpu_error] }
       additionalProperties: false
     AdminOfflineRequest:
       description: >

@@ -25,7 +25,6 @@ from harness import (
     probe_case,
     ready_gate,
     sampler_for,
-    timer_slack,
 )
 
 from seriatim_node import state
@@ -80,10 +79,11 @@ DEVICES = (device(0, 1000, 500, 300), device(1, 1000, 150, 50), device(2, 1000, 
 
 class Probe:
     """A measurement that counts its starts and, while `hold` is clear, blocks until it is
-    set (at most `WAIT_S`), then reports `devices` on NVIDIA."""
+    set (at most `hold_s`), then reports `devices` on NVIDIA."""
 
-    def __init__(self, devices: tuple[Device, ...] = DEVICES) -> None:
+    def __init__(self, devices: tuple[Device, ...] = DEVICES, hold_s: float = WAIT_S) -> None:
         self.devices = devices
+        self.hold_s = hold_s
         self.starts = 0
         self.started = threading.Event()
         self.hold = threading.Event()
@@ -92,7 +92,7 @@ class Probe:
     def __call__(self, deadline: float) -> Measured:
         self.starts += 1
         self.started.set()
-        self.hold.wait(WAIT_S)
+        self.hold.wait(self.hold_s)
         return Measured(
             "nvidia-smi", usable_bytes=900, basis="free_plus_ollama", devices=self.devices
         )
@@ -277,7 +277,7 @@ def test_online_answers_gpu_null_when_its_probe_times_out(fake_ollama, sidecar, 
     """A probe that passes its give-up instant: `gpu: null` with `capacity probe timed out`,
     within `timeout_s + GRACE_S`, and the node is online. The next `online` finds the thread
     held: `gpu: null` again, with no second probe."""
-    probe = Probe()
+    probe = Probe(hold_s=6 * WAIT_S)  # held well past both calls
     probe.hold.clear()
     timeout_s = 0.2
     car = sidecar(
@@ -295,7 +295,7 @@ def test_online_answers_gpu_null_when_its_probe_times_out(fake_ollama, sidecar, 
         doc = resp.json()
         contract_schemas["OnlineResult"].validate(doc)
         assert (doc["gpu"], doc["gpu_error"], doc["offline"]) == (None, TIMED_OUT, False)
-        assert took < timeout_s + GRACE_S + 1.0 + timer_slack()
+        assert took < timeout_s + GRACE_S + 1.0  # 1 s of scheduling margin
         held = post(car, ONLINE).json()
         assert (held["gpu"], held["gpu_error"]) == (None, TIMED_OUT)
         assert probe.starts == 1
@@ -391,6 +391,55 @@ def test_an_online_cancelled_while_its_probe_runs_logs_one_line(tmp_path, capsys
     assert sent == []
     assert switch.state.offline is False
     lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as29-cancel"]
-    assert [(d["method"], d["outcome"], d["status"]) for d in lines] == [
-        ("POST", "cancelled", None)
-    ]
+    assert [
+        (d["method"], d["outcome"], d["status"], d["level"], d["bytes_in"], d["bytes_out"])
+        for d in lines
+    ] == [("POST", "cancelled", None, "INFO", 0, 0)]
+
+
+class RaisingSampler:
+    """A sampler whose `fresh()` raises, as a bug in the probe path would."""
+
+    async def fresh(self) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+
+@pytest.mark.td("AS29")
+def test_online_still_answers_200_when_its_probe_path_raises(
+    fake_ollama, sidecar, contract_schemas
+):
+    """The change has committed before the probe, so an exception from it gives
+    `gpu: null` with `capacity probe failed: <type>`, never a lost answer."""
+    car = sidecar(fake_ollama.url, gate=ready_gate()[0], capacity=lambda s: RaisingSampler())
+    assert post(car, OFFLINE).status_code == 200
+    resp = post(car, ONLINE)
+    assert resp.status_code == 200
+    doc = resp.json()
+    contract_schemas["OnlineResult"].validate(doc)
+    assert (doc["offline"], doc["gpu"], doc["gpu_error"]) == (
+        False,
+        None,
+        "capacity probe failed: RuntimeError",
+    )
+
+
+@pytest.mark.td("AS29")
+def test_the_contract_pairs_gpu_error_with_a_null_gpu(contract_schemas):
+    """`gpu_error` comes with `gpu: null` and never with a `gpu`."""
+    import jsonschema
+
+    base = {
+        "offline": False,
+        "reason": None,
+        "since": None,
+        "changed_by": None,
+        "epoch": "0" * 32,
+        "revision": 0,
+    }
+    gpu = {"devices": [], "measured_at": "2026-12-15T06:00:00.000Z"}
+    schema = contract_schemas["OnlineResult"]
+    schema.validate({**base, "gpu": gpu})
+    schema.validate({**base, "gpu": None, "gpu_error": NO_PROBE})
+    for bad in ({**base, "gpu": gpu, "gpu_error": "x"}, {**base, "gpu": None}):
+        with pytest.raises(jsonschema.ValidationError):
+            schema.validate(bad)

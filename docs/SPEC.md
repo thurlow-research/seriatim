@@ -640,7 +640,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     any other. One measurement runs at a time: requests that arrive while it runs wait for
     it, and none starts a second, so a node measures at most once per 5 s however often
     status is polled. Every report carries `measured_at`, the moment its figures describe.
-  - **Status waits for it, but nothing else does.** Status reads Ollama (REQ-17) and the
+    The one exception is `online` (REQ-19a; TD-slice-4c §2.5, #134): it never takes the
+    cache, but a measurement that started after the call, still one at a time (it awaits a
+    measurement already running, then starts its own), and that report is cached like any
+    other. So repeated `online` calls measure each time.
+  - **Status and `online`'s 200 wait for it, but nothing else does.** Status reads Ollama (REQ-17) and the
     capacity at the same time, so it answers within the larger of
     `SERIATIM_NODE_HEALTH_PROBE_TIMEOUT_S` and the capacity's bound above, never their sum.
     No measurement happens at startup. Capacity is information: no probe outcome changes
@@ -660,7 +664,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   *Tests:* M1–M17 and K-CAP1, with the recorded probe fixtures (§8.1); CP1 (the settings), CP2 (status
   with a replayed probe), CP3 (the probe fixture in a real process); ST4 (the document
   against the contract, with a replayed `none` report); P12 (S4b: the real probes' `none` in
-  the PPE, with `default_num_ctx` configured, and the cache).
+  the PPE, with `default_num_ctx` configured, and the cache); TD-slice-4c §8: AS29
+  (`online`'s fresh measurement), AS30 (`other_used_bytes`).
 - **REQ-17. Loaded models and slots (slice S4a).** Status includes:
   - Ollama's `/api/ps` list, unchanged. If `/api/ps` fails or cannot be parsed, the field is
     `loaded_models: null` with `loaded_models_error`, never an empty list.
@@ -1607,12 +1612,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - 404 `NOT_FOUND` for an unknown node id;
     - 502 `UPSTREAM_UNAVAILABLE` when the connection fails, before anything is sent;
     - 502 `UPSTREAM_PROTOCOL_ERROR` when the call was sent but no HTTP answer arrives, as
-      after a 10 s timeout. The outcome is then **unknown**, because the sidecar may have
+      after a 10 s timeout (70 s for `online`, whose 200 waits for up to two capacity
+      probes on the node, each at most 30 s plus 1.5 s; REQ-19a, REQ-16). The outcome is then **unknown**, because the sidecar may have
       committed. The error says so, and the gateway answers at once: it does **not** wait
       for the status refresh it then starts in the background, itself bounded at 10 s.
       Re-sending is still safe, because the call is idempotent;
     - the sidecar's HTTP error, unchanged, when the sidecar answers with one;
-    - 502 `UPSTREAM_PROTOCOL_ERROR` when a 200 body is not a valid `AdminState`.
+    - 502 `UPSTREAM_PROTOCOL_ERROR` when a 200 body is not a valid `AdminState` (for
+      `offline`) or `OnlineResult` (for `online`, REQ-19a).
 
     It never retries on another node.
   - **No state of its own.** The sidecar is the source of truth, and the gateway persists

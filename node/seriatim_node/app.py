@@ -1012,7 +1012,10 @@ class _Dispatcher:
 
         sampler = self.capacity
         assert sampler is not None  # set at construction or by the lifespan
-        gpu, error = cap.gpu_view(await sampler.fresh())
+        try:
+            gpu, error = cap.gpu_view(await sampler.fresh())
+        except Exception as exc:  # the change has committed: it still gets its 200 and line
+            gpu, error = None, cap.probe_failed(exc)
         share = self.settings.other_use_warn_share
         for d in cap.over_share(gpu, share):
             self.log.event(
