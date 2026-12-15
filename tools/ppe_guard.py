@@ -1311,17 +1311,24 @@ def lifecycle_lock():
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
+    """Ollama's version, answered within `timeout`. The clock is read after each attempt, not
+    before it, so an answer received after the deadline is late and stops `up`, as
+    `wait_started`'s does (#298), whenever its request started. Each request's socket
+    operations time out at 5 s, which does not bound the request as a whole."""
     deadline = time.monotonic() + timeout
     while True:
+        answered = False
         try:
             with urllib.request.urlopen(f"{OLLAMA_URL}/api/version", timeout=5) as r:  # nosec B310 # fixed loopback URL
-                return json.load(r)["version"]
+                version = json.load(r)["version"]
+            answered = True
         except (urllib.error.URLError, OSError, ValueError, KeyError):
-            if time.monotonic() > deadline:
-                raise GuardError(
-                    f"Ollama did not answer on {OLLAMA_URL} within {timeout:g}s"
-                ) from None
-            time.sleep(2)
+            pass
+        if time.monotonic() > deadline:
+            raise GuardError(f"Ollama did not answer on {OLLAMA_URL} within {timeout:g}s")
+        if answered:
+            return version
+        time.sleep(2)
 
 
 STARTED_FORMAT = "{{.State.Status}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}"
@@ -1331,7 +1338,10 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
     """Wait, as `compose up --wait` did, for node-a's container, by the id `up` checked, to be
     running and, if its image has a health check, healthy (#284 F9). One that has stopped,
     is unhealthy or is still not ready at `timeout` stops `up`, and so does an inspect the
-    daemon stalls. A health check disabled (`NONE`) gives no health state, as no check."""
+    daemon stalls. A health check disabled (`NONE`) gives no health state, as no check.
+    Ready means seen ready by the deadline: an inspect that returns a ready state after it
+    (its subprocess deadline is the wait's end plus 30 s) is too late and stops `up` too,
+    even if the container was ready earlier (#298)."""
     deadline = time.monotonic() + timeout
     while True:
         out = run(
@@ -1339,12 +1349,18 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
             capture=True, until=deadline + 30,
         )  # fmt: skip
         status, _, health = out.rstrip("\r\n").partition("\t")
-        if status == "running" and health in ("", "healthy"):
-            return
         state = " ".join(s for s in (status, health) if s) or "unknown"
         if status not in ("running", "restarting") or health == "unhealthy":
             raise GuardError(f"node-a's container {container} is {state}, not ready")
-        if time.monotonic() > deadline:
+        late = time.monotonic() > deadline  # checked before a ready answer is taken (#298)
+        if status == "running" and health in ("", "healthy"):
+            if not late:
+                return
+            raise GuardError(
+                f"node-a's container {container} was not ready in {timeout:g}s: "
+                f"the inspect returned {state} only after the deadline"
+            )
+        if late:
             raise GuardError(
                 f"node-a's container {container} was not ready in {timeout:g}s: {state}"
             )

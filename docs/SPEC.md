@@ -3007,7 +3007,14 @@ command output, and never just says "tests pass".
       (with no other service, there is none), and node-a's last, by the container id it
       checked, never by a fresh lookup, so it stops if that container is gone or replaced,
       and waits, by that id, for it to run and, if its image has a health check, to be
-      healthy, as `compose up --wait` did; a service that depends on
+      healthy, as `compose up --wait` did, within the readiness wait of 120 s (each inspect's
+      subprocess deadline is the wait's end plus 30 s, enforced once its launch returns (a
+      launch that itself stalls is not cut short, so the first kill can come after the
+      deadline), after which it is killed and given up to 30 s more to exit, so a stalled
+      inspect can delay `up`'s report past both; a
+      ready state an inspect returns after the wait is late, and stops `up` as one never
+      ready does, as does Ollama's version received after the same wait for it); a
+      service that depends on
       node-a, by `depends_on` or `network_mode`, is refused, as `compose start` would start
       node-a with it, and so is any node-a dependency condition but `service_started`, as
       `compose start --wait`, not seeing node-a, would wait for a service completing
