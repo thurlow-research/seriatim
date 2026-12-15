@@ -739,11 +739,14 @@ def measurement(
 
 @dataclass
 class _Run:
-    """One measurement: its waiters' event, the instant they give up, and a flag its thread
-    sets when it ends, which holds even if the loop has closed and the hand-back never runs."""
+    """One measurement: its waiters' event, the instant they give up, the document they get,
+    and a flag its thread sets when it ends, which holds even if the loop has closed and the
+    hand-back never runs."""
 
     give_up: float
     number: int = 0  # 1, 2, 3, … in the order `_start` begins them (TD-slice-4c §2.5)
+    doc: dict[str, object] | None = None  # its sample, or its `TIMED_OUT`: never another's
+    timed_out: bool = False  # given up on (`_give_up`)
     done: anyio.Event = field(default_factory=anyio.Event)
     finished: threading.Event = field(default_factory=threading.Event)
 
@@ -830,6 +833,9 @@ class CapacitySampler:
                 await self._wait(run)
                 if self._running is run:
                     return self._give_up(run)
+                if run.timed_out:  # given up on, by another call or a late hand-back
+                    assert run.doc is not None
+                    return run.doc
                 continue
             return await self._new(self._clock())
 
@@ -854,8 +860,8 @@ class CapacitySampler:
         await self._wait(run)
         if self._running is run:
             return self._give_up(run)
-        assert self._cached is not None  # set by `_finish` or `_give_up` before `done`
-        return self._cached
+        assert run.doc is not None  # set by `_finish` or `_give_up` before `done`
+        return run.doc  # its own: a later `_store` may have replaced the cache since
 
     def _start(self, now: float) -> _Run | Exception:
         """A measurement in a thread of its own; the exception if no thread could start."""
@@ -893,7 +899,7 @@ class CapacitySampler:
         try:
             if self._running is run and self._clock() < run.give_up:
                 self._running = None
-                self._store(m, raised, run.number)
+                self._store(m, raised, run.number, run)
             elif self._running is run:  # late, with no `get` since: given up on, then ended
                 self._give_up(run)
                 self._held = None
@@ -905,12 +911,20 @@ class CapacitySampler:
     def _give_up(self, run: _Run) -> dict[str, object]:
         self._running = None
         self._held = run
-        return self._store(unavailable(TIMED_OUT), None)
+        try:
+            return self._store(unavailable(TIMED_OUT), None, 0, run)
+        finally:  # set with `run.doc`, before the log line: a timed-out run always has one
+            run.timed_out = run.doc is not None
 
-    def _store(self, m: Measured, raised: str | None, number: int = 0) -> dict[str, object]:
+    def _store(
+        self, m: Measured, raised: str | None, number: int = 0, run: _Run | None = None
+    ) -> dict[str, object]:
         """Caches `m`'s document as measurement `number`'s; 0 for one no measurement produced
-        (`TIMED_OUT`, a thread that could not start)."""
+        (`TIMED_OUT`, a thread that could not start). It is also `run`'s, set before the log
+        line, so its waiters get it even if logging raises."""
         doc = report(m, self._context, rfc3339(m.at if m.at is not None else self._wall()))
+        if run is not None:
+            run.doc = doc
         self._cached = doc
         self._cached_at = self._clock()
         self._cached_number = number

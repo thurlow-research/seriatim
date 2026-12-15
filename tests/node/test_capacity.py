@@ -517,6 +517,111 @@ def test_fresh_with_a_thread_that_cannot_start_is_a_failed_probe(monkeypatch):
     assert doc["error"] == "capacity probe failed: RuntimeError"
 
 
+@pytest.mark.td("AS29")
+def test_fresh_times_out_when_the_earlier_measurement_hands_back_late_before_it_resumes():
+    """Overseer F1 on 14a90b3: the earlier measurement ends after its give-up instant while
+    `fresh` still awaits it. `_finish` records the timeout and wakes the waiters; `fresh`
+    answers that timeout and starts no second probe (AS29)."""
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    clock = Clock()
+    s = sampler(measure, clock=clock)
+    got: dict[str, object] = {}
+
+    async def main() -> None:
+        async def status() -> None:
+            got["get"] = await s.get()
+
+        async def online() -> None:
+            got["fresh"] = await s.fresh()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(status)  # m1, begun before the call
+            await started(measure, 1)
+            tg.start_soon(online)  # awaits m1 (rule 3)
+            await settle()
+            clock.t += 100.0  # past m1's give-up instant; neither waiter has woken
+            gate.set()  # m1 hands back late
+
+    try:
+        anyio.run(main)
+    finally:
+        gate.set()
+    assert got["fresh"]["error"] == TIMED_OUT  # type: ignore[index]
+    assert got["get"]["error"] == TIMED_OUT  # type: ignore[index]
+    assert measure.calls == 1
+
+
+@pytest.mark.td("AS29")
+def test_fresh_times_out_when_another_call_gives_up_on_the_earlier_one_before_it_resumes():
+    """Overseer F1's second form: while `fresh` awaits the earlier measurement, a new `get()`
+    past its give-up instant gives up on it (the thread is held), and then it ends, clearing
+    the held mark before `fresh` resumes. `fresh` answers the timeout, with no second probe."""
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    clock = Clock()
+    s = sampler(measure, clock=clock)
+    got: dict[str, object] = {}
+
+    async def main() -> None:
+        async def online() -> None:
+            got["fresh"] = await s.fresh()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(s.get)  # m1, begun before the call
+            await started(measure, 1)
+            tg.start_soon(online)  # awaits m1 (rule 3)
+            await settle()
+            clock.t += 100.0  # past m1's give-up instant; neither waiter has woken
+            got["late get"] = await s.get()  # gives up on m1: held, its waiters still wait
+            gate.set()  # m1 ends: `_finish` clears the held mark and wakes them
+
+    try:
+        anyio.run(main)
+    finally:
+        gate.set()
+    assert got["late get"]["error"] == TIMED_OUT  # type: ignore[index]
+    assert got["fresh"]["error"] == TIMED_OUT  # type: ignore[index]
+    assert measure.calls == 1
+
+
+@pytest.mark.td("AS29")
+def test_a_joined_measurement_keeps_its_sample_when_a_later_start_failure_replaces_the_cache(
+    monkeypatch,
+):
+    """Overseer F2 on 14a90b3: `fresh` A joins m1; m1's sample is stored and A is queued to
+    resume; before it does, a later `fresh` B fails to start a thread and caches that
+    failure. A still returns m1's sample, not B's failure."""
+    refuse = False
+    start = threading.Thread.start
+
+    def maybe_refuse(self: threading.Thread) -> None:
+        if refuse:
+            raise RuntimeError("can't start new thread")
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", maybe_refuse)
+    s = sampler(Sequenced())
+    finish = s._finish
+    later: list[dict[str, object]] = []
+
+    def finish_then_fail(run: Any, m: Measured, raised: str | None) -> None:
+        nonlocal refuse
+        finish(run, m, raised)
+        if run.number == 1:  # m1 stored and A woken, but A hasn't resumed yet
+            refuse = True
+            b = s.fresh()  # runs to its failed start without awaiting
+            with pytest.raises(StopIteration) as stop:
+                b.send(None)
+            later.append(stop.value.value)
+
+    s._finish = finish_then_fail  # type: ignore[method-assign]
+    a = anyio.run(s.fresh)
+    assert later[0]["error"] == "capacity probe failed: RuntimeError"
+    assert s.last() is later[0]  # B's failure replaced the cache
+    assert mark(a) == "m1"
+
+
 # --- M14: the bound -------------------------------------------------------------------------------
 
 

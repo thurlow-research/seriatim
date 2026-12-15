@@ -314,6 +314,9 @@ the ID K-CAP1. Q16 is ruled (a): capacity is not redacted, so the contract stays
 
 #### The report
 
+S4c adds `Device.other_used_bytes`, other programs' memory on the device: see
+[TD-slice-4c §2.5](TD-slice-4c.md#25-reporting-other-programs-memory-134).
+
 ```python
 Source = Literal["nvidia-smi", "apple-metal", "none", "unavailable"]
 MIB = 1_048_576  # nvidia-smi and the wired limit give MiB (REQ-16); the only size constant
@@ -527,6 +530,10 @@ The selection is read at each measurement, from the host (so `which` is a `once`
 recorded and replayed like any other). The NVIDIA probe runs the path `which` returned.
 
 #### The sampler (REQ-16, "Freshness"; Q5, Q6)
+
+S4c adds `CapacitySampler.fresh()`, a measurement started after the call, and numbers
+the measurements: see
+[TD-slice-4c §2.5](TD-slice-4c.md#25-reporting-other-programs-memory-134).
 
 ```python
 class CapacitySampler:

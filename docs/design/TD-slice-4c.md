@@ -89,7 +89,7 @@ reply to overrule).
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
-| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
+| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged |
 | 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule) and the config tests |
 
 ## 2. Modules and functions
@@ -408,11 +408,17 @@ silent gap.
     - a running measurement numbered `n` or below is awaited within its `give_up`,
       because the sampler runs one probe thread at a time, and then the rules are tried
       again. If it passes its `give_up`, it is given up on as `get()` does (`_give_up`),
-      so the thread is held;
+      so the thread is held. If it was given up on while awaited (by another call, or
+      by its own late hand-back, which `_finish` records as the timeout), `fresh()` returns
+      that `TIMED_OUT` and starts no second probe;
     - a held thread gives the `TIMED_OUT` document, as `get()` does, and `online` answers
       `gpu: null` with `gpu_error`;
     - otherwise a new measurement starts, as in `get()`. A thread that can't start gives
       its failure document.
+  - **Each run keeps its own document.** `_Run` holds the document its waiters get: its
+    sample, set by `_store` before the log line, or its `TIMED_OUT`. A joined call returns
+    that, not the cache, which a later call may have replaced (a thread that could not
+    start) before the joined call resumes.
   - **The bound:** the wait is at most two of the probe's `timeout_s + GRACE_S`, one for
     the earlier measurement and one for the new one.
   - **Unchanged:** `fresh()`'s result is cached by `_store`, so a `get()` within 5 s
