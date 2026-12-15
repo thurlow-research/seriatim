@@ -4834,9 +4834,21 @@ def test_l3_httpx_would_log_the_query(fake_ollama, sidecar, caplog, monkeypatch)
 # --- S1-13: HL8, health under load ---------------------------------------------------------
 
 HEALTH_LOAD = 200  # concurrent health requests (TD §8.3 HL8)
-# health_probe_timeout_s while Ollama stalls: the default. It must exceed twice the bound, so
-# that the handler check below still fails a probe that waits for another's budget (#289).
+# health_probe_timeout_s while Ollama stalls: the default. It must be at least four times the
+# bound, so that both checks below still fail a probe that waits for another's budget: twice
+# for the handler check, four times for the client check (#289, #299).
 HL8_PROBE_S = 2.0
+
+
+def _hl8_stalled_limits(bound: float) -> tuple[float, float]:
+    """HL8's stalled-case limits for a timing bound: (handler, client), both strict. The
+    handler gets the probe's budget plus twice the bound, as the 200 resume together on one
+    event loop when it gives up (#289). The client gets one bound more, for the event loop's
+    queue of 200 responses, and no more than that: it is the check that still rejects a probe
+    that waited for another's budget when its handler started late in the burst (#299)."""
+    return HL8_PROBE_S + 2 * bound, HL8_PROBE_S + 3 * bound
+
+
 # While Ollama answers, every probe queues for the health client's one connection, and its
 # budget includes that wait (§3.4). A slow runner takes far longer per probe than a local
 # loopback, so the budget is set well beyond the queue: the case shows that load alone never
@@ -4939,21 +4951,41 @@ def test_hl8_health_under_load_while_ollama_stalls(
         health_validator.validate(doc)
         assert doc == {"status": "degraded", "reasons": ["ollama_unreachable"]}
     # Each one is answered within the probe's budget plus twice the bound, timed in the
-    # sidecar from the handler's start (see TD "Details fixed by the code (S1-13)"). All 200
-    # resume together on one event loop when the probe gives up, so the last waits its turn:
-    # 0.69 s past the budget on a macOS runner (#289). A probe that waited for another's
-    # budget would take 2 * HL8_PROBE_S less its start offset (ms in the burst), so it still
-    # fails while HL8_PROBE_S exceeds 2 * TIMING_BOUND_S.
+    # sidecar from the handler's start (see TD "Details fixed by the code (S1-13)"). The 200
+    # probes' deadlines fall together, as the handlers start ms apart, so all 200 resume at
+    # once on one event loop and the last waits its turn: 0.69 s past the budget on a macOS
+    # runner (#289). A probe that waited for another's budget would take 2 * HL8_PROBE_S less
+    # its start offset in the burst, so this check fails it while that offset is small.
+    handler_limit, client_limit = _hl8_stalled_limits(TIMING_BOUND_S)
     assert len(handled) == HEALTH_LOAD
-    assert max(handled) < HL8_PROBE_S + 2 * TIMING_BOUND_S, max(handled)
-    # From the client, the event loop's queue for 200 requests at once comes on top, but no
-    # probe ever waits for another's budget: that would take 200 of them.
-    assert max(elapsed for _, _, elapsed, _ in health) < 2 * HL8_PROBE_S + TIMING_BOUND_S
+    assert max(handled) < handler_limit, max(handled)
+    # From the client, the event loop's queue for 200 requests at once comes on top: one bound
+    # more. A probe that waited for another's budget ends about 2 * HL8_PROBE_S after its
+    # write, wherever its handler started, so this check fails it (see the test below).
+    slowest = max(elapsed for _, _, elapsed, _ in health)
+    assert slowest < client_limit, (slowest, max(handled))
     assert chat["status"] == 200  # a gated request is served meanwhile,
     # before any stalled probe gave up. Both are timed in the sidecar, so the client's own
     # queue for 200 responses doesn't count (#105).
     assert len(chat_served) == 1
     assert chat_served[0] < min(handled_at)
+
+
+@pytest.mark.td("HL8")
+@pytest.mark.parametrize("bound", [0.1, 0.5], ids=["local", "ci"])
+def test_hl8_limits_fail_a_probe_that_waited_for_another(bound):
+    """HL8's stalled limits still fail a probe that waited out another probe's budget (#299).
+    Its handler starts `offset` into the burst and returns 2 * HL8_PROBE_S after the first
+    probe began, so it takes 2 * HL8_PROBE_S - offset. From the client, whose write came at
+    most a bound after the first probe began (the writes are ms apart), it takes at least
+    2 * HL8_PROBE_S - bound. The handler check fails it while the offset is small, and the
+    client check fails it at every offset, as 1.1 s into the burst on CI (4 s, 2.9 s). This
+    is arithmetic on the limits, a guard against changing HL8_PROBE_S or the bound; the
+    stalled test above is the behaviour test."""
+    handler_limit, client_limit = _hl8_stalled_limits(bound)
+    assert 2 * HL8_PROBE_S - 0.01 >= handler_limit  # a waiter that started in the first 10 ms
+    assert 2 * HL8_PROBE_S - bound >= client_limit  # a waiter that started at any offset
+    assert handler_limit < client_limit
 
 
 @pytest.mark.td("HL8")

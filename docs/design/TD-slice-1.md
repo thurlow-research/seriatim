@@ -691,16 +691,23 @@ far.
     listen backlog is 128), then each sends its request at once. The test raises
     `RLIMIT_NOFILE` on POSIX.
   - **Stalled.** `health_probe_timeout_s` is 2 s, the default. "Within the timeout plus twice
-    the bound" is timed in the sidecar, from the health handler's start to its response. When
-    the probe gives up, all 200 handlers resume together on one event loop and finish in
-    turn, so the last can trail the timeout by more than one bound: 0.69 s on a macOS runner,
+    the bound" is timed in the sidecar, from the health handler's start to its response. The
+    200 probes' deadlines fall together, as the handlers start ms apart, so all 200 resume at
+    once on one event loop and finish in turn, and the last can trail the timeout by more than
+    one bound: 0.69 s on a macOS runner,
     against 0.5 s (#289). The timeout plus twice the bound (3 s on CI, 2.2 s locally) still
     fails a probe that waits for another's budget: that takes twice the timeout less its
     start offset in the burst, a few ms, so about 4 s. This is why the timeout is 2 s, not
-    1 s: at 1 s such a probe would take just under 2 s and pass CI's 2 s. From the client, the
+    1 s: at 1 s such a probe would take just under 2 s and pass CI's 2 s. The client check
+    below needs the timeout to be at least four times the bound, and 2 s is exactly that on
+    CI. From the client, the
     event loop's queue for 200 requests at once comes on top: about 0.1 s locally, and more on
-    a slow runner. That isn't the probe's time, so the client-side check is looser: every
-    answer within twice the timeout plus the bound. No probe waits for another's budget.
+    a slow runner. That isn't the probe's time, so the client-side check allows one bound
+    more: every answer within the timeout plus three times the bound (3.5 s on CI, 2.3 s
+    locally). It allows no more than that, because it is the check that fails a waiting probe
+    whose handler started late in the burst: say 1.1 s in on CI, so the handler takes 2.9 s
+    and passes, but the client, whose write came ms after the first probe began, waits about
+    4 s (#299). A unit test checks both limits against such a probe, for both bounds.
     "A gated `/api/chat` sent meanwhile gets 200" is checked in the sidecar too: the
     dispatcher finishes the chat before any health handler returns. Timed from the client,
     the chat can lose by a few ms to the client's own queue on a slow runner (#105).
