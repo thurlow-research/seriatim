@@ -265,7 +265,6 @@ def test_online_on_apple_a_failed_probe_and_no_probe(
         assert doc["gpu_error"] == error
 
 
-@pytest.mark.td("AS29")
 @pytest.mark.td("AS23")
 def test_the_running_apps_unloader_waits_for_its_own_sampler_to_show_the_gpu_free(
     fake_ollama, sidecar
@@ -284,6 +283,7 @@ def test_the_running_apps_unloader_waits_for_its_own_sampler_to_show_the_gpu_fre
     assert (doc["light"], doc["light_reason"]) == ("yellow", "unloading models")
 
 
+@pytest.mark.td("AS29")
 def test_online_measures_after_the_commit_though_status_just_cached_a_sample(
     fake_ollama, sidecar, contract_schemas
 ):
