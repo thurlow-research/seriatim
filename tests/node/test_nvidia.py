@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from harness import drop_other_used
 
 from seriatim_node.capacity import (
     TIMED_OUT,
@@ -194,8 +195,11 @@ def measure(
 
 
 def doc(m: Measured) -> dict[str, object]:
+    """The report without its context settings, as a case's `expected` holds it: each
+    device's `other_used_bytes` (TD-slice-4c AS30) is checked against its rule here and then
+    dropped, since the recorded cases predate it."""
     d = report(m, Context(), "unused")
-    return {k: v for k, v in d.items() if k not in CONTEXT_KEYS}
+    return {k: v for k, v in drop_other_used(d).items() if k not in CONTEXT_KEYS}
 
 
 def with_attempt(rec: Recording, i: int, **calls: Any) -> Recording:

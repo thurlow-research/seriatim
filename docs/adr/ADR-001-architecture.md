@@ -1113,7 +1113,7 @@ components:
           type: array
           items:
             type: object
-            required: [index, uuid, name, total_bytes, used_bytes, free_bytes, ollama_used_bytes, usable_bytes, basis]
+            required: [index, uuid, name, total_bytes, used_bytes, free_bytes, ollama_used_bytes, other_used_bytes, usable_bytes, basis]
             properties:
               index: { type: integer, minimum: 0 }
               uuid: { type: string, description: as reported by nvidia-smi (sanitised in fixtures) }
@@ -1122,6 +1122,7 @@ components:
               used_bytes: { type: integer, minimum: 0 }
               free_bytes: { type: integer, minimum: 0 }
               ollama_used_bytes: { type: [integer, 'null'], minimum: 0, description: attributed (free_plus_ollama), credited from /api/ps (free_plus_ps), or null (free_only) }
+              other_used_bytes: { type: [integer, 'null'], minimum: 0, description: 'other programs: used_bytes less ollama_used_bytes, floored at 0; null where ollama_used_bytes is null (#134)' }
               usable_bytes: { type: integer, minimum: 0 }
               basis: { type: string, enum: [free_plus_ollama, free_plus_ps, free_only] }
             additionalProperties: false

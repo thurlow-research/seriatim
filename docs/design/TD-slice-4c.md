@@ -84,13 +84,13 @@ reply to overrule).
 | 3 | `node/seriatim_node/auth.py` | `Scope.CONTROL` and the internal `Scope.ANY_KEY`; `allows` gains their rules (§2.4); `Keyring.__init__`'s scope check and `SCOPES` accept `control` |
 | 4 | `node/seriatim_node/gate.py` | the two switch routes in the `control` scope; `/seriatim/status` needs `ANY_KEY` (§2.4); `Gate.quiet()` (§2.3) |
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
-| 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed; `other_used_bytes` per device |
+| 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
 | 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
-| 11 | `node/seriatim_node/capacity.py` | `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py` and the config tests |
+| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number, and `_Run` its own document; `get()` unchanged |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule) and the config tests |
 
 ## 2. Modules and functions
 
@@ -337,7 +337,7 @@ on `POST /api/embed` with `{"model": <name>, "input": [], "keep_alive": 0}`. It 
 client request: it never passes the gate, never takes a slot and is not logged as an access
 line (it is logged at `INFO` as `unload model=<name> result=<…>`). Whether both forms
 unload every model type on the supported Ollama build is checked in the PPE (P13) and by a
-capture before S4c-3 relies on it (#133's recommendation, point 4). The capture also checks
+capture before S4c-3c relies on it (#133's recommendation, point 4). The capture also checks
 the two ways the `/api/embed` form could mislead: an empty input that returns before it
 reaches Ollama's scheduler (so unloads nothing), and a model already gone that is loaded
 just to be unloaded. A model type neither form unloads is a finding for this TD, not a
@@ -382,7 +382,7 @@ silent gap.
   measures only when asked, so its last sample can be hours old and taken before the
   other program started, which is the case #134 exists for. The commit is not delayed;
   only the 200 waits for the probe. Reply to overrule.
-- **`CapacitySampler.fresh()`** (new in `capacity.py`, S4c-3) returns the document of a
+- **`CapacitySampler.fresh()`** (new in `capacity.py`, S4c-3a) returns the document of a
   measurement that started after the call. `get()` can't do this: it returns the cached
   document for up to 5 s and joins a measurement already running, either of which may
   have started before the commit.
@@ -408,11 +408,17 @@ silent gap.
     - a running measurement numbered `n` or below is awaited within its `give_up`,
       because the sampler runs one probe thread at a time, and then the rules are tried
       again. If it passes its `give_up`, it is given up on as `get()` does (`_give_up`),
-      so the thread is held;
+      so the thread is held. If it was given up on while awaited (by another call, or
+      by its own late hand-back, which `_finish` records as the timeout), `fresh()` returns
+      that `TIMED_OUT` and starts no second probe;
     - a held thread gives the `TIMED_OUT` document, as `get()` does, and `online` answers
       `gpu: null` with `gpu_error`;
     - otherwise a new measurement starts, as in `get()`. A thread that can't start gives
       its failure document.
+  - **Each run keeps its own document.** `_Run` holds the document its waiters get: its
+    sample, set by `_store` before the log line, or its `TIMED_OUT`. A joined call returns
+    that, not the cache, which a later call may have replaced (a thread that could not
+    start) before the joined call resumes.
   - **The bound:** the wait is at most two of the probe's `timeout_s + GRACE_S`, one for
     the earlier measurement and one for the new one.
   - **Unchanged:** `fresh()`'s result is cached by `_store`, so a `get()` within 5 s
@@ -526,13 +532,13 @@ Each lands in the PR whose code it describes (docs with code):
 - **REQ-19a:** a missing state directory is recovered by the install step, not by a write,
   in production (S4c-1, §2.1); the ownership check's rule (S4c-1); the no-op rule after
   `FailedAfter` (S4c-2); the traffic light, the unload on offline and its re-check,
-  `cleared_at` (S4c-3); the `control` scope on the switch (S4c-2a).
+  `cleared_at` (S4c-3c); the `control` scope on the switch (S4c-2a).
 - **REQ-12b, REQ-57, REQ-58 (the PPE's part):** the PPE's state volume and its
   `init-state` (S4c-1).
 - **REQ-5, REQ-14, §6.1a:** the `control` scope and its column (S4c-2a).
 - **REQ-7:** the sidecar's own unload requests to Ollama are named, and are not client
-  bodies (S4c-3).
-- **REQ-16, REQ-17:** `other_used_bytes`; the `online` response's `gpu` (S4c-3).
+  bodies (S4c-3c).
+- **REQ-16, REQ-17:** `other_used_bytes` (S4c-3a); the `online` response's `gpu` (S4c-3b).
 - **REQ-23's settings rows:** the three settings of §6, each with the PR that reads it.
   §7.9 (repository settings) needs no change.
 - **ADR-001 §10's S4c row:** the added test IDs (AS21–AS34, P13), in S4c-4.
@@ -606,10 +612,14 @@ Each PR branches from `main`; none is stacked.
 | S4c-2a | the `control` scope (§2.4): `Scope.CONTROL` and `ANY_KEY`, `allows`, the keyring, `[[keys]]` and `keygen --scope control`, status needing any key, the 403 naming the scope a route needs, the contract's scope values, REQ-5, REQ-14 and §6.1a, §6.2's text; AS21's part that needs no switch route (a `control` key refused on every Ollama route, reading status and health) is tested here under AS22 | AS22 |
 | S4c-2b | `admin.py`'s switch alone (§2.2, no unloader yet), REQ-19a's SPEC text for it | AS4, AS6, AS14, AS15, AS17; the switch's half of AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
-| S4c-3 | the light, the unloader, `other_used_bytes`, `CapacitySampler.fresh` and the `online` report, the two remaining settings, their SPEC text | AS23–AS30, AS34 (its settings part) |
+| S4c-3a | `other_used_bytes` in the report, the contract and REQ-16's text; `CapacitySampler.fresh` and its measurement numbers (§2.5) | AS30; AS29's sampler half |
+| S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
+| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text | AS23–AS28; completes AS34 (its re-check part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
-An ID split between two PRs (AS34) is marked by the first and completed by the second. In
+An ID split between PRs is marked by each PR that tests a part of it and completed only by
+the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the
+state directory) and S4c-3b (the share), and completed by S4c-3c (the re-check). In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
 
@@ -623,6 +633,17 @@ directory the ownership check refuses), AS10 and AS11 (the startup half through 
 lifespan: a missing file, a bad file and a `since` the contract refuses each start the
 node offline, and status's `admin_state` meets the contract) and AS33 (the route's
 `rejected`, `ok`, `internal_error` and `cancelled` lines). The rows above give the split.
+
+**S4c-3 is split in three** (Decided, reply to overrule), each PR well under `pr-size`:
+S4c-3a and S4c-3b deliver #134 (other programs' memory), S4c-3c #133 (the light and the
+unload). S4c-3a marks AS30 and AS29's sampler half: `fresh()` measures after the call
+though the cache is unexpired, awaits a measurement begun before it and then takes its
+own, times out with no second probe when that one passes its `give_up` or a thread is
+held, and shares a new probe only between calls that read the same number, never two
+probes at once; a later `get()` returns its sample. S4c-3b completes AS29 through the
+`online` route. The recorded probe cases' `expected` documents predate
+`other_used_bytes`: the tests check each device's figure against §2.5's rule and drop it
+before comparing, rather than rewrite every recorded case (Decided, reply to overrule).
 
 **S4c-2c's prep** (PR #243, split from #237 for `pr-size`; Decided, reply to overrule)
 lands first: the switch's ownership re-check before and after every write (#237 F1, #243
