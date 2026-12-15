@@ -809,8 +809,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Going online** sets `offline: false` and `reason: null`, with `since` and
       `changed_by` recording that change.
     - **`online` reports the GPU** (#134; TD-slice-4c §2.5). After the commit point, or
-      once a no-op is decided, `online` takes a capacity measurement (REQ-16) that starts
-      after the call, never a cached sample, and its 200 carries `gpu`: per device
+      once a no-op is decided, `online` reports a capacity measurement (REQ-16) that
+      started after the call, never one that started before it. That may be a cached
+      report, or one already running, from a measurement that started after the call
+      (REQ-16's eligibility rule). Its 200 carries `gpu`: per device
       `index`, `other_used_bytes` and `total_bytes`, and the sample's `measured_at`. On
       Apple `gpu.devices` is empty (REQ-16). A probe that fails or times out, or a node
       with no capacity probe, gives `gpu: null` with `gpu_error`. The commit is not
@@ -1616,9 +1618,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Success only after confirmation.** The gateway returns 200, with the sidecar's
     `AdminState` and the node id, only after the sidecar has answered 200. For `online`
     the sidecar answers `OnlineResult` (REQ-19a): the gateway validates it as such, then
-    takes its six `AdminState` fields (`offline`, `reason`, `since`, `changed_by`, `epoch`,
-    `revision`) for both its observation and its own 200's `admin_state`, and drops `gpu`
-    and `gpu_error`, so the gateway's 200 keeps one shape for both routes. It returns:
+    takes every field that contract `AdminState` defines (today `offline`, `reason`,
+    `since`, `changed_by`, `epoch` and `revision`; S4c-3c adds the light fields) for both
+    its observation and its own 200's `admin_state`, and drops only `gpu` and
+    `gpu_error`, so the gateway's 200 keeps one shape for both routes. It returns:
     - 404 `NOT_FOUND` for an unknown node id;
     - 502 `UPSTREAM_UNAVAILABLE` when the connection fails, before anything is sent;
     - 502 `UPSTREAM_PROTOCOL_ERROR` when the call was sent but no HTTP answer arrives, as

@@ -395,7 +395,7 @@ components:
     NodeAdminResult:
       description: >
         The sidecar confirmed the change (SPEC REQ-42a). For online, the gateway validates the
-        sidecar's OnlineResult and admin_state is its six AdminState fields; gpu and gpu_error
+        sidecar's OnlineResult and admin_state is every field AdminState defines; only gpu and gpu_error
         are dropped.
       content:
         application/json:
