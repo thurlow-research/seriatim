@@ -690,12 +690,14 @@ far.
   - **Connections.** The 200 connections are opened one at a time before the burst (macOS's
     listen backlog is 128), then each sends its request at once. The test raises
     `RLIMIT_NOFILE` on POSIX.
-  - **Stalled.** `health_probe_timeout_s` is 1 s. "Within the timeout plus twice the bound" is
-    timed in the sidecar, from the health handler's start to its response. When the probe
-    gives up, all 200 handlers resume together on one event loop and finish in turn, so the
-    last can trail the timeout by more than one bound: 0.69 s on a macOS runner, against
-    0.5 s (#289). Twice the bound (2 s on CI, 1.2 s locally) still fails a probe that waits
-    for another's budget, which takes at least twice the timeout. From the client, the
+  - **Stalled.** `health_probe_timeout_s` is 2 s, the default. "Within the timeout plus twice
+    the bound" is timed in the sidecar, from the health handler's start to its response. When
+    the probe gives up, all 200 handlers resume together on one event loop and finish in
+    turn, so the last can trail the timeout by more than one bound: 0.69 s on a macOS runner,
+    against 0.5 s (#289). The timeout plus twice the bound (3 s on CI, 2.2 s locally) still
+    fails a probe that waits for another's budget: that takes twice the timeout less its
+    start offset in the burst, a few ms, so about 4 s. This is why the timeout is 2 s, not
+    1 s: at 1 s such a probe would take just under 2 s and pass CI's 2 s. From the client, the
     event loop's queue for 200 requests at once comes on top: about 0.1 s locally, and more on
     a slow runner. That isn't the probe's time, so the client-side check is looser: every
     answer within twice the timeout plus the bound. No probe waits for another's budget.

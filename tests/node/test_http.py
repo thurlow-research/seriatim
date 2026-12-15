@@ -4834,7 +4834,9 @@ def test_l3_httpx_would_log_the_query(fake_ollama, sidecar, caplog, monkeypatch)
 # --- S1-13: HL8, health under load ---------------------------------------------------------
 
 HEALTH_LOAD = 200  # concurrent health requests (TD §8.3 HL8)
-HL8_PROBE_S = 1.0  # health_probe_timeout_s while Ollama stalls
+# health_probe_timeout_s while Ollama stalls: the default. It must exceed twice the bound, so
+# that the handler check below still fails a probe that waits for another's budget (#289).
+HL8_PROBE_S = 2.0
 # While Ollama answers, every probe queues for the health client's one connection, and its
 # budget includes that wait (§3.4). A slow runner takes far longer per probe than a local
 # loopback, so the budget is set well beyond the queue: the case shows that load alone never
@@ -4940,7 +4942,8 @@ def test_hl8_health_under_load_while_ollama_stalls(
     # sidecar from the handler's start (see TD "Details fixed by the code (S1-13)"). All 200
     # resume together on one event loop when the probe gives up, so the last waits its turn:
     # 0.69 s past the budget on a macOS runner (#289). A probe that waited for another's
-    # budget would still fail, as that takes at least 2 * HL8_PROBE_S.
+    # budget would take 2 * HL8_PROBE_S less its start offset (ms in the burst), so it still
+    # fails while HL8_PROBE_S exceeds 2 * TIMING_BOUND_S.
     assert len(handled) == HEALTH_LOAD
     assert max(handled) < HL8_PROBE_S + 2 * TIMING_BOUND_S, max(handled)
     # From the client, the event loop's queue for 200 requests at once comes on top, but no
