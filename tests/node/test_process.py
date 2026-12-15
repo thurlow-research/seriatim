@@ -28,6 +28,7 @@ from harness import (
     Hold,
     SidecarProcess,
     closed_port,
+    drop_other_used,
     fixture_file,
     probe_case,
     probe_fixture_file,
@@ -466,6 +467,7 @@ def test_cp3_a_fixture_reports_its_capacity(fake_ollama, sidecar_process, tmp_pa
     capacity = _capacity(car)
     probes = Path(__file__).resolve().parents[1] / "fixtures" / "probes"
     expected = json.loads((probes / file).read_text(encoding="utf-8"))["cases"][name]["expected"]
+    capacity = drop_other_used(capacity)  # checked by its rule; `expected` predates it (AS30)
     assert {k: capacity[k] for k in expected} == expected
     assert capacity["default_num_ctx"] == 2048
 

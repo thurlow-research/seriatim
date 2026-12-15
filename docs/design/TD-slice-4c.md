@@ -84,13 +84,13 @@ reply to overrule).
 | 3 | `node/seriatim_node/auth.py` | `Scope.CONTROL` and the internal `Scope.ANY_KEY`; `allows` gains their rules (§2.4); `Keyring.__init__`'s scope check and `SCOPES` accept `control` |
 | 4 | `node/seriatim_node/gate.py` | the two switch routes in the `control` scope; `/seriatim/status` needs `ANY_KEY` (§2.4); `Gate.quiet()` (§2.3) |
 | 5 | `node/seriatim_node/proxy.py` | the admin check first in the synchronous refusal step (§3) |
-| 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed; `other_used_bytes` per device |
+| 6 | `node/seriatim_node/status.py` | `admin_state` from `AdminSwitch`, redacted for `infer` and `control` keys; `STAGED_ADMIN_STATE` removed |
 | 7 | `node/seriatim_node/app.py` | health's `offline` (`NODE_OFFLINE` and its `refused` gate value exist since S1); the switch's startup read before admission; the switch routes (§2.6); `init-state` and `keygen --scope control` in the CLI; the unload worker in the app's task group |
 | 8 | `node/seriatim_node/config.py` | `SERIATIM_NODE_STATE_DIR` (test mode only), `SERIATIM_NODE_UNLOAD_RECHECK_S`, `SERIATIM_NODE_OTHER_USE_WARN_SHARE`; `KeyConfig`'s scope accepts `control` |
 | 9 | `contract/openapi.yaml` | `AdminState` (`light`, `light_reason`, `cleared_at`), the `control` scope and `x-seriatim-scope` on status and the switch routes, `OnlineResult`, `other_used_bytes` |
 | 10 | `ppe/` | a state volume per node, and `ppe up` runs `init-state` when it creates one, or finishes one an interrupted or failed `up` left (S4c-1; #250); P13 (S4c-4) |
-| 11 | `node/seriatim_node/capacity.py` | `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
-| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py` and the config tests |
+| 11 | `node/seriatim_node/capacity.py` | `Device.other_used_bytes`, in the report per device (§2.5); `CapacitySampler.fresh()`: a sample whose measurement started after the call (§2.5); measurements numbered, `_Run` and the cache carry the number; `get()` unchanged |
+| 12 | tests (§8) | `tests/node/test_state.py` and `tests/node/test_admin.py` (new), additions to `test_http_auth.py`, `test_http_status.py`, `test_capacity.py` (AS29's sampler half, AS30), `harness.py` (`other_used`, `drop_other_used`, `kcap1`'s rule) and the config tests |
 
 ## 2. Modules and functions
 

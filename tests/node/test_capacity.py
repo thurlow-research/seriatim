@@ -290,6 +290,15 @@ async def settle() -> None:
     await anyio.sleep(0.05)
 
 
+async def started(measure: Sequenced, calls: int) -> None:
+    """Until `calls` measurements have started (a thread's wake-up and start can outlast a
+    fixed pause on a loaded runner), then a settle, so a further start would show."""
+    with anyio.fail_after(WAIT_S):
+        while measure.calls < calls:
+            await anyio.sleep(0.01)
+    await settle()
+
+
 @pytest.mark.td("AS29")
 def test_fresh_measures_though_the_cache_is_unexpired_and_get_then_returns_its_sample():
     measure = Sequenced()
@@ -321,7 +330,7 @@ def test_fresh_awaits_a_measurement_started_before_it_then_takes_its_own():
             await settle()
             assert measure.calls == 1  # no second thread beside m1
             gates[0].set()
-            await settle()
+            await started(measure, 2)
             assert measure.calls == 2
             gates[1].set()
 
@@ -381,7 +390,7 @@ def test_two_fresh_calls_that_read_the_same_number_share_one_new_probe():
             tg.start_soon(online)
             await settle()
             gates[0].set()
-            await settle()
+            await started(measure, 2)
             assert measure.calls == 2  # one new probe for both
             gates[1].set()
 
@@ -412,7 +421,7 @@ def test_a_fresh_call_after_anothers_new_probe_started_awaits_it_then_takes_its_
             await settle()
             assert measure.calls == 1
             gates[0].set()
-            await settle()
+            await started(measure, 2)
             assert measure.calls == 2
             gates[1].set()
 
@@ -438,7 +447,7 @@ def test_a_fresh_probe_that_passes_its_own_give_up_times_out(quick):
 
 
 @pytest.mark.td("AS29")
-def test_fresh_gives_up_at_once_on_a_running_measurement_already_past_its_give_up(quick):
+def test_fresh_on_a_running_measurement_already_past_its_give_up_times_out_at_once(quick):
     gate = threading.Event()
     measure = Sequenced([gate])
     s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
@@ -449,13 +458,53 @@ def test_fresh_gives_up_at_once_on_a_running_measurement_already_past_its_give_u
             await settle()
             tg.cancel_scope.cancel()  # its only waiter goes; the run is not given up on
         await anyio.sleep(0.35)  # past the give-up instant
-        return await s.fresh()
+        t0 = time.perf_counter()
+        doc = await s.fresh()
+        assert time.perf_counter() - t0 < TIMING_BOUND_S
+        return doc
 
     try:
         assert anyio.run(main)["error"] == TIMED_OUT
         assert measure.calls == 1
     finally:
         gate.set()
+
+
+@pytest.mark.td("AS29")
+def test_fresh_returns_a_cached_sample_numbered_above_its_call_without_measuring_again():
+    """Rule 1: while `fresh` awaits an earlier measurement, a newer one (started after its
+    call) finishes and is cached first; `fresh` returns that one and starts no other."""
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    s = sampler(measure, clock=time.perf_counter, max_age_s=0.0)
+    wait = s._wait
+    newer: list[object] = []
+
+    async def then_measure(run: Any) -> None:
+        await wait(run)
+        if run.number == 1:  # m1 has ended: m2 starts after the call and is cached first
+            newer.append(mark(await s.get()))
+
+    got: list[object] = []
+
+    async def main() -> None:
+        async def online() -> None:
+            got.append(mark(await s.fresh()))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(s.get)  # m1, begun before the call; it already awaits m1
+            await settle()
+            s._wait = then_measure  # type: ignore[method-assign]  # `fresh`'s waits only
+            tg.start_soon(online)  # awaits m1 (rule 3)
+            await settle()
+            gate.set()
+
+    try:
+        anyio.run(main)
+    finally:
+        gate.set()
+    assert newer == ["m2"] and got == ["m2"]
+    assert measure.calls == 2
 
 
 @pytest.mark.td("AS29")
