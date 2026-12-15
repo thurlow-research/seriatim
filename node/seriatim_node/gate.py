@@ -353,3 +353,13 @@ class Gate:
 
     def any_stuck(self) -> bool:
         return any(s.state is SlotState.STUCK for s in self._slots)
+
+    def quiet(self) -> bool:
+        """No slot held or draining, the startup quarantine included (TD-slice-4c §2.3). A
+        stuck slot does not count, so it never blocks the unload. Read-only apart from
+        expiring drains, as `slots()` does."""
+        now = self._clock()
+        self._expire(now)
+        if now < self._starting_until:
+            return False
+        return not any(s.state in (SlotState.HELD, SlotState.DRAINING) for s in self._slots)

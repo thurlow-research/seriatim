@@ -579,6 +579,9 @@ def test_the_contract_pairs_gpu_error_with_a_null_gpu(contract_schemas):
         "changed_by": None,
         "epoch": "0" * 32,
         "revision": 0,
+        "light": "green",
+        "light_reason": None,
+        "cleared_at": None,
     }
     gpu = {"devices": [], "measured_at": "2026-12-15T06:00:00.000Z"}
     schema = contract_schemas["OnlineResult"]

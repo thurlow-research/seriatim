@@ -23,7 +23,7 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,8 +31,10 @@ from typing import Any
 
 import anyio
 import anyio.to_thread
+import httpx
 
 from seriatim_node import state as st
+from seriatim_node.gate import Gate
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +80,39 @@ def _rfc3339(t: float) -> str:
     return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# TD-slice-4c §6: constants, not settings.
+QUIET_POLL_S = 1.0
+UNLOAD_CONFIRM_S = 15.0
+UNLOAD_TIMEOUT_S = 10.0
+
+JOBS_FINISHING = "jobs finishing"
+SLOT_STUCK = "slot stuck"
+UNLOADING_MODELS = "unloading models"
+
+
+class UnloadError(Exception):
+    """An unload or a `/api/ps` read failed, or a model stayed listed past
+    `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
+
+
+@dataclass(frozen=True)
+class Light:
+    """The traffic light (TD-slice-4c §2.3, #133): derived on every read, never stored."""
+
+    light: str  # green, yellow or red
+    reason: str | None
+    cleared_at: str | None
+
+
+@dataclass
+class _Unload:
+    """The unloader's last result for one offline period."""
+
+    period: int
+    cleared_at: str | None = None  # set while red
+    error: str | None = None  # the current failure, if any
+
+
 class AdminSwitch:
     def __init__(
         self,
@@ -88,6 +123,11 @@ class AdminSwitch:
         platform: str = sys.platform,
         wall: Callable[[], float] = time.time,
         load: Callable[..., st.AdminState | st.Lost] = st.load,
+        gate: Gate | None = None,
+        ollama: httpx.AsyncClient | None = None,
+        recheck_s: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
     ) -> None:
         self._dir = directory
         self._test_mode = test_mode
@@ -98,6 +138,18 @@ class AdminSwitch:
         self._lock = anyio.Lock()
         self._state: st.AdminState | None = None
         self._persisted = False
+        # The light and the unloader (TD-slice-4c §2.3); the gate and the client join in the
+        # lifespan, so a switch built without them reports no light and runs no unloader.
+        self.gate = gate
+        self.ollama = ollama
+        self.recheck_s = recheck_s
+        self._clock = clock
+        self._sleep = sleep
+        self._period = 0
+        self._unload: _Unload | None = None
+        self._wake = anyio.Event()
+        self._pass: anyio.CancelScope | None = None
+        self._logged_error: str | None = None
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -216,6 +268,7 @@ class AdminSwitch:
         # The commit point: one synchronous step, no await between it and the return.
         self._state = new
         self._persisted = isinstance(written, st.Written)
+        self._period_changed(cur, new)
         # Every change is logged at WARNING (REQ-19a), a published one after FailedAfter too.
         log.warning(
             "admin state: offline=%s reason=%r by key %s (was offline=%s reason=%r by key %s; "
@@ -246,6 +299,140 @@ class AdminSwitch:
             )
             return Result(new, changed=True, error=written.error)
         return Result(new, changed=True)
+
+    # --- the traffic light and the unloader (TD-slice-4c §2.3, #133) --------------------------
+
+    def _period_changed(self, cur: st.AdminState, new: st.AdminState) -> None:
+        """Called at the commit point. Going offline starts a new period, so a red from an
+        earlier one is never shown; going online cancels the pass in progress."""
+        if new.offline and not cur.offline:
+            self._period += 1
+            self._unload = None
+            self._wake.set()
+        elif cur.offline and not new.offline:
+            self._unload = None
+            if self._pass is not None:
+                self._pass.cancel()
+
+    def light(self) -> Light:
+        """Green online; red once offline, every slot free and a `/api/ps` read of this period
+        listed nothing after its unloads; yellow otherwise, with its reason."""
+        if not self.state.offline:
+            return Light("green", None, None)
+        gate = self.gate
+        if gate is not None and not gate.quiet():
+            return Light("yellow", JOBS_FINISHING, None)
+        result = self._unload if self._unload and self._unload.period == self._period else None
+        if result is not None and result.error is not None:
+            return Light("yellow", f"unload failed: {result.error}", None)
+        if gate is not None and gate.any_stuck():
+            # Decided (TD §2.3): never red with a stuck slot, though the models are unloaded.
+            return Light("yellow", SLOT_STUCK, None)
+        if result is not None and result.cleared_at is not None:
+            return Light("red", None, result.cleared_at)
+        return Light("yellow", UNLOADING_MODELS, None)
+
+    def _record(self, period: int, *, error: str | None = None, cleared: bool = False) -> None:
+        """Keep a result of the current period only; log a failure once, and its clearing."""
+        if period != self._period or not self.state.offline:
+            return
+        self._unload = _Unload(
+            period, cleared_at=_rfc3339(self._wall()) if cleared else None, error=error
+        )
+        if error is not None and error != self._logged_error:
+            log.warning("unload failed: %s", error)
+        elif error is None and self._logged_error is not None:
+            log.info("unload recovered: %s", "models unloaded" if cleared else "retrying")
+        self._logged_error = error
+
+    async def run_unloader(self) -> None:
+        """Runs for the process's life, in the app's task group (TD §2.3)."""
+        while True:
+            wake = anyio.Event()
+            self._wake = wake
+            if not self.state.offline:
+                await wake.wait()
+                continue
+            period = self._period
+            with anyio.CancelScope() as scope:
+                self._pass = scope
+                try:
+                    await self._offline_pass(period)
+                finally:
+                    self._pass = None
+            # Only `online` cancels this scope; a shutdown's cancel passes through it.
+
+    async def _offline_pass(self, period: int) -> None:
+        delay = QUIET_POLL_S
+        while True:
+            gate = self.gate
+            while gate is not None and not gate.quiet():
+                await self._sleep(QUIET_POLL_S)
+            try:
+                await self._unload_all()
+            except UnloadError as e:
+                self._record(period, error=str(e))
+                await self._sleep(delay)
+                delay = min(delay * 2, self.recheck_s)
+                continue
+            delay = QUIET_POLL_S
+            self._record(period, cleared=True)
+            # Red: re-check; anything loaded since turns the light yellow and unloads again.
+            while True:
+                await self._sleep(self.recheck_s)
+                try:
+                    listed = await self._ps()
+                except UnloadError as e:
+                    self._record(period, error=str(e))
+                    break
+                if listed:
+                    if period == self._period:
+                        self._unload = None  # yellow, unloading models
+                    break
+
+    async def _unload_all(self) -> None:
+        for name in await self._ps():
+            await self._unload_one(name)
+        deadline = self._clock() + UNLOAD_CONFIRM_S
+        while listed := await self._ps():
+            if self._clock() >= deadline:
+                raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
+            await self._sleep(QUIET_POLL_S)
+
+    async def _ps(self) -> list[str]:
+        client = self.ollama
+        if client is None:
+            return []
+        try:
+            resp = await client.get("/api/ps", timeout=UNLOAD_TIMEOUT_S)
+        except httpx.HTTPError as e:
+            raise UnloadError(f"GET /api/ps: {type(e).__name__}") from e
+        if resp.status_code != 200:
+            raise UnloadError(f"GET /api/ps: HTTP {resp.status_code}")
+        try:
+            models = resp.json()["models"]
+            return [str(m["name"]) for m in models]
+        except (ValueError, KeyError, TypeError) as e:
+            raise UnloadError("GET /api/ps: unreadable body") from e
+
+    async def _unload_one(self, name: str) -> None:
+        """The sidecar's own request, not a client's: no gate, no slot, no access line."""
+        client = self.ollama
+        assert client is not None  # `_ps` listed something
+        path = "/api/generate"
+        body: dict[str, object] = {"model": name, "keep_alive": 0}
+        try:
+            resp = await client.post(path, json=body, timeout=UNLOAD_TIMEOUT_S)
+            if resp.status_code == 400:  # an embedding-only model: once more on /api/embed
+                path = "/api/embed"
+                body = {"model": name, "input": [], "keep_alive": 0}
+                resp = await client.post(path, json=body, timeout=UNLOAD_TIMEOUT_S)
+        except httpx.HTTPError as e:
+            log.info("unload model=%s result=%s", name, type(e).__name__)
+            raise UnloadError(f"POST {path} for {name}: {type(e).__name__}") from e
+        log.info("unload model=%s result=%d", name, resp.status_code)
+        if not 200 <= resp.status_code < 300:
+            raise UnloadError(f"POST {path} for {name}: HTTP {resp.status_code}")
 
     def _write(self, new: st.AdminState) -> st.WriteResult:
         # The startup's ownership check again (#237 F1): a directory it refuses is never

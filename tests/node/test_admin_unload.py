@@ -1,0 +1,391 @@
+"""The traffic light and the unload worker (SPEC REQ-19a; TD-slice-4c §2.3, #133): AS23–AS28.
+
+`AdminSwitch.run_unloader` runs against a fake Ollama on `httpx.MockTransport` (no socket)
+and a virtual clock: its sleeps wait until a test moves the clock, so every step is
+deterministic. The gate shares that clock, so its startup quarantine and drains move with it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import anyio
+import anyio.lowlevel
+import httpx
+import pytest
+
+from seriatim_node import state
+from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light
+from seriatim_node.gate import Gate, Lease
+
+POSIX = sys.platform != "win32"
+DRAIN_S = 5.0
+RECHECK_S = 30.0
+
+
+class Time:
+    """A virtual monotonic clock whose sleepers wake only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+        self._sleepers: list[tuple[float, anyio.Event]] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        wake = anyio.Event()
+        self._sleepers.append((self.now + seconds, wake))
+        await wake.wait()
+
+    async def advance(self, seconds: float, *, step: float = 1.0) -> None:
+        """Move the clock in steps, letting every task run after each."""
+        end = self.now + seconds
+        while True:
+            await settle()
+            if self.now >= end:
+                return
+            self.now = min(end, self.now + step)
+            due = [s for s in self._sleepers if s[0] <= self.now]
+            self._sleepers = [s for s in self._sleepers if s[0] > self.now]
+            for _, wake in due:
+                wake.set()
+
+
+async def settle() -> None:
+    for _ in range(50):
+        await anyio.lowlevel.checkpoint()
+
+
+class FakeOllama:
+    """`/api/ps`, and the two unload forms: a model leaves `/api/ps` once unloaded, after
+    `lag` more reads; an embedding-only model refuses `/api/generate` with a 400."""
+
+    def __init__(self, *loaded: str) -> None:
+        self.loaded = list(loaded)
+        self.embedding: set[str] = set()
+        self.stuck: set[str] = set()  # never leave `/api/ps`
+        self.ps_status = 200
+        self.generate_status = 200
+        self.lag = 0
+        self.requests: list[tuple[str, str, dict[str, object] | None]] = []
+        self._leaving: dict[str, int] = {}
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, body))
+        if request.url.path == "/api/ps":
+            if self.ps_status != 200:
+                return httpx.Response(self.ps_status, json={"error": "boom"})
+            for name, reads in list(self._leaving.items()):
+                if reads <= 0:
+                    del self._leaving[name]
+                    if name in self.loaded:
+                        self.loaded.remove(name)
+                else:
+                    self._leaving[name] = reads - 1
+            return httpx.Response(200, json={"models": [{"name": n} for n in self.loaded]})
+        assert body is not None
+        name = str(body["model"])
+        if request.url.path == "/api/generate":
+            if name in self.embedding:
+                return httpx.Response(400, json={"error": "does not support generate"})
+            if self.generate_status != 200:
+                return httpx.Response(self.generate_status, json={"error": "boom"})
+        if name not in self.stuck:
+            self._leaving[name] = self.lag
+        return httpx.Response(200, json={"done": True})
+
+    def unloads(self) -> list[tuple[str, dict[str, object] | None]]:
+        return [(p, b) for m, p, b in self.requests if m == "POST"]
+
+    def ps_reads(self) -> int:
+        return sum(1 for m, p, _ in self.requests if (m, p) == ("GET", "/api/ps"))
+
+
+@pytest.fixture
+def sdir(tmp_path) -> Path:
+    d = tmp_path / "state"
+    d.mkdir(mode=0o700)
+    if POSIX:
+        os.chmod(d, 0o700)
+    assert state.init_state(d, test_mode=True).outcome == "created"
+    return d
+
+
+class Rig:
+    def __init__(self, sw: AdminSwitch, gate: Gate, time: Time, ollama: FakeOllama) -> None:
+        self.sw = sw
+        self.gate = gate
+        self.time = time
+        self.ollama = ollama
+
+    def light(self) -> Light:
+        return self.sw.light()
+
+
+@asynccontextmanager
+async def rig(
+    sdir: Path, ollama: FakeOllama, *, quarantine_over: bool = True
+) -> AsyncIterator[Rig]:
+    time = Time()
+    gate = Gate(1, 1, DRAIN_S, 100, clock=time)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(ollama.handler), base_url="http://ollama"
+    ) as client:
+        sw = AdminSwitch(
+            sdir,
+            test_mode=True,
+            gate=gate,
+            ollama=client,
+            recheck_s=RECHECK_S,
+            clock=time,
+            sleep=time.sleep,
+        )
+        sw.start()
+        r = Rig(sw, gate, time, ollama)
+        if quarantine_over:
+            time.now += DRAIN_S
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(sw.run_unloader)
+            await settle()
+            yield r
+            tg.cancel_scope.cancel()
+
+
+def run(test: Callable[[], Awaitable[None]]) -> None:
+    anyio.run(test)
+
+
+# --- AS23: the light through one offline period, and the next ----------------------------
+
+
+@pytest.mark.td("AS23")
+def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
+    ollama = FakeOllama("llama3:8b")
+    ollama.lag = 3  # still listed for three reads after its unload: under 15 s
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            assert r.light() == Light("green", None, None)
+            lease = r.gate.try_acquire("/api/chat", "rq1")
+            await r.sw.set_offline("maintenance", "ops")
+            assert r.light() == Light("yellow", "jobs finishing", None)
+            await r.time.advance(3)
+            assert r.light() == Light("yellow", "jobs finishing", None)
+            assert ollama.requests == []  # nothing is unloaded while a slot is held
+            assert isinstance(lease, Lease)
+            lease.finish(clean=True)
+            await r.time.advance(1)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(2)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(2)
+            red = r.light()
+            assert (red.light, red.reason) == ("red", None)
+            assert red.cleared_at is not None
+            # Online, a model loaded, offline again: yellow at once, never the earlier red.
+            await r.sw.set_online("ops")
+            assert r.light() == Light("green", None, None)
+            ollama.loaded.append("qwen3:14b")
+            await r.sw.set_offline("again", "ops")
+            assert r.light() == Light("yellow", "unloading models", None)
+
+    run(main)
+
+
+# --- AS24: the unload requests --------------------------------------------------------------
+
+
+@pytest.mark.td("AS24")
+def test_one_keep_alive_zero_per_model_and_an_embedding_model_on_embed(sdir, caplog):
+    ollama = FakeOllama("llama3:8b", "nomic-embed-text:latest")
+    ollama.embedding.add("nomic-embed-text:latest")
+    caplog.set_level(logging.INFO, logger="seriatim_node.admin")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            assert r.light().light == "red"
+            # No unload takes a slot or asks the gate for one.
+            assert [v.state.value for v in r.gate.slots()] == ["free"]
+
+    run(main)
+    assert ollama.unloads() == [
+        ("/api/generate", {"model": "llama3:8b", "keep_alive": 0}),
+        ("/api/generate", {"model": "nomic-embed-text:latest", "keep_alive": 0}),
+        ("/api/embed", {"model": "nomic-embed-text:latest", "input": [], "keep_alive": 0}),
+    ]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("unload model=")]
+    assert lines == [
+        "unload model=llama3:8b result=200",
+        "unload model=nomic-embed-text:latest result=200",
+    ]
+
+
+# --- AS25: failures, their backoff and their logging -----------------------------------------
+
+
+@pytest.mark.td("AS25")
+def test_a_failed_ps_read_is_yellow_warned_once_backs_off_and_clears(sdir, caplog):
+    ollama = FakeOllama("llama3:8b")
+    ollama.ps_status = 500
+    caplog.set_level(logging.INFO, logger="seriatim_node.admin")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1 + 2 + 4 + 8 + 16 + 30)
+            assert r.light() == Light("yellow", "unload failed: GET /api/ps: HTTP 500", None)
+            # The delay doubles from 1 s to the re-check interval.
+            assert r.time.sleeps[:6] == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+            ollama.ps_status = 200
+            await r.time.advance(30)
+            assert r.light().light == "red"
+
+    run(main)
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.getMessage().startswith("unload")
+    ]
+    assert warnings == ["unload failed: GET /api/ps: HTTP 500"]  # once, not once per retry
+    assert any(
+        r.levelno == logging.INFO and r.getMessage().startswith("unload recovered")
+        for r in caplog.records
+    )
+
+
+@pytest.mark.td("AS25")
+def test_a_model_still_listed_after_15_s_is_a_failure(sdir):
+    ollama = FakeOllama("llama3:8b")
+    ollama.stuck.add("llama3:8b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S - 1)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(2)
+            assert r.light() == Light(
+                "yellow", "unload failed: still loaded after 15 s: llama3:8b", None
+            )
+
+    run(main)
+
+
+@pytest.mark.td("AS25")
+def test_a_failed_unload_names_its_route_and_model(sdir):
+    ollama = FakeOllama("llama3:8b")
+    ollama.generate_status = 500
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light() == Light(
+                "yellow", "unload failed: POST /api/generate for llama3:8b: HTTP 500", None
+            )
+
+    run(main)
+
+
+# --- AS26: the re-check while red -----------------------------------------------------------
+
+
+@pytest.mark.td("AS26")
+def test_a_model_loaded_while_red_is_unloaded_at_the_recheck(sdir):
+    ollama = FakeOllama()
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            ollama.loaded.append("llama3:8b")  # a local client on Ollama's own port
+            await r.time.advance(RECHECK_S - 2)
+            assert r.light().light == "red"  # not yet re-checked
+            await r.time.advance(2)
+            await r.time.advance(2)
+            assert r.light().light == "red"
+            assert ollama.loaded == []
+            assert ollama.unloads() == [("/api/generate", {"model": "llama3:8b", "keep_alive": 0})]
+
+    run(main)
+
+
+# --- AS27: online during the unload; a stuck slot --------------------------------------------
+
+
+@pytest.mark.td("AS27")
+def test_online_cancels_the_unload_and_loads_nothing(sdir):
+    ollama = FakeOllama("llama3:8b")
+    ollama.stuck.add("llama3:8b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.sw.set_online("ops")
+            assert r.light() == Light("green", None, None)
+            before = len(ollama.requests)
+            await r.time.advance(60)
+            assert len(ollama.requests) == before  # the pass ended; nothing more is sent
+
+    run(main)
+    assert all(b is not None and b.get("keep_alive") == 0 for _, b in ollama.unloads())
+
+
+@pytest.mark.td("AS27")
+def test_a_stuck_slot_keeps_the_light_yellow_but_the_models_are_unloaded(sdir):
+    ollama = FakeOllama("llama3:8b")
+
+    async def main() -> None:
+        async with rig(sdir, ollama) as r:
+            lease = r.gate.try_acquire("/api/chat", "rq1")
+            assert isinstance(lease, Lease)
+            lease.stuck()
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            assert r.light() == Light("yellow", "slot stuck", None)
+            assert ollama.loaded == []
+
+    run(main)
+
+
+# --- AS28: a restart while offline ----------------------------------------------------------
+
+
+@pytest.mark.td("AS28")
+def test_a_restart_while_offline_is_yellow_through_the_quarantine(sdir):
+    ollama = FakeOllama("llama3:8b")
+
+    async def first() -> None:
+        async with rig(sdir, ollama) as r:
+            await r.sw.set_offline("maintenance", "ops")
+
+    run(first)
+    ollama.requests.clear()
+
+    async def restarted() -> None:
+        async with rig(sdir, ollama, quarantine_over=False) as r:
+            assert r.sw.offline
+            assert r.light() == Light("yellow", "jobs finishing", None)
+            await r.time.advance(DRAIN_S - 1)
+            assert r.light() == Light("yellow", "jobs finishing", None)
+            assert ollama.ps_reads() == 0  # never red before `/api/ps` is read
+            await r.time.advance(2)
+            assert r.light().light == "red"
+            assert ollama.ps_reads() >= 2
+
+    run(restarted)

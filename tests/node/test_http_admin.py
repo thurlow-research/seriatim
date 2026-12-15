@@ -159,7 +159,8 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     for i, path in enumerate(("/api/create", "/api/new-feature")):
         resp = call(car, "POST", path, f"as18-{i}", keys.admin, b"{}")
         assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE", path
-    assert fake_ollama.requests == []
+    # Nothing reached Ollama but the unloader's own `/api/ps` reads (TD-slice-4c §2.3).
+    assert [r for r in fake_ollama.requests if (r.method, r.raw_path) != ("GET", b"/api/ps")] == []
     assert all_free(gate)
     resp = call(car, "POST", ONLINE, "as1-on", keys.control)
     assert resp.status_code == 200 and resp.json()["offline"] is False
@@ -993,7 +994,8 @@ def test_the_lifespan_starts_from_what_the_file_holds(
     admin_state = status_doc["admin_state"]
     if reason is None:
         assert chat.status_code == 200
-        assert admin_state == {k: v for k, v in _GOOD_FILE.items() if k != "format"}
+        light = {"light": "green", "light_reason": None, "cleared_at": None}
+        assert admin_state == {k: v for k, v in _GOOD_FILE.items() if k != "format"} | light
         return
     assert chat.json()["error_code"] == "NODE_OFFLINE"
     assert (admin_state["offline"], admin_state["reason"]) == (True, reason)

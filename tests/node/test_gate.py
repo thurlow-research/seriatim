@@ -105,6 +105,26 @@ def test_g4_clean_finish_frees_at_once():
     lease(gate)
 
 
+@pytest.mark.td("AS23")
+@pytest.mark.td("AS27")
+@pytest.mark.td("AS28")
+def test_quiet_is_false_while_held_draining_or_starting_but_not_stuck():
+    """`Gate.quiet()` (TD-slice-4c §2.3): the unloader's wait. A stuck slot never blocks it;
+    a drain expires as `slots()` expires it."""
+    gate, clock, _ = make(slots=2, drain_s=5.0, ready=False)
+    assert gate.quiet() is False  # the startup quarantine
+    clock.advance(5.0)
+    assert gate.quiet() is True
+    held = lease(gate)
+    assert gate.quiet() is False
+    held.finish(clean=False)
+    assert gate.quiet() is False  # draining
+    clock.advance(5.0)
+    assert gate.quiet() is True
+    lease(gate, rid="r2").stuck()
+    assert gate.quiet() is True
+
+
 @pytest.mark.td("G4")
 def test_g4_unclean_finish_drains_for_drain_s():
     gate, clock, _ = make(retry_after_s=1, drain_s=5.0)

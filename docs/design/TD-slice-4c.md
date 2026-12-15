@@ -672,6 +672,20 @@ state file must hold in the switch's own format (#237 F3), and `AdminSwitch.star
 adds the switch's refused-directory part of AS16 and the `since` cases of AS10, and
 REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
 
+**S4c-3c as built** (Decided, reply to overrule):
+- **The capture of the two unload forms** (§2.3) runs as P13's first part in S4c-4, against
+  the PPE's pinned Ollama with a generation model and an embedding model, rather than as a
+  separate capture before S4c-3c. The PPE is the supported build, it needs no maintainer
+  machine, and the GPU nodes load no models for a test. Until S4c-4 the unloader is tested
+  on a fake Ollama (AS23–AS28); a form P13 finds that does not unload is this TD's finding.
+- **The light's reasons in order:** `jobs finishing`, then `unload failed: <error>`, then
+  `slot stuck`, then `unloading models`. A failure shows before a stuck slot because it is
+  the one the operator can act on.
+- **The light is shown to every key,** `light_reason` included: it is the hand-over signal a
+  `control` key waits on, and its errors name no more than `loaded_models` does.
+- **The switch takes the gate and the upstream client in the lifespan,** after the proxy is
+  built, and `run_unloader` starts in the app's task group with the exposure monitor.
+
 ## 10. Questions for the maintainer
 
 None in this revision. Every open point is recorded in place as "Decided"; reply on the PR
