@@ -881,17 +881,19 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
     - **The GPU confirmed free** (#306 F13). On a discrete GPU, Ollama drops a model from
       `/api/ps` before the driver has its memory back, and Ollama's own share then reads
-      0 because its runner has exited, so neither alone is red. When a read of the
-      sidecar's (a re-check's included) first lists a model, before its unload, the sidecar
+      0 because its runner has exited, so neither alone is red. Whenever a read of the
+      sidecar's (a re-check's included) lists a model, before its unload, the sidecar
       takes a capacity measurement (REQ-16), the baseline: each device's
       `free_bytes` and Ollama's share (`basis: free_plus_ollama`). After an empty read it
       takes another, started after that read: on an NVIDIA node, red needs every baseline
       device (matched by `uuid`) to show `free_bytes` risen by at least 80% of its baseline
       share, the pinned build's own recovery rule. The baseline is kept, across retries and
-      offline periods, until a reading proves it; a newly listed model adds a reading to
-      it, each device keeping the higher target. A share that is inferred from `/api/ps` or
+      offline periods, until a reading proves it; a later reading merges in, each device
+      keeping the higher target, except that one from a later period with all its models
+      listed again replaces it. A share that is inferred from `/api/ps` or
       unknown, a transition, or a probe that fails or times out is no evidence; in the
-      baseline it keeps the light yellow until the sidecar restarts, since it can't be
+      baseline it keeps the light yellow until the sidecar restarts or its models are
+      loaded again, since it can't be
       taken again once the models are gone (ruling A on #133). With no baseline pending,
       no unload of the sidecar's is in flight, and red needs Ollama's share at 0 bytes on
       every device. Within the 15 s the list and the GPU are

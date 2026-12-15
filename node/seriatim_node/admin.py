@@ -134,9 +134,9 @@ def _devices(doc: dict[str, object]) -> list[dict[str, Any]]:
 
 def gpu_held(doc: dict[str, object]) -> str | None:
     """Why a capacity document does not show the GPU free of Ollama's memory, or None when it
-    does: the rule when nothing was listed at the period's first read, so no unload of ours
-    is in flight (TD-slice-4c §2.3, #306 F13). An NVIDIA node needs every device measured
-    with Ollama's own share (`free_plus_ollama`) at 0 bytes. Apple's unified memory and a
+    does: the rule with no baseline pending, so no unload of ours is in flight (TD-slice-4c
+    §2.3, #306 F13). An NVIDIA node needs every device measured with Ollama's own share
+    (`free_plus_ollama`) at 0 bytes. Apple's unified memory and a
     node with no GPU probe have nothing to wait for. Anything else is no evidence."""
     if doc.get("source") in ("apple-metal", "none"):
         return None
@@ -307,6 +307,7 @@ class AdminSwitch:
         # a model, kept across retries and offline periods until a reading proves it, since a
         # later first read lists nothing once the models are gone (self-review F1).
         self._pending: Baseline | None = None
+        self._pending_period = 0  # the period that last measured it
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -629,15 +630,22 @@ class AdminSwitch:
             return {"source": "unavailable", "error": f"capacity probe failed: {type(e).__name__}"}
 
     async def _note_listed(self, names: list[str]) -> None:
-        """A read listed models: before their unload, measure the GPU, unless the pending
-        baseline already covers them. A new name merges a new reading into it (F2)."""
+        """A read listed models: before their unload, measure the GPU. A pending baseline from
+        an earlier period whose models are all listed again is replaced, a stale or failed
+        one included (second self-review 1, 2): they were loaded again since, which the
+        scheduler does only once their memory is back. Otherwise a model whose unload was
+        sent may still be freeing, so the reading merges in (F2)."""
         if self.capacity is None:
             return
         pending = self._pending
-        if pending is not None and set(names) <= pending.names:
-            return
+        period = self._period
         base = gpu_baseline(await self._fresh(), frozenset(names))
-        self._pending = base if pending is None else pending.merged(base)
+        stale = pending is not None and self._pending_period != period
+        if pending is None or (stale and pending.names <= set(names)):
+            self._pending = base
+        else:
+            self._pending = pending.merged(base)
+        self._pending_period = period
 
     async def _gpu_free(self) -> str | None:
         """After the empty list: with a pending baseline, `gpu_recovered` against it (a failed

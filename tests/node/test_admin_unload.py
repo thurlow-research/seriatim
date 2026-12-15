@@ -494,7 +494,7 @@ def test_a_gpu_reading_before_a_read_that_ends_past_the_window_is_not_the_reason
 
 
 @pytest.mark.td("AS23")
-def test_a_failed_baseline_stays_yellow_for_the_period_though_later_readings_are_good(sdir):
+def test_a_failed_baseline_stays_yellow_across_periods_though_later_readings_are_good(sdir):
     ollama = FakeOllama("llama3:8b")
     capacity = FakeCapacity(ollama, RuntimeError("boom"), nvidia(device(0, free=2000 * MIB)))
 
@@ -617,6 +617,58 @@ def test_a_new_model_merges_the_higher_target_per_device():
 def test_gpu_held_needs_ollamas_own_share_at_zero(doc, why):
     expected = None if why is None else f"GPU memory not confirmed free: {why}"
     assert gpu_held(doc) == expected
+
+
+@pytest.mark.td("AS23")
+def test_a_model_listed_again_in_a_later_period_is_measured_again(sdir):
+    """A pending baseline whose models are all listed again is replaced by a new reading
+    (second self-review 1): the old target, outrun while online, proves nothing now."""
+    ollama = FakeOllama("x")
+    capacity = FakeCapacity(
+        ollama, nvidia(device(1000 * MIB, free=100 * MIB)), nvidia(device(0, free=100 * MIB))
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            await r.sw.set_online("ops")
+            ollama.loaded.append("x")  # reloaded; another program freed 850 MiB meanwhile
+            capacity.docs = [
+                nvidia(device(1000 * MIB, free=950 * MIB)),
+                nvidia(device(0, free=950 * MIB)),
+            ]
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light() == Light("yellow", "unloading models", None)
+            assert len(capacity.ps_reads_at) >= 3  # period 2's listing read took a reading
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_model_left_while_another_is_listed_keeps_its_higher_target(sdir):
+    """A pending model that has left may still be freeing, so a new reading merges in and
+    the higher target stands (F2)."""
+    ollama = FakeOllama("a")
+    ollama.stuck.add("a")
+    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)  # `a` stays listed: a failure
+            ollama.stuck.clear()
+            ollama.loaded[:] = ["b"]  # `a` left on its own; `b` was loaded
+            # `b`'s reading: free 1000, share 10 MiB; then free meets `b`'s target only.
+            capacity.docs = [nvidia(device(10 * MIB)), nvidia(device(0, free=1100 * MIB))]
+            await r.time.advance(60)
+            why = "310 MiB of Ollama's memory not yet back on device 0"
+            assert r.light() == Light(
+                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
+            )
+
+    run(main)
 
 
 # --- AS24: the unload requests --------------------------------------------------------------
