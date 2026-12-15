@@ -225,8 +225,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   `model` for routing (REQ-32) (TD-slice-3 Q3). Reading never changes the bytes forwarded.
   The sidecar's own unload requests while offline (REQ-19a; TD-slice-4c §2.3) are not a
   client's: `POST /api/generate` with `{"model": <name>, "keep_alive": 0}` and no prompt,
-  for an embedding model too (the supported build handles that request before its
-  completion check; the PPE's capture, TD-slice-4c §2.3). They never pass the gate, take no slot
+  for an embedding model too. They never pass the gate, take no slot
   and write no access line; each request is logged at `INFO` as
   `unload model=<name> path=<route> result=<…>`.
 
@@ -870,38 +869,23 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         offline period is never shown.
     - **A stuck slot** keeps the light yellow, though the models are still unloaded:
       closing upstream was not proven (REQ-12), so the GPU may still be in use.
-    - **The unload.** Once no slot is held or draining, the sidecar reads `/api/ps` and
-      sends one unload per listed model, each tried though another fails, then reads
-      `/api/ps` once a second. A model still listed after 15 s, a read answered only after
-      them, a `/api/ps` body that is not a list of named models or that status would call
-      unreadable (not UTF-8, a BOM, a name the request couldn't encode), an encoded answer (each
-      call asks for the identity encoding), or any call failing, is `unload failed`, never
-      red; any failed call, a re-check's included, is retried after 1 s with
-      the delay doubling up to the re-check interval (30 s), logged at
-      `WARNING` when the error first appears or changes and at `INFO` when it clears.
-    - **The GPU confirmed free** (#306 F13). On a discrete GPU, Ollama drops a model from
-      `/api/ps` before the driver has its memory back, and Ollama's own share then reads
-      0 because its runner has exited, so neither alone is red. Whenever a read of the
-      sidecar's (a re-check's included) lists a model, before its unload, the sidecar
-      takes a capacity measurement (REQ-16), the baseline: each device's
-      `free_bytes` and Ollama's share (`basis: free_plus_ollama`). After an empty read it
-      takes another, started after that read: on an NVIDIA node, red needs every baseline
-      device (matched by `uuid`) to show `free_bytes` risen by at least 80% of its baseline
-      share, the pinned build's own recovery rule. The baseline is kept, across retries and
-      offline periods, until a reading proves it; a later reading merges in, each device
-      keeping the higher target, except that one from a later period with all its models
-      listed again replaces it. A share that is inferred from `/api/ps` or
-      unknown, a transition, or a probe that fails or times out is no evidence; in the
-      baseline it keeps the light yellow until the sidecar restarts or its models are
-      loaded again, since it can't be
-      taken again once the models are gone (ruling A on #133). With no baseline pending,
-      no unload of the sidecar's is in flight, and red needs Ollama's share at 0 bytes on
-      every device. Within the 15 s the list and the GPU are
-      read again each second; after them the light is
-      `unload failed: GPU memory not confirmed free: <why>`, retried as above. A node whose
-      sidecar can't link Ollama's processes to the GPU so stays yellow, and its operator
-      judges from `free_bytes`. Apple's unified memory and a node with no GPU probe (`none`)
-      have no such wait: the empty list is enough.
+    - **The unload.** Once no slot is held or draining, the sidecar reads `/api/ps`, sends
+      one unload per listed model (each tried though another fails), then reads `/api/ps`
+      once a second. A model still listed after 15 s, an answer after them, an unreadable
+      or encoded `/api/ps` body, or any call failing is `unload failed`, never red
+      (TD-slice-4c §2.3 lists the cases); it is retried after 1 s with the delay doubling up
+      to the re-check interval (30 s), logged at `WARNING` when the error first appears or
+      changes and at `INFO` when it clears.
+    - **The GPU confirmed free** (#306 F13; ruling A on #133). An empty `/api/ps` is not
+      enough on a discrete GPU: the driver may not yet have the memory back. On an NVIDIA
+      node, red also needs a capacity measurement (REQ-16) started after the empty read to
+      show, on every device, `free_bytes` risen by at least 80% of Ollama's share in a
+      baseline measured before the unloads (TD-slice-4c §2.3 gives the rule). A baseline
+      that can't be measured keeps the light yellow until the sidecar restarts or the models
+      are loaded again; so does a node whose sidecar can't link Ollama's processes to the
+      GPU, whose operator judges from `free_bytes`. Unconfirmed after 15 s, the light is
+      `unload failed: GPU memory not confirmed free: <why>`, retried as above. Apple's
+      unified memory and a node with no GPU probe (`none`) need only the empty list.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow until its keep-alive ends or
       Ollama is restarted.
