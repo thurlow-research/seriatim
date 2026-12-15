@@ -328,7 +328,9 @@ def test_online_answers_gpu_null_when_its_probe_times_out(fake_ollama, sidecar, 
         assert isinstance(sampler, TimedSampler)
         (took,) = sampler.fresh_took  # the one `fresh()` this `online` awaited
         assert probe.started.is_set()
-        assert took < timeout_s + GRACE_S + 1.0  # 1 s of scheduling margin
+        # it waited for the deadline (0.05 s covers a coarse monotonic tick), and no longer
+        # than its give-up instant plus 1 s of scheduling margin
+        assert timeout_s - 0.05 <= took < timeout_s + GRACE_S + 1.0
         held = post(car, ONLINE).json()
         assert (held["gpu"], held["gpu_error"]) == (None, TIMED_OUT)
         assert probe.starts == 1
