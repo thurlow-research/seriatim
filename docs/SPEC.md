@@ -864,9 +864,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         quarantine included), a slot is stuck (`slot stuck`), the models are not yet
         confirmed unloaded (`unloading models`), or an unload failed
         (`unload failed: <error>`);
-      - `red`: offline, every slot free, and an `/api/ps` read made in this offline period,
-        after its unloads, listed nothing. `cleared_at` is when it turned red, and null
-        otherwise. A red from an earlier offline period is never shown.
+      - `red`: offline, every slot free, an `/api/ps` read made in this offline period,
+        after its unloads, listed nothing, and the GPU was then confirmed free (below).
+        `cleared_at` is when it turned red, and null otherwise. A red from an earlier
+        offline period is never shown.
     - **A stuck slot** keeps the light yellow, though the models are still unloaded:
       closing upstream was not proven (REQ-12), so the GPU may still be in use.
     - **The unload.** Once no slot is held or draining, the sidecar reads `/api/ps` and
@@ -878,6 +879,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       red; any failed call, a re-check's included, is retried after 1 s with
       the delay doubling up to the re-check interval (30 s), logged at
       `WARNING` when the error first appears or changes and at `INFO` when it clears.
+    - **The GPU confirmed free** (#306 F13). On a discrete GPU, Ollama drops a model from
+      `/api/ps` before the driver has its memory back, so an empty list alone is not red.
+      After it, the sidecar takes a capacity measurement (REQ-16) started after that read:
+      on an NVIDIA node, red needs every device measured with Ollama's own share
+      (`basis: free_plus_ollama`) at 0 bytes. A share that is inferred from `/api/ps` or
+      unknown, a transition, or a probe that fails or times out is no evidence. Within the
+      15 s the list and the GPU are read again each second; after them the light is
+      `unload failed: GPU memory not confirmed free: <why>`, retried as above. A node whose
+      sidecar can't link Ollama's processes to the GPU so stays yellow, and its operator
+      judges from `free_bytes`. Apple's unified memory and a node with no GPU probe (`none`)
+      have no such wait: the empty list is enough.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow until its keep-alive ends or
       Ollama is restarted.
@@ -949,8 +961,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       shortens the startup quarantine, a drain or a held slot. `offline` never frees or
       aborts one.
   - **Visible.** `/seriatim/status` reports `admin_state` (contract `AdminState`:
-    `offline`, `reason`, `since`, `changed_by`, the key id that changed it, `epoch` and
-    `revision`), and health reports `offline` (REQ-18).
+    `offline`, `reason`, `since`, `changed_by`, the key id that changed it, `epoch`,
+    `revision`, and the traffic light's `light`, `light_reason` and `cleared_at`, above),
+    and health reports `offline` (REQ-18).
     - **Before S4c-2c** (slices S4a to S4c-2b), status reported a staged state: online, the
       zero epoch, revision 0, every other field null (TD-slice-4a §2.2). From S4c-2c it
       reports the switch's published state.
@@ -1758,8 +1771,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Routing.** An offline node is out of routing (verdict `offline`, REQ-32), so requests
     spill over to the other eligible nodes.
   - **Visible.** `/seriatim/nodes` shows each node's full `admin_state`: `offline`,
-    `reason`, `since`, `changed_by`, `epoch` and `revision` (redacted for `infer` keys, REQ-5),
-    and whether the gateway is reconciling it (below).
+    `reason`, `since`, `changed_by`, `epoch`, `revision`, `light`, `light_reason` and
+    `cleared_at`, and whether the gateway is reconciling it (below). `reason` and
+    `changed_by` are redacted for `infer` and `control` keys (REQ-5); the light is shown to
+    every key.
 
   *Tests:* GA1–GA14:
   - the gateway forwards the call and reports success only after the sidecar confirms;

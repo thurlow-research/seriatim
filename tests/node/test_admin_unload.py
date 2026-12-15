@@ -22,7 +22,7 @@ import pytest
 
 from seriatim_node import admin as admin_module
 from seriatim_node import state
-from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light
+from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light, gpu_held
 from seriatim_node.gate import Gate, Lease
 
 POSIX = sys.platform != "win32"
@@ -141,6 +141,35 @@ class FakeOllama:
         return sum(1 for m, p, _ in self.requests if (m, p) == ("GET", "/api/ps"))
 
 
+def device(used: int | None, basis: str = "free_plus_ollama", index: int = 0) -> dict:
+    return {"index": index, "basis": basis, "ollama_used_bytes": used}
+
+
+def nvidia(*devices: dict, **extra: object) -> dict:
+    return {"source": "nvidia-smi", "devices": list(devices), **extra}
+
+
+class FakeCapacity:
+    """The sampler's `fresh()`: each call answers the next document (the last one repeats),
+    or raises it if it is an exception; `ps_reads_at` records how many `/api/ps` reads came
+    before each call, so a test sees the reading was taken after the empty one."""
+
+    def __init__(self, ollama: FakeOllama, *docs: dict | Exception) -> None:
+        self.ollama = ollama
+        self.docs = list(docs)
+        self.ps_reads_at: list[int] = []
+        self.before: Callable[[], Awaitable[None]] | None = None  # runs inside each call
+
+    async def fresh(self) -> dict:
+        self.ps_reads_at.append(self.ollama.ps_reads())
+        if self.before is not None:
+            await self.before()
+        doc = self.docs.pop(0) if len(self.docs) > 1 else self.docs[0]
+        if isinstance(doc, Exception):
+            raise doc
+        return doc
+
+
 @pytest.fixture
 def sdir(tmp_path) -> Path:
     d = tmp_path / "state"
@@ -164,7 +193,11 @@ class Rig:
 
 @asynccontextmanager
 async def rig(
-    sdir: Path, ollama: FakeOllama, *, quarantine_over: bool = True
+    sdir: Path,
+    ollama: FakeOllama,
+    *,
+    quarantine_over: bool = True,
+    capacity: FakeCapacity | None = None,
 ) -> AsyncIterator[Rig]:
     time = Time()
     gate = Gate(1, 1, DRAIN_S, 100, clock=time)
@@ -176,6 +209,7 @@ async def rig(
             test_mode=True,
             gate=gate,
             ollama=client,
+            capacity=capacity,  # type: ignore[arg-type]  # fresh() is all it reads
             recheck_s=RECHECK_S,
             clock=time,
             sleep=time.sleep,
@@ -230,6 +264,123 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
             assert r.light() == Light("yellow", "unloading models", None)
 
     run(main)
+
+
+# --- AS23: red needs the GPU confirmed free (#306 F13) ------------------------------------
+
+
+@pytest.mark.td("AS23")
+def test_an_empty_list_while_vram_is_still_held_stays_yellow_until_a_reading_shows_it_free(sdir):
+    ollama = FakeOllama("llama3:8b")
+    held = nvidia(device(0), device(512 << 20, index=1))
+    capacity = FakeCapacity(ollama, held, held, nvidia(device(0), device(0, index=1)))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await settle()
+            assert ollama.loaded == []  # Ollama's list is empty, its memory not yet back
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(1)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(1)
+            red = r.light()
+            assert (red.light, red.reason) == ("red", None)
+            # Each reading was taken after an empty `/api/ps` read, never before it.
+            assert len(capacity.ps_reads_at) == 3
+            assert capacity.ps_reads_at == sorted(set(capacity.ps_reads_at))
+            assert capacity.ps_reads_at[0] >= 2  # the list read, then the empty confirmation
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize(
+    ("doc", "why"),
+    [
+        (nvidia(device(512 << 20)), "Ollama holds 512 MiB on device 0"),
+        (nvidia(device(1)), "Ollama holds 1 MiB on device 0"),
+        (nvidia(device(0, "free_plus_ps")), "Ollama's share of device 0 unknown"),
+        (nvidia(device(None, "free_only")), "Ollama's share of device 0 unknown"),
+        (nvidia(device(0), transition=True), "GPU memory changing"),
+        (nvidia(), "no device measured"),
+        (
+            {"source": "unavailable", "error": "capacity probe timed out"},
+            "capacity probe timed out",
+        ),
+        (RuntimeError("boom"), "capacity probe failed: RuntimeError"),
+    ],
+)
+def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, doc)
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S - 1)
+            assert r.light() == Light("yellow", "unloading models", None)
+            await r.time.advance(2)
+            reason = f"unload failed: GPU memory not confirmed free: {why}"
+            assert r.light() == Light("yellow", reason, None)
+            await r.time.advance(120)  # retried with the backoff, never red
+            assert r.light() == Light("yellow", reason, None)
+
+    with caplog.at_level(logging.WARNING, logger=admin_module.log.name):
+        run(main)
+    assert [m for m in caplog.messages if "GPU memory" in m] == [reason_line(why)]
+
+
+def reason_line(why: str) -> str:
+    return f"unload failed: GPU memory not confirmed free: {why}"
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("source", ["apple-metal", "none"])
+def test_unified_memory_or_no_gpu_probe_is_red_with_the_empty_list(sdir, source):
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, {"source": source, "devices": []})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            assert len(capacity.ps_reads_at) == 1
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_gpu_reading_answered_after_the_window_confirms_nothing(sdir):
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, nvidia(device(0)))
+    rigs: list[Rig] = []
+
+    async def late() -> None:
+        rigs[0].time.now += UNLOAD_CONFIRM_S  # the measurement outlasts the window
+
+    capacity.before = late
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            rigs.append(r)
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light() == Light("yellow", "unload failed: not confirmed within 15 s", None)
+
+    run(main)
+
+
+def test_gpu_held_names_an_unknown_source_and_a_device_list_that_is_not_one():
+    assert gpu_held({"source": "other"}) == "GPU memory not confirmed free: capacity source 'other'"
+    assert gpu_held({"source": "nvidia-smi", "devices": None}) == (
+        "GPU memory not confirmed free: no device measured"
+    )
+    assert gpu_held(nvidia(device(0), device(0, index=1))) is None
+    assert gpu_held(nvidia(device((3 << 20) + 1))) == (
+        "GPU memory not confirmed free: Ollama holds 4 MiB on device 0"
+    )
 
 
 # --- AS24: the unload requests --------------------------------------------------------------

@@ -17,12 +17,19 @@ import os
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import pytest
 
-pytestmark = pytest.mark.behaviour
+# Only against an Ollama named explicitly, as the `ppe` job does (#306 F17): these tests
+# unload models and copy and delete a tag, so a plain run never reaches a local Ollama.
+PPE_URL = os.environ.get("SERIATIM_PPE_URL", "")
+pytestmark = [
+    pytest.mark.behaviour,
+    pytest.mark.skipif(not PPE_URL, reason="SERIATIM_PPE_URL is not set: the PPE capture only"),
+]
 
-BASE_URL = os.environ.get("SERIATIM_PPE_URL", "http://127.0.0.1:11434").rstrip("/")
+BASE_URL = PPE_URL.rstrip("/")
 CONFIRM_S = 15.0  # the unloader's UNLOAD_CONFIRM_S
 POLL_S = 0.5
 
@@ -94,13 +101,16 @@ def request(method: str, path: str, body: dict) -> int:
 
 
 def wait_gone(names: tuple[str, ...], within_s: float) -> float:
-    """Seconds until none of `names` is listed; fails past `within_s`."""
+    """Seconds until none of `names` is listed; fails past `within_s`. One read per poll, and
+    the time is checked before any answer is taken, an empty one included (#306 F16)."""
     started = time.monotonic()
-    while any(n in loaded() for n in names):
+    while True:
+        listed = loaded()
         took = time.monotonic() - started
-        assert took < within_s, f"{names} still listed after {took:.1f} s"
+        assert took < within_s, f"{names}: /api/ps answered {listed} after {took:.1f} s"
+        if not any(n in listed for n in names):
+            return took
         time.sleep(POLL_S)
-    return time.monotonic() - started
 
 
 def test_a_model_deleted_while_loaded_answers_404_and_stays_until_its_keep_alive():
@@ -108,12 +118,15 @@ def test_a_model_deleted_while_loaded_answers_404_and_stays_until_its_keep_alive
     unload's manifest lookup fails, so the light can only turn red when the keep-alive ends
     (or Ollama restarts). A copy of the generation model shares its blobs, so deleting the
     copy leaves the model the P-tests use in place; the source is unloaded first, so the copy
-    gets a runner of its own name, and whatever happens nothing is left loaded or copied."""
-    source, copy, keep_s = "qwen2.5:0.5b", "seriatim-deleted:latest", 10.0
+    gets a runner of its own name. The copy's tag is new to this run (#306 F17), and only a
+    copy this test made is deleted afterwards, so no tag that existed before is touched."""
+    source, keep_s = "qwen2.5:0.5b", 10.0
+    copy = f"seriatim-deleted-{uuid.uuid4().hex[:12]}:latest"
     request("POST", "/api/generate", {"model": source, "keep_alive": 0})
     wait_gone((source,), CONFIRM_S)
+    copied = request("POST", "/api/copy", {"source": source, "destination": copy}) == 200
+    assert copied
     try:
-        assert request("POST", "/api/copy", {"source": source, "destination": copy}) == 200
         body = {"model": copy, "prompt": "Hi", "stream": False, "keep_alive": f"{keep_s:g}s"}
         body["options"] = {"num_predict": 1}
         status, _ = post("/api/generate", body)
@@ -130,5 +143,5 @@ def test_a_model_deleted_while_loaded_answers_404_and_stays_until_its_keep_alive
         assert unload == 404
         assert still
     finally:
-        request("DELETE", "/api/delete", {"model": copy})  # a 404 once deleted: ignored
+        request("DELETE", "/api/delete", {"model": copy})  # this run's own; 404 once deleted
         wait_gone((copy, source), keep_s + 60)  # the next tests need the memory

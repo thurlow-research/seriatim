@@ -291,7 +291,7 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 |---|---|---|
 | `green` | `offline` is false | null |
 | `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` |
-| `red` | `offline` is true, every slot is free, and a `/api/ps` read made during this offline period, after its unloads, listed nothing | null |
+| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and a GPU reading after it showed the memory free (below) | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
 
@@ -352,6 +352,25 @@ failed: still loaded after 15 s: <models>`. After any failed call, a red re-chec
 included, the next waits the backoff's delay. The form is checked against the PPE's pinned Ollama for a generation model and an
 embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
 (#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
+
+**The GPU confirmed free** (#306 F13). On a discrete GPU the pinned scheduler removes a
+runner from its loaded map, which `/api/ps` reads, before it finishes waiting for the
+driver to give the memory back, so an empty list alone could be red while the next app finds
+too little VRAM. After an empty read, `_unload_all` takes a capacity measurement through
+the sampler's `fresh()` (TD-slice-4b §2.5; one started after the call, never a cached one)
+and `gpu_held(doc)` judges it: `apple-metal` (unified memory) and `none` (no GPU probe)
+confirm at once; `nvidia-smi` confirms only when every device has `basis:
+free_plus_ollama` and `ollama_used_bytes` 0. A `free_plus_ps` or `free_only` device, a
+transition, no device, or `unavailable` (the probe failed or timed out) is no evidence.
+Unconfirmed, the window goes on: `/api/ps` and the GPU are read again each `QUIET_POLL_S`
+until the 15 s close, and then the light is `unload failed: GPU memory not confirmed free:
+<why>` (for example `Ollama holds 512 MiB on device 0`), retried with the backoff. A reading
+that answers after the window confirms nothing. Decided (the overseer on #306, after the
+question on #133): no fixed settle stands in for evidence, because a delay proves nothing
+about a slow driver; a node where the sidecar can't attribute GPU processes to Ollama
+therefore stays yellow, and its operator judges from `free_bytes`. Reply to overrule. A
+switch built without a sampler (a unit test's) takes no reading; the lifespan always gives
+the app's switch the app's sampler.
 
 **A model deleted while it is loaded** (#306 F14). The sidecar serves `DELETE /api/delete`
 while offline (ungated), and the pinned build's delete removes the manifest without expiring
@@ -616,7 +635,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (an NVIDIA node's devices at `ollama_used_bytes` 0, `free_plus_ollama`; Apple and `none` at once); an empty list while Ollama still holds VRAM stays `unloading models`, then red once a later reading shows it freed; a share unknown or inferred, a transition or an `unavailable` probe within 15 s → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries, or one status would call unreadable (not UTF-8, a BOM, a name the request could not encode), is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |

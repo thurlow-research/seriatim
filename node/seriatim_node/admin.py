@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import anyio.to_thread
@@ -36,6 +36,9 @@ import httpx
 from seriatim_node import state as st
 from seriatim_node.gate import Gate
 from seriatim_node.status import _json as status_json  # status's strict parser (#306 F10)
+
+if TYPE_CHECKING:
+    from seriatim_node.capacity import CapacitySampler
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +105,39 @@ BODY_LIMIT = 1 << 20  # as status's `/api/ps` read (TD-slice-4a Q13)
 IDENTITY = {"Accept-Encoding": "identity"}  # as status's read; any other is refused (#306 F4)
 
 
+GPU_NOT_CONFIRMED = "GPU memory not confirmed free"
+MIB = 1_048_576  # as capacity.MIB
+
+
+def gpu_held(doc: dict[str, object]) -> str | None:
+    """Why a capacity document does not show the GPU free of Ollama's memory, or None when it
+    does (TD-slice-4c §2.3, #306 F13). On a discrete GPU Ollama drops a model from `/api/ps`
+    before its memory is back, so an NVIDIA node needs every device measured with Ollama's
+    own share (`free_plus_ollama`) at 0 bytes. Apple's unified memory and a node with no GPU
+    probe have nothing to wait for. Anything else (a failed or timed-out probe, a transition,
+    a share inferred from `/api/ps` or unknown) is no evidence."""
+    source = doc.get("source")
+    if source in ("apple-metal", "none"):
+        return None
+    if source == "unavailable":
+        return f"{GPU_NOT_CONFIRMED}: {doc.get('error')}"
+    if source != "nvidia-smi":
+        return f"{GPU_NOT_CONFIRMED}: capacity source {source!r}"
+    if doc.get("transition"):
+        return f"{GPU_NOT_CONFIRMED}: GPU memory changing"
+    devices = doc.get("devices")
+    if not isinstance(devices, list) or not devices:
+        return f"{GPU_NOT_CONFIRMED}: no device measured"
+    for d in devices:
+        used = d.get("ollama_used_bytes")
+        if d.get("basis") != "free_plus_ollama" or not isinstance(used, int):
+            return f"{GPU_NOT_CONFIRMED}: Ollama's share of device {d.get('index')} unknown"
+        if used > 0:
+            mib = -(-used // MIB)
+            return f"{GPU_NOT_CONFIRMED}: Ollama holds {mib} MiB on device {d.get('index')}"
+    return None
+
+
 class UnloadError(Exception):
     """An unload or a `/api/ps` read failed, or a model stayed listed past
     `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
@@ -143,6 +179,7 @@ class AdminSwitch:
         load: Callable[..., st.AdminState | st.Lost] = st.load,
         gate: Gate | None = None,
         ollama: httpx.AsyncClient | None = None,
+        capacity: CapacitySampler | None = None,
         recheck_s: float = UNLOAD_RECHECK_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
@@ -156,10 +193,12 @@ class AdminSwitch:
         self._lock = anyio.Lock()
         self._state: st.AdminState | None = None
         self._persisted = False
-        # The light and the unloader (TD-slice-4c §2.3); the gate and the client join in the
-        # lifespan, so a switch built without them reports no light and runs no unloader.
+        # The light and the unloader (TD-slice-4c §2.3); the gate, the client and the capacity
+        # sampler join in the lifespan, so a switch built without them reports no light and
+        # runs no unloader. Without a sampler (a unit test's switch) no GPU reading is taken.
         self.gate = gate
         self.ollama = ollama
+        self.capacity = capacity
         self.recheck_s = recheck_s
         self._clock = clock
         self._sleep = sleep
@@ -345,8 +384,9 @@ class AdminSwitch:
             self._pass.cancel()
 
     def light(self) -> Light:
-        """Green online; red once offline, every slot free and a `/api/ps` read of this period
-        listed nothing after its unloads; yellow otherwise, with its reason."""
+        """Green online; red once offline, every slot free, a `/api/ps` read of this period
+        listed nothing after its unloads and a GPU reading after it showed the memory free
+        (#306 F13); yellow otherwise, with its reason."""
         if not self.state.offline:
             return Light("green", None, None)
         gate = self.gate
@@ -443,26 +483,49 @@ class AdminSwitch:
         # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
         # out when it closes is cut off, an answer after it is not a confirmation, and the
         # light reports the failure from the deadline on, whatever is still pending.
+        # An empty list is confirmed by a GPU reading taken after it (#306 F13), in the same
+        # window: until one shows the memory free, the list is read again and so is the GPU.
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
         listed: list[str] = []
+        held: str | None = None
         try:
             with anyio.move_on_after(max(deadline - self._clock(), 0.0)) as window:
                 while self._clock() < deadline:
+                    held = None
                     listed = await self._ps()
                     if self._clock() >= deadline:
                         break
                     if not listed:
-                        return
+                        held = await self._gpu_held()
+                        if self._clock() >= deadline:
+                            held = None  # a reading after the window confirms nothing
+                            break
+                        if held is None:
+                            return
                     await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
         finally:
             self._confirm_by = None
         if window.cancelled_caught:
-            # Cut off: an earlier read's list is no longer known to hold (self-review).
-            raise UnloadError(NOT_CONFIRMED)
+            # Cut off: an earlier read's list is no longer known to hold (self-review). A GPU
+            # reading stands only if the cut came in the sleep after it (`held` is reset
+            # before each read).
+            raise UnloadError(held or NOT_CONFIRMED)
         if listed:
             raise UnloadError(f"still loaded after {UNLOAD_CONFIRM_S:g} s: {', '.join(listed)}")
-        raise UnloadError(NOT_CONFIRMED)
+        raise UnloadError(held or NOT_CONFIRMED)
+
+    async def _gpu_held(self) -> str | None:
+        """`gpu_held` of a capacity measurement started now, after the empty list (`fresh()`,
+        never a cached one); None without a sampler."""
+        sampler = self.capacity
+        if sampler is None:
+            return None
+        try:
+            doc = await sampler.fresh()
+        except Exception as e:  # noqa: BLE001 - no evidence, never a crash (F1)
+            return f"{GPU_NOT_CONFIRMED}: capacity probe failed: {type(e).__name__}"
+        return gpu_held(doc)
 
     async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
         """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's timeout

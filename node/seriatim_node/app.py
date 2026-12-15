@@ -528,13 +528,16 @@ class _Dispatcher:
         self.proxy = Proxy(
             s, self.gate, client, self.log, self.errors, self.limits, monitor, self.admin
         )
-        # The light reads the gate, and the unloader calls Ollama on the upstream client
-        # (TD-slice-4c §2.3); a test's injected switch keeps what it was given.
+        # The light reads the gate, and the unloader calls Ollama on the upstream client and
+        # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
+        # what it was given.
         admin = self.admin
         if admin.gate is None:
             admin.gate = self.gate
         if admin.ollama is None:
             admin.ollama = client
+        if admin.capacity is None:  # red waits for a GPU reading (#306 F13)
+            admin.capacity = self.capacity
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)

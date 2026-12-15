@@ -122,7 +122,11 @@ so the GPU's memory is free for whatever the maintenance needs. The machine's st
 (`/seriatim/status`) and the answer to the offline call carry a traffic light that says when
 to take over: `light` is **green** while it is online, **yellow** while work is finishing or
 models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
-**red** once nothing is running and no model is loaded, with `cleared_at` saying since when.
+**red** once nothing is running, no model is loaded and the GPU's memory is confirmed free,
+with `cleared_at` saying since when. On an NVIDIA machine the sidecar confirms it with a
+fresh GPU reading that shows Ollama holding nothing; where it can't tell Ollama's memory
+from other programs', the light stays yellow (`GPU memory not confirmed free`) and you
+judge from the status's `free_bytes`.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
