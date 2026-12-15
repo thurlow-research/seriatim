@@ -346,10 +346,25 @@ def test_online_warns_of_a_device_above_the_share(share, warned, fake_ollama, si
 
 @pytest.mark.td("AS29")
 @pytest.mark.td("AS33")
-def test_an_online_cancelled_while_its_probe_runs_logs_one_line(tmp_path, capsys):
+@pytest.mark.parametrize("log_fails", [False, True], ids=["logged", "log-write-fails"])
+def test_an_online_cancelled_while_its_probe_runs_logs_one_line(
+    tmp_path, capsys, monkeypatch, log_fails
+):
     """`online` has committed before it awaits the probe, so a request cancelled then
     (`Task.cancel()`, as a shutdown does) writes its one `cancelled` line and no answer, and
-    the node stays online."""
+    the node stays online. A `cancelled` line that fails to write (a closed stdout) is
+    dropped: the task still ends cancelled, not with the write's error (#301 F3)."""
+    if log_fails:
+        real_emit = RequestLog.emit
+        tried: list[object] = []
+
+        def emit(self, *, level="INFO", **fields):  # type: ignore[no-untyped-def]
+            if fields.get("outcome") == "cancelled":
+                tried.append(fields["request_id"])
+                raise BrokenPipeError("stdout closed")
+            real_emit(self, level=level, **fields)
+
+        monkeypatch.setattr(RequestLog, "emit", emit)
     directory = tmp_path / "state"
     assert state.init_state(directory, test_mode=True).outcome == "created"
     switch = AdminSwitch(directory, test_mode=True)
@@ -403,7 +418,11 @@ def test_an_online_cancelled_while_its_probe_runs_logs_one_line(tmp_path, capsys
         probe.hold.set()
     assert sent == []
     assert switch.state.offline is False
+    assert state.load(directory, test_mode=True).offline is False
     lines = [d for d in log_lines(capsys.readouterr().out) if d["request_id"] == "as29-cancel"]
+    if log_fails:
+        assert (tried, lines) == (["as29-cancel"], [])
+        return
     assert [
         (d["method"], d["outcome"], d["status"], d["level"], d["bytes_in"], d["bytes_out"])
         for d in lines

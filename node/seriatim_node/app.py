@@ -635,26 +635,32 @@ class _Dispatcher:
             **(envelope or _EnvelopeExtra()),
         )
         sent = SentBytes(send)
+        cancelling = False
         try:
             await _send_response(sent, status, headers + (extra_headers or []), body)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(log_fields, type(exc).__name__)
         except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
             note_write_failed(log_fields, type(exc).__name__)
+            cancelling = True
             raise
         finally:
-            self.log.emit(
-                level=log_level,
-                request_id=request_id,
-                method=method,
-                **log_fields,
-                outcome=outcome,
-                status=status,
-                slot_end="none",
-                **_NO_GATE,
-                bytes_in=bytes_in,
-                bytes_out=sent.count,
-            )
+            try:
+                self.log.emit(
+                    level=log_level,
+                    request_id=request_id,
+                    method=method,
+                    **log_fields,
+                    outcome=outcome,
+                    status=status,
+                    slot_end="none",
+                    **_NO_GATE,
+                    bytes_in=bytes_in,
+                    bytes_out=sent.count,
+                )
+            except Exception:  # a line that can't be written never replaces a cancellation
+                if not cancelling:
+                    raise
 
     async def refuse_auth(
         self,
@@ -981,27 +987,33 @@ class _Dispatcher:
         ]
         sent = SentBytes(send)
         fields: dict[str, object] = {}
+        cancelling = False
         try:
             await _send_response(sent, 200, response_headers, payload)
         except Exception as exc:  # only a write can raise: the client is gone (S1-10)
             note_write_failed(fields, type(exc).__name__)
         except anyio.get_cancelled_exc_class() as exc:  # the write never finished (L2, #237 F7)
             note_write_failed(fields, type(exc).__name__)
+            cancelling = True
             raise
         finally:
-            self.log.emit(
-                level="INFO",
-                request_id=rid,
-                method=method,
-                **where,
-                **fields,
-                outcome="ok",
-                status=200,
-                slot_end="none",
-                **_NO_GATE,
-                bytes_in=len(body),
-                bytes_out=sent.count,
-            )
+            try:
+                self.log.emit(
+                    level="INFO",
+                    request_id=rid,
+                    method=method,
+                    **where,
+                    **fields,
+                    outcome="ok",
+                    status=200,
+                    slot_end="none",
+                    **_NO_GATE,
+                    bytes_in=len(body),
+                    bytes_out=sent.count,
+                )
+            except Exception:  # a line that can't be written never replaces a cancellation
+                if not cancelling:
+                    raise
 
     async def _online_gpu(self) -> dict[str, object]:
         """`online`'s `gpu` (and `gpu_error`), from a measurement started after the commit
@@ -1034,19 +1046,24 @@ class _Dispatcher:
         return {"gpu": gpu}
 
     def _cancelled(self, rid: str, method: str, where: _Where, bytes_in: int) -> None:
-        """A switch request's one line when its task is cancelled (TD-slice-4c §2.6)."""
-        self.log.emit(
-            level="INFO",
-            request_id=rid,
-            method=method,
-            **where,
-            outcome="cancelled",
-            status=None,
-            slot_end="none",
-            **_NO_GATE,
-            bytes_in=bytes_in,
-            bytes_out=0,
-        )
+        """A switch request's one line when its task is cancelled (TD-slice-4c §2.6). Its
+        callers re-raise the cancellation next, so a line that can't be written (a closed
+        stdout) is dropped rather than replace the cancellation (#301 F3)."""
+        try:
+            self.log.emit(
+                level="INFO",
+                request_id=rid,
+                method=method,
+                **where,
+                outcome="cancelled",
+                status=None,
+                slot_end="none",
+                **_NO_GATE,
+                bytes_in=bytes_in,
+                bytes_out=0,
+            )
+        except Exception:  # the cancellation, not the write's error, ends the task
+            return
 
     async def _probe(self) -> str | None:
         """None if Ollama answers well; otherwise the health reason (TD §3.4)."""
