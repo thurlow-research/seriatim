@@ -65,6 +65,7 @@ CAPTURED = json.loads(exchange_body("ps"))["models"]
 VERSION_OK: Read = (httpx.Response(200, json={"version": "0.40.19"}), None)
 PS_OK: Read = (httpx.Response(200, content=exchange_body("ps")), None)
 DOWN: Read = (None, OLLAMA_UNREACHABLE)
+PS_EMPTY: Read = (httpx.Response(200, content=b'{"models": []}'), None)
 MEASURED_AT = "2026-12-05T10:00:09.001Z"  # the report's own time, not the request's
 NONE_REPORT = report(Measured("none"), Context(), MEASURED_AT)
 UNAVAILABLE_REPORT = report(unavailable("capacity probe timed out"), Context(), MEASURED_AT)
@@ -643,9 +644,11 @@ def test_the_admin_state_is_the_switchs_and_redacted_for_infer_and_control():
         "light_reason": None,
         "cleared_at": RED.cleared_at,
     }
-    assert document(gate, clock, full=True, admin=OFFLINE)["admin_state"] == shown
+    # Red stands beside an empty list only (#314).
+    assert document(gate, clock, full=True, admin=OFFLINE, ps=PS_EMPTY)["admin_state"] == shown
     redacted = shown | {"reason": None, "changed_by": None}
-    assert document(gate, clock, full=False, admin=OFFLINE)["admin_state"] == redacted
+    offline = document(gate, clock, full=False, admin=OFFLINE, ps=PS_EMPTY)
+    assert offline["admin_state"] == redacted
     assert admin_doc(OFFLINE, full=False, light=RED) == redacted
     online = document(gate, clock, full=True)["admin_state"]
     assert online == {
@@ -673,6 +676,34 @@ def test_the_light_and_its_reason_are_shown_to_every_key():
         "unload failed: GET /api/ps: HTTP 500",
         None,
     )
+
+
+@pytest.mark.td("AS26")
+def test_red_never_stands_beside_a_model_the_same_status_read_lists():
+    """#314: between red and the next re-check a local client can load a model. Status reads
+    `/api/ps` itself, so a nonempty list turns its light yellow `unloading models`, as the
+    re-check will; an empty list keeps red, and a failed read (no list) can't contradict it.
+    The other lights are never changed by the list."""
+    gate, clock = scenario()
+    listed = document(gate, clock, admin=OFFLINE, light=RED)
+    assert listed["loaded_models"]
+    shown = listed["admin_state"]
+    assert (shown["light"], shown["light_reason"], shown["cleared_at"]) == (
+        "yellow",
+        "unloading models",
+        None,
+    )
+    empty = document(gate, clock, admin=OFFLINE, light=RED, ps=PS_EMPTY)
+    assert empty["admin_state"]["light"] == "red"
+    down = document(gate, clock, admin=OFFLINE, light=RED, ps=DOWN)
+    assert (down["loaded_models"], down["admin_state"]["light"]) == (None, "red")
+    failed = Light("yellow", "unload failed: GET /api/ps: HTTP 500", None)
+    for light in (GREEN, failed):
+        doc = document(gate, clock, admin=OFFLINE, light=light)
+        assert (doc["admin_state"]["light"], doc["admin_state"]["light_reason"]) == (
+            light.light,
+            light.reason,
+        )
 
 
 def every_document() -> list[dict]:

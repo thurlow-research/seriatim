@@ -225,8 +225,12 @@ def build_status(
     """The `NodeStatus` document, in the contract's order. `slots` and `starting` come from the
     gate, `now` from its monotonic clock after them, the reads from `read_ollama`, and
     `capacity` is the sampler's report as it is, with its own `measured_at` (TD-slice-4b
-    §2.5): nothing in it is redacted for any key (S4b-R16)."""
+    §2.5): nothing in it is redacted for any key (S4b-R16). The light accounts for the
+    list read here, so red never stands beside a nonempty `loaded_models` (#314)."""
+    from seriatim_node.admin import with_listing  # admin imports this module
+
     models, error = loaded_models(*ps_read)
+    light = with_listing(light, models)
     version = ollama_version(version_read)
     doc: dict[str, object] = {
         "node": node,

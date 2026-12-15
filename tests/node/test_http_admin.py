@@ -122,6 +122,7 @@ def started(car_factory, fake_ollama, keys: Keys, **kw):
 
 
 @pytest.mark.td("AS23")
+@pytest.mark.td("AS26")
 def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     fake_ollama, sidecar, keys, contract_schemas
 ):
@@ -143,6 +144,20 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     wait_for(lambda: light()["light"] == "red")
     assert light()["cleared_at"] is not None
     assert any(r.raw_path == b"/api/ps" for r in fake_ollama.requests)
+    # AS26 (#314): a local client loads a model after red, before the 30 s re-check. Status
+    # reads the list itself, so it answers yellow beside it, never red.
+    one = status(
+        200, b'{"models":[{"name":"m:1","model":"m:1"}]}', [(b"content-type", b"application/json")]
+    )
+    fake_ollama.script("GET", "/api/ps", one)
+    doc = call(car, "GET", "/seriatim/status", "as26-st", keys.control).json()
+    assert doc["loaded_models"]
+    shown = doc["admin_state"]
+    assert (shown["light"], shown["light_reason"], shown["cleared_at"]) == (
+        "yellow",
+        "unloading models",
+        None,
+    )
     resp = call(car, "POST", ONLINE, "as23-on", keys.control)
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 

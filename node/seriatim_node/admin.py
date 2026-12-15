@@ -122,6 +122,15 @@ def gpu_held(doc: dict[str, object]) -> str | None:
     return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} {source!r} yet"
 
 
+def with_listing(light: Light, models: list[object] | None) -> Light:
+    """The light as a response that has just read `/api/ps` reports it (#314): red beside a
+    nonempty list it read itself would contradict it, so it is yellow `unloading models`, as
+    the re-check will make it. A failed read (None) or an empty list leaves the light as is."""
+    if light.light == "red" and models:
+        return Light("yellow", UNLOADING_MODELS, None)
+    return light
+
+
 class UnloadError(Exception):
     """An unload or a `/api/ps` read failed, or a model stayed listed past
     `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
