@@ -430,7 +430,7 @@ def test_the_release_is_measured_against_the_baseline_by_device_uuid():
     bad = dict(device(0), uuid=None)
     assert (
         gpu_baseline(nvidia(bad)).error
-        == "GPU memory not confirmed free: Ollama's share of device 0 unknown"
+        == "GPU memory not confirmed free: device 0 has no free_bytes, uuid or index"
     )
     assert gpu_baseline(nvidia(dict(device(0), free_bytes=None))).error is not None
     assert gpu_baseline(nvidia(dict(device(0), index=None))).error is not None
@@ -505,11 +505,11 @@ def test_a_failed_baseline_stays_yellow_for_the_period_though_later_readings_are
             why = "GPU memory not confirmed free: capacity probe failed: RuntimeError"
             assert r.light() == Light("yellow", f"unload failed: {why}", None)
             assert capacity.ps_reads_at == [1]  # nothing after it can prove the release
-            # A new period with nothing listed judges by Ollama's share instead.
+            # Going online and offline again doesn't drop it: only a restart does (F1).
             await r.sw.set_online("ops")
             await r.sw.set_offline(None, "ops")
-            await r.time.advance(1)
-            assert r.light().light == "red"
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", f"unload failed: {why}", None)
 
     run(main)
 
@@ -533,6 +533,90 @@ def test_a_model_found_while_red_takes_a_new_baseline(sdir):
             )
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_online_and_offline_again_while_the_memory_is_freed_is_still_not_red(sdir):
+    """A pending baseline outlives its period (self-review F1): the next period's first read
+    lists nothing, Ollama's share reads 0, yet the memory is not back, so it stays yellow."""
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, nvidia(device(512 * MIB)), nvidia(device(0)))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            await r.sw.set_online("ops")
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(2)
+            assert r.light() == Light("yellow", "unloading models", None)
+            capacity.docs = [nvidia(device(0, free=1000 * MIB + 410 * MIB))]
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            # Proved, it is consumed: the next period with nothing listed reads the share.
+            capacity.docs = [nvidia(device(0))]
+            await r.sw.set_online("ops")
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_model_found_while_red_that_leaves_before_the_unload_still_needs_its_release(sdir):
+    """The red re-check measures the GPU when it lists a model (self-review F2), so a model
+    that leaves on its own before the next read is still waited for."""
+    ollama = FakeOllama()
+    capacity = FakeCapacity(ollama, nvidia(device(0)))
+
+    def gone() -> None:
+        if ollama.ps_reads() == 4:  # the read after the re-check (#3)
+            ollama.loaded.clear()
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            capacity.docs = [nvidia(device(256 * MIB)), nvidia(device(0))]
+            ollama.loaded.append("qwen3:14b")
+            ollama.on_ps = gone
+            await r.time.advance(RECHECK_S + 2)
+            assert ollama.unloads() == []  # it left before any unload of ours
+            assert r.light() == Light("yellow", "unloading models", None)
+
+    run(main)
+
+
+def test_a_new_model_merges_the_higher_target_per_device():
+    old = Baseline({"GPU-0": (0, 1000, 100)}, names=frozenset({"a"}))
+    new = Baseline({"GPU-0": (0, 900, 100), "GPU-1": (1, 50, 0)}, names=frozenset({"b"}))
+    assert old.merged(new) == Baseline(
+        {"GPU-0": (0, 1000, 100), "GPU-1": (1, 50, 0)}, names=frozenset({"a", "b"})
+    )
+    assert Baseline({"GPU-0": (0, 0, 0)}).merged(Baseline({"GPU-0": (0, 1, 0)})).devices == {
+        "GPU-0": (0, 1, 0)
+    }
+    assert old.merged(Baseline(error="x")).error == "x"
+    assert Baseline(error="y").merged(new).error == "y"
+    assert Baseline().merged(new).devices == new.devices
+    assert old.merged(Baseline()).devices == old.devices
+
+
+@pytest.mark.parametrize(
+    ("doc", "why"),
+    [
+        (nvidia(device(0, "free_plus_ps")), "Ollama's share of device 0 unknown"),
+        (nvidia(device(None, "free_only")), "Ollama's share of device 0 unknown"),
+        ({"source": "apple-metal"}, None),
+        ({"source": "none"}, None),
+        (nvidia(device(0), transition=True), "GPU memory changing"),
+    ],
+)
+def test_gpu_held_needs_ollamas_own_share_at_zero(doc, why):
+    expected = None if why is None else f"GPU memory not confirmed free: {why}"
+    assert gpu_held(doc) == expected
 
 
 # --- AS24: the unload requests --------------------------------------------------------------

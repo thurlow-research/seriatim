@@ -367,15 +367,20 @@ baseline, it first takes one: a capacity measurement through the sampler's `fres
 device, or `unavailable` (the probe failed or timed out) is a failed baseline. After an
 empty read, `gpu_recovered(baseline, doc)` judges a new measurement: every baseline device
 must show `free_bytes ≥ baseline free + ⌈0.8 × baseline share⌉`, the pinned build's own
-`waitForVRAMRecovery` rule. The baseline belongs to its offline period and survives
-retries: a retry's first read lists nothing once the models are gone, and only the stored
-baseline can then prove the release. It is replaced only when a red re-check finds a model
-loaded again. A failed baseline can't be taken again once the models are gone, so it keeps
-the period yellow. Decided: strict, because any fallback (the share after the list empties,
-or a fixed settle) can show red with the memory still held, which ruling A on #133 rules
-out; going online and offline again starts a new period. Reply to overrule. With nothing
-listed at the period's first read (no baseline), no unload of ours is in flight and
-`gpu_held(doc)` judges by Ollama's share: every device `free_plus_ollama` at 0 bytes.
+`waitForVRAMRecovery` rule. The baseline is the switch's one pending release
+(`_pending`), kept across retries and offline periods until a reading within a window
+proves it, which consumes it (self-review F1: a retry's or the next period's first read
+lists nothing once the models are gone, and only the stored baseline can then prove the
+release). Every read that lists a model, the red re-check's included (F2: the model may
+leave before the next read), goes through `_note_listed`: a name the pending baseline does
+not cover takes a new reading, merged per device keeping the higher target
+(`Baseline.merged`). A failed baseline can't be taken again once the models are gone, so it
+keeps the light yellow until the sidecar restarts. Decided: strict, because any fallback
+(the share after the list empties, or a fixed settle) can show red with the memory still
+held, which ruling A on #133 rules out; a restart, which takes longer than the driver's
+release, is the remedy. Reply to overrule. With no baseline pending, no unload of ours is
+in flight and `gpu_held(doc)` judges by Ollama's share: every device `free_plus_ollama` at
+0 bytes.
 Unconfirmed, the window goes on: `/api/ps` and the GPU are read again each `QUIET_POLL_S`
 until the 15 s close, and then the light is `unload failed: GPU memory not confirmed free:
 <why>` (for example `410 MiB of Ollama's memory not yet back on device 0`), retried with the
@@ -651,7 +656,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (on an NVIDIA node each device's `free_bytes` risen by 80% of Ollama's share in the baseline taken before the unloads, matched by `uuid`; with nothing listed at the period's first read, `ollama_used_bytes` 0; Apple and `none` at once); an empty list with Ollama's share at 0 but the memory not yet back stays `unloading models`, then red once a later reading shows it risen; a share unknown or inferred, a transition or an `unavailable` probe within 15 s → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); a retry whose first read lists nothing still needs the baseline; a failed baseline keeps the period yellow; a model found while red takes a new baseline; a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (on an NVIDIA node each device's `free_bytes` risen by 80% of Ollama's share in the baseline taken before the unloads, matched by `uuid`; with nothing listed at the period's first read, `ollama_used_bytes` 0; Apple and `none` at once); an empty list with Ollama's share at 0 but the memory not yet back stays `unloading models`, then red once a later reading shows it risen; a share unknown or inferred, a transition or an `unavailable` probe within 15 s → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); a retry or a new offline period whose first read lists nothing still needs the pending baseline, and one proved is consumed; a failed baseline stays yellow across periods; a model found while red is measured at the re-check, though it leaves before the unload; a newly listed model merges the higher target per device; a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body not a list of named entries, or one status would call unreadable (not UTF-8, a BOM, a name the request could not encode), is unreadable, never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check | 19a, #133 |

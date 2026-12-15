@@ -156,32 +156,55 @@ def gpu_held(doc: dict[str, object]) -> str | None:
 class Baseline:
     """A GPU reading taken before the unloads (#306 F13): per device (by `uuid`), its index,
     free memory and Ollama's share. `devices` None: nothing to wait for (Apple's unified
-    memory, no GPU probe). `error`: no usable reading, so no release can be proved."""
+    memory, no GPU probe). `error`: no usable reading, so no release can be proved. `names`:
+    the models listed when it was taken."""
 
     devices: dict[str, tuple[int, int, int]] | None = None
     error: str | None = None
+    names: frozenset[str] = frozenset()
+
+    def merged(self, new: Baseline) -> Baseline:
+        """This pending baseline with a later one taken for newly listed models (self-review
+        F2): an error in either stays; per device the higher free-memory target stands."""
+        names = self.names | new.names
+        if self.error is not None or new.error is not None:
+            return Baseline(error=self.error or new.error, names=names)
+        if self.devices is None or new.devices is None:
+            return Baseline(self.devices or new.devices, names=names)
+        devices = dict(self.devices)
+        for uuid, dev in new.devices.items():
+            old = devices.get(uuid)
+            if old is None or _target(dev) > _target(old):
+                devices[uuid] = dev
+        return Baseline(devices, names=names)
 
 
-def gpu_baseline(doc: dict[str, object]) -> Baseline:
+def _target(dev: tuple[int, int, int]) -> int:
+    """A device's free-memory target: its baseline free plus 80% of Ollama's share then."""
+    _, free, used = dev
+    num, den = RECOVERED_SHARE
+    return free + -(-used * num // den)
+
+
+def gpu_baseline(doc: dict[str, object], names: frozenset[str] = frozenset()) -> Baseline:
     if doc.get("source") in ("apple-metal", "none"):
-        return Baseline()
+        return Baseline(names=names)
     if (problem := _nvidia_problem(doc)) is not None:
-        return Baseline(error=problem)
+        return Baseline(error=problem, names=names)
     devices: dict[str, tuple[int, int, int]] = {}
     for d in _devices(doc):
         index, uuid, free, used = (
             d.get(k) for k in ("index", "uuid", "free_bytes", "ollama_used_bytes")
         )
-        if (
-            d.get("basis") != "free_plus_ollama"
-            or not isinstance(used, int)
-            or not isinstance(free, int)
-            or not isinstance(uuid, str)
-            or not isinstance(index, int)
-        ):
-            return Baseline(error=f"{GPU_NOT_CONFIRMED}: Ollama's share of device {index} unknown")
-        devices[uuid] = (index, free, used)
-    return Baseline(devices)
+        if d.get("basis") != "free_plus_ollama" or not isinstance(used, int):
+            why = f"Ollama's share of device {index} unknown"
+        elif not isinstance(free, int) or not isinstance(uuid, str) or not isinstance(index, int):
+            why = f"device {index} has no free_bytes, uuid or index"
+        else:
+            devices[uuid] = (index, free, used)
+            continue
+        return Baseline(error=f"{GPU_NOT_CONFIRMED}: {why}", names=names)
+    return Baseline(devices, names=names)
 
 
 def gpu_recovered(base: Baseline, doc: dict[str, object]) -> str | None:
@@ -196,12 +219,12 @@ def gpu_recovered(base: Baseline, doc: dict[str, object]) -> str | None:
     if (problem := _nvidia_problem(doc)) is not None:
         return problem
     now = {d.get("uuid"): d.get("free_bytes") for d in _devices(doc)}
-    num, den = RECOVERED_SHARE
-    for uuid, (index, free, used) in base.devices.items():
+    for uuid, dev in base.devices.items():
+        index = dev[0]
         got = now.get(uuid)
         if not isinstance(got, int):
             return f"{GPU_NOT_CONFIRMED}: device {index} not measured"
-        need = free + -(-used * num // den)
+        need = _target(dev)
         if got < need:
             return (
                 f"{GPU_NOT_CONFIRMED}: {-(-(need - got) // MIB)} MiB of Ollama's memory "
@@ -280,9 +303,10 @@ class AdminSwitch:
         self._pass: anyio.CancelScope | None = None
         self._logged_error: str | None = None
         self._confirm_by: float | None = None  # the confirmation window's end, while open
-        # The GPU reading before this period's unloads (#306 F13), kept across retries: a
-        # retry's first read lists nothing, so only the stored baseline can prove the release.
-        self._baseline: tuple[int, Baseline] | None = None
+        # The release still to prove (#306 F13): the GPU reading taken when a read first listed
+        # a model, kept across retries and offline periods until a reading proves it, since a
+        # later first read lists nothing once the models are gone (self-review F1).
+        self._pending: Baseline | None = None
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -452,7 +476,6 @@ class AdminSwitch:
         # The confirmation window belongs to its period (#306 F11): a read of the old one still
         # unwinding never lends its deadline to the new period's light.
         self._confirm_by = None
-        self._baseline = None
         if new.offline:
             self._period += 1
             self._wake.set()
@@ -523,7 +546,7 @@ class AdminSwitch:
                 await self._sleep(delay)
                 delay = min(delay * 2, self.recheck_s)
             try:
-                await self._unload_all(period)
+                await self._unload_all()
             except Exception as e:  # noqa: BLE001 - the worker must outlive any failure (F1)
                 self._record(period, error=_unload_error(e))
                 failed = True
@@ -543,20 +566,17 @@ class AdminSwitch:
                 if listed:
                     if period == self._period:
                         self._unload = None  # yellow, unloading models
-                        self._baseline = None  # a new load: its unload needs a new baseline
+                    # Measured here, though the model may leave before the next read (F2).
+                    await self._note_listed(listed)
                     break
 
-    async def _unload_all(self, period: int) -> None:
+    async def _unload_all(self) -> None:
         # Every listed model is tried, so one that keeps failing never keeps another loaded;
         # the first failure is the one reported (#306 F3).
         first: UnloadError | None = None
         names = await self._ps()
-        if names and self._baseline is None:
-            # Before the first unload of the period (or of a load found while red), and kept
-            # whatever it holds: once the models are gone it can't be taken again (#306 F13).
-            base = await self._gpu_baseline()
-            if period == self._period:
-                self._baseline = (period, base)
+        if names:
+            await self._note_listed(names)
         for name in names:
             try:
                 await self._unload_one(name)
@@ -581,11 +601,12 @@ class AdminSwitch:
                     if self._clock() >= deadline:
                         break
                     if not listed:
-                        held = await self._gpu_free(period)
+                        held = await self._gpu_free()
                         if self._clock() >= deadline:
                             held = None  # a reading after the window confirms nothing
                             break
                         if held is None:
+                            self._pending = None  # proved: nothing left to wait for
                             return
                     await self._sleep(min(QUIET_POLL_S, deadline - self._clock()))
         finally:
@@ -607,20 +628,24 @@ class AdminSwitch:
         except Exception as e:  # noqa: BLE001 - no evidence, never a crash (F1)
             return {"source": "unavailable", "error": f"capacity probe failed: {type(e).__name__}"}
 
-    async def _gpu_baseline(self) -> Baseline:
-        """The reading before the unloads; nothing to wait for without a sampler."""
+    async def _note_listed(self, names: list[str]) -> None:
+        """A read listed models: before their unload, measure the GPU, unless the pending
+        baseline already covers them. A new name merges a new reading into it (F2)."""
         if self.capacity is None:
-            return Baseline()
-        return gpu_baseline(await self._fresh())
+            return
+        pending = self._pending
+        if pending is not None and set(names) <= pending.names:
+            return
+        base = gpu_baseline(await self._fresh(), frozenset(names))
+        self._pending = base if pending is None else pending.merged(base)
 
-    async def _gpu_free(self, period: int) -> str | None:
-        """After the empty list: with this period's baseline, `gpu_recovered` against it (a
-        failed baseline stays unproved for the period: strict ruling A on #133); with none,
-        nothing of ours was unloaded, so `gpu_held`. None without a sampler."""
+    async def _gpu_free(self) -> str | None:
+        """After the empty list: with a pending baseline, `gpu_recovered` against it (a failed
+        one stays unproved until a restart: strict ruling A on #133); with none, nothing of
+        ours is being freed, so `gpu_held`. None without a sampler."""
         if self.capacity is None:
             return None
-        stored = self._baseline
-        base = stored[1] if stored is not None and stored[0] == period else None
+        base = self._pending
         if base is not None and (base.error is not None or base.devices is None):
             return gpu_recovered(base, {})
         doc = await self._fresh()
