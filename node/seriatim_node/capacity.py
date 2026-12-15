@@ -815,10 +815,13 @@ class CapacitySampler:
 
     async def fresh(self) -> dict[str, object]:
         """The `Capacity` document of a measurement that started after this call (TD-slice-4c
-        §2.5, #134): never the cache's, nor a running measurement's that began before. A
-        running measurement started after the call is joined; one started before is awaited
-        within its give-up instant, so only one probe thread runs at a time, and then a new
-        one starts. A measurement given up on, or a thread still held, gives
+        §2.5, #134); a measurement is eligible by when it started, whether it is cached or
+        running. A cached document from a measurement started after the call is returned
+        (one may finish while this call awaits an earlier one); a cached document from
+        before the call never is. A running measurement started after the call is joined;
+        one started before is awaited within its give-up instant, so only one probe thread
+        runs at a time, and then the rules are tried again, starting a new measurement if
+        none is eligible. A measurement given up on, or a thread still held, gives
         `capacity probe timed out`. The wait is at most two of `timeout_s + GRACE_S`."""
         n = self._number  # on the one loop: a measurement numbered above began after this
         while True:

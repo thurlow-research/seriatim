@@ -614,10 +614,12 @@ Each PR branches from `main`; none is stacked.
 | S4c-2c | the switch wired in: the routes and their bodies (§2.6), the refusal step (§3), the startup read in the lifespan, status, health and redaction; REQ-22's `offline` outcome | AS1–AS3, AS5, AS18–AS21, AS31, AS32; completes AS7, AS8, AS10, AS11, AS16, AS33 |
 | S4c-3a | `other_used_bytes` in the report, the contract and REQ-16's text; `CapacitySampler.fresh` and its measurement numbers (§2.5) | AS30; AS29's sampler half |
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
-| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text | AS23–AS28; AS34's re-check part |
+| S4c-3c | the light, the unloader, `SERIATIM_NODE_UNLOAD_RECHECK_S`, their SPEC text | AS23–AS28; completes AS34 (its re-check part) |
 | S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
 
-An ID split between two PRs (AS34) is marked by the first and completed by the second. In
+An ID split between PRs is marked by each PR that tests a part of it and completed only by
+the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the
+state directory) and S4c-3b (the share), and completed by S4c-3c (the re-check). In
 S4c-1, AS9–AS11 test `state.load`'s result (`Lost` and its reason, a fresh epoch); S4c-2
 adds their startup half (the node starts offline, the `ERROR`) to the same tests.
 
