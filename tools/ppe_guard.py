@@ -1311,17 +1311,22 @@ def lifecycle_lock():
 
 
 def wait_for_ollama(timeout: float = READY_TIMEOUT) -> str:
+    """Ollama's version, answered within `timeout`. An answer after it, from a request (each
+    bounded at 5 s) started before it, is late and stops `up`, as `wait_started`'s does (#298)."""
     deadline = time.monotonic() + timeout
     while True:
+        answered = False
         try:
             with urllib.request.urlopen(f"{OLLAMA_URL}/api/version", timeout=5) as r:  # nosec B310 # fixed loopback URL
-                return json.load(r)["version"]
+                version = json.load(r)["version"]
+            answered = True
         except (urllib.error.URLError, OSError, ValueError, KeyError):
-            if time.monotonic() > deadline:
-                raise GuardError(
-                    f"Ollama did not answer on {OLLAMA_URL} within {timeout:g}s"
-                ) from None
-            time.sleep(2)
+            pass
+        if time.monotonic() > deadline:
+            raise GuardError(f"Ollama did not answer on {OLLAMA_URL} within {timeout:g}s")
+        if answered:
+            return version
+        time.sleep(2)
 
 
 STARTED_FORMAT = "{{.State.Status}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}"
@@ -1350,7 +1355,7 @@ def wait_started(container: str, timeout: float = READY_TIMEOUT) -> None:
                 return
             raise GuardError(
                 f"node-a's container {container} was not ready in {timeout:g}s: "
-                f"{state} only after it"
+                f"{state}, ready only after it"
             )
         if late:
             raise GuardError(

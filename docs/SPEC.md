@@ -3007,8 +3007,10 @@ command output, and never just says "tests pass".
       (with no other service, there is none), and node-a's last, by the container id it
       checked, never by a fresh lookup, so it stops if that container is gone or replaced,
       and waits, by that id, for it to run and, if its image has a health check, to be
-      healthy, as `compose up --wait` did, within the readiness wait (an answer of ready
-      that comes after the wait is late, and stops `up` as one never ready does); a service that depends on
+      healthy, as `compose up --wait` did, within the readiness wait of 120 s (each inspect
+      bounded at its end and 30 s; a ready answer that comes after the wait is late, and
+      stops `up` as one never ready does, as does Ollama's version answered after the
+      same wait for it); a service that depends on
       node-a, by `depends_on` or `network_mode`, is refused, as `compose start` would start
       node-a with it, and so is any node-a dependency condition but `service_started`, as
       `compose start --wait`, not seeing node-a, would wait for a service completing

@@ -1023,32 +1023,50 @@ def test_node_a_never_ready_times_out(monkeypatch):
     "answer, state", [("running\thealthy\n", "running healthy"), ("running\t\n", "running")]
 )
 def test_node_a_ready_only_after_the_wait_times_out(monkeypatch, answer, state):
-    """#298: an inspect first answering ready at 121 s, past the 120 s wait (one bounded at
-    the deadline and 30 s can), is too late: `up` stops, as for one never ready."""
-    clock = iter([0, 121])
-    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
+    """#298: an inspect started at 100 s that first answers ready at 121 s, past the 120 s
+    wait (one bounded at the deadline and 30 s can), is too late: `up` stops, as for one
+    never ready. The clock moves only inside the inspect, so the wait must read it after."""
+    now = [0]
+    monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(g.time, "sleep", lambda s: pytest.fail("no second inspect"))
-    monkeypatch.setattr(g, "run", lambda *cmd, capture=False, until=None, input=None: answer)
-    with pytest.raises(g.GuardError, match=rf"was not ready in 120s: {state} only after it$"):
+
+    def inspect(*cmd, capture=False, until=None, input=None):
+        assert until == 150
+        now[0] = 121
+        return answer
+
+    monkeypatch.setattr(g, "run", inspect)
+    with pytest.raises(
+        g.GuardError, match=rf"was not ready in 120s: {state}, ready only after it$"
+    ):
         g.wait_started("abc")
 
 
-def test_node_a_ready_at_the_deadline_is_in_time(monkeypatch):
-    """#298: a ready answer at the deadline itself is in time (only past it is late)."""
-    clock = iter([0, 120])
-    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(
-        g, "run", lambda *cmd, capture=False, until=None, input=None: "running\thealthy\n"
-    )
+@pytest.mark.parametrize("at", [100, 120])
+def test_node_a_ready_by_the_deadline_is_in_time(monkeypatch, at):
+    """#298: a ready answer by the deadline, at it included, is in time (only past it is late)."""
+    now = [0]
+    monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
+
+    def inspect(*cmd, capture=False, until=None, input=None):
+        now[0] = at
+        return "running\thealthy\n"
+
+    monkeypatch.setattr(g, "run", inspect)
     g.wait_started("abc")
 
 
 @pytest.mark.parametrize("answer", ["exited\t\n", "running\tunhealthy\n"])
 def test_node_a_stopped_after_the_wait_says_so(monkeypatch, answer):
     """#298: past the wait, a stopped or unhealthy container still reports its own state."""
-    clock = iter([0, 121])
-    monkeypatch.setattr(g.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(g, "run", lambda *cmd, capture=False, until=None, input=None: answer)
+    now = [0]
+    monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
+
+    def inspect(*cmd, capture=False, until=None, input=None):
+        now[0] = 121
+        return answer
+
+    monkeypatch.setattr(g, "run", inspect)
     with pytest.raises(g.GuardError, match=r", not ready$"):
         g.wait_started("abc")
 
@@ -2419,6 +2437,28 @@ def test_wait_for_ollama_times_out(monkeypatch):
     monkeypatch.setattr(g.time, "sleep", lambda s: None)
     with pytest.raises(g.GuardError, match="did not answer"):
         g.wait_for_ollama(timeout=0)
+
+
+class _Version(io.BytesIO):
+    def __init__(self, now, at):
+        super().__init__(b'{"version": "0.40.16"}')
+        now[0] = at  # the answer comes at `at`
+
+
+@pytest.mark.parametrize("at, late", [(120, False), (123, True)])
+def test_wait_for_ollama_answer_past_the_wait_is_late(monkeypatch, at, late):
+    """#298: with the wait ending at 120 s, a version request started at 119 s that answers
+    at 123 s is late, as a late ready answer from node-a's container is; one at 120 s is in
+    time. The clock moves only inside the request, so the wait must read it after."""
+    now = [119]
+    monkeypatch.setattr(g.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(g.time, "sleep", lambda s: pytest.fail("no second request"))
+    monkeypatch.setattr(g.urllib.request, "urlopen", lambda url, timeout: _Version(now, at))
+    if late:
+        with pytest.raises(g.GuardError, match=r"did not answer on .* within 1s$"):
+            g.wait_for_ollama(timeout=1)
+    else:
+        assert g.wait_for_ollama(timeout=1) == "0.40.16"
 
 
 def test_up_writes_new_keys_and_node_a_s_config(isolated, good, monkeypatch):

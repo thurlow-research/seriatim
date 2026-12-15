@@ -933,7 +933,10 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
     mounts. Last, `compose start --wait` starts the other services (with none, no `compose
     start` runs, as one naming none would start node-a too) and `docker start`
     starts `node-a`'s container by the id `up` checked, and `up` waits for it to run (and be
-    healthy, if its image has a health check). `node-a` may depend on another service only
+    healthy, if its image has a health check) within the readiness wait (`READY_TIMEOUT`,
+    120 s); a ready answer from an inspect that returns after the wait is late, and fails as
+    one never ready does, and so is an Ollama version answer after its own wait (#298).
+    `node-a` may depend on another service only
     with `service_started`, the one condition `compose start --wait` keeps for a service it
     does not start (#284 F15, F16). `up` needs a Compose whose `docker compose start --help`
     lists `--wait` (v2.40.3's does not); one without it is refused first, before the keys or
