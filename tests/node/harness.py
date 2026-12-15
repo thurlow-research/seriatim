@@ -908,12 +908,32 @@ def kcap1(doc: dict[str, Any], schema: jsonschema.Draft202012Validator) -> None:
     schema.validate(doc)
     for d in doc["devices"]:
         assert d["free_bytes"] <= d["total_bytes"] and d["usable_bytes"] <= d["total_bytes"]
+        assert d["other_used_bytes"] == other_used(d)
     if doc["source"] == "apple-metal":
         assert doc["usable_bytes"] <= doc["total_bytes"]
     if doc["source"] == "nvidia-smi":
         best = max(doc["devices"], key=lambda d: (d["usable_bytes"], -d["index"]))
         assert (doc["usable_bytes"], doc["basis"]) == (best["usable_bytes"], best["basis"])
         assert [d["index"] for d in doc["devices"]] == sorted(d["index"] for d in doc["devices"])
+
+
+def other_used(device: Mapping[str, Any]) -> int | None:
+    """A device row's `other_used_bytes` by TD-slice-4c §2.5's rule (#134), from its own
+    figures: used less Ollama's share, floored at 0, or null where Ollama's share is."""
+    if device["ollama_used_bytes"] is None:
+        return None
+    return max(0, device["used_bytes"] - device["ollama_used_bytes"])
+
+
+def drop_other_used(doc: dict[str, Any]) -> dict[str, Any]:
+    """`doc` with each device's `other_used_bytes` checked against its rule and removed: the
+    recorded probe cases' `expected` documents predate the field (AS30)."""
+    rows = []
+    for d in doc["devices"]:
+        row = dict(d)
+        assert row.pop("other_used_bytes") == other_used(d)
+        rows.append(row)
+    return {**doc, "devices": rows}
 
 
 def probe_fixture_file(path: Path, recorded: Mapping[str, Any] | None = None) -> Path:

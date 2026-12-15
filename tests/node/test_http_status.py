@@ -32,6 +32,7 @@ from harness import (
     Hold,
     collect_status_bodies,
     drip_body,
+    drop_other_used,
     exchange_body,
     kcap1,
     log_lines,
@@ -525,13 +526,16 @@ CP2_CASES = [
 
 @pytest.mark.td("CP2")
 @pytest.mark.td("K-CAP1")
+@pytest.mark.td("AS30")
 @pytest.mark.parametrize(("file", "name"), CP2_CASES, ids=[n for _, n in CP2_CASES])
 def test_status_serves_the_replayed_report_to_every_key(
     file, name, fake_ollama, sidecar, capacity_schema
 ):
     """The fixture's report, the same for an `infer` and an `admin` key (S4b-R16: nothing is
     redacted), with the settings' context, valid against `Capacity` and keeping its
-    arithmetic; and the two requests, within the cache's 5 s, show one `measured_at`."""
+    arithmetic; and the two requests, within the cache's 5 s, show one `measured_at`. Each
+    device row carries `other_used_bytes` by its rule (AS30, #134); the recorded `expected`
+    predates it, so it is checked and dropped before the comparison."""
     ollama_ok(fake_ollama)
     recorded = probe_case(file, name)
     service = recorded["settings"]["ollama_service"]
@@ -550,7 +554,8 @@ def test_status_serves_the_replayed_report_to_every_key(
     assert infer == admin
     cases = json.loads((PROBES / file).read_text(encoding="utf-8"))["cases"]
     expected = cases[name]["expected"]
-    assert {k: infer[k] for k in expected} == expected
+    assert all("other_used_bytes" in d for d in infer["devices"])
+    assert {k: drop_other_used(infer)[k] for k in expected} == expected
     assert (infer["default_num_ctx"], infer["kv_cache_type"], infer["flash_attention"]) == (
         8192,
         "q8_0",

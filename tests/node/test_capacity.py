@@ -26,7 +26,7 @@ import anyio
 import jsonschema
 import pytest
 import yaml
-from harness import CONTRACT_PATH, TIMING_BOUND_S, WAIT_S, kcap1
+from harness import CONTRACT_PATH, TIMING_BOUND_S, WAIT_S, drop_other_used, kcap1
 
 import seriatim_node
 from seriatim_node import apple, capacity, nvidia
@@ -249,6 +249,223 @@ def test_the_measurement_runs_in_a_daemon_thread_of_its_own():
     assert thread is not threading.main_thread()
     assert thread.daemon
     assert thread.name == "seriatim-capacity"
+
+
+# --- AS29: `fresh()`, a measurement started after the call (TD-slice-4c §2.5) --------------------
+
+
+class Sequenced:
+    """A measurement whose k-th call waits for `gates[k - 1]` (none: at once) and reports
+    `warnings: ["m<k>"]`; it records the most calls ever running at once."""
+
+    def __init__(self, gates: Sequence[threading.Event] = ()) -> None:
+        self.gates = list(gates)
+        self.calls = 0
+        self.running = 0
+        self.most = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, deadline: float) -> Measured:
+        with self._lock:
+            self.calls += 1
+            k = self.calls
+            self.running += 1
+            self.most = max(self.most, self.running)
+        try:
+            if k <= len(self.gates):
+                assert self.gates[k - 1].wait(WAIT_S + 10)
+            return Measured("none", warnings=(f"m{k}",))
+        finally:
+            with self._lock:
+                self.running -= 1
+
+
+def mark(doc: dict[str, object]) -> object:
+    """Which measurement a document came from: its `m<k>` warning, or its error."""
+    return doc.get("warnings", [doc.get("error")])[0]  # type: ignore[index]
+
+
+async def settle() -> None:
+    """Lets the tasks started so far run up to their next wait."""
+    await anyio.sleep(0.05)
+
+
+@pytest.mark.td("AS29")
+def test_fresh_measures_though_the_cache_is_unexpired_and_get_then_returns_its_sample():
+    measure = Sequenced()
+    s = sampler(measure)
+    assert mark(get(s)) == "m1"  # a status read just before the commit
+    assert mark(anyio.run(s.fresh)) == "m2"  # a new probe, though m1 is under 5 s old
+    assert mark(get(s)) == "m2"  # `get()` within 5 s returns `fresh`'s sample
+    assert measure.calls == 2
+
+
+@pytest.mark.td("AS29")
+def test_fresh_awaits_a_measurement_started_before_it_then_takes_its_own():
+    gates = [threading.Event(), threading.Event()]
+    measure = Sequenced(gates)
+    s = sampler(measure, clock=time.perf_counter)
+    got: dict[str, object] = {}
+
+    async def main() -> None:
+        async def status() -> None:
+            got["get"] = mark(await s.get())
+
+        async def online() -> None:
+            got["fresh"] = mark(await s.fresh())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(status)  # m1 starts before the call
+            await settle()
+            tg.start_soon(online)
+            await settle()
+            assert measure.calls == 1  # no second thread beside m1
+            gates[0].set()
+            await settle()
+            assert measure.calls == 2
+            gates[1].set()
+
+    try:
+        anyio.run(main)
+    finally:
+        for g in gates:
+            g.set()
+    assert got == {"get": "m1", "fresh": "m2"}
+    assert measure.most == 1
+
+
+@pytest.mark.td("AS29")
+def test_fresh_times_out_with_no_second_probe_when_the_earlier_one_passes_its_give_up(quick):
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
+    got: dict[str, object] = {}
+
+    async def main() -> None:
+        async def status() -> None:
+            await s.get()
+
+        async def online() -> None:
+            got["fresh"] = await s.fresh()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(status)
+            await settle()
+            tg.start_soon(online)
+
+    try:
+        anyio.run(main)
+        assert got["fresh"]["error"] == TIMED_OUT  # type: ignore[index]
+        assert measure.calls == 1
+        assert anyio.run(s.fresh)["error"] == TIMED_OUT  # a held thread: still no second
+        assert measure.calls == 1
+    finally:
+        gate.set()
+
+
+@pytest.mark.td("AS29")
+def test_two_fresh_calls_that_read_the_same_number_share_one_new_probe():
+    gates = [threading.Event(), threading.Event()]
+    measure = Sequenced(gates)
+    s = sampler(measure, clock=time.perf_counter)
+    got: list[object] = []
+
+    async def main() -> None:
+        async def online() -> None:
+            got.append(mark(await s.fresh()))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(s.get)  # m1, begun before both calls
+            await settle()
+            tg.start_soon(online)
+            tg.start_soon(online)
+            await settle()
+            gates[0].set()
+            await settle()
+            assert measure.calls == 2  # one new probe for both
+            gates[1].set()
+
+    try:
+        anyio.run(main)
+    finally:
+        for g in gates:
+            g.set()
+    assert got == ["m2", "m2"]
+    assert measure.most == 1
+
+
+@pytest.mark.td("AS29")
+def test_a_fresh_call_after_anothers_new_probe_started_awaits_it_then_takes_its_own():
+    gates = [threading.Event(), threading.Event()]
+    measure = Sequenced(gates)
+    s = sampler(measure, clock=time.perf_counter)
+    got: dict[str, object] = {}
+
+    async def main() -> None:
+        async def online(name: str) -> None:
+            got[name] = mark(await s.fresh())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(online, "first")  # starts m1 after its own call
+            await settle()
+            tg.start_soon(online, "second")  # m1 began before this call
+            await settle()
+            assert measure.calls == 1
+            gates[0].set()
+            await settle()
+            assert measure.calls == 2
+            gates[1].set()
+
+    try:
+        anyio.run(main)
+    finally:
+        for g in gates:
+            g.set()
+    assert got == {"first": "m1", "second": "m2"}
+    assert measure.most == 1  # two probes in sequence, never two at once
+
+
+@pytest.mark.td("AS29")
+def test_a_fresh_probe_that_passes_its_own_give_up_times_out(quick):
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
+    try:
+        assert anyio.run(s.fresh)["error"] == TIMED_OUT
+        assert measure.calls == 1
+    finally:
+        gate.set()
+
+
+@pytest.mark.td("AS29")
+def test_fresh_gives_up_at_once_on_a_running_measurement_already_past_its_give_up(quick):
+    gate = threading.Event()
+    measure = Sequenced([gate])
+    s = sampler(measure, clock=time.perf_counter, timeout_s=quick)
+
+    async def main() -> dict[str, object]:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(s.get)
+            await settle()
+            tg.cancel_scope.cancel()  # its only waiter goes; the run is not given up on
+        await anyio.sleep(0.35)  # past the give-up instant
+        return await s.fresh()
+
+    try:
+        assert anyio.run(main)["error"] == TIMED_OUT
+        assert measure.calls == 1
+    finally:
+        gate.set()
+
+
+@pytest.mark.td("AS29")
+def test_fresh_with_a_thread_that_cannot_start_is_a_failed_probe(monkeypatch):
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    doc = anyio.run(sampler(Sequenced()).fresh)
+    assert doc["error"] == "capacity probe failed: RuntimeError"
 
 
 # --- M14: the bound -------------------------------------------------------------------------------
@@ -688,6 +905,7 @@ def test_an_nvidia_report_lists_its_devices(capacity_schema):
             "used_bytes": 9 * MIB,
             "free_bytes": 15 * MIB,
             "ollama_used_bytes": 8 * MIB,
+            "other_used_bytes": 1 * MIB,
             "usable_bytes": 23 * MIB,
             "basis": "free_plus_ollama",
         }
@@ -697,6 +915,31 @@ def test_an_nvidia_report_lists_its_devices(capacity_schema):
     assert "transition" not in report(
         Measured("nvidia-smi", 1, "free_only", devices=(DEVICE,)), Context(), AT
     )
+
+
+@pytest.mark.td("AS30")
+@pytest.mark.parametrize(
+    ("used", "ollama", "other"),
+    [
+        (9 * MIB, 8 * MIB, 1 * MIB),  # another program holds what Ollama doesn't
+        (9 * MIB, 9 * MIB, 0),  # Ollama holds it all
+        (9 * MIB, 10 * MIB, 0),  # a /api/ps credit above what is used: floored at 0
+        (9 * MIB, 0, 9 * MIB),  # an idle Ollama
+        (9 * MIB, None, None),  # free_only: Ollama's share unknown, so others' is too
+    ],
+)
+def test_a_device_reports_other_programs_memory(used, ollama, other, capacity_schema):
+    """TD-slice-4c §2.5 (#134): `other_used_bytes` is used less Ollama's share, floored at
+    0, and null where that share is null; the report carries it, valid against the
+    contract."""
+    basis = "free_only" if ollama is None else "free_plus_ollama"
+    device = replace(DEVICE, used_bytes=used, ollama_used_bytes=ollama, basis=basis)
+    assert device.other_used_bytes == other
+    doc = report(
+        Measured("nvidia-smi", device.usable_bytes, basis, devices=(device,)), Context(), AT
+    )
+    assert doc["devices"][0]["other_used_bytes"] == other
+    kcap1(doc, capacity_schema)
 
 
 def test_an_apple_report_has_the_apple_fields(capacity_schema):
@@ -1184,7 +1427,8 @@ def replay(
 
 def bare(m: Measured) -> dict[str, object]:
     """The report, the context settings and `measured_at` aside, as `expected` holds it."""
-    return {k: v for k, v in report(m, Context(), AT).items() if k not in CONTEXT_KEYS}
+    doc = drop_other_used(report(m, Context(), AT))  # checked, then dropped (AS30)
+    return {k: v for k, v in doc.items() if k not in CONTEXT_KEYS}
 
 
 @pytest.mark.td("M15")

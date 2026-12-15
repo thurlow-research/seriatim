@@ -474,7 +474,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Usable memory, per device.**
       `usable = min(total, free + ollama_used)`, with `basis: free_plus_ollama`. Each device
       reports `ollama_used_bytes`: the attributed figure, the credited `/api/ps` figure under
-      `free_plus_ps`, or `null` under `free_only`. Ollama's own
+      `free_plus_ps`, or `null` under `free_only`, and `other_used_bytes`, other programs'
+      memory: `used_bytes - ollama_used_bytes` floored at 0, or `null` where
+      `ollama_used_bytes` is `null` (#134). Ollama's own
       models can be evicted, so they don't reduce capacity; memory used by any other process
       does.
     - **When per-process attribution is unavailable for a device**, it falls back as below.
