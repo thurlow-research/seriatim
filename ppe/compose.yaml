@@ -87,6 +87,11 @@ services:
     network_mode: "service:ollama-a"
     cap_drop: [ALL]
     command: ["python", "-m", "seriatim_node"]
+    # The lock directory, apart from the state directory below. The `tmpfs` key, not a
+    # `volumes` entry: `ppe/ppe up` runs the first-init step with `--volumes-from` node-a's
+    # container, which cannot copy a tmpfs mount (#284; the guard refuses one in `volumes`).
+    tmpfs:
+      - /run/seriatim
     environment:
       PYTHONPATH: /opt/seriatim
       PYTHONDONTWRITEBYTECODE: "1"
@@ -121,12 +126,11 @@ services:
         source: ./data/config/node.toml
         target: /opt/seriatim-config/node.toml
         read_only: true
-      - type: tmpfs
-        target: /run/seriatim
       # The persistent state directory, Linux's default (SPEC REQ-19a; TD-slice-4c §9,
       # S4c-1), apart from the tmpfs lock directory above. A named volume, so it outlives
-      # `down` and a recreate; `ppe/ppe up` creates it, labelled, with a pending mark, and
-      # runs `seriatim-node init-state` in it when it finds no `.ppe-initialised` in it and
+      # `down` and a recreate; `ppe/ppe up` creates it, labelled, with a pending mark, and,
+      # before node-a starts (#284), runs `seriatim-node init-state` in it, in a one-off
+      # container with node-a's mounts, when it finds no `.ppe-initialised` in it and
       # either the mark (a new volume, or an interrupted first `up`) or a state file, which
       # init-state only rechecks; with neither, `up` stops and the state stays offline
       # (SPEC REQ-19a, §8.3). `ppe/ppe purge` deletes it.

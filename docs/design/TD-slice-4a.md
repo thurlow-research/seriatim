@@ -897,7 +897,8 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
 
 **Fixed by S4a-5** (§1 rows 14, 15 and 17 to 19):
 - **The files `ppe/ppe up` writes** (`tools/ppe_guard.py`'s `write_keys`), as its last step
-  before `compose up`: after the guard has passed and the checked file's hash has been checked
+  before `compose up` (from #284, before `compose create`: see the note on the order
+  below): after the guard has passed and the checked file's hash has been checked
   again, so an `up` refused by either leaves a running PPE's keys and `keys.json` as they
   were. Until then, if `ppe/data/config/node.toml` is missing or a symlink, a key-less copy of
   `ppe/node.toml` stands in, so the bind source exists when the guard resolves it. If either
@@ -925,6 +926,40 @@ Ollama on `127.0.0.1:11435` beside it: the layout of a GPU node.
   ones; the next successful `up` repairs it, with new keys and recreated containers. `compose
   up` also gains `--remove-orphans`, so an older PPE's `fwd-a` is removed. `purge` deletes
   the keys with `ppe/data/`; `down` leaves them, unused and gitignored.
+  - **The order from #284** (S4c-1; SPEC §8.3). `up` no longer runs `compose up`. After the
+    key write, `compose create --force-recreate --remove-orphans` recreates the containers,
+    none started, so `node-a` still reads the keys just written when it starts and `fwd-a`
+    is still removed. The first-init step then runs in a one-off container with `node-a`'s
+    mounts. Last, `compose start --wait` starts the other services (with none, no `compose
+    start` runs, as one naming none would start node-a too) and `docker start`
+    starts `node-a`'s container by the id `up` checked, and `up` waits for it to run (and be
+    healthy, if its image has a health check). `node-a` may depend on another service only
+    with `service_started`, the one condition `compose start --wait` keeps for a service it
+    does not start (#284 F15, F16). `up` needs a Compose whose `docker compose start --help`
+    lists `--wait` (v2.40.3's does not); one without it is refused first, before the keys or
+    any container change (#284 F17). What a failure leaves
+    (#284 F12):
+    - a `compose create` that fails part-way: an old `node-a` may still run on the old keys,
+      as above;
+    - a state volume `up` does not own, or a label it never writes, read just after the
+      create: `node-a`'s container removed, the volume left as it is, and nothing started;
+    - a failed `compose ps` of `node-a`, label read or first-init step: every container
+      recreated and stopped;
+    - a failure in `compose start`: `node-a` recreated and stopped, with any other service
+      `compose start` had started running;
+    - the checked `node-a` container gone before its start: no `node-a` container from this
+      `up`, the other services running; a replacement made meanwhile by anything else is not
+      started by `up`, and is left in whatever state it was made (#284 F18);
+    - a `docker start` that Docker refuses for the checked container still there (say,
+      `ollama-a`, whose network namespace `node-a` joins, exited meanwhile): `node-a`
+      recreated and not started, the other services as `compose start` left them;
+    - a `node-a` that starts and then exits, dies, pauses or turns unhealthy, or is not
+      ready in time, or whose inspect stalls: `node-a` in that state (an exited or dead one stopped), the other
+      services running;
+    - Ollama not answering, or a failed model pull: every container running, `node-a`
+      ready on the new keys.
+
+    In each case the next successful `up` repairs it.
 - **compose.yaml.** `node-a` sets `SERIATIM_NODE_LISTEN_HOST: 0.0.0.0` and `LISTEN_PORT:
   "11436"`, drops `ALLOW_UNAUTHENTICATED`, and mounts `./data/config/node.toml` read-only
   where it mounted `./node.toml`. `fwd-a` is gone, and its 0.1 CPU and 64 MiB are left free,
