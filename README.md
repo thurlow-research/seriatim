@@ -256,6 +256,8 @@ request; earlier versions were verified while they were pinned:
 
 ## Documents
 
+- [Roadmap](docs/ROADMAP.md): the phases (the V1 transport, then the Phase 2 harness), what
+  each one delivers, and the issues that track them.
 - [Specification](docs/SPEC.md): what Seriatim must do, and how each requirement is tested.
 - [Architecture (ADR-001)](docs/adr/ADR-001-architecture.md): the decisions, the
   alternatives rejected, the HTTP contract and the threat model.
