@@ -453,6 +453,23 @@ def test_gpu_held_frees_unified_memory_only():
     assert gpu_held({"source": "unavailable", "error": "x"}) == ("GPU memory not confirmed free: x")
 
 
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("name", ["visible-empty", "visible-minus-one"])
+def test_a_hidden_gpu_holds_the_light_with_its_own_reason(name):
+    """A `none` from NVIDIA hiding every device is no proof of a node without a GPU: the
+    light's reason names the setting that hid them, not a missing probe (#317 F1). The
+    report is the recorded case's `expected`, which test_nvidia's M8 test pins to the probe's
+    replayed output."""
+    probes = Path(__file__).parents[1] / "fixtures" / "probes" / "nvidia_b.json"
+    doc = json.loads(probes.read_text(encoding="utf-8"))["cases"][name]["expected"]
+    why = gpu_held(doc)
+    assert why == (
+        "GPU memory not confirmed free: no proof of release from 'none': "
+        "CUDA_VISIBLE_DEVICES hides every GPU"
+    )
+    assert NO_PROBE_FOUND not in why
+
+
 # --- AS24: the unload requests --------------------------------------------------------------
 
 
