@@ -892,8 +892,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
       above, and the operator judges from `free_bytes`.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
-      `/api/ps` still lists it): the light stays yellow until its keep-alive ends or
-      Ollama is restarted.
+      `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
+      ends or Ollama is restarted. That ends the 404 reason, not the yellow: red then
+      still needs the GPU confirmed free as above, so where no reading can prove the
+      release the light stays yellow, `GPU memory not confirmed free`.
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again. Status reads `/api/ps` itself, and red never stands beside a

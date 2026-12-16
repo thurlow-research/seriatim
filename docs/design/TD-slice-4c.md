@@ -291,7 +291,7 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 | light | when | `light_reason` |
 |---|---|---|
 | `green` | `offline` is false | null |
-| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` |
+| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded, or the list is empty but the GPU's release is not yet confirmed (the red row's rule) | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` (an unconfirmed release reads `unload failed: GPU memory not confirmed free: <why>`) |
 | `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and the GPU was then confirmed free (below): on macOS (Apple Silicon) or with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned the empty list suffices, with no reading taken; otherwise a GPU reading after it must show the memory free, and until one does (`auto` finding no probe, an NVIDIA reading) the light stays yellow | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
@@ -418,10 +418,13 @@ always gives the app's switch the app's sampler.
 while offline (ungated), and the pinned build's delete removes the manifest without expiring
 the loaded runner; the generate handler looks the manifest up before its unload branch, so
 the unload answers 404 while `/api/ps` still lists the model. The light stays yellow with
-`unload failed: POST /api/generate for <model>: HTTP 404`, retried, and turns red once the
-runner leaves: at the end of its keep-alive, or when the operator restarts Ollama, which is
-the one way to free it under an indefinite keep-alive (the maintenance instructions in the
-README say so). Decided: no other unload is tried, because the pinned API has no request that
+`unload failed: POST /api/generate for <model>: HTTP 404`, retried, until the runner
+leaves: at the end of its keep-alive, or when the operator restarts Ollama, which is the
+one way to free it under an indefinite keep-alive (the maintenance instructions in the
+README say so). The runner leaving ends the 404 reason only; the next pass's empty list
+then turns the light red only under the red row's confirmed-free rule. Where that rule needs
+a reading that can't prove a release (`auto` finding no probe, NVIDIA) the light stays
+yellow with `unload failed: GPU memory not confirmed free: <why>`. Decided: no other unload is tried, because the pinned API has no request that
 expires a runner without its manifest, and pulling or re-creating the model to unload it
 would write to the model store during maintenance; reply to overrule. The same `ppe` test
 captures this on the pinned build: a copy of the generation model, loaded, deleted, then

@@ -136,9 +136,12 @@ status's `free_bytes`.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
-its startup quarantine, then goes red once the unload is confirmed), but it doesn't stop
-work still running in Ollama: only restarting Ollama proves the GPU is idle. A model deleted while it was still loaded can't be unloaded: the light stays
-yellow with an `HTTP 404` unload failure naming it until the model's keep-alive ends, or
+its startup quarantine, then goes red only once the list is empty and the GPU's release
+is confirmed, as above: with `auto` finding no probe, or on NVIDIA, it stays yellow with
+`GPU memory not confirmed free`), but it doesn't stop work still running in Ollama: only
+restarting Ollama proves the GPU is idle. A model deleted while it was still loaded can't
+be unloaded: the light stays yellow with an `HTTP 404` unload failure naming it (after
+which the same confirmed-free rule decides red) until the model's keep-alive ends, or
 until you restart Ollama, which is the only way to free one kept loaded indefinitely.
 While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
 yellow and is unloaded again. Status never shows red beside a model it lists. If a status
