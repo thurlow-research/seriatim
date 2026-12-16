@@ -890,7 +890,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the empty list. `auto` finding no probe is no such word: a discrete GPU whose tool is
       missing reads the same, so that node stays yellow, with `cpu-only` named in the
       reason (#313). Nor is a pinned `none`, which only turns the probe off on a node that
-      may still have a GPU: it stays yellow with the same reason (#317). Nor is
+      may still have a GPU: where a reading is needed it stays yellow with the same reason
+      (#317), while on unified memory, which needs no reading, the empty list suffices
+      whatever the setting (#319). Nor is
       NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU: it stays yellow, and
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
       supported hand-off. On an NVIDIA node the proof comes with #310; until then the
@@ -898,7 +900,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       above, and the operator judges from `free_bytes`. While the first confirmation is
       still open the reason is `unloading models`, unless an earlier pass of this offline
       period already failed (a 404 below, say): its failure shows until this pass's own
-      result replaces it. The pass's failure shows at once for a reading that can't prove a
+      result replaces it, or until this pass's 15 s window closes with a read still out,
+      when the light reads `unload failed: not confirmed within 15 s` at once, before the
+      pass records a result (#318). The pass's failure shows at once for a reading that can't prove a
       release (`none`, `nvidia-smi`), and for an `unavailable` reading, which is taken again
       each second, when the 15 s window closes.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
@@ -1304,8 +1308,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **The capacity settings** (slice S4b-4; TD-slice-4b §2.6, §6), each read from S4b-4:
     - `SERIATIM_NODE_CAPACITY_PROBE`: `auto` (the default), `nvidia-smi`, `apple-metal`,
       `none` or `cpu-only` (Q2); `cpu-only` reports as `none` and also declares the node
-      has no GPU, so the admin light turns red on the empty list; a pinned `none` does not
-      (REQ-19a, #313, #317);
+      has no GPU, so the admin light turns red on the empty list; a pinned `none` does not,
+      except on Apple Silicon, whose unified memory needs no reading (REQ-19a, #313, #317,
+      #319);
     - `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`: a float, `0 < t ≤ 30`, default 10 (Q3);
     - `SERIATIM_NODE_OLLAMA_SERVICE`: the Ollama service's name, not beginning with `-`,
       default `seriatim-ollama` on Windows, `ollama.service` on Linux and
