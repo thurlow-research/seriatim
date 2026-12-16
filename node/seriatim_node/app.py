@@ -538,7 +538,9 @@ class _Dispatcher:
             admin.ollama = client
         if admin.capacity is None:  # red waits for the GPU confirmed free (#306 F13)
             admin.capacity = self.capacity
-        if s.capacity_probe == "none":  # the operator's word: no GPU to wait for (#313)
+        # The operator's word that the node has no GPU, so nothing to wait for (#313, #317
+        # F2). A pinned `none` only turns the probe off, and a GPU may still be there.
+        if s.capacity_probe == "cpu-only":
             admin.no_gpu = True
         try:
             async with anyio.create_task_group() as tasks:

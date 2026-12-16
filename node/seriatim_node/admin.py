@@ -108,8 +108,8 @@ IDENTITY = {"Accept-Encoding": "identity"}  # as status's read; any other is ref
 GPU_NOT_CONFIRMED = "GPU memory not confirmed free"
 NO_PROOF = "no proof of release from"
 NO_PROBE_FOUND = (
-    f"{NO_PROOF} 'none': no GPU probe found; "
-    "on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=none"
+    f"{NO_PROOF} 'none': no GPU probe ran; "
+    "on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=cpu-only"
 )
 
 
@@ -118,9 +118,10 @@ def gpu_held(doc: dict[str, object]) -> str | None:
     None (TD-slice-4c §2.3; ruling A on #133: red needs proof). Apple's unified memory has
     nothing to wait for. `none` is no evidence of a node without a GPU (#313), so it stays
     yellow: with no warning it is `auto` finding no probe, which a discrete GPU whose tool
-    is missing reads the same; with one it is a probe that ran and says why it saw no GPU
-    (NVIDIA's `CUDA_VISIBLE_DEVICES hides every GPU`), and the reason names that (#317 F1).
-    The operator's pinned `none` never takes a reading (`_gpu_free`). On a discrete GPU an
+    is missing reads the same, or a pinned `none`, which turns the probe off on a node that
+    may still have a GPU (#317 F2); with one it is a probe that ran and says why it saw no
+    GPU (NVIDIA's `CUDA_VISIBLE_DEVICES hides every GPU`), and the reason names that (#317
+    F1). The operator's `cpu-only` never takes a reading (`_gpu_free`). On a discrete GPU an
     empty list is no proof (#306 F13), and the proof of release comes in #310, so until
     then it stays yellow."""
     source = doc.get("source")
@@ -198,8 +199,8 @@ class AdminSwitch:
         self.ollama = ollama
         self.capacity = capacity
         self.unified_memory = platform == "darwin"  # no discrete GPU to wait for (#306 F21)
-        # The operator pinned SERIATIM_NODE_CAPACITY_PROBE=none: their declaration that the
-        # node has no GPU, so there is nothing to wait for (#313); the lifespan sets it.
+        # The operator set SERIATIM_NODE_CAPACITY_PROBE=cpu-only: their declaration that the
+        # node has no GPU, so there is nothing to wait for (#313, #317 F2); the lifespan sets it.
         self.no_gpu = False
         self.recheck_s = recheck_s
         self._clock = clock
@@ -388,8 +389,9 @@ class AdminSwitch:
     def light(self) -> Light:
         """Green online; red once offline, every slot free, a `/api/ps` read of this period
         listed nothing after its unloads and the GPU was then confirmed free (#306 F13): a
-        GPU reading after it showing the memory free, or no reading on macOS or with `none`
-        pinned (#313); yellow otherwise, with its reason."""
+        GPU reading after it showing the memory free, or no reading on macOS or with
+        `cpu-only` (#313, #317 F2); yellow otherwise, with its reason: a failure recorded
+        earlier in this period stands until the next pass records its own (#317 F1)."""
         if not self.state.offline:
             return Light("green", None, None)
         gate = self.gate
@@ -508,7 +510,7 @@ class AdminSwitch:
         # light reports the failure from the deadline on, whatever is still pending.
         # An empty list is confirmed by a GPU reading taken after it (#306 F13), in the same
         # window: until one shows the memory free, the list is read again and so is the GPU.
-        # On macOS, or with `none` pinned, `_gpu_free` takes no reading (#313).
+        # On macOS, or with `cpu-only`, `_gpu_free` takes no reading (#313, #317 F2).
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
         listed: list[str] = []

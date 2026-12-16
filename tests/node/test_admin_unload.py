@@ -298,7 +298,8 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
             "capacity probe timed out",
         ),
         (RuntimeError("boom"), "capacity probe failed: RuntimeError"),
-        ({"source": "none", "devices": []}, NO_PROBE_FOUND),  # #313: auto found no probe
+        # #313: auto found no probe, or a pinned `none` turned it off (#317 F2)
+        ({"source": "none", "devices": []}, NO_PROBE_FOUND),
         (  # #317 F1: a probe that ran and hid every GPU names why, not a missing probe
             {"source": "none", "warnings": ["CUDA_VISIBLE_DEVICES hides every GPU"]},
             "no proof of release from 'none': CUDA_VISIBLE_DEVICES hides every GPU",
@@ -352,9 +353,10 @@ def test_an_apple_reading_is_red_with_the_empty_list(sdir):
     "doc", [{"source": "unavailable", "error": "nvidia-smi not found"}, {"source": "none"}]
 )
 def test_a_node_the_operator_declared_without_a_gpu_is_red_with_no_reading(sdir, doc):
-    """#313: the pinned `SERIATIM_NODE_CAPACITY_PROBE=none` is the operator's word that the
-    node has no GPU, so the empty list is enough and no reading is taken, whatever one
-    would say; `auto` finding no probe is no such word (the `none` case above)."""
+    """#313: `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` is the operator's word that the node
+    has no GPU, so the empty list is enough and no reading is taken, whatever one would
+    say; `auto` finding no probe and a pinned `none` are no such word (the `none` case
+    above, #317 F2)."""
     ollama = FakeOllama("llama3:8b")
     capacity = FakeCapacity(ollama, doc)
 

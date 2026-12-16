@@ -1691,8 +1691,10 @@ def test_a_pinned_nvidia_probe_without_the_tool_is_unavailable(file, name):
     ("file", "name"),
     [("nvidia_a1.json", "idle-24g"), ("apple.json", "metal-wired-unset-128g")],
 )
-def test_a_pinned_none_is_none_with_no_call(file, name):
-    m, host = replay(case(file, name)["recorded"], "none")
+@pytest.mark.parametrize("choice", ["none", "cpu-only"])
+def test_a_pinned_none_is_none_with_no_call(file, name, choice):
+    """`cpu-only` reports as `none` does (#313): it differs only in the hand-off."""
+    m, host = replay(case(file, name)["recorded"], choice)
     assert m == Measured("none")
     assert host.calls == []
 

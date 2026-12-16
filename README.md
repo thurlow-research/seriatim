@@ -124,27 +124,31 @@ to take over: `light` is **green** while it is online, **yellow** while work is 
 models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
 **red** once nothing is running, no model is loaded and the GPU's memory is confirmed free,
 with `cleared_at` saying since when. On an Apple Silicon Mac (unified memory), or a machine
-whose `SERIATIM_NODE_CAPACITY_PROBE` is set to `none` (its operator's word that it has no
-GPU), that needs only Ollama's model list to be empty. An Intel Mac is outside the supported
+whose `SERIATIM_NODE_CAPACITY_PROBE` is set to `cpu-only` (its operator's word that it has
+no GPU), that needs only Ollama's model list to be empty. An Intel Mac is outside the supported
 hand-off: it turns red on the empty list too, with no proof for a discrete GPU. Left on
-`auto`, a machine where no probe is found stays yellow, and the reason names that setting
-(#313): a GPU whose tool is missing looks the same. So does an NVIDIA machine whose
-`CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
+`auto`, a machine where no probe is found stays yellow, and the reason names `cpu-only`
+(#313): a GPU whose tool is missing looks the same. So does a machine with the setting
+at `none`, which only turns the probe off: it is no word that there is no GPU. So does an
+NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
 red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
 status's `free_bytes`. Those cases show the failure at once; a probe that fails to answer
 (`unavailable`) is retried each second, so the light reads `unloading models` for up to
-15 s before the failure shows.
+15 s before the failure shows. If an earlier unload attempt had already failed (an `HTTP
+404`, say), the light keeps that failure, not `unloading models`, until the next attempt's
+own result replaces it.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
 its startup quarantine, then goes red only once the list is empty and the GPU's release
-is confirmed, as above: with `auto` finding no probe, or on NVIDIA, it stays yellow with
+is confirmed, as above: with `auto` finding no probe, a pinned `none`, or on NVIDIA, it stays yellow with
 `GPU memory not confirmed free`), but it doesn't stop work still running in Ollama: only
 restarting Ollama proves the GPU is idle. A model deleted while it was still loaded can't
-be unloaded: the light stays yellow with an `HTTP 404` unload failure naming it (after
-which the same confirmed-free rule decides red) until the model's keep-alive ends, or
-until you restart Ollama, which is the only way to free one kept loaded indefinitely.
+be unloaded: the light stays yellow with an `HTTP 404` unload failure naming it until the model's
+keep-alive ends, or until you restart Ollama, which is the only way to free one kept
+loaded indefinitely. After that the 404 still shows until the next check's own result
+replaces it, and the same confirmed-free rule decides red.
 While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
 yellow and is unloaded again. Status never shows red beside a model it lists. If a status
 read that began while the light was red lists one first, the light turns yellow then and

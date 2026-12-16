@@ -837,6 +837,7 @@ def test_cuda_visible_devices_forms_refused(visible, order):
         ("CAPACITY_PROBE", "nvidia-smi", "capacity_probe", "nvidia-smi"),
         ("CAPACITY_PROBE", "apple-metal", "capacity_probe", "apple-metal"),
         ("CAPACITY_PROBE", "none", "capacity_probe", "none"),
+        ("CAPACITY_PROBE", "cpu-only", "capacity_probe", "cpu-only"),  # #313
         ("CAPACITY_PROBE_TIMEOUT_S", "30", "capacity_probe_timeout_s", 30),
         ("CAPACITY_PROBE_TIMEOUT_S", "0.001", "capacity_probe_timeout_s", 0.001),
         ("CUDA_DEVICE_ORDER", "PCI_BUS_ID", "cuda_device_order", "PCI_BUS_ID"),
