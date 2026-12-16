@@ -387,8 +387,9 @@ class AdminSwitch:
 
     def light(self) -> Light:
         """Green online; red once offline, every slot free, a `/api/ps` read of this period
-        listed nothing after its unloads and a GPU reading after it showed the memory free
-        (#306 F13); yellow otherwise, with its reason."""
+        listed nothing after its unloads and the GPU was then confirmed free (#306 F13): a
+        GPU reading after it showing the memory free, or no reading on macOS or with `none`
+        pinned (#313); yellow otherwise, with its reason."""
         if not self.state.offline:
             return Light("green", None, None)
         gate = self.gate
@@ -417,7 +418,7 @@ class AdminSwitch:
         """Status's own `/api/ps` read, begun under the red `mark` (`red_mark`), listed a
         model (#314): a local client loaded one before the re-check. The light turns yellow
         `unloading models` and stays so until the re-check has unloaded and confirmed again
-        (an empty read and a GPU reading, then a new `cleared_at`), though the client drops
+        (an empty read and the GPU confirmed free, then a new `cleared_at`), though the client drops
         the model meanwhile. Status sends no unload itself. Any other red (a later one, or
         one of another period) is left alone: the read may predate it."""
         if self._unload is mark:
@@ -484,7 +485,7 @@ class AdminSwitch:
                     break
                 # Status's own read may have listed a model since red (#314, `saw_models`):
                 # the light is already yellow, so unload and confirm again, though this read
-                # lists nothing; a new red needs its own empty read and GPU reading.
+                # lists nothing; a new red needs its own empty read and GPU confirmation.
                 if listed or self._unload is None:
                     if period == self._period:
                         self._unload = None  # yellow, unloading models
@@ -507,6 +508,7 @@ class AdminSwitch:
         # light reports the failure from the deadline on, whatever is still pending.
         # An empty list is confirmed by a GPU reading taken after it (#306 F13), in the same
         # window: until one shows the memory free, the list is read again and so is the GPU.
+        # On macOS, or with `none` pinned, `_gpu_free` takes no reading (#313).
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
         listed: list[str] = []

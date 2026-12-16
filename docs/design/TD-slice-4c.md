@@ -62,7 +62,8 @@ made after another's new probe started waits for it and then gets its own (§2.5
 6. **#133, handing the GPU over:** going offline always unloads Ollama's models once
    admitted work has finished, and the state shows a traffic light: green (online), yellow
    (offline, but jobs still finishing or models still unloading, or an unload failed, with
-   its reason) and red (offline, no jobs left, models unloaded, the GPU free).
+   its reason) and red (offline, no jobs left, models unloaded, the GPU confirmed free by
+   §2.3's rule).
 7. **#134, handing it back:** the `online` response and status report, per device, the GPU
    memory held by processes outside Ollama's tree (S4b's measurement); `online` logs a
    `WARNING` when that is above a configured share. No release hook: the sidecar never
@@ -291,7 +292,7 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 |---|---|---|
 | `green` | `offline` is false | null |
 | `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>` |
-| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and a GPU reading after it showed the memory free (below) | null |
+| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and the GPU was then confirmed free (below): on macOS (Apple Silicon) or with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned the empty list suffices, with no reading taken; otherwise a GPU reading after it must show the memory free, and until one does (`auto` finding no probe, an NVIDIA reading) the light stays yellow | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
 
@@ -303,8 +304,11 @@ rule with `ValueError`, so a state it writes is always one the next start can re
   period counter and clears the unloader's last result, so a red from an earlier period
   is never shown; the unloader drops a result whose period is not the current one.
 - **The startup quarantine** counts as draining, so a node that starts offline is yellow
-  (`jobs finishing`) until its quarantine ends, then unloads, then turns red. It never
-  reports red before `/api/ps` has been read.
+  (`jobs finishing`) until its quarantine ends, then unloads, then turns red once the
+  list is empty and the GPU confirmed free (below), as in any offline period; where the
+  rule needs a reading that can't prove a release (`auto` finding no probe, NVIDIA) it
+  stays yellow with `unload failed: <error>`. It never reports red before `/api/ps` has
+  been read.
 - **Health** does not change with the light: `offline` is health's one reason for an
   offline node (REQ-18), whatever its colour. Decided: a failed unload is not a health
   reason, because the node is already out of routing as offline and a second reason
@@ -333,7 +337,8 @@ rule with `ValueError`, so a state it writes is always one the next start can re
    yellow (`unloading models`) beside the list, and stays so though the model goes. The
    re-check then sends an unload for each model its own read lists (none if the model has
    gone) and confirms again as in step 2: an empty read and the GPU confirmed free by
-   §2.3's rule (on macOS no reading is taken), then a new red with its own `cleared_at`.
+   §2.3's rule (on macOS, or with `none` pinned, the empty read suffices and no reading is
+   taken), then a new red with its own `cleared_at`.
    A red reached while the read was out (another mark) stands, since the list may predate
    it, but that response is still yellow: red never stands beside a nonempty
    `loaded_models`, and the next status read listing nothing shows that red with its
@@ -672,10 +677,10 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (§2.3's rule: `apple-metal`; on macOS no reading, so a failed Apple read can't hold it, #306 F21; nor with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned, whatever a reading would say, #313); an NVIDIA reading, `auto`'s `none` (no probe found, #313), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: an NVIDIA reading, `auto`'s `none` (no probe found, #313), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
-| AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS none); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
+| AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS or with `none` pinned, the empty read alone); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
 | AS27 | `online` during the unload cancels it and turns green; nothing is loaded by `online`; a stuck slot keeps the light yellow `slot stuck`, and the models are still unloaded | 19a, #133 |
 | AS28 | a restart while offline: yellow through the quarantine, never red before `/api/ps` is read | 19a, 12a, #133 |
 | AS29 | `online`'s `gpu`: a fresh sample is taken after the commit (a replayed probe; the state is committed even while it runs). With an unexpired cached document from a status read just before the commit, a new probe runs and its sample is reported; with a measurement started before the commit still running, it is awaited and a second probe reports; if that earlier measurement passes its `give_up`, `gpu: null` with `gpu_error` and no second probe; two `online` calls made while one earlier measurement runs (both read the same `n`) share one new probe started after it, and only one probe runs at a time; an `online` call made after another call's new probe has started awaits that probe and then gets its own (two probes in sequence, never two at once), and each call reports a measurement started after its own call; a no-op `online` also reports a fresh sample; a held thread gives `gpu: null` with `gpu_error`; a later `get()` within 5 s returns `fresh`'s sample (`get()`'s cache rules are unchanged). Also per-device `other_used_bytes`, null where attribution is unavailable; Apple → `gpu.devices` empty; a device above the share → `WARNING`, and a `WARNING` line that can't be written still gives the 200 with its report and the node online, and the next device's line is still attempted; a failed probe or no probe → `gpu: null` with `gpu_error` | 16, 19a, #134 |

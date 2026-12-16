@@ -536,7 +536,7 @@ class _Dispatcher:
             admin.gate = self.gate
         if admin.ollama is None:
             admin.ollama = client
-        if admin.capacity is None:  # red waits for a GPU reading (#306 F13)
+        if admin.capacity is None:  # red waits for the GPU confirmed free (#306 F13)
             admin.capacity = self.capacity
         if s.capacity_probe == "none":  # the operator's word: no GPU to wait for (#313)
             admin.no_gpu = True
