@@ -888,8 +888,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (TD-slice-4c §2.3). Apple's unified memory, and a node whose operator set
       `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` (their word that it has no GPU), need only
       the empty list. `auto` finding no probe is no such word: a discrete GPU whose tool is
-      missing reads the same, so that node stays yellow, with `cpu-only` named in the
-      reason (#313). Nor is a pinned `none`, which only turns the probe off on a node that
+      missing reads the same, so off macOS that node stays yellow, with `cpu-only` named
+      in the reason (#313); on macOS, an Intel Mac's `auto` included, the sidecar takes no
+      reading and the empty list suffices (#319). Nor is a pinned `none`, which only turns the probe off on a node that
       may still have a GPU: off macOS it stays yellow with the same reason (#317), while
       on macOS, where the sidecar takes no reading, the empty list suffices whatever the
       setting (#319). Nor is
@@ -898,22 +899,24 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       supported hand-off. On an NVIDIA node the proof comes with #310; until then the
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
       above, and the operator judges from `free_bytes`. While the first confirmation is
-      still open the reason is `unloading models`, or an earlier pass's failure if this
-      offline period already had one (a 404 below, say), until this pass's own result
-      replaces it. Once this pass's 15 s window closes while the pass is still in it (a read
+      still open the reason is `unloading models`, or `slot stuck` while a slot is stuck,
+      or an earlier pass's failure if this offline period already had one (a 404 below,
+      say), which shows ahead of `slot stuck`, until this pass's own result replaces it. Once this pass's 15 s window closes while the pass is still in it (a read
       still out, or the pass waiting between reads), the light reads `unload failed: not
-      confirmed within 15 s` at once, in place of either, until the pass leaves the window
-      and records its own result, which then shows (#318). The pass records `GPU memory not
-      confirmed free` at once for a reading that can't prove a release (`none`,
-      `nvidia-smi`). Otherwise the close decides, by whether it cut the pass off. Cut off,
+      confirmed within 15 s` at once, in place of any of these, until the pass leaves the
+      window and records its own result, which then shows (#318). The pass records `GPU
+      memory not confirmed free` at once for a reading that can't prove a release (`none`,
+      `nvidia-smi`) if it returns before the deadline; one returned at or after it is
+      discarded, whatever its source. Otherwise the close decides, by whether it cut the
+      pass off. Cut off,
       the pass records an `unavailable` reading's reason (taken again each second) only if
       the cut came in the wait just after that reading, and `not confirmed within 15 s`
       for any other cut: during a read, or in the wait after a list that named a model.
-      Not cut off (a read whose answer came at the close, before the cut took effect, or a
-      wait that ended at it), it
-      records `still loaded after 15 s` if the last list named a model, the `unavailable`
-      reading's reason if it ended in the wait after one, and `not confirmed within 15 s`
-      otherwise.
+      Not cut off (a read whose answer came at or after the close, before the cut took
+      effect, or a wait that ended at it), it records `still loaded after 15 s` if the last
+      list named a model, the `unavailable` reading's reason if it ended in the wait after
+      one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
+      the close (discarded, whatever its source) included.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
       ends or Ollama is restarted. That ends the 404, not the yellow: red then

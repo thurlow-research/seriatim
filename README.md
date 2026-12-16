@@ -126,21 +126,24 @@ models are unloading (`light_reason` says which, or why an unload failed; it is 
 with `cleared_at` saying since when. On an Apple Silicon Mac (unified memory), or a machine
 whose `SERIATIM_NODE_CAPACITY_PROBE` is set to `cpu-only` (its operator's word that it has
 no GPU), that needs only Ollama's model list to be empty. An Intel Mac is outside the supported
-hand-off: it turns red on the empty list too, with no proof for a discrete GPU. Left on
-`auto`, a machine where no probe is found stays yellow, and the reason names `cpu-only`
-(#313): a GPU whose tool is missing looks the same. So does a machine other than a Mac with
-the setting at `none`, which only turns the probe off: it is no word that there is no GPU
-(on a Mac the empty list is enough whatever the setting, #319). So does an
+hand-off: it turns red on the empty list too, with no proof for a discrete GPU, whatever
+the setting, `auto` included (#319). The yellow cases that follow are for a machine other
+than a Mac, which needs a GPU reading. Left on `auto`, such a machine where no probe is
+found stays yellow, and the reason names `cpu-only` (#313): a GPU whose tool is missing
+looks the same. So does one with the setting at `none`, which only turns the probe off: it
+is no word that there is no GPU. So does an
 NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
 red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
-status's `free_bytes`. Those cases show the failure at once; a probe that fails to answer
+status's `free_bytes`. Those cases show the failure at once (if their reading answers
+within the 15 s window; a later one is discarded); a probe that fails to answer
 (`unavailable`) is retried each second for up to 15 s. Each attempt has a 15 s window:
 if it closes before the attempt has finished (a check still unanswered, or the attempt
 waiting for its next one), the light reads `unload failed: not confirmed within 15 s` at
 once, whatever it showed before, until the attempt ends and its own result shows (#318).
-Before the window closes the light reads `unloading models`, or, if an earlier attempt
-had already failed (an `HTTP 404`, say), that failure. The attempt's own result for an
+Before the window closes the light reads `unloading models`, or `slot stuck` while a slot
+is stuck (stuck slots don't stop the unload), or, if an earlier attempt had already failed
+(an `HTTP 404`, say), that failure, which shows ahead of `slot stuck`. The attempt's own result for an
 `unavailable` probe is the probe's reason if the window closed while it waited just after
 that reading, and otherwise the window's failure (`not confirmed within 15 s`, or `still
 loaded` if a later check listed a model and wasn't cut off).
