@@ -16,7 +16,7 @@ Seriatim is built in two layers. Each is delivered in its own phase.
 
 | Layer | Phase | What it is | Who uses it |
 |---|---|---|---|
-| **Transport** | Phase 1 (V1) | A sidecar on each GPU machine and a gateway in front of them. Together they give one request per GPU, an immediate `429` when a node is busy, Bearer keys, and one address that routes each request to a suitable node. It passes requests through byte for byte and never rewrites one (REQ-7). | Every client: chat UIs, scripts, agents, and the Phase 2 harness. |
+| **Transport** | Phase 1 (V1) | A sidecar on each GPU machine and a gateway in front of them. Together they give one request per GPU, Bearer keys, and one address that routes each request to a suitable node. A busy sidecar answers `429` at once. The gateway tries another eligible node (spill-over) and returns `429` if every one is busy (REQ-36). The planned queue ([#190](https://github.com/thurlow-research/seriatim/issues/190)) would let a request wait up to its time budget first. It passes requests through byte for byte and never rewrites one (REQ-7). | Every client: chat UIs, scripts, agents, and the Phase 2 harness. |
 | **Harness** | Phase 2 | A task-level service that makes local models more accurate. Instead of "complete this prompt", a client asks for a task, such as "review this diff against these instructions". The harness manages what the model sees and checks what it returns. | Opt-in: coding agents and review tools that want better precision and recall from local models. |
 
 The harness calls the transport like any other client. Whatever changes what a model sees, such
@@ -28,7 +28,7 @@ Phase 1 is four deliverables, each an epic whose slices are its sub-issues, in b
 
 | Epic | What it delivers | Slices | Status |
 |---|---|---|---|
-| [#30](https://github.com/thurlow-research/seriatim/issues/30) **D1: a usable sidecar on one node** | The sidecar in front of one Ollama:<br>• the gate and passthrough, with busy `429`s;<br>• keys;<br>• the `num_ctx` policy;<br>• the exposure checks and status;<br>• capacity reporting;<br>• the durable offline/online switch, which hands the GPU over when the node goes offline;<br>• node metrics. | S1 [#34](https://github.com/thurlow-research/seriatim/issues/34), S2 [#35](https://github.com/thurlow-research/seriatim/issues/35), S3 [#36](https://github.com/thurlow-research/seriatim/issues/36), S4a [#37](https://github.com/thurlow-research/seriatim/issues/37), S4b [#38](https://github.com/thurlow-research/seriatim/issues/38), S4c [#39](https://github.com/thurlow-research/seriatim/issues/39), S4d [#40](https://github.com/thurlow-research/seriatim/issues/40) | In progress: S1–S4b done, S4c under way |
+| [#30](https://github.com/thurlow-research/seriatim/issues/30) **D1: a usable sidecar on one node** | The sidecar in front of one Ollama:<br>• the gate and passthrough, with busy `429`s;<br>• keys;<br>• the `num_ctx` policy;<br>• the exposure checks and status;<br>• capacity reporting;<br>• the durable offline/online switch. Going offline unloads the models once work drains, and the GPU is handed over only when the traffic light in the node's status reads red ([SPEC REQ-19a](SPEC.md), "Handing the GPU over"). Until then it stays yellow, for example while work drains, while a slot is stuck, or when the probe can't confirm the release;<br>• node metrics. | S1 [#34](https://github.com/thurlow-research/seriatim/issues/34), S2 [#35](https://github.com/thurlow-research/seriatim/issues/35), S3 [#36](https://github.com/thurlow-research/seriatim/issues/36), S4a [#37](https://github.com/thurlow-research/seriatim/issues/37), S4b [#38](https://github.com/thurlow-research/seriatim/issues/38), S4c [#39](https://github.com/thurlow-research/seriatim/issues/39), S4d [#40](https://github.com/thurlow-research/seriatim/issues/40) | In progress: S1–S4b done, S4c under way |
 | [#31](https://github.com/thurlow-research/seriatim/issues/31) **D2: the sidecar deployed on Windows and macOS** | Install and service scripts for each OS (WinSW, launchd), the local-only check, and model updates through the sidecar. | S5 [#41](https://github.com/thurlow-research/seriatim/issues/41), S6 [#42](https://github.com/thurlow-research/seriatim/issues/42) | Not started |
 | [#32](https://github.com/thurlow-research/seriatim/issues/32) **D3: the gateway across the fleet** | The gateway:<br>• routing by each model's eligibility rules, with spill-over and failover;<br>• merged `/api/tags`, `/api/ps`, `/api/version` and `/v1/models` views;<br>• the admin switch for the fleet;<br>• `/models/select`;<br>• the container deploy and a two-node PPE. | S7 [#43](https://github.com/thurlow-research/seriatim/issues/43), S8 [#44](https://github.com/thurlow-research/seriatim/issues/44), S9 [#45](https://github.com/thurlow-research/seriatim/issues/45), S10 [#46](https://github.com/thurlow-research/seriatim/issues/46) | Not started |
 | [#33](https://github.com/thurlow-research/seriatim/issues/33) **D4: release candidate and release follower** | Optional TLS, the first release candidate (`v0.1.0-rc.1`), and a release follower that installs verified releases and rolls back on failure. Ends with `v0.1.0`. | S11 [#47](https://github.com/thurlow-research/seriatim/issues/47) (optional), S12 [#48](https://github.com/thurlow-research/seriatim/issues/48), follower [#49](https://github.com/thurlow-research/seriatim/issues/49) | Not started |
@@ -37,16 +37,18 @@ Phase 1 is four deliverables, each an epic whose slices are its sub-issues, in b
 yet. Each one's TD will bring it into the gateway slices when D3 starts:
 - [#189](https://github.com/thurlow-research/seriatim/issues/189): route by the model and the request's `num_ctx`. A request goes to a node whose limit for that model fits it.
 - [#190](https://github.com/thurlow-research/seriatim/issues/190): a FIFO queue with model affinity and caller time budgets.
-- [#193](https://github.com/thurlow-research/seriatim/issues/193): the operator's GPU page (per-node status and the offline/online switch) keeps working through the migration.
 - [#194](https://github.com/thurlow-research/seriatim/issues/194): warn, never change, when a prompt looks larger than its context window.
-- [#195](https://github.com/thurlow-research/seriatim/issues/195): close each node's direct Ollama port as it moves behind Seriatim.
+
+Two migration requirements apply to the rollout below rather than to the gateway slices:
+- [#195](https://github.com/thurlow-research/seriatim/issues/195): close each node's direct Ollama port as it moves behind Seriatim (rollout step 1).
+- [#193](https://github.com/thurlow-research/seriatim/issues/193): the operator's GPU page (per-node status and the offline/online switch) keeps working through the cutover (rollout steps 2 and 3).
 
 ### Rollout
 
 The planned order for moving the fleet from an existing gateway to Seriatim:
-1. **Sidecars behind the existing gateway.** Each GPU node runs the sidecar (D1, installed by hand or by D2's scripts), while clients still reach the nodes through the existing gateway.
-2. **The Seriatim gateway on the PPE host.** It replaces the existing gateway there, once D3's gateway slices and the offline/online switch (S4c) are done.
-3. **Production.** Hosts first follow the `prod` branch through the interim deploy (ADR-001 D16). The release follower (D4) then replaces that, host by host, once it has passed PPE.
+1. **Sidecars behind the existing gateway.** Each GPU node runs the sidecar (D1, installed by hand or by D2's scripts), while clients still reach the nodes through the existing gateway. Each node follows #195's order: clients and tools that call its Ollama directly move to a gateway first, Ollama moves to a loopback port, the sidecar takes the node's port, the node's firewall lets only the gateway reach that port, and the exposure check must read `local_only` before the node goes back into service. Once those direct users have moved, nothing but the sidecar may reach Ollama, during the later steps or after them.
+2. **The Seriatim gateway on the PPE host.** It replaces the existing gateway there, once D3's gateway slices and the offline/online switch (S4c) are done. The operator's GPU page keeps working through the cutover, pointed at Seriatim's status and admin routes (#193).
+3. **Production.** Hosts first follow the `prod` branch through the interim deploy (ADR-001 D16). The release follower (D4) then replaces that, host by host, once it has passed PPE. The GPU page stays working here too (#193).
 
 ## Phase 2: the harness
 
@@ -76,9 +78,11 @@ gateway, are listed on #191.
 **Outside Seriatim:** HOS, the Human Oversight System, plans to use Seriatim as one backend
 behind its dispatch router
 ([HOS #2372](https://github.com/thurlow-research/HumanOversightSystem/issues/2372)). Once the
-gateway is in production, HOS will also shadow-run local models through it
-([HOS #2370](https://github.com/thurlow-research/HumanOversightSystem/issues/2370),
-[HOS #2373](https://github.com/thurlow-research/HumanOversightSystem/issues/2373)).
+gateway is in production, HOS plans a shadow forecast of local models through it
+([HOS #2370](https://github.com/thurlow-research/HumanOversightSystem/issues/2370)). Its
+replay benchmark on real tasks
+([HOS #2373](https://github.com/thurlow-research/HumanOversightSystem/issues/2373)) also needs
+the Phase 2 coding harness, so the V1 transport alone isn't enough for it.
 
 ## Deferred (not scheduled)
 
