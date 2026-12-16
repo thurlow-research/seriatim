@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     keys: tuple[KeyConfig, ...] = ()  # from the TOML file only (S2-R4)
     num_ctx_limits: tuple[NumCtxLimit, ...] = ()  # from the TOML file only (TD-slice-3 Q10)
     # TD-slice-4b §2.6, §6: capacity. The service's settings are the sidecar's copies (REQ-53).
-    capacity_probe: Literal["auto", "nvidia-smi", "apple-metal", "none"] = "auto"  # Q2
+    capacity_probe: Literal["auto", "nvidia-smi", "apple-metal", "none", "cpu-only"] = "auto"  # Q2
     capacity_probe_timeout_s: float = Field(10, gt=0, le=30)  # the whole measurement (Q3)
     ollama_service: str = Field(default_factory=default_service)  # Q8; checked in step 6a
     cuda_visible_devices: str | None = None  # Q10; parsed in step 6a

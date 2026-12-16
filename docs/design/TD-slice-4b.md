@@ -515,16 +515,19 @@ bound to its settings and clock), and M12 tests the selection with them. S4b-3 a
 `measurement(new_host, choice, *, nvidia, apple)`, the sampler's `measure`: a host for each
 measurement, the probe `select` reads from it, run to the deadline (S4b-3's details, 1).
 
-`SERIATIM_NODE_CAPACITY_PROBE` is `auto` (the default), `nvidia-smi`, `apple-metal` or
-`none` (Q2):
+`SERIATIM_NODE_CAPACITY_PROBE` is `auto` (the default), `nvidia-smi`, `apple-metal`,
+`none` or `cpu-only` (Q2, #313):
 - **`auto`:** on macOS (`platform == "darwin"`), the Apple probe, which itself decides
   between `apple-metal` and `none` (§2.3). Anywhere else, the NVIDIA probe when `nvidia-smi`
   is on PATH, otherwise `none`. A Linux or Windows host with no `nvidia-smi` is a host with
-  no supported GPU, as REQ-16's `none` describes;
+  no supported GPU, as REQ-16's `none` describes (or one whose `nvidia-smi` is missing from
+  PATH, so REQ-19a treats it as no evidence of a node without a GPU: TD-slice-4c §2.3, #313);
 - **`nvidia-smi` or `apple-metal`:** that probe, always. A pinned NVIDIA probe with no
   `nvidia-smi` on PATH is `unavailable` (`nvidia-smi not found`), never `none`, so an
   operator who pins it learns that a GPU node lost its tool, instead of seeing "no GPU";
 - **`none`:** `source: none` without running anything.
+- **`cpu-only`:** as `none`. It differs only in the hand-off, where it is the operator's
+  word that the node has no GPU (TD-slice-4c §2.3, #313); a pinned `none` is not.
 
 The selection is read at each measurement, from the host (so `which` is a `once` call,
 recorded and replayed like any other). The NVIDIA probe runs the path `which` returned.
@@ -1069,7 +1072,9 @@ Load step 6 (test mode only) gains `probe_fixture`; a new step 6a checks the S4b
   and, on macOS, S6's launchd label `org.seriatim.ollama` (SPEC §7.4). On macOS no probe
   reads it (Q8): it stays only as the copy REQ-53's check compares with the installed
   service, which a default of `ollama.service` would fail on every Mac;
-- **`capacity_probe`:** `auto`, `nvidia-smi`, `apple-metal` or `none`; default `auto` (Q2);
+- **`capacity_probe`:** `auto`, `nvidia-smi`, `apple-metal`, `none` or `cpu-only` (as
+  `none`, and the hand-off's word that the node has no GPU: TD-slice-4c §2.3, #313);
+  default `auto` (Q2);
 - **`capacity_probe_timeout_s`:** a float, `0 < t ≤ 30`, default 10 (Q3).
   It is the ninth float setting, so C9's finiteness test covers it and
   `test_float_fields_are_the_eight_in_the_tds` becomes nine (Appendix B).
@@ -1486,7 +1491,7 @@ mapped`, `pressure level unreadable`.
 
 | key | rule |
 |---|---|
-| `capacity_probe` | `auto` (default), `nvidia-smi`, `apple-metal` or `none` (Q2) |
+| `capacity_probe` | `auto` (default), `nvidia-smi`, `apple-metal`, `none` or `cpu-only` (Q2, #313) |
 | `capacity_probe_timeout_s` | float, `0 < t ≤ 30`, default 10: the whole measurement, retries included; each command also stops at 2 s (Q3) |
 | `ollama_service` | the Ollama service's name, not beginning with `-`; default `seriatim-ollama` on Windows, `ollama.service` on Linux, `org.seriatim.ollama` on macOS, where only REQ-53's check reads it (Q8, §2.6) |
 | `cuda_visible_devices` | unset, empty, `-1`, full UUIDs and `MIG-` entries, or indices; equal to the service's `CUDA_VISIBLE_DEVICES` (REQ-53); otherwise exit 2 (Q10) |
@@ -1617,7 +1622,7 @@ the context settings and `measured_at` aside.
 | M9 | Apple, Metal readable: wired limit 0 → `recommended_working_set`; raised → `wired_limit`, `min(limit × MIB, hw.memsize)`, at a limit above and below `hw.memsize`; `wired_limit_mb` reported as read, and null when its read fails (not a probe failure) | 16 |
 | M10 | Apple, Metal unreadable (each of: binding missing, import failing, no device): limit raised → `wired_limit`; unset → `unavailable` with no fraction-of-RAM figure; unified memory from `hw.optional.arm64 = 1`; `hw.optional.arm64 = 0` → `none`; `hw.optional.arm64` missing → `none`; its read failing otherwise → `unavailable`; `hasUnifiedMemory` false → `none`; `hw.memsize` unreadable → `unavailable` | 16 |
 | M11 | Apple, pressure: 1, 2, 4 → `normal`, `warn`, `critical`; 0, 3 and 8 → null with `pressure_error`; a failed read → null with `pressure_error`; the rest of the report unchanged in each | 16 |
-| M12 | Selection (Q2): `auto` on a `darwin` recording → the Apple probe; on `win32` and `linux` with `nvidia-smi` → NVIDIA, without → `none` (nothing run); pinned `nvidia-smi` without the tool → `unavailable`, `nvidia-smi not found`; pinned `none` → `none` with no call; `apple-metal` pinned on `linux` → the Apple probe, whose failed `sysctl`s give `unavailable` | 16 |
+| M12 | Selection (Q2): `auto` on a `darwin` recording → the Apple probe; on `win32` and `linux` with `nvidia-smi` → NVIDIA, without → `none` (nothing run); pinned `nvidia-smi` without the tool → `unavailable`, `nvidia-smi not found`; pinned `none` or `cpu-only` → `none` with no call; `apple-metal` pinned on `linux` → the Apple probe, whose failed `sysctl`s give `unavailable` | 16 |
 | M13 | Failures (`failure.json`): inventory non-zero exit, timeout, an inventory `parse_inventory` refuses (one case, its row written in the test), output past `OUTPUT_CAP`, no rows → `unavailable` with the fixed errors of §4, `usable_bytes` and `basis` null, no devices; the row-level parsing (field counts, integers, signs, `[N/A]`, figures above `memory.total`, repeats, a `name` holding a comma) is M17's; a refused inventory → `an abandoned probe command is still running`; a probe that raises → `capacity probe failed: <type>` and an `ERROR` line with the type only | 16, 22 |
 | M14 | The sampler (fake measure, injected clocks): a second `get()` within 5 s returns the cached report without measuring, and one after 5 s measures, the age read from the monotonic clock (a wall clock stepped back or forward changes nothing); ten concurrent `get()`s start one measurement; a cancelled waiter doesn't stop it, and the next `get()` gets its result; a waiter that joins a running measurement late waits only until that measurement's give-up instant; an `unavailable` report is cached too; a measurement held past `timeout_s + GRACE_S` → `capacity probe timed out`, cached, and while its thread is still held a later `get()` answers the same at once and starts no thread; with its only waiter cancelled and the thread never returning, the first `get()` after the give-up instant answers `capacity probe timed out` at once; when a held thread finally returns, its late result is dropped (the cached `capacity probe timed out` stays until it ages out) and the next `get()` past the cache measures afresh; the thread is a daemon thread, and a result handed back after the loop has stopped or closed is dropped without blocking; `GRACE_S` is `KILL_WAIT_S + 0.5`; `last()` is None before the first measurement, and after the cache ages out returns the last report without measuring; the context settings appear in every report, null when unset; `measured_at` is the probe's `at` when set (a fake NVIDIA result whose `at` is earlier than the measurement's end reports `at`), else the end of the measurement. The logs: the `capacity` line once for an unchanged report, again on a change, `WARNING` for `unavailable` and for `transition: true`; `capacity_tree_name` once per PID of `unexpected_names`, with the basename only, taken by the sampler from a full path; a raising probe's `ERROR` line on every such measurement; a fake report full of PIDs, paths, device names and UUIDs leaves none of them in any line (`stderr` and the `/api/ps` body have no field in `Measured`: CP4 and CP8 check them) | 16, 22 |
 | M15 | The fixtures themselves: every case of every fixture file (`nvidia_a1.json`, `nvidia_a2.json`, `nvidia_b.json`, `apple.json`, `none.json`, `failure.json`, and any a further split adds, §9) loads strictly; its replay makes no call without a recorded answer, uses its recorded attempts as a prefix of exactly `attempts_used` (unused attempts only after it, or none in a case marked `trimmed`), and takes every call of an attempt in §2.2's order, `service_tree` included; the committed fixtures are sanitised: `capture.check_sanitised` (§2.7, "Checking the sanitising") finds no problem in any case's `recorded`; each shape whose expected report carries a memory figure appears at two memory sizes (Q13, second part (a)); a derived case names the recording it came from and its edit (Q13) | 16 |

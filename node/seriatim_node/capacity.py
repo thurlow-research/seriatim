@@ -736,7 +736,7 @@ def recording_json(r: Recording) -> dict[str, object]:
 
 # --- Which probe runs (Q2) ------------------------------------------------------------------------
 
-ProbeChoice = Literal["auto", "nvidia-smi", "apple-metal", "none"]
+ProbeChoice = Literal["auto", "nvidia-smi", "apple-metal", "none", "cpu-only"]
 Probe = Callable[[Host, float], Measured]  # (host, deadline)
 NvidiaProbe = Callable[[Host, str, float], Measured]  # (host, nvidia-smi's path, deadline)
 
@@ -750,8 +750,10 @@ def select(host: Host, choice: ProbeChoice, *, nvidia: NvidiaProbe, apple: Probe
     """The probe for this measurement (Q2), read from `host` at each measurement. `auto`: on
     `darwin` the Apple probe, elsewhere the NVIDIA probe when `nvidia-smi` is on PATH, else
     `none`. A pinned probe always runs, and a pinned NVIDIA probe without `nvidia-smi` is
-    `unavailable`, never `none`. The probes are passed in: each imports this module."""
-    if choice == "none":
+    `unavailable`, never `none`. `cpu-only` (#313) reports as `none` does: it differs only
+    in the hand-off, where it declares that the node has no GPU. The probes are passed in:
+    each imports this module."""
+    if choice in ("none", "cpu-only"):
         return no_gpu
     if choice == "apple-metal" or (choice == "auto" and host.platform == "darwin"):
         return apple

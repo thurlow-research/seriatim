@@ -46,7 +46,7 @@ from harness import (
 
 from seriatim_node import state
 from seriatim_node import status as st
-from seriatim_node.admin import AdminSwitch
+from seriatim_node.admin import NO_PROBE_FOUND, AdminSwitch
 from seriatim_node.app import (
     SWITCH_MEMORY_ONLY,
     SWITCH_NOT_DURABLE,
@@ -136,7 +136,9 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     empty = status(200, b'{"models":[]}', [(b"content-type", b"application/json")])
     fake_ollama.script("GET", "/api/ps", empty)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    car, _ = started(sidecar, fake_ollama, keys)
+    # #313: the operator's `cpu-only` declares no GPU; `auto` finding none stays yellow.
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe="cpu-only")
+    assert car.app.admin.no_gpu
     resp = call(car, "POST", OFFLINE, "as23-off", keys.control)
     assert resp.status_code == 200
     contract_schemas["AdminState"].validate(resp.json())
@@ -173,6 +175,41 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("probe", ["auto", "nvidia-smi", "apple-metal", "none"])
+def test_only_cpu_only_declares_a_node_without_a_gpu(fake_ollama, sidecar, keys, probe):
+    """#313: `auto` finding no probe is no word that the node has no GPU, nor is a pinned
+    `none`, which only turns the probe off (#317 F2), so the lifespan leaves the switch to
+    judge a reading; only `cpu-only` is."""
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe=probe)
+    assert car.app.admin.no_gpu is False
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("probe", ["auto", "none"])
+def test_the_running_app_without_a_no_gpu_declaration_stays_yellow(
+    fake_ollama, sidecar, keys, probe
+):
+    """#313: the running app on `auto`, whose sampler replays the `none` case (no probe
+    found), or with a pinned `none`, which turns the probe off on a node that may have a
+    GPU (#317 F2), never turns red on the empty list: the light names `cpu-only`."""
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe=probe)
+    car.app.admin.unified_memory = False  # as a Linux or Windows node, on any test host
+    call(car, "POST", OFFLINE, "as23-auto-off", keys.control)
+
+    def light() -> dict:
+        return call(car, "GET", "/seriatim/status", "as23-auto-st", keys.control).json()[
+            "admin_state"
+        ]
+
+    reason = f"unload failed: GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    wait_for(lambda: light()["light_reason"] == reason)
+    assert (light()["light"], light()["cleared_at"]) == ("yellow", None)
+
+
 async def _new_red(admin: AdminSwitch) -> None:
     """Online, then offline again, inside the app's loop: the unloader reaches a red of
     the new period, a different mark from the last one's. By the control key's id, so a
@@ -188,7 +225,9 @@ def _red_twice(fake_ollama, sidecar, keys):
     """A sidecar offline and red, with status's read and its `admin_state`."""
     fake_ollama.script("GET", "/api/ps", PS_EMPTY)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
-    car, _ = started(sidecar, fake_ollama, keys, health_probe_timeout_s=10)
+    car, _ = started(
+        sidecar, fake_ollama, keys, health_probe_timeout_s=10, capacity_probe="cpu-only"
+    )
     call(car, "POST", OFFLINE, "as26-red-off", keys.control)
 
     def shown() -> dict:

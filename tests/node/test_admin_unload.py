@@ -22,7 +22,13 @@ import pytest
 
 from seriatim_node import admin as admin_module
 from seriatim_node import state
-from seriatim_node.admin import UNLOAD_CONFIRM_S, AdminSwitch, Light, gpu_held
+from seriatim_node.admin import (
+    NO_PROBE_FOUND,
+    UNLOAD_CONFIRM_S,
+    AdminSwitch,
+    Light,
+    gpu_held,
+)
 from seriatim_node.gate import Gate, Lease
 
 POSIX = sys.platform != "win32"
@@ -292,6 +298,12 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
             "capacity probe timed out",
         ),
         (RuntimeError("boom"), "capacity probe failed: RuntimeError"),
+        # #313: auto found no probe, or a pinned `none` turned it off (#317 F2)
+        ({"source": "none", "devices": []}, NO_PROBE_FOUND),
+        (  # #317 F1: a probe that ran and hid every GPU names why, not a missing probe
+            {"source": "none", "warnings": ["CUDA_VISIBLE_DEVICES hides every GPU"]},
+            "no proof of release from 'none': CUDA_VISIBLE_DEVICES hides every GPU",
+        ),
     ],
 )
 def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
@@ -322,10 +334,9 @@ def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
 
 
 @pytest.mark.td("AS23")
-@pytest.mark.parametrize("source", ["apple-metal", "none"])
-def test_unified_memory_or_no_gpu_probe_is_red_with_the_empty_list(sdir, source):
+def test_an_apple_reading_is_red_with_the_empty_list(sdir):
     ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, {"source": source, "devices": []})
+    capacity = FakeCapacity(ollama, {"source": "apple-metal", "devices": []})
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
@@ -333,6 +344,29 @@ def test_unified_memory_or_no_gpu_probe_is_red_with_the_empty_list(sdir, source)
             await r.time.advance(1)
             assert r.light().light == "red"
             assert capacity.ps_reads_at == [2]  # one reading, after the empty read
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize(
+    "doc", [{"source": "unavailable", "error": "nvidia-smi not found"}, {"source": "none"}]
+)
+def test_a_node_the_operator_declared_without_a_gpu_is_red_with_no_reading(sdir, doc):
+    """#313: `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` is the operator's word that the node
+    has no GPU, so the empty list is enough and no reading is taken, whatever one would
+    say; `auto` finding no probe and a pinned `none` are no such word (the `none` case
+    above, #317 F2)."""
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, doc)
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            r.sw.no_gpu = True
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert r.light().light == "red"
+            assert capacity.ps_reads_at == []
 
     run(main)
 
@@ -407,10 +441,33 @@ def test_macos_counts_as_unified_memory(sdir, platform, unified):
     assert AdminSwitch(sdir, test_mode=True, platform=platform).unified_memory is unified
 
 
-def test_gpu_held_frees_unified_memory_and_no_probe_only():
+def test_gpu_held_frees_unified_memory_only():
     assert gpu_held({"source": "apple-metal"}) is None
-    assert gpu_held({"source": "none"}) is None
+    assert gpu_held({"source": "none"}) == f"GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    assert gpu_held({"source": "none", "warnings": []}) == (
+        f"GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    )
+    assert gpu_held({"source": "none", "warnings": ["a", "b"]}) == (
+        "GPU memory not confirmed free: no proof of release from 'none': a; b"
+    )
     assert gpu_held({"source": "unavailable", "error": "x"}) == ("GPU memory not confirmed free: x")
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("name", ["visible-empty", "visible-minus-one"])
+def test_a_hidden_gpu_holds_the_light_with_its_own_reason(name):
+    """A `none` from NVIDIA hiding every device is no proof of a node without a GPU: the
+    light's reason names the setting that hid them, not a missing probe (#317 F1). The
+    report is the recorded case's `expected`, which test_nvidia's M8 test pins to the probe's
+    replayed output."""
+    probes = Path(__file__).parents[1] / "fixtures" / "probes" / "nvidia_b.json"
+    doc = json.loads(probes.read_text(encoding="utf-8"))["cases"][name]["expected"]
+    why = gpu_held(doc)
+    assert why == (
+        "GPU memory not confirmed free: no proof of release from 'none': "
+        "CUDA_VISIBLE_DEVICES hides every GPU"
+    )
+    assert NO_PROBE_FOUND not in why
 
 
 # --- AS24: the unload requests --------------------------------------------------------------
@@ -848,7 +905,7 @@ def test_a_model_status_lists_while_red_keeps_the_light_yellow_until_the_recheck
     re-check: red comes back only after the re-check's empty read and a new GPU reading.
     A red the read did not start under is left alone."""
     ollama = FakeOllama()
-    capacity = FakeCapacity(ollama, {"source": "none"})
+    capacity = FakeCapacity(ollama, {"source": "apple-metal"})
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
