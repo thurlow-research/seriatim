@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 from harness import drop_other_used
 
+from seriatim_node.admin import NO_PROBE_FOUND, gpu_held
 from seriatim_node.capacity import (
     TIMED_OUT,
     Context,
@@ -669,6 +670,20 @@ def test_a_hidden_or_mig_setting_runs_nothing(name):
     m, replay, host = measure(recording(name))
     assert doc(m) == CASES[name]["expected"]
     assert replay.calls == [] and host.seen == []
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("name", ["visible-empty", "visible-minus-one"])
+def test_a_hidden_gpu_holds_the_light_with_its_own_reason(name):
+    """A `none` from NVIDIA hiding every device is no proof of a node without a GPU: the
+    light's reason names the setting that hid them, not a missing probe (#317 F1)."""
+    m, _, _ = measure(recording(name))
+    why = gpu_held(report(m, Context(), "unused"))
+    assert why == (
+        "GPU memory not confirmed free: no proof of release from 'none': "
+        "CUDA_VISIBLE_DEVICES hides every GPU"
+    )
+    assert NO_PROBE_FOUND not in why
 
 
 @pytest.mark.td("M8")

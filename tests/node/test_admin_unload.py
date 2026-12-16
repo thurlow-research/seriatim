@@ -299,6 +299,10 @@ def test_the_light_goes_green_yellow_red_and_a_new_period_starts_yellow(sdir):
         ),
         (RuntimeError("boom"), "capacity probe failed: RuntimeError"),
         ({"source": "none", "devices": []}, NO_PROBE_FOUND),  # #313: auto found no probe
+        (  # #317 F1: a probe that ran and hid every GPU names why, not a missing probe
+            {"source": "none", "warnings": ["CUDA_VISIBLE_DEVICES hides every GPU"]},
+            "no proof of release from 'none': CUDA_VISIBLE_DEVICES hides every GPU",
+        ),
     ],
 )
 def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
@@ -438,6 +442,12 @@ def test_macos_counts_as_unified_memory(sdir, platform, unified):
 def test_gpu_held_frees_unified_memory_only():
     assert gpu_held({"source": "apple-metal"}) is None
     assert gpu_held({"source": "none"}) == f"GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    assert gpu_held({"source": "none", "warnings": []}) == (
+        f"GPU memory not confirmed free: {NO_PROBE_FOUND}"
+    )
+    assert gpu_held({"source": "none", "warnings": ["a", "b"]}) == (
+        "GPU memory not confirmed free: no proof of release from 'none': a; b"
+    )
     assert gpu_held({"source": "unavailable", "error": "x"}) == ("GPU memory not confirmed free: x")
 
 

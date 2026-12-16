@@ -378,16 +378,22 @@ after an empty read, `_gpu_free` takes a capacity measurement through the sample
 macOS no reading is taken (`unified_memory`), so an Apple budget read that fails can't
 hold the light (#306 F21), and none is taken when the operator pinned
 `SERIATIM_NODE_CAPACITY_PROBE=none` (`no_gpu`, set by the lifespan), their word that the
-node has no GPU (#313). A `none` reading is `auto` finding no probe, which a discrete GPU
-whose tool is missing (not on the sidecar's PATH, or not NVIDIA) reads the same, so it
-proves nothing: `GPU memory not confirmed free: no proof of release from 'none': no GPU
-probe found; on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=none`. Decided: the
+node has no GPU (#313). A `none` reading proves nothing. With no warning it is `auto`
+finding no probe, which a discrete GPU whose tool is missing (not on the sidecar's PATH,
+or not NVIDIA) reads the same: `GPU memory not confirmed free: no proof of release from
+'none': no GPU probe found; on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=none`.
+With warnings it is a probe that ran and says why it saw no GPU: NVIDIA, pinned or chosen
+by `auto`, with `SERIATIM_NODE_CUDA_VISIBLE_DEVICES` empty or `-1` (TD-slice-4b M8), whose
+reason gives the warnings instead, `… no proof of release from 'none': CUDA_VISIBLE_DEVICES
+hides every GPU` (#317 F1), since the tool was found and pinning `none` is not the fix. Decided: the
 pinned setting, not `auto`'s `none`, is the evidence of a node without a GPU, because
 ruling A keeps the light yellow wherever the evidence is inconclusive and the reason tells
-a CPU-only node's operator the one setting to change; reply to overrule. The one exception
-is an Intel Mac, whose Apple probe reports `none` too (TD-slice-4b M10): as `darwin` it
-takes no reading, so it turns red on the empty list as before. That gap predates #313 and
-is left as it was: a Mac with a discrete GPU has no probe here to prove a release with. Anything else, an NVIDIA reading included, is no
+a CPU-only node's operator the one setting to change; reply to overrule. The macOS
+shortcut is for Apple Silicon's unified memory, the only Mac SPEC §7.4 deploys. An Intel
+Mac, whose Apple probe reports `none` (TD-slice-4b M10), is outside the supported hand-off:
+as `darwin` it takes no reading, so it turns red on the empty list with no proof for a
+discrete GPU. That behaviour predates #313 and is left as it was, since there is no probe
+here to prove a release with on such a Mac (#317 F2). Anything else, an NVIDIA reading included, is no
 proof yet, and the light stays yellow: a reading from a source that can't prove it
 (`nvidia-smi`, `none` or another) fails the pass at once, so the GPU isn't probed every
 second through the window, while an `unavailable` one is read again. The proof of release on NVIDIA
@@ -666,7 +672,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (§2.3's rule: `apple-metal`; on macOS no reading, so a failed Apple read can't hold it, #306 F21; nor with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned, whatever a reading would say, #313); an NVIDIA reading, `auto`'s `none` (no probe found, #313), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and a GPU reading after it shows the memory free (§2.3's rule: `apple-metal`; on macOS no reading, so a failed Apple read can't hold it, #306 F21; nor with `SERIATIM_NODE_CAPACITY_PROBE=none` pinned, whatever a reading would say, #313); an NVIDIA reading, `auto`'s `none` (no probe found, #313), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS none); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |

@@ -123,10 +123,13 @@ so the GPU's memory is free for whatever the maintenance needs. The machine's st
 to take over: `light` is **green** while it is online, **yellow** while work is finishing or
 models are unloading (`light_reason` says which, or why an unload failed; it is retried), and
 **red** once nothing is running, no model is loaded and the GPU's memory is confirmed free,
-with `cleared_at` saying since when. On a Mac, or a machine whose `SERIATIM_NODE_CAPACITY_PROBE`
-is set to `none` (its operator's word that it has no GPU), that needs only Ollama's model list
-to be empty. Left on `auto`, a machine where no probe is found stays yellow, and the reason
-names that setting (#313): a GPU whose tool is missing looks the same. On an NVIDIA machine the light doesn't go
+with `cleared_at` saying since when. On an Apple Silicon Mac (unified memory), or a machine
+whose `SERIATIM_NODE_CAPACITY_PROBE` is set to `none` (its operator's word that it has no
+GPU), that needs only Ollama's model list to be empty. An Intel Mac is outside the supported
+hand-off: it turns red on the empty list too, with no proof for a discrete GPU. Left on
+`auto`, a machine where no probe is found stays yellow, and the reason names that setting
+(#313): a GPU whose tool is missing looks the same. So does an NVIDIA machine whose
+`CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
 red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
 status's `free_bytes`.

@@ -885,7 +885,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `SERIATIM_NODE_CAPACITY_PROBE=none` (their word that it has no GPU), need only the
       empty list. `auto` finding no probe is no such word: a discrete GPU whose tool is
       missing reads the same, so that node stays yellow, with the setting named in the
-      reason (#313). On an NVIDIA node the proof comes with #310; until then the
+      reason (#313). Nor is NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU:
+      it stays yellow, and the reason gives the probe's warning, not a missing probe
+      (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
+      supported hand-off. On an NVIDIA node the proof comes with #310; until then the
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
       above, and the operator judges from `free_bytes`.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while

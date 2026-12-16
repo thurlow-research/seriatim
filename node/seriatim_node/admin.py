@@ -116,17 +116,22 @@ NO_PROBE_FOUND = (
 def gpu_held(doc: dict[str, object]) -> str | None:
     """Why a capacity reading taken after the empty list does not prove the GPU free, or
     None (TD-slice-4c §2.3; ruling A on #133: red needs proof). Apple's unified memory has
-    nothing to wait for. `none` here is `auto` finding no probe, which is no evidence of a
-    node without a GPU (#313): a discrete GPU whose tool is missing reads the same, so it
-    stays yellow; the operator's pinned `none` never takes a reading (`_gpu_free`). On a
-    discrete GPU an empty list is no proof (#306 F13), and the proof of release comes in
-    #310, so until then it stays yellow."""
+    nothing to wait for. `none` is no evidence of a node without a GPU (#313), so it stays
+    yellow: with no warning it is `auto` finding no probe, which a discrete GPU whose tool
+    is missing reads the same; with one it is a probe that ran and says why it saw no GPU
+    (NVIDIA's `CUDA_VISIBLE_DEVICES hides every GPU`), and the reason names that (#317 F1).
+    The operator's pinned `none` never takes a reading (`_gpu_free`). On a discrete GPU an
+    empty list is no proof (#306 F13), and the proof of release comes in #310, so until
+    then it stays yellow."""
     source = doc.get("source")
     if source == "apple-metal":
         return None
     if source == "unavailable":
         return f"{GPU_NOT_CONFIRMED}: {doc.get('error')}"
     if source == "none":
+        warnings = doc.get("warnings")
+        if isinstance(warnings, list) and warnings:
+            return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} 'none': {'; '.join(map(str, warnings))}"
         return f"{GPU_NOT_CONFIRMED}: {NO_PROBE_FOUND}"
     return f"{GPU_NOT_CONFIRMED}: {NO_PROOF} {source!r} yet"
 
