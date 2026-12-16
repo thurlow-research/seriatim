@@ -135,14 +135,15 @@ NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says
 red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
 status's `free_bytes`. Those cases show the failure at once; a probe that fails to answer
-(`unavailable`) is retried each second, so the light reads `unloading models` for up to
-15 s, then fails: with the probe's reason, or with `not confirmed within 15 s` if the
-window closed while a check was still out. If an earlier unload attempt had already failed (an `HTTP
-404`, say), the light keeps that failure, not `unloading models`, until the next attempt's
-own result replaces it, or until that attempt's 15 s window closes before the attempt has
-finished (a check still unanswered, or the attempt waiting for its next one), when it reads
-`unload failed: not confirmed within 15 s` at once, until the attempt ends and its own
-result shows (#318).
+(`unavailable`) is retried each second for up to 15 s. Each attempt has a 15 s window:
+if it closes before the attempt has finished (a check still unanswered, or the attempt
+waiting for its next one), the light reads `unload failed: not confirmed within 15 s` at
+once, whatever it showed before, until the attempt ends and its own result shows (#318).
+Before the window closes the light reads `unloading models`, or, if an earlier attempt
+had already failed (an `HTTP 404`, say), that failure. The attempt's own result for an
+`unavailable` probe is the probe's reason if the window closed while it waited just after
+that reading, and otherwise the window's failure (`not confirmed within 15 s`, or `still
+loaded` if a later check listed a model and wasn't cut off).
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through

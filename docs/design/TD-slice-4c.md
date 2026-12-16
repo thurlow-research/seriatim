@@ -291,7 +291,7 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 | light | when | `light_reason` |
 |---|---|---|
 | `green` | `offline` is false | null |
-| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded, or the list is empty but the GPU's release is not yet confirmed (the red row's rule) | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>`. An unconfirmed release is `unloading models` while the offline period's first confirmation pass is still open, unless an earlier pass of the period already failed (an unload's 404, say): a recorded failure stands until the next pass records its own result, so it shows instead (#317 F1), except at the deadline: once the pass's 15 s window has closed while the pass is still in it (a read still out, or the pass sleeping between reads: `_confirm_by` stays set until `_unload_all` leaves the window), the light reads `unload failed: not confirmed within 15 s` at once, over any earlier failure, before the pass records a result (the deadline paragraph below, #318). That deadline reason comes from the open window, not from a recorded result: it lasts only until the pass leaves the window and records its own result, which then shows in its place (and may be the same text). The result a pass records on an unconfirmed release is `unload failed: GPU memory not confirmed free: <why>` when it fails on a GPU reading: at once for a reading that can't prove a release (`none`, `nvidia-smi` or another source); for an `unavailable` one, which is read again each `QUIET_POLL_S` (below), only when the window closes in the sleep after that reading. A window that closes during a later `/api/ps` or GPU read records `not confirmed within 15 s` instead (`held` is reset before each read), and a list still nonempty at the close records `still loaded after 15 s: <models>`. A recorded failure then stays through the retries until a later pass records its own result or confirms |
+| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded, or the list is empty but the GPU's release is not yet confirmed (the red row's rule) | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>`. An unconfirmed release is `unloading models` while the offline period's first confirmation pass is still open, unless an earlier pass of the period already failed (an unload's 404, say): a recorded failure stands until the next pass records its own result, so it shows instead (#317 F1), except at the deadline: once the pass's 15 s window has closed while the pass is still in it (a read still out, or the pass sleeping between reads: `_confirm_by` stays set until `_unload_all` leaves the window), the light reads `unload failed: not confirmed within 15 s` at once, over any earlier failure, before the pass records a result (the deadline paragraph below, #318). That deadline reason comes from the open window, not from a recorded result: it lasts only until the pass leaves the window and records its own result, which then shows in its place (and may be the same text). The result a pass records on an unconfirmed release is `unload failed: GPU memory not confirmed free: <why>` at once for a reading that can't prove a release (`none`, `nvidia-smi` or another source). Otherwise the window's close decides it, by whether the close cut the pass off (the deadline paragraph below): an `unavailable` reading, read again each `QUIET_POLL_S`, records its reason only if the close came in the sleep just after it; any other cut, during a `/api/ps` or GPU read or in the sleep after a nonempty list, records `not confirmed within 15 s`; and `still loaded after 15 s: <models>` is recorded only when the last list named a model and no cut came (that read answered after the close, or the sleep after it ended at the close). A recorded failure then stays through the retries until a later pass records its own result or confirms |
 | `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and the GPU was then confirmed free (below): on macOS (`darwin`, any Mac, whatever the probe setting: Apple Silicon's unified memory is the supported hand-off; an Intel Mac, outside it, takes the same shortcut, so its red is no proof of a discrete GPU's release, #319) or with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` the empty list suffices, with no reading taken; otherwise a GPU reading after it must show the memory free, and until one does (`auto` finding no probe, a pinned `none`, an NVIDIA reading) the light stays yellow | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
@@ -365,11 +365,18 @@ counts only as a list of entries each naming a model, parsed by status's own par
 F10); any other body is `unload failed: GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
 `Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
 (`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
-bounds its reads and sleeps together: a read still out when it closes is cut off, and from
-the close until the pass has left the window, whether a read or a sleep was in progress,
-the light reads `unload failed: not confirmed within 15 s`, as it does for an empty
-answer that came after it; a read that answered after it still listing a model is `unload
-failed: still loaded after 15 s: <models>`. After any failed call, a red re-check's
+bounds its reads and sleeps together: a read or a sleep still in progress when it closes
+is cut off, and from the close until the pass has left the window the light reads `unload
+failed: not confirmed within 15 s` (`_confirm_by` stays set until `_unload_all` leaves
+it). The pass then records its own result, decided by whether the close cut it off (#318).
+Cut off, it records `GPU memory not confirmed free: <why>` if the cut came in the sleep
+just after an `unavailable` GPU reading (`held` is reset before each read), and `not
+confirmed within 15 s` for any other cut, even when the last list named a model, since a
+cut-off pass no longer knows that list holds. Not cut off (a read whose answer came at
+or after the close, before the cut took effect, or a sleep that ended at it), it records `still loaded after 15 s: <models>` if
+the last list named a model, the reading's reason if it ended in the sleep after an
+`unavailable` GPU reading, and `not confirmed within 15 s` otherwise: an empty answer, or
+a GPU reading, that came after the close confirms nothing. After any failed call, a red re-check's
 included, the next waits the backoff's delay. The form is checked against the PPE's pinned Ollama for a generation model and an
 embedding model by `tests/behaviour/test_ppe_unload.py`, in the `ppe` job, from S4c-3c
 (#306 F2); a model type it does not unload is a finding for this TD, not a silent gap.
@@ -413,9 +420,11 @@ Decided: ship the light with red withheld on NVIDIA rather than a proof with kno
 because #306 is at `pr-size`'s limit and ruling A keeps the light yellow wherever the
 evidence is inconclusive; reply to overrule. Unconfirmed, the window goes on: `/api/ps`
 and the GPU are read again each `QUIET_POLL_S` until the 15 s close, and then the pass
-records `unload failed: GPU memory not confirmed free: <why>` if the close came in the sleep
-after that reading, or `not confirmed within 15 s` if it came during a later read, retried
-with the backoff. Until a
+records the result the deadline paragraph gives: `unload failed: GPU memory not confirmed
+free: <why>` if the close came in the sleep just after an `unavailable` reading, `not
+confirmed within 15 s` if it cut off a later read or any other sleep, and `still loaded
+after 15 s: <models>` only for a list that named a model with no cut; it is retried with
+the backoff. Until a
 pass records its result, the light shows the period's last recorded one: a failure from an
 earlier pass (an unload's 404, an earlier window) shows through the next pass's window in
 place of `unloading models` (#317 F1), except from the deadline on while the pass is still
@@ -423,7 +432,7 @@ in its window (a read still out, or a sleep between reads), when the light reads
 window and records its own result (the deadline paragraph above, #318). A reading
 that answers after the window confirms nothing, and one taken before a `/api/ps` read that
 ends past the window is not reported as the cause: the window's own `not confirmed within
-15 s` is. A switch built without a sampler (a unit test's) takes no reading; the lifespan
+15 s` is, or `still loaded after 15 s` if that late read listed a model. A switch built without a sampler (a unit test's) takes no reading; the lifespan
 always gives the app's switch the app's sampler.
 
 **A model deleted while it is loaded** (#306 F14). The sidecar serves `DELETE /api/delete`
@@ -437,7 +446,8 @@ README say so). The runner leaving ends the 404 only; the next pass's empty list
 then turns the light red only under the red row's confirmed-free rule, and the 404 reason
 stays until that pass records its own result, or its window closes with the pass still
 in it (above, #318): at once for a reading that can't prove a
-release, at the window's close for an `unavailable` one (#317 F1). Where that rule needs
+release, and otherwise at the window's close, with the result the deadline paragraph gives
+for a cut or an uncut close (#317 F1). Where that rule needs
 a reading that can't prove a release (`auto` finding no probe, NVIDIA) the light stays
 yellow with `unload failed: GPU memory not confirmed free: <why>`. Decided: no other unload is tried, because the pinned API has no request that
 expires a runner without its manifest, and pulling or re-creating the model to unload it

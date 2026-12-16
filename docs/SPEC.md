@@ -905,9 +905,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       confirmed within 15 s` at once, in place of either, until the pass leaves the window
       and records its own result, which then shows (#318). The pass records `GPU memory not
       confirmed free` at once for a reading that can't prove a release (`none`,
-      `nvidia-smi`); for an `unavailable` reading, which is taken again each second, it
-      records that reason only if the window closes in the wait after the reading, and
-      `not confirmed within 15 s` if it closes during a later read.
+      `nvidia-smi`). Otherwise the close decides, by whether it cut the pass off. Cut off,
+      the pass records an `unavailable` reading's reason (taken again each second) only if
+      the cut came in the wait just after that reading, and `not confirmed within 15 s`
+      for any other cut: during a read, or in the wait after a list that named a model.
+      Not cut off (a read whose answer came at the close, before the cut took effect, or a
+      wait that ended at it), it
+      records `still loaded after 15 s` if the last list named a model, the `unavailable`
+      reading's reason if it ended in the wait after one, and `not confirmed within 15 s`
+      otherwise.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
       ends or Ollama is restarted. That ends the 404, not the yellow: red then
@@ -916,7 +922,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       that pass's own result replaces it, at the timing above, except once that pass's
       15 s window has closed while the pass is still in it: from then the light reads
       `unload failed: not confirmed within 15 s` in its place, until that pass leaves the
-      window and its recorded result shows (#318).
+      window and its recorded result, chosen as above for a cut or an uncut close, shows
+      (#318).
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again. Status reads `/api/ps` itself, and red never stands beside a
