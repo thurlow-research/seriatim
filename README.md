@@ -138,8 +138,9 @@ status's `free_bytes`. Those cases show the failure at once; a probe that fails 
 (`unavailable`) is retried each second, so the light reads `unloading models` for up to
 15 s before the failure shows. If an earlier unload attempt had already failed (an `HTTP
 404`, say), the light keeps that failure, not `unloading models`, until the next attempt's
-own result replaces it, or until that attempt's 15 s window closes with a check still
-unanswered, when it reads `unload failed: not confirmed within 15 s` at once (#318).
+own result replaces it, or until that attempt's 15 s window closes before the attempt has
+finished (a check still unanswered, or the attempt waiting for its next one), when it reads
+`unload failed: not confirmed within 15 s` at once (#318).
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
@@ -150,7 +151,7 @@ restarting Ollama proves the GPU is idle. A model deleted while it was still loa
 be unloaded: the light stays yellow with an `HTTP 404` unload failure naming it until the model's
 keep-alive ends, or until you restart Ollama, which is the only way to free one kept
 loaded indefinitely. After that the 404 still shows until the next check's own result
-replaces it (or its 15 s window closes, as above), and the same confirmed-free rule decides red.
+replaces it (or its 15 s window closes before it has finished, as above), and the same confirmed-free rule decides red.
 While offline it keeps checking every 30 seconds: a model loaded meanwhile turns the light
 yellow and is unloaded again. Status never shows red beside a model it lists. If a status
 read that began while the light was red lists one first, the light turns yellow then and

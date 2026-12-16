@@ -890,19 +890,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the empty list. `auto` finding no probe is no such word: a discrete GPU whose tool is
       missing reads the same, so that node stays yellow, with `cpu-only` named in the
       reason (#313). Nor is a pinned `none`, which only turns the probe off on a node that
-      may still have a GPU: where a reading is needed it stays yellow with the same reason
-      (#317), while on unified memory, which needs no reading, the empty list suffices
-      whatever the setting (#319). Nor is
+      may still have a GPU: off macOS it stays yellow with the same reason (#317), while
+      on macOS, where the sidecar takes no reading, the empty list suffices whatever the
+      setting (#319). Nor is
       NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU: it stays yellow, and
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
       supported hand-off. On an NVIDIA node the proof comes with #310; until then the
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
       above, and the operator judges from `free_bytes`. While the first confirmation is
-      still open the reason is `unloading models`, unless an earlier pass of this offline
-      period already failed (a 404 below, say): its failure shows until this pass's own
-      result replaces it, or until this pass's 15 s window closes with a read still out,
-      when the light reads `unload failed: not confirmed within 15 s` at once, before the
-      pass records a result (#318). The pass's failure shows at once for a reading that can't prove a
+      still open the reason is `unloading models`, or an earlier pass's failure if this
+      offline period already had one (a 404 below, say), until this pass's own result
+      replaces it. Once this pass's 15 s window closes while the pass is still in it (a read
+      still out, or the pass waiting between reads), the light reads `unload failed: not
+      confirmed within 15 s` at once, in place of either, before the pass records a result
+      (#318). The pass's failure shows at once for a reading that can't prove a
       release (`none`, `nvidia-smi`), and for an `unavailable` reading, which is taken again
       each second, when the 15 s window closes.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
@@ -910,7 +911,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       ends or Ollama is restarted. That ends the 404, not the yellow: red then
       still needs the GPU confirmed free as above, so where no reading can prove the
       release the light stays yellow, `GPU memory not confirmed free`. The 404 shows until
-      that pass's own result replaces it, at the timing above.
+      that pass's own result replaces it, at the timing above, except once that pass's
+      15 s window has closed while the pass is still in it: from then the light reads
+      `unload failed: not confirmed within 15 s` in its place (#318).
     - **While red,** `/api/ps` is read every 30 s (the re-check interval); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again. Status reads `/api/ps` itself, and red never stands beside a
@@ -1309,8 +1312,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `SERIATIM_NODE_CAPACITY_PROBE`: `auto` (the default), `nvidia-smi`, `apple-metal`,
       `none` or `cpu-only` (Q2); `cpu-only` reports as `none` and also declares the node
       has no GPU, so the admin light turns red on the empty list; a pinned `none` does not,
-      except on macOS (Apple Silicon's unified memory), which needs no reading (REQ-19a, #313, #317,
-      #319);
+      except on macOS, where the light takes no GPU reading: Apple Silicon's unified memory
+      needs no reading, and an Intel Mac, outside the supported hand-off, turns red with no
+      proof of a discrete GPU's release (REQ-19a, #313, #317, #319);
     - `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`: a float, `0 < t ≤ 30`, default 10 (Q3);
     - `SERIATIM_NODE_OLLAMA_SERVICE`: the Ollama service's name, not beginning with `-`,
       default `seriatim-ollama` on Windows, `ollama.service` on Linux and
