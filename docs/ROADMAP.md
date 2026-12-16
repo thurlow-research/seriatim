@@ -16,7 +16,7 @@ Seriatim is built in two layers. Each is delivered in its own phase.
 
 | Layer | Phase | What it is | Who uses it |
 |---|---|---|---|
-| **Transport** | Phase 1 (V1) | A sidecar on each GPU machine and a gateway in front of them. Together they give one request per GPU, Bearer keys, and one address that routes each request to a suitable node. A busy sidecar answers `429` at once. The gateway tries another eligible node (spill-over) and returns `429` if every one is busy (REQ-36). The planned queue ([#190](https://github.com/thurlow-research/seriatim/issues/190)) would let a request wait up to its time budget first. It passes requests through byte for byte and never rewrites one (REQ-7). | Every client: chat UIs, scripts, agents, and the Phase 2 harness. |
+| **Transport** | Phase 1 (V1) | A sidecar on each GPU machine and a gateway in front of them. Together they give Bearer keys, a bound on the inference each node runs at once, and one address that routes each request to a suitable node. The bound is per sidecar, so per node: `SERIATIM_NODE_SLOTS` gated requests at once, default 1, so two requests to a dual-GPU node still take turns unless the operator raises it (REQ-2). A busy sidecar answers a gated request, such as inference, with `429` at once; ungated reads such as `GET /api/ps` still pass (REQ-3, REQ-5). The gateway tries another eligible node (spill-over) and returns `429` if every one is busy (REQ-36). The planned queue ([#190](https://github.com/thurlow-research/seriatim/issues/190)) would let a request wait up to its time budget first. The transport forwards the client's body bytes and options unchanged and never rewrites a body (REQ-7). Only the headers ADR-001 §5.3 lists are changed; for example, the sidecar consumes the client's key rather than passing it to Ollama (REQ-6). | Every client: chat UIs, scripts, agents, and the Phase 2 harness. |
 | **Harness** | Phase 2 | A task-level service that makes local models more accurate. Instead of "complete this prompt", a client asks for a task, such as "review this diff against these instructions". The harness manages what the model sees and checks what it returns. | Opt-in: coding agents and review tools that want better precision and recall from local models. |
 
 The harness calls the transport like any other client. Whatever changes what a model sees, such
@@ -52,13 +52,14 @@ The planned order for moving the fleet from an existing gateway to Seriatim:
 
 ## Phase 2: the harness
 
-Phase 2 is proposed for after V1. Both issues are design proposals, parked until then. The
-details in this section come from them and are not yet in the SPEC or ADR.
+Phase 2 is proposed for after V1. Its three issues are open design proposals, parked until
+then. The details in this section come from them and are not yet in the SPEC or ADR.
 
 | Issue | What it is |
 |---|---|
 | [#191](https://github.com/thurlow-research/seriatim/issues/191) **The harness service** | A task service next to the gateway, with a core Python package it imports. One copy of the logic serves every client and logs every call's outcome, which makes per-model quality measurable. Its features are listed below. |
 | [#192](https://github.com/thurlow-research/seriatim/issues/192) **The harness client** | A small package that runs where the code is, with two front ends: an MCP server and a CLI. It submits tasks and returns results with their provenance. It supplies the context the service can't reach, either as a bundle sent with the task or by answering the service's read-only tool calls. It is also the supported client library for the gateway's API. |
+| [#323](https://github.com/thurlow-research/seriatim/issues/323) **Any model per task, by config** | Generalizes #191 for any client. The client defines its tasks and the acceptance checks the harness runs on each result; config picks each task's model and prompt, which may be a local model through the gateway or a frontier provider. It adds channels with budgets and time-bound A/B tests. The harness supplies the mechanics, and the client decides what counts as acceptable. |
 
 The harness service's features, in the order of expected gain proposed in #191:
 1. **Context:** the surrounding code, callers, tests and spec sections.
@@ -72,7 +73,8 @@ The harness service's features, in the order of expected gain proposed in #191:
 9. **Provenance:** the model, node, route, chunks and re-asks behind each answer.
 
 The proposed first task is the **code-review spotter**, measured against earlier experiments' baseline of
-bare model calls. Open questions, such as the task API's shape and how keys are shared with the
+bare model calls. It is #191's example; under #323 a client defines its own tasks and their
+acceptance checks. Open questions, such as the task API's shape and how keys are shared with the
 gateway, are listed on #191.
 
 **Outside Seriatim:** HOS, the Human Oversight System, plans to use Seriatim as one backend
