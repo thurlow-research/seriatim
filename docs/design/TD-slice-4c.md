@@ -365,8 +365,10 @@ counts only as a list of entries each naming a model, parsed by status's own par
 F10); any other body is `unload failed: GET /api/ps: unreadable body`, never red. Every one of the sidecar's calls asks for
 `Accept-Encoding: identity` and refuses any other encoding unread, as status's read does
 (`unload failed: <method> <path>: refused Content-Encoding`). The 15 s confirmation window
-bounds its reads and sleeps together: a read or a sleep still in progress when it closes
-is cut off, and from the close until the pass has left the window the light reads `unload
+bounds its reads and sleeps together: its close cancels a read or a sleep still in
+progress, and the pass counts as cut off only when its cancel scope catches that
+cancellation (a read whose answer is delivered before the cancellation reaches the task
+completes uncut). From the close until the pass has left the window the light reads `unload
 failed: not confirmed within 15 s` (`_confirm_by` stays set until `_unload_all` leaves
 it). The pass then records its own result, decided by whether the close cut it off (#318).
 Cut off, it records `GPU memory not confirmed free: <why>` if the cut came in the sleep
@@ -447,7 +449,7 @@ README say so). The runner leaving ends the 404 only; the next pass's empty list
 then turns the light red only under the red row's confirmed-free rule, and the 404 reason
 stays until that pass records its own result, or its window closes with the pass still
 in it (above, #318): at once for a reading that can't prove a
-release, and otherwise at the window's close, with the result the deadline paragraph gives
+release and returns before the deadline (one returning at or after it is discarded), and otherwise at the window's close, with the result the deadline paragraph gives
 for a cut or an uncut close (#317 F1). Where that rule needs
 a reading that can't prove a release (`auto` finding no probe, NVIDIA) the light stays
 yellow with `unload failed: GPU memory not confirmed free: <why>`. Decided: no other unload is tried, because the pinned API has no request that
