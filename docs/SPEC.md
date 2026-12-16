@@ -1309,7 +1309,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `SERIATIM_NODE_CAPACITY_PROBE`: `auto` (the default), `nvidia-smi`, `apple-metal`,
       `none` or `cpu-only` (Q2); `cpu-only` reports as `none` and also declares the node
       has no GPU, so the admin light turns red on the empty list; a pinned `none` does not,
-      except on Apple Silicon, whose unified memory needs no reading (REQ-19a, #313, #317,
+      except on macOS (Apple Silicon's unified memory), which needs no reading (REQ-19a, #313, #317,
       #319);
     - `SERIATIM_NODE_CAPACITY_PROBE_TIMEOUT_S`: a float, `0 < t ≤ 30`, default 10 (Q3);
     - `SERIATIM_NODE_OLLAMA_SERVICE`: the Ollama service's name, not beginning with `-`,

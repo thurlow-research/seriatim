@@ -415,7 +415,9 @@ and the GPU are read again each `QUIET_POLL_S` until the 15 s close, and then th
 `unload failed: GPU memory not confirmed free: <why>`, retried with the backoff. Until a
 pass records its result, the light shows the period's last recorded one: a failure from an
 earlier pass (an unload's 404, an earlier window) shows through the next pass's window in
-place of `unloading models` (#317 F1). A reading
+place of `unloading models` (#317 F1), except from the deadline on with a read still out,
+when the light reads `unload failed: not confirmed within 15 s` (the deadline paragraph
+above, #318). A reading
 that answers after the window confirms nothing, and one taken before a `/api/ps` read that
 ends past the window is not reported as the cause: the window's own `not confirmed within
 15 s` is. A switch built without a sampler (a unit test's) takes no reading; the lifespan
@@ -430,7 +432,8 @@ leaves: at the end of its keep-alive, or when the operator restarts Ollama, whic
 one way to free it under an indefinite keep-alive (the maintenance instructions in the
 README say so). The runner leaving ends the 404 only; the next pass's empty list
 then turns the light red only under the red row's confirmed-free rule, and the 404 reason
-stays until that pass records its own result: at once for a reading that can't prove a
+stays until that pass records its own result, or its window closes with a read still out
+(above, #318): at once for a reading that can't prove a
 release, at the window's close for an `unavailable` one (#317 F1). Where that rule needs
 a reading that can't prove a release (`auto` finding no probe, NVIDIA) the light stays
 yellow with `unload failed: GPU memory not confirmed free: <why>`. Decided: no other unload is tried, because the pinned API has no request that
