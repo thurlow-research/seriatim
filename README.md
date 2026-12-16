@@ -1,6 +1,6 @@
 # Seriatim
 
-**One request at a time per GPU, routed across a home lab's machines.**
+**One request at a time per GPU machine, routed across a home lab's machines.**
 
 Seriatim sits in front of [Ollama](https://ollama.com) on a small fleet of GPU machines. It
 makes sure each machine works on one inference request at a time, and it sends each request
@@ -184,8 +184,8 @@ it green and stops the unloading.
   with the shortest `Retry-After` if any machine was busy; otherwise a refusal that may
   clear soon, such as a machine still starting; otherwise, if every one refused for
   `num_ctx`, that error with the largest limit; otherwise the first machine's refusal.
-- **Throughput.** Seriatim admits one job per GPU at a time, so its requests never compete
-  with each other for that GPU's memory, and the next job goes to a free machine that may
+- **Throughput.** Seriatim admits one job per machine at a time by default (`SERIATIM_NODE_SLOTS`), so its requests never compete
+  with each other for the machine's GPU memory, and the next job goes to a free machine that may
   run the model. (Other programs on the same machine can still use the GPU.) Work spreads
   across every machine that can serve it, instead of stacking up on one of them.
 - **One address.** Clients point their usual Ollama client at the gateway and add a key.
