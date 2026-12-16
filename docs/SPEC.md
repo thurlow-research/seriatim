@@ -863,8 +863,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - `green`: online;
       - `yellow`: offline, but a slot is held or draining (`jobs finishing`, the startup
         quarantine included), a slot is stuck (`slot stuck`), the models are not yet
-        confirmed unloaded (`unloading models`), or an unload failed
-        (`unload failed: <error>`);
+        confirmed unloaded or the GPU's release not yet confirmed while the first
+        confirmation is open (`unloading models`), or an unload or that confirmation
+        failed (`unload failed: <error>`, below);
       - `red`: offline, every slot free, an `/api/ps` read made in this offline period,
         after its unloads, listed nothing, and the GPU was then confirmed free (below).
         `cleared_at` is when it turned red, and null otherwise. A red from an earlier
@@ -890,7 +891,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
       supported hand-off. On an NVIDIA node the proof comes with #310; until then the
       light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
-      above, and the operator judges from `free_bytes`.
+      above, and the operator judges from `free_bytes`. While the first confirmation is
+      still open the reason is `unloading models`; it turns to the failure at once for a
+      reading that can't prove a release (`none`, `nvidia-smi`), and for an `unavailable`
+      reading, which is taken again each second, when the 15 s window closes.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
       ends or Ollama is restarted. That ends the 404 reason, not the yellow: red then

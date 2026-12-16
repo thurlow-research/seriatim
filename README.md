@@ -132,7 +132,9 @@ hand-off: it turns red on the empty list too, with no proof for a discrete GPU. 
 `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
 red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
-status's `free_bytes`.
+status's `free_bytes`. Those cases show the failure at once; a probe that fails to answer
+(`unavailable`) is retried each second, so the light reads `unloading models` for up to
+15 s before the failure shows.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
