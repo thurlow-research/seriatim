@@ -122,9 +122,12 @@ STILL_RETURNING = "memory may still be returning"
 # The pinned build's own recovery rule (`waitForVRAMRecovery`): free memory has risen by
 # 80% of what the unloaded runner held (TD-slice-4c §2.3, #306 F13).
 RECOVERED_SHARE = (4, 5)
-# With no release pending, two readings in a row whose free memory rose by less than this on
+# With no release pending, two readings in a row whose free memory moved by less than this on
 # every device show that nothing is still being returned (#310).
 RETURN_NOISE = 64 * MIB
+# A reading before the unloads that fails is taken again, `QUIET_POLL_S` apart, up to this
+# many times in all: nothing is released until the unloads go out (self-review F4).
+BASELINE_TRIES = 3
 
 # A device as read: uuid -> (index, free, total, Ollama's share).
 Devices = dict[str, tuple[int, int, int, int]]
@@ -133,7 +136,7 @@ Devices = dict[str, tuple[int, int, int, int]]
 def _read_devices(doc: dict[str, object]) -> Devices | str:
     """An NVIDIA reading's devices, or why it can't be judged: a transition, no device, or
     a device without its index, uuid, free and total memory and Ollama's own share
-    (`free_plus_ollama`)."""
+    (`free_plus_ollama`, or on Windows' WDDM `free_plus_ps`, credited from `/api/ps`)."""
     if doc.get("transition"):
         return f"{GPU_NOT_CONFIRMED}: GPU memory changing"
     devices = doc.get("devices")
@@ -146,7 +149,7 @@ def _read_devices(doc: dict[str, object]) -> Devices | str:
         index, uuid, free, total, used = (
             d.get(k) for k in ("index", "uuid", "free_bytes", "total_bytes", "ollama_used_bytes")
         )
-        if d.get("basis") != "free_plus_ollama" or not _count(used):
+        if d.get("basis") not in ("free_plus_ollama", "free_plus_ps") or not _count(used):
             return f"{GPU_NOT_CONFIRMED}: {UNKNOWN_SHARE} {index} unknown"
         if not (_count(index) and isinstance(uuid, str) and _count(free) and _count(total)):
             return f"{GPU_NOT_CONFIRMED}: device {index} not fully measured"
@@ -238,18 +241,19 @@ class Baseline:
 
 def gpu_baseline(devices: Devices | str, size_vram: int | None) -> Baseline:
     """The release an unload is about to start, measured while its models are listed
-    (#310): per device, free memory plus 80% of Ollama's share; in total, free memory plus
-    80% of `/api/ps`'s summed `size_vram`, which the pinned build itself compares with the
-    aggregate free growth. The total catches a runner that expired before the reading, whose
-    share already reads 0 while the driver still holds its memory (#306 F13). What comes
-    back can't exceed what was in use, so `size_vram` is capped there: a runner whose memory
-    came back before the reading is not waited for."""
+    (#310): on each device where Ollama holds memory, free memory plus 80% of its share; in
+    total, free memory plus 80% of `/api/ps`'s summed `size_vram`, which the pinned build
+    itself compares with the aggregate free growth. A device where Ollama holds nothing gets
+    no target of its own, so another program's allocation there can't hold the light (F2).
+    The total catches a runner that expired before the reading, whose share already reads 0
+    while the driver still holds its memory (#306 F13). `size_vram` is capped at the memory
+    then in use, any program's, so a release can't be waited for beyond what is held."""
     if isinstance(devices, str):
         why = devices.removeprefix(f"{GPU_NOT_CONFIRMED}: ")
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {why}")
     if size_vram is None:
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: size_vram unknown")
-    targets = {u: (d[0], d[1] + _share(d[3])) for u, d in devices.items()}
+    targets = {u: (d[0], d[1] + _share(d[3])) for u, d in devices.items() if d[3] > 0}
     in_use = sum(d[2] - d[1] for d in devices.values())
     total = sum(d[1] for d in devices.values()) + _share(max(min(size_vram, in_use), 0))
     return Baseline(targets, total)
@@ -278,11 +282,12 @@ def gpu_recovered(base: Baseline, devices: Devices) -> str | None:
 def gpu_steady(before: Devices | None, now: Devices) -> str | None:
     """With no release pending (a first list already empty), the evidence that nothing is
     still being returned (#310): a reading before this one, in the same window, on the
-    same devices, and no device's free memory risen by `RETURN_NOISE` or more since."""
+    same devices, and no device's free memory moved by `RETURN_NOISE` or more since, up or
+    down: a drop is an allocation, perhaps a runner that has come and gone."""
     if before is None or before.keys() != now.keys():
         return f"{GPU_NOT_CONFIRMED}: {STILL_RETURNING}"
     for uuid, (index, free, _, _) in now.items():
-        if free - before[uuid][1] >= RETURN_NOISE:
+        if abs(free - before[uuid][1]) >= RETURN_NOISE:
             return f"{GPU_NOT_CONFIRMED}: {STILL_RETURNING} on device {index}"
     return None
 
@@ -675,6 +680,7 @@ class AdminSwitch:
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
         self._before = None  # the steady check compares readings of this window only
+        measured = set(names)
         listed: list[str] = []
         held: str | None = None
         try:
@@ -684,7 +690,14 @@ class AdminSwitch:
                     listed = await self._ps()
                     if self._clock() >= deadline:
                         break
-                    if not listed:
+                    if listed:
+                        self._before = None  # the steady check needs readings in a row
+                        if not set(listed) <= measured:
+                            # Loaded since the pass's first read: measure its release too
+                            # (self-review F1), once.
+                            measured |= set(listed)
+                            await self._note_listed()
+                    else:
                         held = await self._gpu_free()
                         if self._clock() >= deadline:
                             held = None  # a reading after the window confirms nothing
@@ -729,10 +742,16 @@ class AdminSwitch:
         (#306 F2) nor a same-name reload (#306 F19) discharges an earlier obligation."""
         if not self._measures():
             return
-        doc = await self._fresh()
-        if doc.get("source") != "nvidia-smi" and doc.get("source") != "unavailable":
-            return  # no release to prove: `gpu_held` judges these sources alone
-        devices = _read_devices(doc) if doc.get("source") == "nvidia-smi" else str(doc.get("error"))
+        for attempt in range(BASELINE_TRIES):
+            if attempt:
+                await self._sleep(QUIET_POLL_S)
+            doc = await self._fresh()
+            source = doc.get("source")
+            if source != "nvidia-smi" and source != "unavailable":
+                return  # no release to prove: `gpu_held` judges these sources alone
+            devices = _read_devices(doc) if source == "nvidia-smi" else str(doc.get("error"))
+            if not isinstance(devices, str):
+                break
         base = gpu_baseline(devices, self._ps_vram)
         pending = self._pending
         done = pending is None or (not isinstance(devices, str) and pending.discharged(devices))
@@ -750,6 +769,7 @@ class AdminSwitch:
             return base.error
         held = gpu_held(await self._fresh())
         if held is None or isinstance(held, str):
+            self._before = None  # the steady check needs readings in a row (self-review F1)
             return held
         if base is not None:
             return gpu_recovered(base, held)

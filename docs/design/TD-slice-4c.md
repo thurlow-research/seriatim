@@ -432,15 +432,21 @@ for a discrete GPU's free memory to rise by 80% of what the unloaded runner held
 VRAM), and gives up after 5 s. The sidecar takes the same rule as its proof, with a
 baseline measured before the unloads:
 
-- **The baseline.** When a `/api/ps` read lists a model (the pass's first read, or the red
-  re-check's), `_note_listed` takes a fresh reading before any unload. Per device (by
-  `uuid`) the target is its free memory plus 80% of Ollama's share (`free_plus_ollama`);
-  in total it is the devices' free memory plus 80% of that read's summed `size_vram`,
-  capped at the memory then in use, since no more than that can come back. The total
+- **The baseline.** When a `/api/ps` read lists a model (the pass's first read, the red
+  re-check's, or a confirmation read listing a model the pass hadn't seen),
+  `_note_listed` takes a fresh reading before any unload. On each device (by `uuid`)
+  where Ollama holds memory the target is its free memory plus 80% of Ollama's share
+  (`free_plus_ollama`, or `free_plus_ps` on Windows' WDDM, credited from `/api/ps`); a
+  device where it holds nothing has no target of its own, so another program's
+  allocation there holds nothing. In total the target is the devices' free memory plus
+  80% of that read's summed `size_vram`, capped at the memory then in use, any
+  program's, since no more than that can come back. The total
   holds a runner that expired after the list was read: its share already reads 0 while
   the driver still holds its memory (F13). A reading that can't be judged (`unavailable`,
   a transition, a device without its index, `uuid`, free and total memory, or Ollama's
-  share unknown) or a `size_vram` that isn't a count records a failed baseline.
+  share unknown) is taken again, `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) times
+  in all, since nothing is released until the unloads go out; one still failing, or a
+  `size_vram` that isn't a count, records a failed baseline.
 - **One pending release.** The baseline is kept across passes and offline periods until a
   reading proves it. A later one (a model found by the re-check, #306 F2, or listed again
   in a later period) merges in, the higher target standing per device and in total,
@@ -456,8 +462,10 @@ baseline measured before the unloads:
 - **Nothing pending** (a first list already empty, or a sidecar restarted offline): a
   runner may have expired just before, with its memory still coming back. Red needs two
   readings in a row in the same window, on the same devices, with Ollama's share at 0
-  and no device's free memory risen by `RETURN_NOISE` (64 MiB) or more since the one
-  before (`… memory may still be returning`). Decided: 64 MiB, because the smallest
+  and no device's free memory moved by `RETURN_NOISE` (64 MiB) or more, up or down, since
+  the one before (`… memory may still be returning`). A read that lists a model, or a
+  reading that can't be judged, breaks the run: a model a client loaded and dropped in
+  between is measured when listed, and its release waited for. Decided: 64 MiB, because the smallest
   runner's CUDA context is several hundred MiB, so a release in progress rises by more,
   while an idle desktop's own allocations move by less; reply to overrule.
 - **A failed baseline** proves nothing, since there is no target: the light stays yellow

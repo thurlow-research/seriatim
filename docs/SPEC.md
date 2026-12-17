@@ -898,14 +898,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
       supported hand-off. On an NVIDIA node the proof is the pinned scheduler's own
       recovery rule (#310): before the unloads, while the models are listed, the sidecar
-      measures each device's free memory and Ollama's share and reads the models'
-      `size_vram`; red needs a reading after the empty list with Ollama's share at 0 on
+      measures each device's free memory and Ollama's share (on Windows' WDDM, credited
+      from `/api/ps`) and reads the models' `size_vram`, trying a failed reading up to
+      three times; red needs a reading after the empty list with Ollama's share at 0 on
       every device (any share is a new allocation) and free memory risen by 80% of that
-      share on each device and by 80% of the summed `size_vram` in total (capped at the
-      memory then in use). A pending release is kept across passes and offline periods
+      share on each device where Ollama held memory and by 80% of the summed `size_vram`
+      in total (capped at the memory then in use). A pending release is kept across passes and offline periods
       until a reading proves it; a reload discharges it only with a reading that shows
       it. With nothing pending (a first list already empty), red needs two readings in a
-      row with Ollama's share at 0 and no device's free memory still rising. A failed
+      row with Ollama's share at 0 and no device's free memory still moving. A failed
       reading before the unloads proves nothing: the light stays yellow, `GPU memory not
       confirmed free: no reading before the unload: <why>`, until the sidecar restarts.
       Until proved the light stays yellow, `unload failed: GPU memory not confirmed free:

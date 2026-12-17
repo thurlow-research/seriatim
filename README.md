@@ -138,7 +138,7 @@ NVIDIA machine red waits for proof that the memory is back (#310): the sidecar m
 GPU before it unloads, and turns red once a reading after the empty list shows free memory
 risen by 80% of what Ollama held (Ollama's own rule) with nothing of Ollama's left on any
 GPU; with nothing loaded at the start, once two readings in a row show free memory no
-longer rising. Until then it stays yellow with `unload failed: GPU memory not confirmed
+longer moving. Until then it stays yellow with `unload failed: GPU memory not confirmed
 free: …`, such as `4800 MiB not yet back on device 0`. If the measurement before the unload
 failed (`no reading before the unload: …`), nothing can prove the release: restart the
 sidecar, which keeps the node offline, to start again. Those cases show the failure at once (if their reading answers
