@@ -530,7 +530,7 @@ class _Dispatcher:
         )
         # The light reads the gate, and the unloader calls Ollama on the upstream client and
         # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
-        # what it was given.
+        # its gate, client and sampler, but its re-check interval is always the setting.
         admin = self.admin
         if admin.gate is None:
             admin.gate = self.gate

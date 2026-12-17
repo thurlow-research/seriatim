@@ -933,7 +933,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `unload failed: not confirmed within 15 s` in its place, until that pass leaves the
       window and its recorded result, chosen as above for a cut or an uncut close, shows
       (#318).
-    - **While red,** `/api/ps` is read every 30 s (the re-check interval,
+    - **While red,** `/api/ps` is read every 30 s by default (the re-check interval,
       `SERIATIM_NODE_UNLOAD_RECHECK_S`, REQ-23); a model
       loaded since (a local client on Ollama's own port) turns the light yellow and is
       unloaded again. Status reads `/api/ps` itself, and red never stands beside a

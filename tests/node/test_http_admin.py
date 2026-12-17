@@ -196,8 +196,11 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
 
     wait_for(lambda: light() == "red")
     seen = reads()  # after status's own read; from here only the unloader reads the list
-    # The re-check is due at most 5 s after red; 30 s (the default) would time this out.
+    since = time.monotonic()
+    # The re-check is due 5 s after red, which status saw within milliseconds: not before
+    # 3 s (no early poll), and 30 s (the default) would time this out.
     wait_for(lambda: reads() > seen, timeout=5 + WAIT_S)
+    assert time.monotonic() - since > 3
     assert light() == "red"
 
 
