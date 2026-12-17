@@ -37,12 +37,23 @@ class MirrorError(Exception):
     """An image reference the mirror refuses."""
 
 
+# The compose subset the parity check can verify (#334 F3): a file's images are exactly its
+# services' `image` values only if no service comes from elsewhere. `include` and a service's
+# `extends` pull services or keys from other files, and a YAML merge key (`<<`) copies keys
+# from another mapping; each is refused rather than resolved. Top-level keys outside this set
+# are refused too, so a new Compose feature is refused until it is checked.
+TOP_LEVEL_KEYS = {"name", "services", "volumes", "networks"}
+REFUSED_SERVICE_KEYS = {"extends"}
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """A safe loader that refuses a repeated mapping key, as Compose does, rather than keep
-    the last one: two `image:` keys must not read as one."""
+    the last one: two `image:` keys must not read as one. It also refuses a YAML merge key."""
 
 
 def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[object, object]:
+    if any(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value):
+        raise MirrorError("a YAML merge key (<<) is not supported: write each key out")
     keys = [loader.construct_object(k, deep=True) for k, _ in node.value]
     for key in keys:
         if keys.count(key) > 1:
@@ -85,11 +96,17 @@ def references(text: str) -> list[str]:
             loader.dispose()
     except yaml.YAMLError as e:
         raise MirrorError(f"not valid YAML: {e}") from e
-    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        raise MirrorError("no services found")
+    services = doc.get("services")
     if not isinstance(services, dict) or not services:
         raise MirrorError("no services found")
+    if unsupported := sorted(str(k) for k in doc if k not in TOP_LEVEL_KEYS):
+        raise MirrorError(f"top-level keys {unsupported} are not supported")
     refs = []
     for name, service in services.items():
+        if isinstance(service, dict) and (refused := REFUSED_SERVICE_KEYS & service.keys()):
+            raise MirrorError(f"service {name!r} uses {sorted(refused)}, which is not supported")
         image = service.get("image") if isinstance(service, dict) else None
         if not isinstance(image, str):
             raise MirrorError(f"service {name!r} has no image")
@@ -154,7 +171,7 @@ def main(argv: list[str]) -> int:
             case _:
                 print(__doc__, file=sys.stderr)
                 return 2
-    except (MirrorError, OSError) as e:
+    except (MirrorError, OSError, UnicodeDecodeError) as e:
         print(f"ppe_mirror: {e}", file=sys.stderr)
         return 1
     return 0

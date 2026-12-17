@@ -9,9 +9,10 @@
 # whose upstream file to mirror: that file is read as data only, by main's script, and only
 # the repositories in tools/ci/ppe_mirror.py's SOURCES pass.
 #
-# The `if` below is not a security boundary: GitHub runs the workflow file of the ref it is
-# dispatched on, and any branch's workflow can ask for packages: write. It only stops a
-# mistaken dispatch from another branch. What bounds package writes is who can push a branch
+# The default-branch check below is not a security boundary: GitHub runs the workflow file of
+# the ref it is dispatched on, and any branch's workflow can ask for packages: write. It only
+# stops a mistaken dispatch from another branch, and is made in the shell, because an
+# expression's `==` ignores case (#334 F7). What bounds package writes is who can push a branch
 # or dispatch at all (SPEC REQ-68, ADR-001 T14).
 #
 # Two jobs: `plan` installs the locked Python dependencies and reads the file with no write
@@ -36,13 +37,13 @@ on:
 
 permissions: {}
 
-# One group per source ref, so a request for one ref never replaces a pending request for
-# another (#334 F2); a newer request for the same ref replaces an older pending one, which
-# would have read the same ref. Runs for different refs may write at once: each copy is by
-# digest and checked by digest, and a digest stays pullable from GHCR when a later copy moves
-# its tag (the PPE pulls by digest).
+# One group for every run, with a queue (#334 F2): runs never overlap, so two never pull the
+# same digest at once, and every pending request waits its turn (first in, first out, up to
+# 100) rather than replacing another. A run that finds its digests already mirrored pulls
+# nothing from Docker Hub.
 concurrency:
-  group: ppe-mirror-${{ inputs.ref || github.sha }}
+  group: ppe-mirror
+  queue: max
   cancel-in-progress: false
 
 env:
@@ -59,6 +60,15 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
+      # Exact and case-sensitive, unlike the job's `if` (#334 F7).
+      - name: Run only from the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::ppe-mirror runs only from refs/heads/$DEFAULT_BRANCH, not $GITHUB_REF"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -78,6 +88,8 @@ jobs:
       - name: Plan the copies
         id: plan
         run: |
+          # The commit actually read: the part-2 rewrite of ppe/compose.yaml must match it.
+          echo "source commit $(git -C source rev-parse HEAD)"
           git -C source show HEAD:ppe/upstream/compose.yaml > "$RUNNER_TEMP/upstream.yaml"
           uv run --frozen python -I tools/ci/ppe_mirror.py plan "$RUNNER_TEMP/upstream.yaml" > "$RUNNER_TEMP/plan.tsv"
           cat "$RUNNER_TEMP/plan.tsv"
@@ -94,10 +106,12 @@ jobs:
     permissions:
       packages: write
     steps:
-      # An image the mirror already holds at the pinned digest is not pulled again, so a run
-      # pulls from Docker Hub only what changed. A Docker Hub 429 fails the run: re-run later.
+      # Availability is checked by digest, not by tag (#334 F8): a digest the mirror already
+      # holds is never pulled from Docker Hub again; if its tag points elsewhere, the tag is
+      # moved by a copy from the mirror itself. Only a digest the mirror lacks is pulled.
+      # A Docker Hub 429 fails the run: re-run later.
       # The login goes to a job-local auth file, removed on every exit, success or not.
-      - name: Copy each image by digest and check the copy's digest
+      - name: Copy each image by digest and check the copy's and the tag's digest
         env:
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,16 +123,34 @@ jobs:
           printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.tsv"
           printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
           raw="$RUNNER_TEMP/manifest.json"
+          # The sha256 of a manifest read with `skopeo inspect --raw`, or nothing if unreadable.
+          digest_of() {
+            skopeo inspect --raw "$1" > "$raw" 2>/dev/null </dev/null \
+              && echo "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
+          }
           while IFS=$'\t' read -r -u 3 src dest digest; do
-            if skopeo inspect --raw "$dest" > "$raw" 2>/dev/null </dev/null \
-              && [ "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)" = "$digest" ]; then
-              echo "present $dest at $digest"
+            # A malformed line must fail, never read as "present" (an empty digest would).
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || -z "$src" || "$dest" != docker://* ]]; then
+              echo "::error::malformed plan line: $src $dest $digest"
+              exit 1
+            fi
+            pinned="${dest%:*}@$digest"
+            if [ "$(digest_of "$pinned" || true)" = "$digest" ]; then
+              if [ "$(digest_of "$dest" || true)" = "$digest" ]; then
+                echo "present $dest at $digest"
+              else
+                echo "present $pinned; moving the tag from the mirror"
+                skopeo copy --all --preserve-digests --retry-times 3 "$pinned" "$dest" </dev/null
+                if [ "$(digest_of "$dest" || true)" != "$digest" ]; then
+                  echo "::error::$dest does not point at $digest after the move"
+                  exit 1
+                fi
+              fi
               continue
             fi
             echo "copy $src -> $dest"
             skopeo copy --all --preserve-digests --retry-times 3 "$src" "$dest" </dev/null
-            # By digest, not by tag: a concurrent run for another ref may move the tag.
-            skopeo inspect --raw "${dest%:*}@$digest" > "$raw" </dev/null
+            skopeo inspect --raw "$pinned" > "$raw" </dev/null
             got="sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
             if [ "$got" != "$digest" ]; then
               echo "::error::$dest has digest $got, not the pinned $digest"

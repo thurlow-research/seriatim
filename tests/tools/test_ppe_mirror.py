@@ -99,6 +99,40 @@ def test_upstream_refuses(ref):
         pm.upstream(compose(ref))
 
 
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        (f"include:\n  - other.yaml\n{compose(OLLAMA)}", "top-level keys"),
+        (f"{compose(OLLAMA)}x-other:\n  image: {PYTHON}\n", "top-level keys"),
+        (
+            f"services:\n  a:\n    image: {OLLAMA}\n    extends:\n      file: other.yaml\n"
+            "      service: b\n",
+            "extends",
+        ),
+        (
+            f"x: &base\n  image: {OLLAMA}\nservices:\n  a:\n    <<: *base\n",
+            "merge key",
+        ),
+    ],
+)
+def test_service_composition_it_cannot_verify_is_refused(text, match):
+    """#334 F3: an image from an included file, an extended service or a merged mapping is
+    not a service's own `image`, so the parity check refuses the file instead."""
+    with pytest.raises(pm.MirrorError, match=match):
+        pm.references(text)
+
+
+def test_the_supported_top_level_keys_are_accepted():
+    text = f"name: ppe\n{compose(OLLAMA)}volumes:\n  v: {{}}\nnetworks:\n  n: {{}}\n"
+    assert pm.references(text) == [OLLAMA]
+
+
+def test_an_alias_to_a_plain_string_is_read():
+    """An alias resolves to its value: it names the same image as written."""
+    text = f"services:\n  a:\n    image: &i {OLLAMA}\n  b:\n    image: *i\n"
+    assert pm.references(text) == [OLLAMA, OLLAMA]
+
+
 def test_upstream_refuses_two_different_pins_of_one_repository():
     with pytest.raises(pm.MirrorError, match="pinned twice"):
         pm.upstream(compose(OLLAMA, f"ollama/ollama:0.40.22@{D2}"))
@@ -145,3 +179,11 @@ def test_main(tmp_path, capsys):
     assert pm.main(["check", str(up), str(tmp_path / "missing.yaml")]) == 1
     assert "ppe_mirror:" in capsys.readouterr().err
     assert pm.main(["nonsense"]) == 2
+
+
+def test_main_reports_invalid_utf8(tmp_path, capsys):
+    """#334 F9: a file that isn't UTF-8 takes the CLI's error path, not a traceback."""
+    bad = tmp_path / "bad.yaml"
+    bad.write_bytes(b"services:\n  a:\n    image: \xff\n")
+    assert pm.main(["plan", str(bad)]) == 1
+    assert "ppe_mirror:" in capsys.readouterr().err
