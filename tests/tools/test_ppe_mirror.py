@@ -213,6 +213,16 @@ def test_main_reports_invalid_utf8(tmp_path, capsys):
 
 _STUB = r"""#!/usr/bin/env bash
 key() { printf '%s' "$1" | tr '/:@' '___'; }
+# Skopeo's own wording (go.podman.io/image/v5/docker): the manifest endpoint's non-200 answer is
+# "reading manifest <tag or digest> in <name>: ...", a ping, token or transport failure
+# "fetching manifest <tag or digest> in <name>: ...".
+at_in() {
+  r="${1#docker://}"
+  case "$r" in
+    *@*) printf '%s in %s' "${r#*@}" "${r%@*}" ;;
+    *) printf '%s in %s' "${r##*:}" "${r%:*}" ;;
+  esac
+}
 echo "$*" >> "$STUB_STATE/calls"
 case "$1" in
   inspect)
@@ -221,12 +231,13 @@ case "$1" in
       n=$(cat "$STUB_STATE/fail.$k")
       if [ "$n" -gt 0 ]; then
         echo $((n - 1)) > "$STUB_STATE/fail.$k"
-        echo "pinging container registry ghcr.io: i/o timeout" >&2
+        msg="${STUB_FAIL:-pinging container registry ghcr.io: i/o timeout}"
+        echo "${STUB_RAW:-fetching manifest $(at_in "$3"): $msg}" >&2
         exit 1
       fi
     fi
     if [ -f "$STUB_STATE/m.$k" ]; then cat "$STUB_STATE/m.$k"; exit 0; fi
-    echo "reading manifest in $3: ${STUB_ABSENT:-manifest unknown}" >&2
+    echo "reading manifest $(at_in "$3"): ${STUB_ABSENT:-manifest unknown}" >&2
     exit 1 ;;
   --command-timeout)
     shift 2
@@ -258,7 +269,9 @@ def _mirror_step() -> str:
     return workflow["jobs"]["mirror"]["steps"][0]["run"]
 
 
-def _run_mirror(tmp_path: Path, *, mirrored=(), failures=None, absent="manifest unknown"):
+def _run_mirror(
+    tmp_path: Path, *, mirrored=(), failures=None, absent="manifest unknown", fail=None, raw=None
+):
     state, bin_dir = tmp_path / "state", tmp_path / "bin"
     state.mkdir()
     bin_dir.mkdir()
@@ -274,6 +287,8 @@ def _run_mirror(tmp_path: Path, *, mirrored=(), failures=None, absent="manifest 
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "STUB_STATE": str(state),
         "STUB_ABSENT": absent,
+        **({"STUB_FAIL": fail} if fail else {}),
+        **({"STUB_RAW": raw} if raw else {}),
         "RUNNER_TEMP": str(tmp_path),
         "ACTOR": "a",
         "TOKEN": "t",
@@ -322,9 +337,19 @@ def test_a_lookup_that_keeps_failing_fails_the_run_without_a_copy(tmp_path):
 
 @needs_bash
 @pytest.mark.parametrize(
-    "absent", ["manifest unknown", "name unknown: repository name not known", "StatusCode: 404"]
+    "absent",
+    [
+        "manifest unknown",
+        "manifest unknown: manifest unknown",
+        "name unknown: repository name not known to registry",
+        "repository name not known to registry",
+        'StatusCode: 404, ""',
+        'StatusCode: 404, "404 page not found"',
+        'error parsing HTTP 404 response body: unexpected end of JSON input: ""',
+    ],
 )
 def test_only_a_confirmed_absence_copies_from_docker_hub(tmp_path, absent):
+    """#334 F10: the manifest request's own answer, in each form skopeo prints it."""
     done, calls = _run_mirror(tmp_path, absent=absent)
     assert done.returncode == 0, done.stderr
     assert [c.split()[-2:] for c in _copies(calls)] == [[SRC, DEST]]
@@ -343,3 +368,64 @@ def test_a_failed_tag_lookup_fails_the_run_without_a_copy(tmp_path):
     done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={DEST: 99})
     assert done.returncode != 0
     assert _copies(calls) == []
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "fail",
+    [
+        'pinging container registry ghcr.io: StatusCode: 404, "404 page not found"',
+        "pinging container registry ghcr.io: manifest unknown",
+        "unable to retrieve auth token: invalid username/password: name unknown",
+    ],
+)
+def test_a_ping_or_token_404_on_a_held_digest_is_retried_not_copied(tmp_path, fail):
+    """#334 F10: a 404 or an absence word outside the manifest response is not absence."""
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={PINNED: 1}, fail=fail)
+    assert done.returncode == 0, done.stderr
+    assert _copies(calls) == []
+    assert f"present {DEST} at {DIGEST}" in done.stdout
+
+
+@needs_bash
+def test_a_persistent_ping_404_fails_the_run_without_a_copy(tmp_path):
+    done, calls = _run_mirror(
+        tmp_path,
+        mirrored=(PINNED, DEST),
+        failures={PINNED: 99},
+        fail='pinging container registry ghcr.io: StatusCode: 404, ""',
+    )
+    assert done.returncode != 0
+    assert _copies(calls) == []
+    assert "cannot tell whether the mirror holds" in done.stderr
+
+
+_OTHER = "sha256:" + "0" * 64
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "fail",
+    [
+        f"reading manifest {_OTHER} in ghcr.io/thurlow-research/ollama: manifest unknown",
+        f"reading manifest {DIGEST} in ghcr.io/thurlow-research/other: manifest unknown",
+    ],
+)
+def test_an_absence_reported_for_another_reference_is_not_absence(tmp_path, fail):
+    """The answer must name the reference looked up: its digest and its repository."""
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={PINNED: 99}, fail=fail)
+    assert done.returncode != 0
+    assert _copies(calls) == []
+
+
+@needs_bash
+def test_skopeos_own_line_for_a_missing_manifest_reads_as_absent(tmp_path):
+    """A line written out in full, as skopeo prints it, not built by the stub's parser."""
+    line = (
+        'time="2026-12-17T07:00:00Z" level=fatal msg="Error parsing image name '
+        f'\\"{PINNED}\\": reading manifest {DIGEST} in ghcr.io/thurlow-research/ollama: '
+        'manifest unknown"'
+    )
+    done, calls = _run_mirror(tmp_path, failures={PINNED: 1}, raw=line)
+    assert done.returncode == 0, done.stderr
+    assert [c.split()[-2:] for c in _copies(calls)] == [[SRC, DEST]]

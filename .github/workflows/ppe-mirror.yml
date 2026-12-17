@@ -124,22 +124,32 @@ jobs:
           printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
           raw="$RUNNER_TEMP/manifest.json"
           err="$RUNNER_TEMP/inspect.err"
-          # The sha256 of the manifest at $1, or "absent" only when the registry says it has no
-          # such manifest or repository (#334 F10). Any other failure (a timeout, a 5xx, a
-          # denied login) is tried three times and then fails the run: an unknown answer is
-          # never read as "absent", which would pull from Docker Hub again. Every skopeo call
-          # has a command timeout, so a hung connection is a failure, not a stuck job.
+          # The sha256 of the manifest at $1, or "absent" only when the manifest request itself
+          # was answered with no such manifest or repository (#334 F10). Skopeo reports the
+          # manifest endpoint's own non-200 answer as "reading manifest <tag or digest> in
+          # <name>: <answer>"; a ping, token or transport failure is "fetching manifest ...",
+          # so a 404 from a ping never reads as absent. The answer must be the registry's
+          # MANIFEST_UNKNOWN or NAME_UNKNOWN, or a 404 whose body skopeo couldn't parse.
+          # Any other failure (a timeout, a 5xx, a denied login) is tried three times and then
+          # fails the run: an unknown answer is never read as "absent", which would pull from
+          # Docker Hub again. Every skopeo call has a command timeout, so a hung connection is
+          # a failure, not a stuck job.
           lookup() {
-            local try
+            local try ref name at answer
+            ref="${1#docker://}"
+            if [[ "$ref" == *@* ]]; then name="${ref%@*}" at="${ref#*@}"; else name="${ref%:*}" at="${ref##*:}"; fi
             for try in 1 2 3; do
               if skopeo --command-timeout 2m inspect --raw "$1" > "$raw" 2> "$err" </dev/null; then
                 echo "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
                 return 0
               fi
-              if grep -qiE 'manifest unknown|name unknown|StatusCode: 404' "$err"; then
-                echo absent
-                return 0
-              fi
+              for answer in 'manifest unknown' 'name unknown' 'repository name not known to registry' \
+                  'StatusCode: 404,' 'error parsing HTTP 404 response body'; do
+                if grep -qF -- "reading manifest $at in $name: $answer" "$err"; then
+                  echo absent
+                  return 0
+                fi
+              done
               echo "::warning::looking up $1 failed (try $try of 3): $(tr '\n' ' ' < "$err" | head -c 500)" >&2
               if [ "$try" -lt 3 ]; then sleep $((try * 15)); fi
             done
