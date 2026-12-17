@@ -59,10 +59,14 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     string, such as an environment value the mirror never reads. Only the merge-key resolver
     is kept, so `<<` is still recognised and refused.
 
-    Nesting deeper than MAX_DEPTH levels (counting the root and the innermost scalar) is
-    refused (#334 F14): PyYAML composes and constructs nodes recursively, so a valid but
-    deeply nested value (an `x-` extension inside a service) would otherwise end in an
-    uncaught `RecursionError`."""
+    Nesting deeper than MAX_DEPTH levels as written (counting the root and the innermost
+    scalar) is refused (#334 F14). An alias use counts as one level where it is written; the
+    anchored subtree it refers to is counted only where that subtree is written, not again
+    at each use, so a value built through aliases may be deeper and is still read (#336).
+    PyYAML composes and
+    constructs nodes recursively, so a valid but deeply nested value (an `x-` extension
+    inside a service) would otherwise end in an uncaught `RecursionError`; one built
+    through aliases deep enough to do so is caught in `references`."""
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
@@ -88,9 +92,22 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
 def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[object, object]:
     if any(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value):
         raise MirrorError("a YAML merge key (<<) is not supported: write each key out")
-    keys = [loader.construct_object(k, deep=True) for k, _ in node.value]
-    for key in keys:
-        if keys.count(key) > 1:
+    # One pass (#337): a set for hashable keys, so a wide mapping isn't checked quadratically.
+    # An unhashable key (a sequence or mapping used as a key) is compared against the others
+    # of its kind only, by a list scan; construct_mapping then refuses it with PyYAML's own
+    # error, so that scan only runs on a mapping that is refused anyway. The first repeat
+    # found is the one named.
+    seen: set[object] = set()
+    unhashable: list[object] = []
+    for k, _ in node.value:
+        key = loader.construct_object(k, deep=True)
+        try:
+            repeated = key in seen
+            seen.add(key)
+        except TypeError:
+            repeated = key in unhashable
+            unhashable.append(key)
+        if repeated:
             raise MirrorError(f"key {key!r} appears twice in one mapping")
     return loader.construct_mapping(node, deep=True)
 
