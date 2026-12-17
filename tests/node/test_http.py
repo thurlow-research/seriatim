@@ -4836,7 +4836,7 @@ def test_l3_httpx_would_log_the_query(fake_ollama, sidecar, caplog, monkeypatch)
 
 HEALTH_LOAD = 200  # concurrent health requests (TD §8.3 HL8)
 # health_probe_timeout_s while Ollama stalls: 2 s, so a chat sent once the first probe reaches
-# the fake still arrives before any probe gives up on a loaded macOS runner (#326)
+# the fake is served before any health handler returns, even on a loaded macOS runner (#326)
 HL8_PROBE_S = 2.0
 HL8_QUEUED_PROBE_S = 2.0  # health_probe_timeout_s in the queued-probe case: room for setup
 HL8_QUEUE_DELAY_S = 0.2  # how long after probe A reaches the fake probe B is sent
