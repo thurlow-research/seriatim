@@ -162,6 +162,39 @@ def test_depth_built_through_chained_aliases_is_refused_not_a_crash():
         pm.references("".join(lines))
 
 
+def test_depth_built_through_aliases_within_the_stack_is_read():
+    """#336: the bound counts nesting as written. A 32-level anchor used as the leaf of
+    another 32-level sequence reaches level 68 but no line is deeper than the bound."""
+    inner = "[" * 32 + "1" + "]" * 32
+    outer = "[" * 32 + "*deep" + "]" * 32
+    text = f"services:\n  a:\n    image: {OLLAMA}\n    x-a: &deep {inner}\n    x-b: {outer}\n"
+    assert pm.references(text) == [OLLAMA]
+
+
+def test_a_wide_mapping_of_distinct_keys_is_read():
+    """#337: duplicates are found in one pass; distinct keys all pass."""
+    keys = ", ".join(f"k{i}: {i}" for i in range(5000))
+    text = f"services:\n  a:\n    image: {OLLAMA}\n    x-wide: {{{keys}}}\n"
+    assert pm.references(text) == [OLLAMA]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "match"),
+    [
+        ("{k0: 1, k1: 2, k2: 3, k1: 4}", "'k1' appears twice"),
+        ("{? [1, 2] : a, k: b, ? [1, 2] : c}", r"\['1', '2'\] appears twice"),
+        ("{? {x: 1} : a, ? {x: 1} : b}", r"\{'x': '1'\} appears twice"),
+        ("{? [1] : a, ? [2] : b}", "not valid YAML"),
+        ("{? [1] : a, k: b}", "not valid YAML"),
+    ],
+)
+def test_repeated_and_unhashable_keys_keep_their_diagnostics(mapping, match):
+    """#337: a repeated key is refused by name, a sequence or mapping key repeated too; a
+    sequence or mapping key that isn't repeated gets PyYAML's own unhashable-key error."""
+    with pytest.raises(pm.MirrorError, match=match):
+        pm.references(f"services:\n  a:\n    image: {OLLAMA}\n    x: {mapping}\n")
+
+
 def test_the_supported_top_level_keys_are_accepted():
     text = f"name: ppe\n{compose(OLLAMA)}volumes:\n  v: {{}}\nnetworks:\n  n: {{}}\n"
     assert pm.references(text) == [OLLAMA]
