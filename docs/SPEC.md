@@ -907,10 +907,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       that share on each device where Ollama held memory, and in total by 80% of the part
       of the summed `size_vram` no Ollama process held at the reading (capped at the
       memory then in use outside Ollama; none, no total target). A pending release is
-      kept across passes and offline periods until a reading proves it, once an unload
-      that may have started went out (one Ollama refused with a 4xx started nothing); a
-      reload, a same-name one inside the window included, discharges it only with a
-      measured reading that shows it. With nothing pending (a first list already empty),
+      kept across passes and offline periods until a reading proves it; one measured for
+      a model listed by the red re-check or during the confirmation window is kept at
+      once. A failed reading counts only once an unload that may have started went out
+      (one Ollama refused with a 4xx started nothing). A reload, a same-name one inside
+      the window included, discharges a pending release only with a measured reading that
+      shows it. With nothing pending (a first list already empty),
       red needs two readings in a row with Ollama's share at 0 and no device's free memory
       still moving. A failed reading before an unload that may have started proves
       nothing: the light stays yellow, `GPU memory not confirmed free: no reading before

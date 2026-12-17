@@ -688,17 +688,25 @@ class AdminSwitch:
         names = await self._ps()
         base = await self._note_listed() if names else None
         started = False
-        for name in names:
-            try:
-                await self._unload_one(name)
-                started = True
-            except UnloadError as e:
-                # Only Ollama's 4xx answer shows the unload never started (#342 F5); a 5xx,
-                # a timeout or a lost connection may have begun the release.
-                started = started or not isinstance(e, UnloadRejected)
-                first = first or e
-        if started:
-            self._hold(base)
+        try:
+            for name in names:
+                # Counted as started once sent: going online cancels the pass mid-request,
+                # and the release may have begun (self-review 1).
+                was, started = started, True
+                try:
+                    await self._unload_one(name)
+                except UnloadError as e:
+                    # Only Ollama's 4xx answer shows the unload never started (#342 F5); a
+                    # 5xx, a timeout or a lost connection may have begun the release.
+                    if isinstance(e, UnloadRejected):
+                        started = was
+                    first = first or e
+        finally:
+            # A good baseline is kept whatever the unloads did: a refused model may still
+            # expire on its own (self-review 2), and the next listed reading discharges it.
+            # A failed one only once an unload may have started (#342 F5).
+            if base is not None and (started or base.error is None):
+                self._hold(base)
         if first is not None:
             raise first
         # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
@@ -712,6 +720,7 @@ class AdminSwitch:
         self._before = None  # the steady check compares readings of this window only
         measured = set(names)
         emptied = False  # an empty read in this window since the last measurement
+        vram = self._ps_vram  # the summed `size_vram` at the last measurement
         listed: list[str] = []
         held: str | None = None
         try:
@@ -723,13 +732,14 @@ class AdminSwitch:
                         break
                     if listed:
                         self._before = None  # the steady check needs readings in a row
-                        if emptied or not set(listed) <= measured:
+                        if emptied or self._ps_vram != vram or not set(listed) <= measured:
                             # Loaded since the pass's first read: measure its release too
                             # (self-review F1), once, and again for a same-name reload
-                            # after an empty read (#342 F3). Not unloaded here, it may leave
-                            # at any time, so the measurement stands at once.
+                            # seen after an empty read or by its changed `size_vram` (#342
+                            # F3). Not unloaded here, it may leave at any time, so the
+                            # measurement stands at once.
                             measured |= set(listed)
-                            emptied = False
+                            emptied, vram = False, self._ps_vram
                             self._hold(await self._note_listed())
                     else:
                         emptied = True

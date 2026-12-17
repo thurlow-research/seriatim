@@ -100,6 +100,9 @@ class FakeOllama:
         self.release: anyio.Event | None = None  # set: the hung read answers then (#306 F11)
         self.requests: list[tuple[str, str, dict[str, object] | None]] = []
         self.vram: dict[str, object] = {}  # a model's `size_vram` (default 0; #310)
+        self.rejecting: set[str] = set()  # their unload answers 404 (#342 F5)
+        self.post_gate: anyio.Event | None = None  # set: unloads answer only once it is set
+        self.held_posts = 0  # unloads held by `post_gate`
         self._leaving: dict[str, int] = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -127,6 +130,8 @@ class FakeOllama:
                 return httpx.Response(400, json={"error": "does not support generate"})
             if name in self.failing:
                 return httpx.Response(500, json={"error": "boom"})
+            if name in self.rejecting:
+                return httpx.Response(404, json={"error": "not found"})
             if self.generate_status != 200:
                 return httpx.Response(self.generate_status, json={"error": "boom"})
         if name not in self.stuck:
@@ -136,6 +141,9 @@ class FakeOllama:
     async def ahandler(self, request: httpx.Request) -> httpx.Response:
         """The transport's handler: `hang` holds the `/api/ps` reads from that number on
         until the test ends, as a stalled Ollama does."""
+        if self.post_gate is not None and request.method == "POST":
+            self.held_posts += 1
+            await self.post_gate.wait()
         reads = self.ps_reads() + (request.url.path == "/api/ps")
         if self.hang is not None and request.url.path == "/api/ps" and reads >= self.hang:
             self.requests.append((request.method, request.url.path, None))
@@ -739,6 +747,129 @@ def test_a_failed_baseline_stands_only_for_an_unload_that_could_have_started(sdi
                     "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
                 )
                 assert len(capacity.ps_reads_at) == BASELINE_TRIES
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_same_name_reload_with_no_empty_read_is_measured_by_its_size(sdir):
+    """#342 F3, self-review 3: the scheduler reloads `m` (1,000 MiB) between two reads, so
+    no read is empty; its changed `size_vram` has it measured again."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 6000 * MIB
+    ollama.lag = 1
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(7000, 1000), gpu(7000, 0))
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:  # still listed, now the reload
+            ollama.vram["m"] = 1000 * MIB
+            ollama._leaving.clear()
+        elif len(reads) == 3:
+            ollama.loaded.remove("m")  # gone, its memory not back
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(800, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_going_online_mid_unload_keeps_the_baseline(sdir):
+    """Self-review 1: `online` cancels the pass while the unload is out; it may have begun
+    the release, so the baseline stands into the next offline period."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.vram["llama3:8b"] = 6000 * MIB
+    ollama.post_gate = anyio.Event()
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            assert ollama.held_posts == 1  # sent, unanswered
+            await r.sw.set_online("ops")
+            ollama.post_gate = None
+            ollama.loaded.clear()  # gone, its memory not back
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_good_baseline_stands_though_ollama_refused_the_unload(sdir):
+    """Self-review 2: the unload got a 404, but the model expired on its own afterwards
+    with its memory still held; the measured baseline still waits for it."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.vram["llama3:8b"] = 6000 * MIB
+    ollama.rejecting.add("llama3:8b")
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            reason = r.light().reason
+            assert reason is not None and "HTTP 404" in reason
+            ollama.loaded.clear()
+            await r.time.advance(UNLOAD_CONFIRM_S + 3)
+            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_failed_baseline_stands_once_any_unload_may_have_started(sdir):
+    """#342 F5: one model's unload is refused (404), the other's accepted: a release began,
+    so the failed baseline stands."""
+    ollama = FakeOllama("a", "b")
+    ollama.rejecting.add("a")
+    capacity = FakeCapacity(ollama, {"source": "unavailable", "error": "timed out"})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(BASELINE_TRIES)
+            ollama.rejecting.clear()
+            capacity.docs = [gpu(8000, 0)]
+            await r.time.advance(UNLOAD_CONFIRM_S + 5)
+            why = f"{NO_BASELINE}: timed out"
+            assert r.light() == Light(
+                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
+            )
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_estimated_share_never_discharges_a_pending_release(sdir):
+    """#342 F8: the pending target is 8,400 MiB. A reload's WDDM reading credits 6,000 MiB
+    from `/api/ps` (3,000 free + 6,000 would pass it), but an estimate discharges nothing:
+    the target stands, so 8,000 MiB free after the list empties stays yellow."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.vram["llama3:8b"] = 8000 * MIB
+    capacity = FakeCapacity(ollama, gpu(2000, 8000), gpu(2000, 0))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            await r.sw.set_online("ops")
+            ollama.loaded.append("llama3:8b")
+            ollama.vram["llama3:8b"] = 6000 * MIB
+            wddm = nvidia(device(6000 * MIB, basis="free_plus_ps", free=3000 * MIB))
+            capacity.docs = [wddm, gpu(8000, 0)]
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(400, ON_0), None)
 
     run(main)
 
