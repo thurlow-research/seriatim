@@ -9,9 +9,10 @@ GHCR mirror; `check` fails if the two files differ.
 Only the repositories in SOURCES may be mirrored: the upstream file can come from a
 non-default branch (a Dependabot bump), so it is data, never a free choice of image.
 
-    python3 -I tools/ci/ppe_mirror.py plan ppe/upstream/compose.yaml
+    uv run --frozen python -I tools/ci/ppe_mirror.py plan ppe/upstream/compose.yaml
         one line per image: source<TAB>destination<TAB>digest (skopeo transports)
-    python3 -I tools/ci/ppe_mirror.py check ppe/upstream/compose.yaml ppe/compose.yaml
+    uv run --frozen python -I tools/ci/ppe_mirror.py check \
+        ppe/upstream/compose.yaml ppe/compose.yaml
 """
 
 from __future__ import annotations
@@ -21,10 +22,11 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+import yaml
+
 MIRROR = "ghcr.io/thurlow-research"
 # Docker Hub repository (as written in a compose file) -> its name under MIRROR.
 SOURCES = {"ollama/ollama": "ollama", "nicolaka/netshoot": "netshoot", "python": "python"}
-IMAGE_LINE = re.compile(r"^\s*image:\s*(?P<ref>\S+)\s*(?:#.*)?$")
 REF = re.compile(
     r"(?P<repo>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{0,127})"
     r"@(?P<digest>sha256:[0-9a-f]{64})"
@@ -33,6 +35,22 @@ REF = re.compile(
 
 class MirrorError(Exception):
     """An image reference the mirror refuses."""
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """A safe loader that refuses a repeated mapping key, as Compose does, rather than keep
+    the last one: two `image:` keys must not read as one."""
+
+
+def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[object, object]:
+    keys = [loader.construct_object(k, deep=True) for k, _ in node.value]
+    for key in keys:
+        if keys.count(key) > 1:
+            raise MirrorError(f"key {key!r} appears twice in one mapping")
+    return loader.construct_mapping(node, deep=True)
+
+
+_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
 
 
 class Image(NamedTuple):
@@ -56,8 +74,27 @@ class Image(NamedTuple):
 
 
 def references(text: str) -> list[str]:
-    """Every `image:` value in a compose file, in order."""
-    return [m["ref"] for line in text.splitlines() if (m := IMAGE_LINE.match(line))]
+    """Every service's `image` in a compose file, in order, read from the YAML structure, so
+    quoting and comments don't matter. A service with no string `image` is refused: the
+    parity check must see every service's image (#334 F3)."""
+    try:
+        loader = _UniqueKeyLoader(text)
+        try:
+            doc = loader.get_single_data()
+        finally:
+            loader.dispose()
+    except yaml.YAMLError as e:
+        raise MirrorError(f"not valid YAML: {e}") from e
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if not isinstance(services, dict) or not services:
+        raise MirrorError("no services found")
+    refs = []
+    for name, service in services.items():
+        image = service.get("image") if isinstance(service, dict) else None
+        if not isinstance(image, str):
+            raise MirrorError(f"service {name!r} has no image")
+        refs.append(image)
+    return refs
 
 
 def parse(ref: str, *, mirrored: bool = False) -> Image:
@@ -85,8 +122,6 @@ def upstream(text: str) -> list[Image]:
         image = parse(ref)
         if images.setdefault(image.repo, image) != image:
             raise MirrorError(f"{image.repo} is pinned twice, differently")
-    if not images:
-        raise MirrorError("no image: lines found")
     return list(images.values())
 
 

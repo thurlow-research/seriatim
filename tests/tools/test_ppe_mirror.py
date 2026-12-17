@@ -44,7 +44,42 @@ def test_a_repeated_identical_pin_is_planned_once():
 
 
 def test_trailing_comment_is_ignored():
-    assert pm.references(f"    image: {OLLAMA}  # pinned\n") == [OLLAMA]
+    assert pm.references(f"services:\n  a:\n    image: {OLLAMA}  # pinned\n") == [OLLAMA]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f'image: "{OLLAMA}"', f"image: '{OLLAMA}'", f'"image": {OLLAMA}', f"'image': '{OLLAMA}'"],
+)
+def test_quoted_yaml_is_read_by_its_meaning(line):
+    """Quoting the key or the value doesn't change what Compose runs, or what is checked."""
+    text = f"services:\n  a:\n    {line}\n  b:\n    image: {PYTHON}\n"
+    assert pm.references(text) == [OLLAMA, PYTHON]
+    pm.check(compose(OLLAMA, PYTHON), text)
+
+
+def test_flow_style_services_are_read():
+    assert pm.references(f'{{services: {{a: {{image: "{OLLAMA}"}}}}}}') == [OLLAMA]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"services:\n  a:\n    image: {OLLAMA}\n  b:\n    build: .\n",  # a service, no image
+        f"services:\n  a:\n    image: {OLLAMA}\n  b: null\n",  # an empty service
+        "services:\n  a:\n    image: [1]\n",  # not a string
+        "services: {}\n",  # no services
+        "volumes: {}\n",  # no services key
+        "- a\n",  # not a mapping
+        "services: [\n",  # not YAML
+        f"services:\n  a:\n    image: {OLLAMA}\n    image: {PYTHON}\n",  # a repeated key
+        f"services:\n  a:\n    image: {OLLAMA}\n  a:\n    image: {PYTHON}\n",  # a repeated service
+    ],
+)
+def test_every_service_image_must_be_readable(text):
+    """The parity check can't pass with a service whose image it didn't see."""
+    with pytest.raises(pm.MirrorError):
+        pm.references(text)
 
 
 @pytest.mark.parametrize(
@@ -70,7 +105,7 @@ def test_upstream_refuses_two_different_pins_of_one_repository():
 
 
 def test_upstream_refuses_an_empty_file():
-    with pytest.raises(pm.MirrorError, match="no image"):
+    with pytest.raises(pm.MirrorError, match="no services"):
         pm.upstream("services: {}\n")
 
 

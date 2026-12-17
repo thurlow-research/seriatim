@@ -5,10 +5,17 @@
 # rather than change a digest; each copy's digest is then checked against the pin.
 #
 # Runs on a push to main that changes the upstream file, this workflow or its script, and on
-# manual dispatch. The job runs only from the default branch (a dispatch from another branch
-# is skipped), but a dispatch may name another ref (a Dependabot branch, say) whose upstream
-# file to mirror: that file is read as data only, from a separate checkout, by the default
-# branch's script, and only the repositories in tools/ci/ppe_mirror.py's SOURCES pass.
+# manual dispatch from main, whose `ref` input may name another ref (a Dependabot branch, say)
+# whose upstream file to mirror: that file is read as data only, by main's script, and only
+# the repositories in tools/ci/ppe_mirror.py's SOURCES pass.
+#
+# The `if` below is not a security boundary: GitHub runs the workflow file of the ref it is
+# dispatched on, and any branch's workflow can ask for packages: write. It only stops a
+# mistaken dispatch from another branch. What bounds package writes is who can push a branch
+# or dispatch at all (SPEC REQ-68, ADR-001 T14).
+#
+# Two jobs: `plan` installs the locked Python dependencies and reads the file with no write
+# permission; `mirror` holds packages: write and runs only skopeo on the plan.
 # Not a required check, and it has no TD test ID.
 # Event values reach steps only through env:, never inside run:.
 name: ppe-mirror
@@ -29,19 +36,28 @@ on:
 
 permissions: {}
 
+# One group per source ref, so a request for one ref never replaces a pending request for
+# another (#334 F2); a newer request for the same ref replaces an older pending one, which
+# would have read the same ref. Runs for different refs may write at once: each copy is by
+# digest and checked by digest, and a digest stays pullable from GHCR when a later copy moves
+# its tag (the PPE pulls by digest).
 concurrency:
-  group: ppe-mirror
+  group: ppe-mirror-${{ inputs.ref || github.sha }}
   cancel-in-progress: false
 
+env:
+  UV_VERSION: "0.11.19"
+  UV_PYTHON: "3.12"
+
 jobs:
-  mirror:
-    # Only the default branch's workflow and script hold packages: write (SPEC REQ-68).
+  plan:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -53,19 +69,44 @@ jobs:
           sparse-checkout: ppe/upstream/compose.yaml
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --locked
       # The file's committed blob, not the working tree, so a symlink can't point elsewhere.
       - name: Plan the copies
+        id: plan
         run: |
           git -C source show HEAD:ppe/upstream/compose.yaml > "$RUNNER_TEMP/upstream.yaml"
-          python3 -I tools/ci/ppe_mirror.py plan "$RUNNER_TEMP/upstream.yaml" > "$RUNNER_TEMP/plan.tsv"
+          uv run --frozen python -I tools/ci/ppe_mirror.py plan "$RUNNER_TEMP/upstream.yaml" > "$RUNNER_TEMP/plan.tsv"
+          cat "$RUNNER_TEMP/plan.tsv"
+          {
+            echo "plan<<PLAN_END"
+            cat "$RUNNER_TEMP/plan.tsv"
+            echo "PLAN_END"
+          } >> "$GITHUB_OUTPUT"
+
+  mirror:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
       # An image the mirror already holds at the pinned digest is not pulled again, so a run
       # pulls from Docker Hub only what changed. A Docker Hub 429 fails the run: re-run later.
+      # The login goes to a job-local auth file, removed on every exit, success or not.
       - name: Copy each image by digest and check the copy's digest
         env:
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLAN: ${{ needs.plan.outputs.plan }}
         run: |
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/skopeo-auth.json"
+          trap 'skopeo logout ghcr.io || true; rm -f "$REGISTRY_AUTH_FILE"' EXIT
           skopeo --version
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.tsv"
           printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
           raw="$RUNNER_TEMP/manifest.json"
           while IFS=$'\t' read -r -u 3 src dest digest; do
@@ -76,11 +117,11 @@ jobs:
             fi
             echo "copy $src -> $dest"
             skopeo copy --all --preserve-digests --retry-times 3 "$src" "$dest" </dev/null
-            skopeo inspect --raw "$dest" > "$raw" </dev/null
+            # By digest, not by tag: a concurrent run for another ref may move the tag.
+            skopeo inspect --raw "${dest%:*}@$digest" > "$raw" </dev/null
             got="sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
             if [ "$got" != "$digest" ]; then
               echo "::error::$dest has digest $got, not the pinned $digest"
               exit 1
             fi
           done 3< "$RUNNER_TEMP/plan.tsv"
-          skopeo logout ghcr.io
