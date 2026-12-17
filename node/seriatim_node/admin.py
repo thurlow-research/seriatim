@@ -91,8 +91,8 @@ def _rfc3339(t: float) -> str:
 QUIET_POLL_S = 1.0
 UNLOAD_CONFIRM_S = 15.0
 UNLOAD_TIMEOUT_S = 10.0
-# The re-check while red, and the retry delay's cap: a constant here, the setting
-# `SERIATIM_NODE_UNLOAD_RECHECK_S` in its own PR after #306 (pr-size).
+# The re-check while red, and the retry delay's cap, for a switch built without the lifespan:
+# the lifespan passes `SERIATIM_NODE_UNLOAD_RECHECK_S` (S4c-3d), whose default this is.
 UNLOAD_RECHECK_S = 30.0
 
 JOBS_FINISHING = "jobs finishing"

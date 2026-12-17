@@ -175,6 +175,32 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
+@pytest.mark.td("AS34")
+def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, sidecar, keys):
+    """S4c-3d: the lifespan builds the switch with `SERIATIM_NODE_UNLOAD_RECHECK_S`, so
+    while red the unloader reads `/api/ps` again after that many seconds, not the 30 s
+    default (TD-slice-4c §2.3, §6)."""
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe="cpu-only", unload_recheck_s=5)
+    assert car.app.admin.recheck_s == 5.0
+    call(car, "POST", OFFLINE, "as34-off", keys.control)
+
+    def light() -> str:
+        return call(car, "GET", "/seriatim/status", "as34-st", keys.control).json()["admin_state"][
+            "light"
+        ]
+
+    def reads() -> int:
+        return sum(r.raw_path == b"/api/ps" for r in fake_ollama.requests)
+
+    wait_for(lambda: light() == "red")
+    seen = reads()  # after status's own read; from here only the unloader reads the list
+    # The re-check is due at most 5 s after red; 30 s (the default) would time this out.
+    wait_for(lambda: reads() > seen, timeout=5 + WAIT_S)
+    assert light() == "red"
+
+
 @pytest.mark.td("AS23")
 @pytest.mark.parametrize("probe", ["auto", "nvidia-smi", "apple-metal", "none"])
 def test_only_cpu_only_declares_a_node_without_a_gpu(fake_ollama, sidecar, keys, probe):
