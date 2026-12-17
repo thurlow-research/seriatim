@@ -190,12 +190,13 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
     # `_ps`; status reads the list by its own route). Neither depends on when this thread
     # next looks, so a loaded CI host can neither fail a right interval nor pass a wrong one.
     real_sleep, real_ps = admin._sleep, admin._ps
-    red_waits: list[float] = []
+    # Each red wait records when it starts and how many reads came before it.
+    red_waits: list[tuple[float, int]] = []
     ps_reads: list[float] = []
 
     async def timed_sleep(seconds: float) -> None:
         if seconds == admin.recheck_s:
-            red_waits.append(time.monotonic())
+            red_waits.append((time.monotonic(), len(ps_reads)))
         await real_sleep(seconds)
 
     async def timed_ps() -> list[str]:
@@ -213,11 +214,13 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
 
     wait_for(lambda: light() == "red")
     wait_for(lambda: red_waits)
-    start = red_waits[0]
-    # The re-check is the worker's first read after the red wait starts. 30 s (the
+    start, before = red_waits[0]
+    # The re-check is the worker's first read after the red wait starts, found by order:
+    # Windows' 15.6 ms clock can stamp the read that saw the list empty with the wait's
+    # own start (run 50150986894), so a time comparison would take that read. 30 s (the
     # default) would time this out.
-    wait_for(lambda: any(t >= start for t in ps_reads), timeout=5 + WAIT_S)
-    recheck = next(t for t in ps_reads if t >= start)
+    wait_for(lambda: len(ps_reads) > before, timeout=5 + WAIT_S)
+    recheck = ps_reads[before]
     # asyncio runs a timer that is due within one clock tick (`time.get_clock_info
     # ("monotonic").resolution`, 15.6 ms on Windows) early, so "not before" means not
     # before 5 s less that tick (run 50142146264 measured 4.985 s on Windows).
