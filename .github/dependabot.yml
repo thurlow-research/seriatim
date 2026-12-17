@@ -16,9 +16,11 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
-  # The image digests pinned in ppe/compose.yaml (S0b, #9).
+  # The image digests pinned in ppe/compose.yaml (S0b, #9) and in ppe/upstream/compose.yaml,
+  # the GHCR mirror's source (#333). One grouped PR bumps both files, which must agree
+  # (tools/ci/ppe_mirror.py check).
   - package-ecosystem: docker-compose
-    directory: "/ppe"
+    directories: ["/ppe", "/ppe/upstream"]
     schedule:
       interval: weekly
     groups:

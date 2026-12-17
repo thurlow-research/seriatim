@@ -1,0 +1,194 @@
+# The PPE's GHCR mirror (#333): copies each image pinned in ppe/upstream/compose.yaml from
+# Docker Hub to ghcr.io/thurlow-research/<name>:<tag>, by digest, so the `ppe` job can pull
+# from GHCR instead of anonymously from Docker Hub (#327). `skopeo copy --all
+# --preserve-digests` copies the multi-arch index and every image byte for byte, and fails
+# rather than change a digest; each copy's digest is then checked against the pin.
+#
+# Runs on a push to main that changes the upstream file, this workflow or its script, and on
+# manual dispatch from main, whose `ref` input may name another ref (a Dependabot branch, say)
+# whose upstream file to mirror: that file is read as data only, by main's script, and only
+# the repositories in tools/ci/ppe_mirror.py's SOURCES pass.
+#
+# The default-branch check below is not a security boundary: GitHub runs the workflow file of
+# the ref it is dispatched on, and any branch's workflow can ask for packages: write. It only
+# stops a mistaken dispatch from another branch, and is made in the shell, because an
+# expression's `==` ignores case (#334 F7). What bounds package writes is who can push a branch
+# or dispatch at all (SPEC REQ-68, ADR-001 T14).
+#
+# Two jobs: `plan` installs the locked Python dependencies and reads the file with no write
+# permission; `mirror` holds packages: write and runs only skopeo on the plan.
+# Not a required check, and it has no TD test ID.
+# Event values reach steps only through env:, never inside run:.
+name: ppe-mirror
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ppe/upstream/compose.yaml
+      - tools/ci/ppe_mirror.py
+      - .github/workflows/ppe-mirror.yml
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA whose ppe/upstream/compose.yaml to mirror
+        required: false
+        default: main
+
+permissions: {}
+
+# One group for every run, with a queue (#334 F2): runs never overlap, so two never pull the
+# same digest at once, and every pending request waits its turn (first in, first out, up to
+# 100) rather than replacing another. A run that finds its digests already mirrored pulls
+# nothing from Docker Hub.
+concurrency:
+  group: ppe-mirror
+  queue: max
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: "0.11.19"
+  UV_PYTHON: "3.12"
+
+jobs:
+  plan:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      # Exact and case-sensitive, unlike the job's `if` (#334 F7).
+      - name: Run only from the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::ppe-mirror runs only from refs/heads/$DEFAULT_BRANCH, not $GITHUB_REF"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: source
+          sparse-checkout: ppe/upstream/compose.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --locked
+      # The file's committed blob, not the working tree, so a symlink can't point elsewhere.
+      - name: Plan the copies
+        id: plan
+        run: |
+          # The commit actually read: the part-2 rewrite of ppe/compose.yaml must match it.
+          echo "source commit $(git -C source rev-parse HEAD)"
+          git -C source show HEAD:ppe/upstream/compose.yaml > "$RUNNER_TEMP/upstream.yaml"
+          uv run --frozen python -I tools/ci/ppe_mirror.py plan "$RUNNER_TEMP/upstream.yaml" > "$RUNNER_TEMP/plan.tsv"
+          cat "$RUNNER_TEMP/plan.tsv"
+          {
+            echo "plan<<PLAN_END"
+            cat "$RUNNER_TEMP/plan.tsv"
+            echo "PLAN_END"
+          } >> "$GITHUB_OUTPUT"
+
+  mirror:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      # Availability is checked by digest, not by tag (#334 F8): a digest the mirror already
+      # holds is never pulled from Docker Hub again; if its tag points elsewhere, the tag is
+      # moved by a copy from the mirror itself. Only a digest the mirror lacks is pulled.
+      # A Docker Hub 429 fails the run: re-run later.
+      # The login goes to a job-local auth file, removed on every exit, success or not.
+      - name: Copy each image by digest and check the copy's and the tag's digest
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+        run: |
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/skopeo-auth.json"
+          trap 'skopeo logout ghcr.io || true; rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          skopeo --version
+          printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.tsv"
+          printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
+          raw="$RUNNER_TEMP/manifest.json"
+          err="$RUNNER_TEMP/inspect.err"
+          # The sha256 of the manifest at $1, or "absent" only when the manifest request itself
+          # was answered with no such manifest or repository (#334 F10). Skopeo reports the
+          # manifest endpoint's own non-200 answer as "reading manifest <tag or digest> in
+          # <name>: <answer>"; a ping, token or transport failure is "fetching manifest ...",
+          # so a 404 from a ping never reads as absent. The answer must be the registry's
+          # MANIFEST_UNKNOWN or NAME_UNKNOWN, or a 404 whose body skopeo couldn't parse.
+          # Any other failure (a timeout, a 5xx, a denied login) is tried three times and then
+          # fails the run: an unknown answer is never read as "absent", which would pull from
+          # Docker Hub again. Every skopeo call has a command timeout, so a hung connection is
+          # a failure, not a stuck job.
+          lookup() {
+            local try ref name at answer
+            ref="${1#docker://}"
+            if [[ "$ref" == *@* ]]; then name="${ref%@*}" at="${ref#*@}"; else name="${ref%:*}" at="${ref##*:}"; fi
+            for try in 1 2 3; do
+              if skopeo --command-timeout 2m inspect --raw "$1" > "$raw" 2> "$err" </dev/null; then
+                echo "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
+                return 0
+              fi
+              for answer in 'manifest unknown' 'name unknown' 'repository name not known to registry' \
+                  'StatusCode: 404,' 'error parsing HTTP 404 response body'; do
+                if grep -qF -- "reading manifest $at in $name: $answer" "$err"; then
+                  echo absent
+                  return 0
+                fi
+              done
+              echo "::warning::looking up $1 failed (try $try of 3): $(tr '\n' ' ' < "$err" | head -c 500)" >&2
+              if [ "$try" -lt 3 ]; then sleep $((try * 15)); fi
+            done
+            echo "::error::cannot tell whether the mirror holds $1; re-run later" >&2
+            return 1
+          }
+          while IFS=$'\t' read -r -u 3 src dest digest; do
+            # A malformed line must fail, never read as "present" (an empty digest would).
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || -z "$src" || "$dest" != docker://* ]]; then
+              echo "::error::malformed plan line: $src $dest $digest"
+              exit 1
+            fi
+            pinned="${dest%:*}@$digest"
+            # An assignment from a failed lookup fails the step (bash -e).
+            have=$(lookup "$pinned")
+            if [ "$have" = "$digest" ]; then
+              tagged=$(lookup "$dest")
+              if [ "$tagged" = "$digest" ]; then
+                echo "present $dest at $digest"
+              else
+                echo "present $pinned; moving the tag from the mirror"
+                skopeo --command-timeout 20m copy --all --preserve-digests --retry-times 3 "$pinned" "$dest" </dev/null
+                tagged=$(lookup "$dest")
+                if [ "$tagged" != "$digest" ]; then
+                  echo "::error::$dest does not point at $digest after the move"
+                  exit 1
+                fi
+              fi
+              continue
+            fi
+            if [ "$have" != absent ]; then
+              echo "::error::$pinned has digest $have, not $digest"
+              exit 1
+            fi
+            echo "copy $src -> $dest"
+            skopeo --command-timeout 20m copy --all --preserve-digests --retry-times 3 "$src" "$dest" </dev/null
+            got=$(lookup "$pinned")
+            if [ "$got" != "$digest" ]; then
+              echo "::error::$dest has digest $got, not the pinned $digest"
+              exit 1
+            fi
+          done 3< "$RUNNER_TEMP/plan.tsv"
