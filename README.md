@@ -133,10 +133,15 @@ are for a machine other than a Mac, which needs a GPU reading. Left on `auto`, s
 machine where no probe is found stays yellow, and the reason names `cpu-only` (#313): a GPU whose tool is missing
 looks the same. So does one with the setting at `none`, which only turns the probe off: it
 is no word that there is no GPU. So does an
-NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
-red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …`, which is
-expected there, until the sidecar can prove the memory is back (#310), so judge from the
-status's `free_bytes`. Those cases show the failure at once (if their reading answers
+NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an
+NVIDIA machine red waits for proof that the memory is back (#310): the sidecar measures the
+GPU before it unloads, and turns red once a reading after the empty list shows free memory
+risen by 80% of what Ollama held (Ollama's own rule) with nothing of Ollama's left on any
+GPU; with nothing loaded at the start, once two readings in a row show free memory no
+longer rising. Until then it stays yellow with `unload failed: GPU memory not confirmed
+free: …`, such as `4800 MiB not yet back on device 0`. If the measurement before the unload
+failed (`no reading before the unload: …`), nothing can prove the release: restart the
+sidecar, which keeps the node offline, to start again. Those cases show the failure at once (if their reading answers
 within the 15 s window; a later one is discarded); a probe that fails to answer
 (`unavailable`) is retried each second for up to 15 s.
 

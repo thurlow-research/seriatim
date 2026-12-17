@@ -896,9 +896,20 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       setting (#319). Nor is
       NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU: it stays yellow, and
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
-      supported hand-off. On an NVIDIA node the proof comes with #310; until then the
-      light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
-      above, and the operator judges from `free_bytes`. While the first confirmation is
+      supported hand-off. On an NVIDIA node the proof is the pinned scheduler's own
+      recovery rule (#310): before the unloads, while the models are listed, the sidecar
+      measures each device's free memory and Ollama's share and reads the models'
+      `size_vram`; red needs a reading after the empty list with Ollama's share at 0 on
+      every device (any share is a new allocation) and free memory risen by 80% of that
+      share on each device and by 80% of the summed `size_vram` in total (capped at the
+      memory then in use). A pending release is kept across passes and offline periods
+      until a reading proves it; a reload discharges it only with a reading that shows
+      it. With nothing pending (a first list already empty), red needs two readings in a
+      row with Ollama's share at 0 and no device's free memory still rising. A failed
+      reading before the unloads proves nothing: the light stays yellow, `GPU memory not
+      confirmed free: no reading before the unload: <why>`, until the sidecar restarts.
+      Until proved the light stays yellow, `unload failed: GPU memory not confirmed free:
+      <why>`, retried as above (TD-slice-4c §2.3). While the first confirmation is
       still open the reason is `unloading models`, or `slot stuck` while a slot is stuck,
       or an earlier pass's failure if this offline period already had one (a 404 below,
       say), which shows ahead of `slot stuck`, until this pass's own result replaces it. Once this pass's 15 s window closes while the pass is still in it (a read
@@ -906,7 +917,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       confirmed within 15 s` at once, in place of any of these, until the pass leaves the
       window and records its own result, which then shows (#318). The pass records `GPU
       memory not confirmed free` at once for a reading that can't prove a release (`none`,
-      `nvidia-smi`) if it returns before the deadline; one returned at or after it is
+      an NVIDIA device whose Ollama share is unknown, a failed baseline) if it returns
+      before the deadline; one returned at or after it is
       discarded, whatever its source. Otherwise the close decides, by whether it cut the
       pass off. Cut off,
       the pass records an `unavailable` reading's reason (taken again each second) only if
