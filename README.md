@@ -173,9 +173,10 @@ be unloaded: the light stays yellow with an `HTTP 404` unload failure naming it 
 keep-alive ends, or until you restart Ollama, which is the only way to free one kept
 loaded indefinitely. After that the 404 still shows until the next check's own result
 replaces it (or its 15 s window closes before it has finished, as above), and the same confirmed-free rule decides red.
-While offline it keeps checking every 30 seconds by default (`SERIATIM_NODE_UNLOAD_RECHECK_S`,
-5 to 3600): a model loaded meanwhile turns the light
-yellow and is unloaded again. Status never shows red beside a model it lists. If a status
+While the light is red it checks again every 30 seconds by default
+(`SERIATIM_NODE_UNLOAD_RECHECK_S`, 5 to 3600): a model loaded meanwhile turns the light
+yellow and is unloaded again. A failed unload is retried sooner, after 1 second with the
+delay doubling up to that same setting as its cap. Status never shows red beside a model it lists. If a status
 read that began while the light was red lists one first, the light turns yellow then and
 stays yellow until that check has unloaded any model still listed and confirmed the GPU
 free. If the light turned red while that read was under way, only that answer is yellow:

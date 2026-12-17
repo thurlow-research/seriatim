@@ -183,7 +183,18 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
     fake_ollama.script("GET", "/api/ps", PS_EMPTY)
     fake_ollama.script("GET", "/api/version", VERSION_OK)
     car, _ = started(sidecar, fake_ollama, keys, capacity_probe="cpu-only", unload_recheck_s=5)
-    assert car.app.admin.recheck_s == 5.0
+    admin = car.app.admin
+    assert admin.recheck_s == 5.0
+    # #341 F2: time the interval from where the worker starts the red wait, not from when
+    # this thread next sees red, which may come seconds later on a loaded CI host.
+    real_sleep, red_waits = admin._sleep, []
+
+    async def timed_sleep(seconds: float) -> None:
+        if seconds == admin.recheck_s:
+            red_waits.append(time.monotonic())
+        await real_sleep(seconds)
+
+    admin._sleep = timed_sleep
     call(car, "POST", OFFLINE, "as34-off", keys.control)
 
     def light() -> str:
@@ -195,12 +206,12 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
         return sum(r.raw_path == b"/api/ps" for r in fake_ollama.requests)
 
     wait_for(lambda: light() == "red")
+    wait_for(lambda: red_waits)
     seen = reads()  # after status's own read; from here only the unloader reads the list
-    since = time.monotonic()
-    # The re-check is due 5 s after red, which status saw within milliseconds: not before
-    # 3 s (no early poll), and 30 s (the default) would time this out.
+    # The re-check is due 5 s after the red wait starts: not before (no early poll), and
+    # 30 s (the default) would time this out.
     wait_for(lambda: reads() > seen, timeout=5 + WAIT_S)
-    assert time.monotonic() - since > 3
+    assert time.monotonic() - red_waits[0] >= 5
     assert light() == "red"
 
 
