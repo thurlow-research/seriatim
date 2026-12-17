@@ -182,11 +182,18 @@ def closed_port() -> int:
 # bound plus the 10 s every other startup has, and never depends on the host.
 START_S = 10 + check_bound_s(Settings.model_fields["exposure_probe_timeout_s"].default)
 
+# How long the fake Ollama keeps an idle keep-alive connection open (`FakeOllama.start`).
+FAKE_KEEP_ALIVE_S = 300
+
 
 class ThreadServer:
-    """Runs an ASGI app under uvicorn (h11) on a given socket, in a background thread."""
+    """Runs an ASGI app under uvicorn (h11) on a given socket, in a background thread.
+    `keep_alive_s` is how long uvicorn keeps an idle keep-alive connection open (its own
+    default, 5 s, unless given)."""
 
-    def __init__(self, app: Any, sock: socket.socket, *, lifespan: str) -> None:
+    def __init__(
+        self, app: Any, sock: socket.socket, *, lifespan: str, keep_alive_s: int = 5
+    ) -> None:
         self.sock = sock
         self.port: int = sock.getsockname()[1]
         self.loop: asyncio.AbstractEventLoop | None = None  # the server's, from its first call
@@ -207,6 +214,7 @@ class ThreadServer:
             server_header=False,
             date_header=True,
             timeout_graceful_shutdown=2,
+            timeout_keep_alive=keep_alive_s,
         )
         self.server = uvicorn.Server(config)
         self.thread = threading.Thread(
@@ -627,7 +635,13 @@ class FakeOllama:
         await behaviour(send, self, receive)
 
     def start(self, sock: socket.socket | None = None) -> FakeOllama:
-        self.server = ThreadServer(self, sock or reserve_socket(), lifespan="off").start()
+        # Ollama (Go's net/http, no idle timeout set) keeps an idle connection open; uvicorn's
+        # 5 s default would close it just as the sidecar's client (httpx: 5 s keep-alive
+        # expiry) reuses it after a 5 s wait, such as AS34's re-check, and the read fails
+        # (`ReadError` on Windows, run 50153739332). So the fake keeps it past any test's wait.
+        self.server = ThreadServer(
+            self, sock or reserve_socket(), lifespan="off", keep_alive_s=FAKE_KEEP_ALIVE_S
+        ).start()
         return self
 
     def stop(self) -> None:
