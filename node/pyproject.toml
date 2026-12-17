@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 # the macOS-only one, reads Apple Silicon's GPU budget (TD-slice-4b Q15; ADR-001 D7).
 dependencies = [
     "starlette==1.10.0",
-    "uvicorn==0.55.0",
+    "uvicorn==0.57.0",
     "httpx==0.29.0",
     "anyio==4.16.0",
     "pydantic-settings==2.16.3",
