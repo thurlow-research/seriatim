@@ -60,8 +60,10 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     is kept, so `<<` is still recognised and refused.
 
     Nesting deeper than MAX_DEPTH levels as written (counting the root and the innermost
-    scalar) is refused (#334 F14); an alias isn't counted again where it is used, so a value
-    built through aliases may be deeper and is still read (#336). PyYAML composes and
+    scalar) is refused (#334 F14). An alias use counts as one level where it is written; the
+    anchored subtree it refers to is counted only where that subtree is written, not again
+    at each use, so a value built through aliases may be deeper and is still read (#336).
+    PyYAML composes and
     constructs nodes recursively, so a valid but deeply nested value (an `x-` extension
     inside a service) would otherwise end in an uncaught `RecursionError`; one built
     through aliases deep enough to do so is caught in `references`."""
