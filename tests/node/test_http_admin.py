@@ -211,7 +211,11 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
     # The re-check is due 5 s after the red wait starts: not before (no early poll), and
     # 30 s (the default) would time this out.
     wait_for(lambda: reads() > seen, timeout=5 + WAIT_S)
-    assert time.monotonic() - red_waits[0] >= 5
+    # asyncio runs a timer that is due within one clock tick (`time.get_clock_info
+    # ("monotonic").resolution`, 15.6 ms on Windows) early, so "not before" means not
+    # before 5 s less that tick (run 50142146264 measured 4.985 s on Windows).
+    tick = time.get_clock_info("monotonic").resolution
+    assert time.monotonic() - red_waits[0] >= 5 - tick
     assert light() == "red"
 
 
