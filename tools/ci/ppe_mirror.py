@@ -48,7 +48,19 @@ REFUSED_SERVICE_KEYS = {"extends"}
 
 class _UniqueKeyLoader(yaml.SafeLoader):
     """A safe loader that refuses a repeated mapping key, as Compose does, rather than keep
-    the last one: two `image:` keys must not read as one. It also refuses a YAML merge key."""
+    the last one: two `image:` keys must not read as one. It also refuses a YAML merge key.
+
+    Every untagged plain scalar is read as a string (#334 F13): PyYAML would otherwise turn
+    `2026-02-31` into a date and fail with `ValueError` on a value Compose accepts as a
+    string, such as an environment value the mirror never reads. Only the merge-key resolver
+    is kept, so `<<` is still recognised and refused."""
+
+
+_UniqueKeyLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if tag == "tag:yaml.org,2002:merge"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    if any(tag == "tag:yaml.org,2002:merge" for tag, _ in resolvers)
+}
 
 
 def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[object, object]:
@@ -94,7 +106,9 @@ def references(text: str) -> list[str]:
             doc = loader.get_single_data()
         finally:
             loader.dispose()
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, ValueError, KeyError, AttributeError, TypeError) as e:
+        # The others: an explicitly tagged scalar that doesn't fit its tag (`!!int x` raises
+        # ValueError, `!!bool x` KeyError, `!!timestamp x` AttributeError).
         raise MirrorError(f"not valid YAML: {e}") from e
     if not isinstance(doc, dict):
         raise MirrorError("no services found")

@@ -123,10 +123,28 @@ jobs:
           printf '%s\n' "$PLAN" > "$RUNNER_TEMP/plan.tsv"
           printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
           raw="$RUNNER_TEMP/manifest.json"
-          # The sha256 of a manifest read with `skopeo inspect --raw`, or nothing if unreadable.
-          digest_of() {
-            skopeo inspect --raw "$1" > "$raw" 2>/dev/null </dev/null \
-              && echo "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
+          err="$RUNNER_TEMP/inspect.err"
+          # The sha256 of the manifest at $1, or "absent" only when the registry says it has no
+          # such manifest or repository (#334 F10). Any other failure (a timeout, a 5xx, a
+          # denied login) is tried three times and then fails the run: an unknown answer is
+          # never read as "absent", which would pull from Docker Hub again. Every skopeo call
+          # has a command timeout, so a hung connection is a failure, not a stuck job.
+          lookup() {
+            local try
+            for try in 1 2 3; do
+              if skopeo --command-timeout 2m inspect --raw "$1" > "$raw" 2> "$err" </dev/null; then
+                echo "sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
+                return 0
+              fi
+              if grep -qiE 'manifest unknown|name unknown|StatusCode: 404' "$err"; then
+                echo absent
+                return 0
+              fi
+              echo "::warning::looking up $1 failed (try $try of 3): $(tr '\n' ' ' < "$err" | head -c 500)" >&2
+              if [ "$try" -lt 3 ]; then sleep $((try * 15)); fi
+            done
+            echo "::error::cannot tell whether the mirror holds $1; re-run later" >&2
+            return 1
           }
           while IFS=$'\t' read -r -u 3 src dest digest; do
             # A malformed line must fail, never read as "present" (an empty digest would).
@@ -135,23 +153,30 @@ jobs:
               exit 1
             fi
             pinned="${dest%:*}@$digest"
-            if [ "$(digest_of "$pinned" || true)" = "$digest" ]; then
-              if [ "$(digest_of "$dest" || true)" = "$digest" ]; then
+            # An assignment from a failed lookup fails the step (bash -e).
+            have=$(lookup "$pinned")
+            if [ "$have" = "$digest" ]; then
+              tagged=$(lookup "$dest")
+              if [ "$tagged" = "$digest" ]; then
                 echo "present $dest at $digest"
               else
                 echo "present $pinned; moving the tag from the mirror"
-                skopeo copy --all --preserve-digests --retry-times 3 "$pinned" "$dest" </dev/null
-                if [ "$(digest_of "$dest" || true)" != "$digest" ]; then
+                skopeo --command-timeout 20m copy --all --preserve-digests --retry-times 3 "$pinned" "$dest" </dev/null
+                tagged=$(lookup "$dest")
+                if [ "$tagged" != "$digest" ]; then
                   echo "::error::$dest does not point at $digest after the move"
                   exit 1
                 fi
               fi
               continue
             fi
+            if [ "$have" != absent ]; then
+              echo "::error::$pinned has digest $have, not $digest"
+              exit 1
+            fi
             echo "copy $src -> $dest"
-            skopeo copy --all --preserve-digests --retry-times 3 "$src" "$dest" </dev/null
-            skopeo inspect --raw "$pinned" > "$raw" </dev/null
-            got="sha256:$(sha256sum < "$raw" | cut -d' ' -f1)"
+            skopeo --command-timeout 20m copy --all --preserve-digests --retry-times 3 "$src" "$dest" </dev/null
+            got=$(lookup "$pinned")
             if [ "$got" != "$digest" ]; then
               echo "::error::$dest has digest $got, not the pinned $digest"
               exit 1

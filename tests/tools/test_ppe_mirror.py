@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("ppe_mirror", ROOT / "tools/ci/ppe_mirror.py")
@@ -133,6 +138,21 @@ def test_an_alias_to_a_plain_string_is_read():
     assert pm.references(text) == [OLLAMA, OLLAMA]
 
 
+@pytest.mark.parametrize("value", ["2026-02-31", "2026-02-28", "1.5", "yes", "0x1f", "~"])
+def test_scalars_the_mirror_does_not_read_are_strings(value):
+    """#334 F13: Compose takes an unquoted `2026-02-31` as a string; PyYAML would build a
+    date from it and fail with ValueError. A value the mirror never reads can't break it."""
+    text = f"services:\n  a:\n    image: {OLLAMA}\n    environment: {{EXAMPLE: {value}}}\n"
+    assert pm.references(text) == [OLLAMA]
+    assert pm.plan(text) == pm.plan(compose(OLLAMA))
+
+
+@pytest.mark.parametrize("tag", ["!!int", "!!bool", "!!timestamp", "!!float"])
+def test_an_explicit_tag_that_does_not_fit_is_refused(tag):
+    with pytest.raises(pm.MirrorError, match="not valid YAML"):
+        pm.references(f"services:\n  a:\n    image: {OLLAMA}\n    x: {tag} nope\n")
+
+
 def test_upstream_refuses_two_different_pins_of_one_repository():
     with pytest.raises(pm.MirrorError, match="pinned twice"):
         pm.upstream(compose(OLLAMA, f"ollama/ollama:0.40.22@{D2}"))
@@ -187,3 +207,139 @@ def test_main_reports_invalid_utf8(tmp_path, capsys):
     bad.write_bytes(b"services:\n  a:\n    image: \xff\n")
     assert pm.main(["plan", str(bad)]) == 1
     assert "ppe_mirror:" in capsys.readouterr().err
+
+
+# --- The `mirror` job's shell step, run with a stubbed skopeo (#334 F10) ---------------------
+
+_STUB = r"""#!/usr/bin/env bash
+key() { printf '%s' "$1" | tr '/:@' '___'; }
+echo "$*" >> "$STUB_STATE/calls"
+case "$1" in
+  inspect)
+    k=$(key "$3")
+    if [ -f "$STUB_STATE/fail.$k" ]; then
+      n=$(cat "$STUB_STATE/fail.$k")
+      if [ "$n" -gt 0 ]; then
+        echo $((n - 1)) > "$STUB_STATE/fail.$k"
+        echo "pinging container registry ghcr.io: i/o timeout" >&2
+        exit 1
+      fi
+    fi
+    if [ -f "$STUB_STATE/m.$k" ]; then cat "$STUB_STATE/m.$k"; exit 0; fi
+    echo "reading manifest in $3: ${STUB_ABSENT:-manifest unknown}" >&2
+    exit 1 ;;
+  --command-timeout)
+    shift 2
+    exec "$0" "$@" ;;
+  copy)
+    src="${@: -2:1}"
+    dest="${@: -1}"
+    body="$STUB_STATE/m.$(key "$src")"
+    d="sha256:$(sha256sum < "$body" | cut -d' ' -f1)"
+    cp "$body" "$STUB_STATE/m.$(key "$dest")"
+    cp "$body" "$STUB_STATE/m.$(key "${dest%:*}@$d")" ;;
+esac
+exit 0
+"""
+
+MANIFEST = b'{"mediaType": "application/vnd.oci.image.index.v1+json"}'
+DIGEST = "sha256:" + hashlib.sha256(MANIFEST).hexdigest()
+SRC = f"docker://docker.io/ollama/ollama@{DIGEST}"
+DEST = "docker://ghcr.io/thurlow-research/ollama:0.40.21"
+PINNED = f"docker://ghcr.io/thurlow-research/ollama@{DIGEST}"
+
+
+def _key(ref: str) -> str:
+    return ref.replace("/", "_").replace(":", "_").replace("@", "_")
+
+
+def _mirror_step() -> str:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppe-mirror.yml").read_text("utf-8"))
+    return workflow["jobs"]["mirror"]["steps"][0]["run"]
+
+
+def _run_mirror(tmp_path: Path, *, mirrored=(), failures=None, absent="manifest unknown"):
+    state, bin_dir = tmp_path / "state", tmp_path / "bin"
+    state.mkdir()
+    bin_dir.mkdir()
+    for name, body in (("skopeo", _STUB), ("sleep", "#!/bin/sh\nexit 0\n")):
+        (bin_dir / name).write_text(body, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    (state / f"m.{_key(SRC)}").write_bytes(MANIFEST)
+    for ref in mirrored:
+        (state / f"m.{_key(ref)}").write_bytes(MANIFEST)
+    for ref, count in (failures or {}).items():
+        (state / f"fail.{_key(ref)}").write_text(str(count), encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "STUB_STATE": str(state),
+        "STUB_ABSENT": absent,
+        "RUNNER_TEMP": str(tmp_path),
+        "ACTOR": "a",
+        "TOKEN": "t",
+        "PLAN": f"{SRC}\t{DEST}\t{DIGEST}",
+    }
+    script = tmp_path / "step.sh"
+    script.write_text(_mirror_step(), encoding="utf-8")
+    # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
+    done = subprocess.run(  # noqa: S603
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],  # noqa: S607
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done, (state / "calls").read_text(encoding="utf-8").splitlines()
+
+
+def _copies(calls: list[str]) -> list[str]:
+    return [c for c in calls if c.startswith("copy")]
+
+
+needs_bash = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("bash") or not shutil.which("sha256sum"),
+    reason="the mirror step is a Linux bash step",
+)
+
+
+@needs_bash
+def test_a_failed_lookup_is_retried_and_never_read_as_absent(tmp_path):
+    """#334 F10: a timeout on a digest the mirror holds is retried; it never triggers a
+    Docker Hub copy."""
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={PINNED: 1})
+    assert done.returncode == 0, done.stderr
+    assert _copies(calls) == []
+    assert f"present {DEST} at {DIGEST}" in done.stdout
+
+
+@needs_bash
+def test_a_lookup_that_keeps_failing_fails_the_run_without_a_copy(tmp_path):
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={PINNED: 99})
+    assert done.returncode != 0
+    assert _copies(calls) == []
+    assert "cannot tell whether the mirror holds" in done.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "absent", ["manifest unknown", "name unknown: repository name not known", "StatusCode: 404"]
+)
+def test_only_a_confirmed_absence_copies_from_docker_hub(tmp_path, absent):
+    done, calls = _run_mirror(tmp_path, absent=absent)
+    assert done.returncode == 0, done.stderr
+    assert [c.split()[-2:] for c in _copies(calls)] == [[SRC, DEST]]
+
+
+@needs_bash
+def test_a_held_digest_with_its_tag_elsewhere_moves_the_tag_within_the_mirror(tmp_path):
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED,))
+    assert done.returncode == 0, done.stderr
+    assert [c.split()[-2:] for c in _copies(calls)] == [[PINNED, DEST]]
+
+
+@needs_bash
+def test_a_failed_tag_lookup_fails_the_run_without_a_copy(tmp_path):
+    """The tag's lookup is the same: a held digest whose tag can't be read is not moved."""
+    done, calls = _run_mirror(tmp_path, mirrored=(PINNED, DEST), failures={DEST: 99})
+    assert done.returncode != 0
+    assert _copies(calls) == []
