@@ -1,0 +1,129 @@
+"""The PPE's GHCR mirror (#333): which Docker Hub images to copy, and to where.
+
+`ppe/upstream/compose.yaml` lists the PPE's Docker Hub images, each pinned by tag and digest;
+Dependabot watches it. The `ppe-mirror` workflow copies each one, by digest, to
+`ghcr.io/thurlow-research/<name>:<tag>`, so the copy is byte-identical and keeps the digest.
+`ppe/compose.yaml` pins the same tag and digest, either at the Docker Hub name or at its
+GHCR mirror; `check` fails if the two files differ.
+
+Only the repositories in SOURCES may be mirrored: the upstream file can come from a
+non-default branch (a Dependabot bump), so it is data, never a free choice of image.
+
+    python3 -I tools/ci/ppe_mirror.py plan ppe/upstream/compose.yaml
+        one line per image: source<TAB>destination<TAB>digest (skopeo transports)
+    python3 -I tools/ci/ppe_mirror.py check ppe/upstream/compose.yaml ppe/compose.yaml
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+MIRROR = "ghcr.io/thurlow-research"
+# Docker Hub repository (as written in a compose file) -> its name under MIRROR.
+SOURCES = {"ollama/ollama": "ollama", "nicolaka/netshoot": "netshoot", "python": "python"}
+IMAGE_LINE = re.compile(r"^\s*image:\s*(?P<ref>\S+)\s*(?:#.*)?$")
+REF = re.compile(
+    r"(?P<repo>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{0,127})"
+    r"@(?P<digest>sha256:[0-9a-f]{64})"
+)
+
+
+class MirrorError(Exception):
+    """An image reference the mirror refuses."""
+
+
+class Image(NamedTuple):
+    repo: str  # the Docker Hub repository, as the compose file writes it
+    tag: str
+    digest: str
+
+    @property
+    def source(self) -> str:
+        """Docker Hub, by digest alone (skopeo refuses a tag and a digest together)."""
+        path = self.repo if "/" in self.repo else f"library/{self.repo}"
+        return f"docker://docker.io/{path}@{self.digest}"
+
+    @property
+    def mirror(self) -> str:
+        return f"{MIRROR}/{SOURCES[self.repo]}"
+
+    @property
+    def destination(self) -> str:
+        return f"docker://{self.mirror}:{self.tag}"
+
+
+def references(text: str) -> list[str]:
+    """Every `image:` value in a compose file, in order."""
+    return [m["ref"] for line in text.splitlines() if (m := IMAGE_LINE.match(line))]
+
+
+def parse(ref: str, *, mirrored: bool = False) -> Image:
+    """A digest-pinned reference to an allowed Docker Hub repository, or, if `mirrored`, to
+    its GHCR mirror as well."""
+    m = REF.fullmatch(ref)
+    if not m:
+        raise MirrorError(f"{ref!r} is not pinned as <repository>:<tag>@sha256:<digest>")
+    repo = m["repo"]
+    if mirrored and repo.startswith(f"{MIRROR}/"):
+        name = repo.removeprefix(f"{MIRROR}/")
+        matches = [k for k, v in SOURCES.items() if v == name]
+        if not matches:
+            raise MirrorError(f"{ref!r} names no mirrored repository")
+        repo = matches[0]
+    if repo not in SOURCES:
+        raise MirrorError(f"{ref!r} is not one of the mirrored repositories {sorted(SOURCES)}")
+    return Image(repo, m["tag"], m["digest"])
+
+
+def upstream(text: str) -> list[Image]:
+    """The upstream file's images, each once; one repository may not be pinned twice."""
+    images: dict[str, Image] = {}
+    for ref in references(text):
+        image = parse(ref)
+        if images.setdefault(image.repo, image) != image:
+            raise MirrorError(f"{image.repo} is pinned twice, differently")
+    if not images:
+        raise MirrorError("no image: lines found")
+    return list(images.values())
+
+
+def plan(text: str) -> list[str]:
+    return [f"{i.source}\t{i.destination}\t{i.digest}" for i in upstream(text)]
+
+
+def check(upstream_text: str, compose_text: str) -> None:
+    """`ppe/compose.yaml` pins exactly the upstream file's images (by Docker Hub name or by
+    mirror name), no more and no fewer."""
+    want = set(upstream(upstream_text))
+    have = {parse(ref, mirrored=True) for ref in references(compose_text)}
+    if have != want:
+        missing = sorted(f"{i.repo}:{i.tag}@{i.digest}" for i in want - have)
+        extra = sorted(f"{i.repo}:{i.tag}@{i.digest}" for i in have - want)
+        raise MirrorError(
+            f"ppe/compose.yaml differs from upstream: missing {missing}, extra {extra}"
+        )
+
+
+def main(argv: list[str]) -> int:
+    try:
+        match argv:
+            case ["plan", path]:
+                print("\n".join(plan(Path(path).read_text(encoding="utf-8"))))
+            case ["check", up, compose]:
+                check(
+                    Path(up).read_text(encoding="utf-8"), Path(compose).read_text(encoding="utf-8")
+                )
+            case _:
+                print(__doc__, file=sys.stderr)
+                return 2
+    except (MirrorError, OSError) as e:
+        print(f"ppe_mirror: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

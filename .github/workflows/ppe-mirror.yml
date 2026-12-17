@@ -1,0 +1,71 @@
+# The PPE's GHCR mirror (#333): copies each image pinned in ppe/upstream/compose.yaml from
+# Docker Hub to ghcr.io/thurlow-research/<name>:<tag>, by digest, so the `ppe` job can pull
+# from GHCR instead of anonymously from Docker Hub (#327). `skopeo copy --all
+# --preserve-digests` copies the multi-arch index and every image byte for byte, and fails
+# rather than change a digest; each copy's digest is then checked against the pin.
+#
+# Runs on a push to main that changes the upstream file, this workflow or its script, and on
+# manual dispatch. A dispatch may name another ref (a Dependabot branch, say) whose upstream
+# file to mirror: that file is read as data only, from a separate checkout, by the script on
+# the default branch, and only the repositories in tools/ci/ppe_mirror.py's SOURCES pass.
+# Not a required check, and it has no TD test ID.
+# Event values reach steps only through env:, never inside run:.
+name: ppe-mirror
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ppe/upstream/compose.yaml
+      - tools/ci/ppe_mirror.py
+      - .github/workflows/ppe-mirror.yml
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA whose ppe/upstream/compose.yaml to mirror
+        required: false
+        default: main
+
+permissions: {}
+
+concurrency:
+  group: ppe-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: source
+          sparse-checkout: ppe/upstream/compose.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Plan the copies
+        run: python3 -I tools/ci/ppe_mirror.py plan source/ppe/upstream/compose.yaml > "$RUNNER_TEMP/plan.tsv"
+      - name: Copy each image by digest and check the copy's digest
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          skopeo --version
+          printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
+          while IFS=$'\t' read -r src dest digest; do
+            echo "copy $src -> $dest"
+            skopeo copy --all --preserve-digests --retry-times 3 "$src" "$dest"
+            got="sha256:$(skopeo inspect --raw "$dest" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$digest" ]; then
+              echo "::error::$dest has digest $got, not the pinned $digest"
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/plan.tsv"
+          skopeo logout ghcr.io

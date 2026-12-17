@@ -1,0 +1,11 @@
+# The PPE's images at their Docker Hub source, pinned by tag and digest (#333). Never run:
+# this file is the mirror's source and Dependabot's docker-compose target (.github/dependabot.yml).
+# The `ppe-mirror` workflow copies each image, by digest, to ghcr.io/thurlow-research/<name>:<tag>
+# (tools/ci/ppe_mirror.py). ppe/compose.yaml must pin the same tags and digests; a test checks it.
+services:
+  ollama:
+    image: ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+  netshoot:
+    image: nicolaka/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+  python:
+    image: python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
