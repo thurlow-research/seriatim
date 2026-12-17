@@ -44,6 +44,10 @@ class MirrorError(Exception):
 # are refused too, so a new Compose feature is refused until it is checked.
 TOP_LEVEL_KEYS = {"name", "services", "volumes", "networks"}
 REFUSED_SERVICE_KEYS = {"extends"}
+# The deepest YAML nesting read, counting the root mapping and the innermost scalar (#334
+# F14). The files the mirror reads need fewer than ten levels; the bound keeps PyYAML's
+# recursion well inside Python's limit for nesting as written.
+MAX_DEPTH = 64
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -53,7 +57,25 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     Every untagged plain scalar is read as a string (#334 F13): PyYAML would otherwise turn
     `2026-02-31` into a date and fail with `ValueError` on a value Compose accepts as a
     string, such as an environment value the mirror never reads. Only the merge-key resolver
-    is kept, so `<<` is still recognised and refused."""
+    is kept, so `<<` is still recognised and refused.
+
+    Nesting deeper than MAX_DEPTH levels (counting the root and the innermost scalar) is
+    refused (#334 F14): PyYAML composes and constructs nodes recursively, so a valid but
+    deeply nested value (an `x-` extension inside a service) would otherwise end in an
+    uncaught `RecursionError`."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._depth = 0
+
+    def compose_node(self, parent: yaml.Node | None, index: object) -> yaml.Node | None:
+        self._depth += 1
+        try:
+            if self._depth > MAX_DEPTH:
+                raise MirrorError(f"YAML nested more than {MAX_DEPTH} levels deep is not supported")
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
 
 
 _UniqueKeyLoader.yaml_implicit_resolvers = {
@@ -110,6 +132,10 @@ def references(text: str) -> list[str]:
         # The others: an explicitly tagged scalar that doesn't fit its tag (`!!int x` raises
         # ValueError, `!!bool x` KeyError, `!!timestamp x` AttributeError).
         raise MirrorError(f"not valid YAML: {e}") from e
+    except RecursionError as e:
+        # The depth bound counts nesting as written; chained aliases can still build a value
+        # deep enough to exhaust the stack, so this catches what the bound can't see (#334 F14).
+        raise MirrorError(f"YAML nested more than {MAX_DEPTH} levels deep is not supported") from e
     if not isinstance(doc, dict):
         raise MirrorError("no services found")
     services = doc.get("services")

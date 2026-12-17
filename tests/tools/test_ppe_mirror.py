@@ -127,6 +127,41 @@ def test_service_composition_it_cannot_verify_is_refused(text, match):
         pm.references(text)
 
 
+def _nested(brackets: int) -> str:
+    """A service whose `x-meta` value is `brackets` nested sequences around a scalar. The root
+    mapping, `services` and the service take three levels, so the scalar is at level
+    `brackets + 4`."""
+    value = "[" * brackets + "1" + "]" * brackets
+    return f"services:\n  a:\n    image: {OLLAMA}\n    x-meta: {value}\n"
+
+
+def test_nesting_up_to_the_limit_is_read():
+    assert pm.references(_nested(pm.MAX_DEPTH - 4)) == [OLLAMA]
+
+
+@pytest.mark.parametrize("brackets", [pm.MAX_DEPTH - 3, 700])
+def test_nesting_past_the_limit_is_refused_not_a_crash(brackets, tmp_path, capsys):
+    """#334 F14: a valid but deeply nested extension value ended in an uncaught
+    `RecursionError`; it is refused through the CLI's normal error path."""
+    with pytest.raises(pm.MirrorError, match=f"nested more than {pm.MAX_DEPTH} levels"):
+        pm.references(_nested(brackets))
+    path = tmp_path / "compose.yaml"
+    path.write_text(_nested(brackets), encoding="utf-8")
+    assert pm.main(["plan", str(path)]) == 1
+    assert "nested more than" in capsys.readouterr().err
+
+
+def test_depth_built_through_chained_aliases_is_refused_not_a_crash():
+    """#334 F14 self-review: no line is deeper than the bound, but each anchor nests the last
+    and a collection key builds the chain afresh, so construction exhausts the stack."""
+    deep = "[" * 55 + "{}" + "]" * 55
+    lines = [f"services:\n  a:\n    image: {OLLAMA}\n", f"    x-0: &a0 {deep}\n"]
+    lines += [f"    x-{i}: &a{i} {deep.replace('{}', f'*a{i - 1}')}\n" for i in range(1, 40)]
+    lines.append("    ? [*a39]\n    : 1\n")
+    with pytest.raises(pm.MirrorError, match="nested more than"):
+        pm.references("".join(lines))
+
+
 def test_the_supported_top_level_keys_are_accepted():
     text = f"name: ppe\n{compose(OLLAMA)}volumes:\n  v: {{}}\nnetworks:\n  n: {{}}\n"
     assert pm.references(text) == [OLLAMA]
