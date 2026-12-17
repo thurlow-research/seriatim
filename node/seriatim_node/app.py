@@ -530,7 +530,7 @@ class _Dispatcher:
         )
         # The light reads the gate, and the unloader calls Ollama on the upstream client and
         # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
-        # what it was given.
+        # its gate, client and sampler, but its re-check interval is always the setting.
         admin = self.admin
         if admin.gate is None:
             admin.gate = self.gate
@@ -538,6 +538,7 @@ class _Dispatcher:
             admin.ollama = client
         if admin.capacity is None:  # red waits for the GPU confirmed free (#306 F13)
             admin.capacity = self.capacity
+        admin.recheck_s = s.unload_recheck_s  # the setting, injected switch or not (S4c-3d)
         # The operator's word that the node has no GPU, so nothing to wait for (#313, #317
         # F2). A pinned `none` only turns the probe off, and a GPU may still be there.
         if s.capacity_probe == "cpu-only":

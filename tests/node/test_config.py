@@ -103,6 +103,7 @@ def test_defaults():
         "ollama_flash_attention": None,
         "probe_fixture": None,
         "other_use_warn_share": 0.10,  # TD-slice-4c §6
+        "unload_recheck_s": 30,  # TD-slice-4c §6 (S4c-3d)
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"
@@ -387,7 +388,7 @@ def test_floats_must_be_finite(field, value):
     refused({P + field.upper(): value}, P + field.upper())
 
 
-def test_float_fields_are_the_ten_in_the_tds():
+def test_float_fields_are_the_eleven_in_the_tds():
     assert sorted(FLOAT_FIELDS) == sorted(
         [
             "drain_s",
@@ -400,6 +401,7 @@ def test_float_fields_are_the_ten_in_the_tds():
             "exposure_probe_timeout_s",  # TD-slice-4a §2.6
             "capacity_probe_timeout_s",  # TD-slice-4b §2.6
             "other_use_warn_share",  # TD-slice-4c §6
+            "unload_recheck_s",  # TD-slice-4c §6 (S4c-3d)
         ]
     )
 
@@ -941,3 +943,17 @@ def test_the_other_use_share_accepted(value, expected):
 def test_the_other_use_share_refused(value):
     """Outside 0 to 1, startup exits 2 naming the variable (TD-slice-4c §6)."""
     refused({P + "OTHER_USE_WARN_SHARE": value}, P + "OTHER_USE_WARN_SHARE")
+
+
+@pytest.mark.td("AS34")
+@pytest.mark.parametrize(("value", "expected"), [("5", 5.0), ("3600", 3600.0), ("30.5", 30.5)])
+def test_the_unload_recheck_accepted(value, expected):
+    """`SERIATIM_NODE_UNLOAD_RECHECK_S`, 5 to 3600 s (TD-slice-4c §6, S4c-3d)."""
+    assert load({P + "UNLOAD_RECHECK_S": value}).unload_recheck_s == expected
+
+
+@pytest.mark.td("AS34")
+@pytest.mark.parametrize("value", ["4.9", "3601", "nan", "inf", "thirty"])
+def test_the_unload_recheck_refused(value):
+    """Outside 5 to 3600 s, or not a finite number, startup exits 2 naming the variable."""
+    refused({P + "UNLOAD_RECHECK_S": value}, P + "UNLOAD_RECHECK_S")

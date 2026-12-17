@@ -175,6 +175,60 @@ def test_the_running_app_unloads_on_offline_and_its_light_reaches_red(
     assert (resp.json()["light"], resp.json()["cleared_at"]) == ("green", None)
 
 
+@pytest.mark.td("AS34")
+def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, sidecar, keys):
+    """S4c-3d: the lifespan builds the switch with `SERIATIM_NODE_UNLOAD_RECHECK_S`, so
+    while red the unloader reads `/api/ps` again after that many seconds, not the 30 s
+    default (TD-slice-4c §2.3, §6)."""
+    fake_ollama.script("GET", "/api/ps", PS_EMPTY)
+    fake_ollama.script("GET", "/api/version", VERSION_OK)
+    car, _ = started(sidecar, fake_ollama, keys, capacity_probe="cpu-only", unload_recheck_s=5)
+    admin = car.app.admin
+    assert admin.recheck_s == 5.0
+    # #341 F2, round 2 F1: both ends are stamped in the worker itself, on its loop: the
+    # start of the red wait, and each of its own `/api/ps` reads (only the worker calls
+    # `_ps`; status reads the list by its own route). Neither depends on when this thread
+    # next looks, so a loaded CI host can neither fail a right interval nor pass a wrong one.
+    real_sleep, real_ps = admin._sleep, admin._ps
+    # Each red wait records when it starts and how many reads came before it.
+    red_waits: list[tuple[float, int]] = []
+    ps_reads: list[float] = []
+
+    async def timed_sleep(seconds: float) -> None:
+        if seconds == admin.recheck_s:
+            red_waits.append((time.monotonic(), len(ps_reads)))
+        await real_sleep(seconds)
+
+    async def timed_ps() -> list[str]:
+        ps_reads.append(time.monotonic())
+        return await real_ps()
+
+    admin._sleep = timed_sleep
+    admin._ps = timed_ps
+    call(car, "POST", OFFLINE, "as34-off", keys.control)
+
+    def light() -> str:
+        return call(car, "GET", "/seriatim/status", "as34-st", keys.control).json()["admin_state"][
+            "light"
+        ]
+
+    wait_for(lambda: light() == "red")
+    wait_for(lambda: red_waits)
+    start, before = red_waits[0]
+    # The re-check is the worker's first read after the red wait starts, found by order:
+    # Windows' 15.6 ms clock can stamp the read that saw the list empty with the wait's
+    # own start (run 50150986894), so a time comparison would take that read. 30 s (the
+    # default) would time this out.
+    wait_for(lambda: len(ps_reads) > before, timeout=5 + WAIT_S)
+    recheck = ps_reads[before]
+    # asyncio runs a timer that is due within one clock tick (`time.get_clock_info
+    # ("monotonic").resolution`, 15.6 ms on Windows) early, so "not before" means not
+    # before 5 s less that tick (run 50142146264 measured 4.985 s on Windows).
+    tick = time.get_clock_info("monotonic").resolution
+    assert 5 - tick <= recheck - start <= 5 + WAIT_S
+    assert light() == "red"
+
+
 @pytest.mark.td("AS23")
 @pytest.mark.parametrize("probe", ["auto", "nvidia-smi", "apple-metal", "none"])
 def test_only_cpu_only_declares_a_node_without_a_gpu(fake_ollama, sidecar, keys, probe):
