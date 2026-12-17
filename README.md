@@ -1,9 +1,10 @@
 # Seriatim
 
-**One request at a time per GPU, routed across a home lab's machines.**
+**One request at a time per GPU machine by default, routed across a home lab's machines.**
 
-Seriatim sits in front of [Ollama](https://ollama.com) on a small fleet of GPU machines. It
-makes sure each machine works on one inference request at a time, and it sends each request
+Seriatim sits in front of [Ollama](https://ollama.com) on a small fleet of GPU machines. By
+default it makes sure each machine works on one inference request at a time
+(`SERIATIM_NODE_SLOTS`, default 1), and it sends each request
 only to a machine you have said can hold the model. A machine that is busy says so at once, and the
 request moves on to another machine that can take it.
 
@@ -184,8 +185,10 @@ it green and stops the unloading.
   with the shortest `Retry-After` if any machine was busy; otherwise a refusal that may
   clear soon, such as a machine still starting; otherwise, if every one refused for
   `num_ctx`, that error with the largest limit; otherwise the first machine's refusal.
-- **Throughput.** Seriatim admits one job per GPU at a time, so its requests never compete
-  with each other for that GPU's memory, and the next job goes to a free machine that may
+- **Throughput.** Seriatim admits one job per machine at a time by default
+  (`SERIATIM_NODE_SLOTS`, default 1). At that default its requests never compete with each
+  other for the machine's GPU memory; a machine set to more slots shares it between them.
+  The next job goes to a free machine that may
   run the model. (Other programs on the same machine can still use the GPU.) Work spreads
   across every machine that can serve it, instead of stacking up on one of them.
 - **One address.** Clients point their usual Ollama client at the gateway and add a key.
@@ -256,6 +259,8 @@ request; earlier versions were verified while they were pinned:
 
 ## Documents
 
+- [Roadmap](docs/ROADMAP.md): the phases (the V1 transport, then the Phase 2 harness), what
+  each one delivers, and the issues that track them.
 - [Specification](docs/SPEC.md): what Seriatim must do, and how each requirement is tested.
 - [Architecture (ADR-001)](docs/adr/ADR-001-architecture.md): the decisions, the
   alternatives rejected, the HTTP contract and the threat model.
