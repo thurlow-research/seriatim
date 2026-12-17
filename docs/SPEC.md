@@ -2508,8 +2508,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
       image, `packages: write`; until then it doesn't have it), and
       it runs in the `release` environment, which the maintainer must approve and which
       accepts only `v*` tags. That approval applies to every `v*` tag, rc included. Every
-      other workflow has no write permission to contents or packages, and no personal token
-      publishes anything.
+      other workflow has no write permission to contents or packages, except the
+      `ppe-mirror` job's `packages: write` (#333): it runs only from `main`, and writes only
+      the PPE mirror packages `ollama`, `netshoot` and `python`, byte-identical copies of the
+      allowlisted Docker Hub images pinned by digest in `ppe/upstream/compose.yaml` (§7.9). No
+      personal token publishes anything.
     - **Publishing order,** because immutable releases can't take assets once published:
       `release.yml` attests every asset and the checksum list, creates the release as a
       draft, uploads them, and only then publishes it (as a pre-release for an rc), then
@@ -2799,9 +2802,9 @@ The maintainer applies these settings; each slice's pull request says which rows
 | Tag ruleset `tags-immutable` (`refs/tags/v*`) | restrict updates and deletions, block force pushes; an **empty** bypass list, so nobody, the maintainer included, can move or delete a published tag | S0a; applied |
 | Immutable releases | on, so a published release's assets and tag can't be changed | S0a; applied |
 | Environment `release` | the maintainer as required reviewer; deployment limited to `v*` tags; the only environment whose job holds publish permissions (REQ-68) | S0a; applied |
-| GHCR package | linked to this repository; write access only from this repository's Actions (the `release` job); no personal access token | S10 |
-| GHCR packages `ollama`, `netshoot`, `python` (the PPE mirror) | written only by the `ppe-mirror` workflow's `GITHUB_TOKEN` (`packages: write`), which copies each image pinned in `ppe/upstream/compose.yaml` from Docker Hub by digest (`skopeo copy --all --preserve-digests`, then the copy's digest checked against the pin), on a push to `main` that changes that file and on dispatch; **public**, so the `ppe` job pulls them with no login; no personal access token. The `ppe` job moves to these names, with the same digests, in a follow-up PR once the packages exist (#333, #327) | #333 |
-| Dependabot | `.github/dependabot.yml`: the `uv` and `github-actions` ecosystems, and `docker-compose` (`directories: ["/ppe", "/ppe/upstream"]`, the image digests pinned in `ppe/compose.yaml`, from S0b, and in `ppe/upstream/compose.yaml`, the GHCR mirror's source, #333; one grouped PR bumps both, and a test fails if they differ; the `python` image's minor and major bumps are ignored, because it tracks `UV_PYTHON` and a new Python is a migration across CI, the release and the PPE, #112), each in one weekly grouped PR; never auto-merged (no auto-merge is enabled on Dependabot PRs; they pass the same checks and review as any PR) | S0a part 2 |
+| GHCR package | linked to this repository; write access only from this repository's Actions (the `release` job, and for the PPE mirror packages only, the `ppe-mirror` job, next row); no personal access token | S10 |
+| GHCR packages `ollama`, `netshoot`, `python` (the PPE mirror) | written only by the `ppe-mirror` workflow's `GITHUB_TOKEN` (`packages: write`), whose job runs only from `main`: on a push to `main` that changes `ppe/upstream/compose.yaml`, `tools/ci/ppe_mirror.py` or the workflow, and on dispatch, which may name another ref whose upstream file is read as data only. It copies each allowlisted image pinned there from Docker Hub by digest (`skopeo copy --all --preserve-digests`, skipped when the mirror already holds the pinned digest), then checks the copy's digest against the pin. GHCR creates them private; the maintainer sets each one **public**, so the `ppe` job pulls them with no login. No personal access token. The `ppe` job moves to these names, with the same digests, in a follow-up PR once the packages exist (#333, #327) | #333 |
+| Dependabot | `.github/dependabot.yml`: the `uv` and `github-actions` ecosystems, and `docker-compose` (`directories: ["/ppe", "/ppe/upstream"]`, the image digests pinned in `ppe/compose.yaml`, from S0b, and in `ppe/upstream/compose.yaml`, the GHCR mirror's source, #333; until `ppe/compose.yaml` moves to the mirror names, one grouped PR bumps both, and a test fails if they differ. After that move, Dependabot watches `/ppe/upstream` only, and a bump's PR gets a second commit that dispatches `ppe-mirror` on its branch and rewrites `ppe/compose.yaml` to the same pins, so the test passes and the `ppe` job pulls the new digest from the mirror; the `python` image's minor and major bumps are ignored, because it tracks `UV_PYTHON` and a new Python is a migration across CI, the release and the PPE, #112), each in one weekly grouped PR; never auto-merged (no auto-merge is enabled on Dependabot PRs; they pass the same checks and review as any PR) | S0a part 2 |
 | Auto-merge, delete branch on merge | on | now |
 
 ## 8. Test plan
