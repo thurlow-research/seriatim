@@ -496,12 +496,21 @@ def test_a_lower_configured_body_limit_caps_the_switch(fake_ollama, sidecar, key
     resp = call(car, "POST", OFFLINE, "as20-cfg-declared", keys.admin, body)
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
     assert log.line("as20-cfg-declared")["bytes_in"] == 0  # refused from its declared length
-    resp = httpx.post(
-        car.url + OFFLINE,
-        headers={"x-request-id": "as20-cfg-chunked"} | auth(keys.admin),
-        content=iter([body[:1000], body[1000:]]),
-        timeout=WAIT_S,
-    )
+    # Chunked: the 413 goes out before the chunked terminator is read, so a Windows client
+    # can see #122's reset instead; `refused` retries only that, as `test_the_switch_bodies`
+    # does. Each attempt has its own id.
+    chunked: list[str] = []
+
+    def send_chunked() -> httpx.Response:
+        chunked.append(f"as20-cfg-chunked-{len(chunked)}")
+        return httpx.post(
+            car.url + OFFLINE,
+            headers={"x-request-id": chunked[-1]} | auth(keys.admin),
+            content=iter([body[:1000], body[1000:]]),
+            timeout=WAIT_S,
+        )
+
+    resp = refused(send_chunked, "as20-cfg-chunked")
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
     status = call(car, "GET", "/seriatim/status", "as20-cfg-status", keys.admin).json()
     assert status["admin_state"]["offline"] is False
