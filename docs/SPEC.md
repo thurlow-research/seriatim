@@ -918,9 +918,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
       the close (discarded, whatever its source) and a window that closed before its
       first read included. The one exception: a list read that fails without being cut
-      off, before the close or after it before the cut took effect, ends the pass at once
-      with its own failure (`GET /api/ps: HTTP 500`, say), as a failure in the first
-      list or an unload does before the window opens (#331).
+      off, before the close, at it, or after it before the cut took effect, ends the pass
+      at once with its own failure (`GET /api/ps: HTTP 500`, say), as a failure in the
+      first list does before the window opens (#331). A failed unload doesn't end the
+      pass at once: every listed model is still tried, and the first failure is recorded
+      after the last model's unload.
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
       ends or Ollama is restarted. That ends the 404, not the yellow: red then
