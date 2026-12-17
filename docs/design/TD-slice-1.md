@@ -690,7 +690,9 @@ far.
   - **Connections.** The 200 connections are opened one at a time before the burst (macOS's
     listen backlog is 128), then each sends its request at once. The test raises
     `RLIMIT_NOFILE` on POSIX.
-  - **Stalled.** `health_probe_timeout_s` is 1 s. "Within the timeout plus twice the bound"
+  - **Stalled.** `health_probe_timeout_s` is 2 s, so the chat below, sent once the first probe
+    reaches the fake, has room to arrive before any probe gives up: at 1 s it arrived 0.23 s
+    late on a macOS runner (#326). "Within the timeout plus twice the bound"
     is timed in the sidecar, from the health handler's start to its response. The 200 probes'
     deadlines fall together, as the handlers start ms apart, so all 200 resume at once on one
     event loop and finish in turn, and the last can trail the timeout by more than one bound:
