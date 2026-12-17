@@ -185,16 +185,25 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
     car, _ = started(sidecar, fake_ollama, keys, capacity_probe="cpu-only", unload_recheck_s=5)
     admin = car.app.admin
     assert admin.recheck_s == 5.0
-    # #341 F2: time the interval from where the worker starts the red wait, not from when
-    # this thread next sees red, which may come seconds later on a loaded CI host.
-    real_sleep, red_waits = admin._sleep, []
+    # #341 F2, round 2 F1: both ends are stamped in the worker itself, on its loop: the
+    # start of the red wait, and each of its own `/api/ps` reads (only the worker calls
+    # `_ps`; status reads the list by its own route). Neither depends on when this thread
+    # next looks, so a loaded CI host can neither fail a right interval nor pass a wrong one.
+    real_sleep, real_ps = admin._sleep, admin._ps
+    red_waits: list[float] = []
+    ps_reads: list[float] = []
 
     async def timed_sleep(seconds: float) -> None:
         if seconds == admin.recheck_s:
             red_waits.append(time.monotonic())
         await real_sleep(seconds)
 
+    async def timed_ps() -> list[str]:
+        ps_reads.append(time.monotonic())
+        return await real_ps()
+
     admin._sleep = timed_sleep
+    admin._ps = timed_ps
     call(car, "POST", OFFLINE, "as34-off", keys.control)
 
     def light() -> str:
@@ -202,20 +211,18 @@ def test_the_running_app_re_checks_red_at_the_configured_interval(fake_ollama, s
             "light"
         ]
 
-    def reads() -> int:
-        return sum(r.raw_path == b"/api/ps" for r in fake_ollama.requests)
-
     wait_for(lambda: light() == "red")
     wait_for(lambda: red_waits)
-    seen = reads()  # after status's own read; from here only the unloader reads the list
-    # The re-check is due 5 s after the red wait starts: not before (no early poll), and
-    # 30 s (the default) would time this out.
-    wait_for(lambda: reads() > seen, timeout=5 + WAIT_S)
+    start = red_waits[0]
+    # The re-check is the worker's first read after the red wait starts. 30 s (the
+    # default) would time this out.
+    wait_for(lambda: any(t >= start for t in ps_reads), timeout=5 + WAIT_S)
+    recheck = next(t for t in ps_reads if t >= start)
     # asyncio runs a timer that is due within one clock tick (`time.get_clock_info
     # ("monotonic").resolution`, 15.6 ms on Windows) early, so "not before" means not
     # before 5 s less that tick (run 50142146264 measured 4.985 s on Windows).
     tick = time.get_clock_info("monotonic").resolution
-    assert time.monotonic() - red_waits[0] >= 5 - tick
+    assert 5 - tick <= recheck - start <= 5 + WAIT_S
     assert light() == "red"
 
 
