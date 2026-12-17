@@ -24,9 +24,11 @@ from seriatim_node import admin as admin_module
 from seriatim_node import state
 from seriatim_node.admin import (
     BASELINE_TRIES,
+    ESTIMATED,
     NO_BASELINE,
     NO_PROBE_FOUND,
     RETURN_NOISE,
+    UNATTRIBUTED,
     UNLOAD_CONFIRM_S,
     AdminSwitch,
     Light,
@@ -409,6 +411,10 @@ def not_back(mib: int, on: str = "") -> str:
     return f"unload failed: GPU memory not confirmed free: {mib} MiB not yet back{on}"
 
 
+def unseen(mib: int) -> str:
+    return f"unload failed: GPU memory not confirmed free: {mib} MiB {UNATTRIBUTED}"
+
+
 ON_0 = " on device 0"
 
 
@@ -446,9 +452,9 @@ def test_a_runner_expired_before_the_baseline_is_still_waited_for(sdir):
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", not_back(4800), None)
+            assert r.light() == Light("yellow", unseen(4800), None)
             await r.time.advance(120)
-            assert r.light() == Light("yellow", not_back(4800), None)
+            assert r.light() == Light("yellow", unseen(4800), None)
             capacity.docs = [gpu(6800, 0)]
             await r.time.advance(60)  # the retry's reading shows it back
             assert r.light().light == "red"
@@ -672,6 +678,115 @@ def test_a_pending_release_carries_into_a_period_whose_first_list_is_empty(sdir)
     run(main)
 
 
+@pytest.mark.td("AS23")
+def test_a_same_name_reload_inside_the_window_is_measured_again(sdir):
+    """#342 F3: the 6,000 MiB runner leaves the list (6,000 MiB free, not yet back); a
+    1,000 MiB reload under the same name is listed, then leaves while still holding its
+    memory. The reload's reading discharges the first release (7,000 free + 1,000 Ollama's)
+    and sets its own target, 7,800 MiB, so 7,000 MiB free is no proof."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 6000 * MIB
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(6000, 0), gpu(7000, 1000), gpu(7000, 0))
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 3:  # after the empty second read
+            ollama.loaded.append("m")
+            ollama.vram["m"] = 1000 * MIB
+        elif len(reads) == 4:
+            ollama.loaded.remove("m")  # gone, its memory not back
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(800, ON_0), None)
+            assert capacity.ps_reads_at[:3] == [1, 2, 3]  # baseline, empty read, reload
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize(("status", "red"), [(404, True), (500, False)])
+def test_a_failed_baseline_stands_only_for_an_unload_that_could_have_started(sdir, status, red):
+    """#342 F5, F9: the reading before the unload fails three times. An unload Ollama
+    refused (4xx) started no release, so the failure is dropped and the next pass's measured
+    unload can prove its release. One that may have started (a 5xx) keeps it until a
+    restart, and no later reading is taken, though the model is listed again."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.vram["llama3:8b"] = 6000 * MIB
+    ollama.generate_status = status
+    unavailable = {"source": "unavailable", "error": "capacity probe timed out"}
+    capacity = FakeCapacity(ollama, unavailable)
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(BASELINE_TRIES)
+            reason = r.light().reason
+            assert reason is not None and f"HTTP {status}" in reason
+            ollama.generate_status = 200
+            capacity.docs = [gpu(2000, 6000), gpu(6800, 0)]
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            if red:
+                assert r.light().light == "red"
+            else:
+                why = f"{NO_BASELINE}: capacity probe timed out"
+                assert r.light() == Light(
+                    "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
+                )
+                assert len(capacity.ps_reads_at) == BASELINE_TRIES
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize("why", ["a WDDM [N/A] row in Ollama's tree", "a failed process query"])
+def test_an_estimated_share_after_the_empty_list_is_no_proof(sdir, why):
+    """#342 F8: the probe credits Ollama's share from the empty `/api/ps` (`free_plus_ps`,
+    an estimated 0) where a tree row's memory reads `[N/A]` or the process query failed;
+    7,000 MiB free passes the 6,800 MiB target, but the remaining process's memory is
+    unknown. The reading is taken again, and a measured one proves the release."""
+    ollama = FakeOllama("llama3:8b")
+    ollama.vram["llama3:8b"] = 6000 * MIB
+    estimate = nvidia(device(0, basis="free_plus_ps", free=7000 * MIB))
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), estimate)
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            text = f"device 0's Ollama {ESTIMATED}"
+            assert r.light() == Light(
+                "yellow", f"unload failed: GPU memory not confirmed free: {text}", None
+            )
+            assert len(capacity.ps_reads_at) > 10  # read again: not final
+            capacity.docs = [gpu(7000, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_cpu_only_model_sets_no_total_target(sdir):
+    """#342 F4: a listed model with `size_vram` 0 holds no GPU memory, so another
+    program's 100 MiB allocation after the baseline holds nothing back."""
+    ollama = FakeOllama("cpu-model")
+    capacity = FakeCapacity(ollama, gpu(8000, 0), gpu(7900, 0))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light().light == "red"
+
+    run(main)
+
+
 def test_the_baseline_rule():
     def devs(*d: tuple[int, int, int, int]) -> dict:
         return {f"GPU-{i}": (i, f, t, u) for i, (f, t, u) in enumerate(x[1:] for x in d)}
@@ -684,6 +799,12 @@ def test_the_baseline_rule():
     assert base.total == 300 + 800
     capped = gpu_baseline(devs((0, 990, 1000, 0)), 5000)
     assert capped.total == 990 + 8
+    # Only `size_vram` no process holds is waited for in total (#342 F4): none, no target.
+    assert gpu_baseline(devs((0, 100, 1000, 500)), 500).total == 0
+    assert gpu_baseline(devs((0, 990, 1000, 0)), 0).total == 0
+    assert gpu_recovered(capped, devs((0, 997, 1000, 0))) == (
+        f"GPU memory not confirmed free: 1 MiB {UNATTRIBUTED}"
+    )
     assert gpu_baseline("GPU memory not confirmed free: x", 0).error == (
         f"GPU memory not confirmed free: {NO_BASELINE}: x"
     )
@@ -693,7 +814,7 @@ def test_the_baseline_rule():
         "GPU memory not confirmed free: 1 MiB not yet back on device 0"
     )
     assert gpu_recovered(base, devs((0, 500, 1000, 0), (1, 200, 1000, 0))) == (
-        "GPU memory not confirmed free: 1 MiB not yet back"
+        f"GPU memory not confirmed free: 1 MiB {UNATTRIBUTED}"
     )
     assert gpu_recovered(base, devs((0, 1100, 1100, 0))) is None
     assert gpu_recovered(base, {"GPU-1": (1, 900, 1000, 0)}) == (
