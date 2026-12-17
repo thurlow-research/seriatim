@@ -92,7 +92,9 @@ def _unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> dict[ob
         raise MirrorError("a YAML merge key (<<) is not supported: write each key out")
     # One pass (#337): a set for hashable keys, so a wide mapping isn't checked quadratically.
     # An unhashable key (a sequence or mapping used as a key) is compared against the others
-    # of its kind only; construct_mapping then refuses it with PyYAML's own error.
+    # of its kind only, by a list scan; construct_mapping then refuses it with PyYAML's own
+    # error, so that scan only runs on a mapping that is refused anyway. The first repeat
+    # found is the one named.
     seen: set[object] = set()
     unhashable: list[object] = []
     for k, _ in node.value:

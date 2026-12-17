@@ -178,6 +178,36 @@ def test_a_wide_mapping_of_distinct_keys_is_read():
     assert pm.references(text) == [OLLAMA]
 
 
+def test_the_duplicate_check_compares_each_key_a_bounded_number_of_times():
+    """#337: the check is one pass. The old one compared every key with every other key
+    (N squared `==` calls); here the comparisons grow with N alone."""
+    calls = {"eq": 0}
+
+    class Key:
+        def __init__(self, i: int) -> None:
+            self.i = i
+
+        def __hash__(self) -> int:
+            return self.i
+
+        def __eq__(self, other: object) -> bool:
+            calls["eq"] += 1
+            return isinstance(other, Key) and other.i == self.i
+
+    class Loader:
+        def construct_object(self, node, deep=False):
+            return Key(int(node.value))
+
+        def construct_mapping(self, node, deep=False):
+            return {}
+
+    class Node:
+        value = [(yaml.ScalarNode("tag:yaml.org,2002:str", str(i)), None) for i in range(2000)]
+
+    assert pm._unique_mapping(Loader(), Node()) == {}
+    assert calls["eq"] <= 2000
+
+
 @pytest.mark.parametrize(
     ("mapping", "match"),
     [
