@@ -916,10 +916,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       effect, or a wait that ended at it), it records `still loaded after 15 s: <models>` if the last
       list named a model, the `unavailable` reading's reason if it ended in the wait after
       one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
-      the close (discarded, whatever its source) included. Those are for list reads that
-      answered: one that fails uncut, at the close included, records its own failure
-      (`GET /api/ps: HTTP 500`, say), as a failure in the first list or an unload does
-      before the window opens (#331).
+      the close (discarded, whatever its source) and a window that closed before its
+      first read included. The one exception: a list read that fails without being cut
+      off, before the close or after it before the cut took effect, ends the pass at once
+      with its own failure (`GET /api/ps: HTTP 500`, say), as a failure in the first
+      list or an unload does before the window opens (#331).
     - **A model deleted while loaded** can't be unloaded (its unload answers 404 while
       `/api/ps` still lists it): the light stays yellow with the 404 until its keep-alive
       ends or Ollama is restarted. That ends the 404, not the yellow: red then
