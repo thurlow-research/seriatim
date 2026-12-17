@@ -128,9 +128,9 @@ with `cleared_at` saying since when. On an Apple Silicon Mac (unified memory), o
 whose `SERIATIM_NODE_CAPACITY_PROBE` is set to `cpu-only` (its operator's word that it has
 no GPU), that needs only Ollama's model list to be empty. An Intel Mac is outside the supported
 hand-off: it turns red on the empty list too, with no proof for a discrete GPU, whatever
-the setting, `auto` included (#319). The yellow cases that follow are for a machine other
-than a Mac, which needs a GPU reading. Left on `auto`, such a machine where no probe is
-found stays yellow, and the reason names `cpu-only` (#313): a GPU whose tool is missing
+the setting, `auto` included (#319). The GPU-probe cases that follow
+are for a machine other than a Mac, which needs a GPU reading. Left on `auto`, such a
+machine where no probe is found stays yellow, and the reason names `cpu-only` (#313): a GPU whose tool is missing
 looks the same. So does one with the setting at `none`, which only turns the probe off: it
 is no word that there is no GPU. So does an
 NVIDIA machine whose `CUDA_VISIBLE_DEVICES` hides every GPU, and the reason says so. On an NVIDIA machine the light doesn't go
@@ -138,16 +138,30 @@ red yet: it stays yellow with `unload failed: GPU memory not confirmed free: …
 expected there, until the sidecar can prove the memory is back (#310), so judge from the
 status's `free_bytes`. Those cases show the failure at once (if their reading answers
 within the 15 s window; a later one is discarded); a probe that fails to answer
-(`unavailable`) is retried each second for up to 15 s. Each attempt has a 15 s window:
-if it closes before the attempt has finished (a check still unanswered, or the attempt
-waiting for its next one), the light reads `unload failed: not confirmed within 15 s` at
-once, whatever it showed before, until the attempt ends and its own result shows (#318).
+(`unavailable`) is retried each second for up to 15 s.
+
+What follows applies to every machine, macOS and `cpu-only` included. Each attempt first
+reads the model list and sends the unloads. A failure on that first list (an `HTTP 500`,
+say) ends the attempt at once with that failure; a failed unload ends it too, but only
+after every listed model has been tried, with the first failure as the result. Either way
+no window opens (#330). Otherwise the attempt's confirmation checks after
+those steps have a 15 s window: if it closes before the attempt has finished (a check still
+unanswered, or the attempt waiting for its next one), the light reads `unload failed: not
+confirmed within 15 s` at once, whatever it showed before, until the attempt ends and its
+own result shows (#318).
 Before the window closes the light reads `unloading models`, or `slot stuck` while a slot
 is stuck (stuck slots don't stop the unload), or, if an earlier attempt had already failed
-(an `HTTP 404`, say), that failure, which shows ahead of `slot stuck`. The attempt's own result for an
-`unavailable` probe is the probe's reason if the window closed while it waited just after
-that reading, and otherwise the window's failure (`not confirmed within 15 s`, or `still
-loaded` if a later check listed a model and wasn't cut off).
+(an `HTTP 404`, say), that failure, which shows ahead of `slot stuck`. A model-list check
+that fails without being cut off (an `HTTP 500`, say, even one answered at or just after
+the close, before the cut took effect) ends the attempt at once with its own failure, such as
+`GET /api/ps: HTTP 500` (#331); a GPU check that fails is `unavailable`, retried as above.
+Otherwise the window's close decides the attempt's own result. If the close didn't cut
+the attempt off (a check answered at or after the close, before the cut took effect, or
+a wait that ended at it) and its last model-list check named a model, the result is
+`still loaded after 15 s: <models>`, whether or not a GPU reading was ever taken (#328).
+If the close came while the attempt waited just after an `unavailable` probe, it is the
+probe's reason. Any other close, a cut in the wait after a check that listed a model
+included, gives `not confirmed within 15 s`.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in
 Ollama. Restarting the sidecar clears the slot (the light shows `jobs finishing` through
