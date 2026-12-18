@@ -903,7 +903,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       needs a reading after the empty list with Ollama's measured share at 0 on every
       device (any share is a new allocation, whose release then joins the pending one; an
       estimate from `/api/ps` proves nothing), and free memory back by at least 80% of what
-      Ollama held on each device, `size_vram` no process held included. Such memory that
+      Ollama held on each device, `size_vram` no process held included (a reading can't
+      tell whose memory came back, so another program's coincident release can give an
+      early red: #342 F18, pending the maintainer on #310). Such memory that
       can't be placed on one device fails the measurement. A pending release is kept
       across passes and offline periods until free memory alone proves it; a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured

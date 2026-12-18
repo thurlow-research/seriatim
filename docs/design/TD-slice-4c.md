@@ -484,6 +484,9 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   holding it` for the unplaced part, which may be back and taken by another program;
   `device <i> not measured` if the reading lacks it). A proof clears the pending release
   and the period's measured release, so a later re-check needs a new one; red follows.
+  Known limit (F18, option A pending the maintainer's reply on #310): a reading can't tell
+  whose memory came back, so another program freeing as much on the same device during
+  the driver's lag gives a red a few seconds early.
 - **A release measured in this offline period** (ruling A on #133). Red on NVIDIA needs a
   good baseline with a target taken in the current offline period, since the GPU was last
   shown free. With none (an empty first list, a restart while offline, only CPU-only
