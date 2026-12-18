@@ -907,7 +907,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       tell whose memory came back, so another program's coincident release can give an
       early red: #342 F18, pending the maintainer on #310). Such memory that
       can't be placed on one device fails the measurement, as does, on two or more, a
-      device reading more than its total (#342 F26). A pending release is kept across
+      device that keeps reading more than its total (#342 F26). A pending release is kept across
       passes and offline periods until free memory alone proves it, and a later release
       on a device where it isn't shown adds to its target (#342 F22); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured

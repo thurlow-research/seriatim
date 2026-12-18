@@ -165,6 +165,9 @@ def _read_devices(doc: dict[str, object], *, estimate: bool = False) -> Devices 
         if not (_count(index) and isinstance(uuid, str) and _count(free) and _count(total)):
             return f"{GPU_NOT_CONFIRMED}: device {index} not fully measured"
         out[uuid] = (index, free, total, used)  # type: ignore[assignment]  # checked above
+    over = [d[0] for d in out.values() if d[1] + d[3] > d[2]]
+    if over and len(out) > 1:  # its negative rest would hide another's (#342 F26)
+        return f"{GPU_NOT_CONFIRMED}: device {over[0]} {OVER}"  # read again
     return out
 
 
@@ -224,6 +227,7 @@ class Baseline:
     devices: dict[str, tuple[int, int]]  # uuid -> (index, free-memory target)
     unplaced: dict[str, tuple[int, int]] = field(default_factory=dict)  # as `devices`
     error: str | None = None
+    top: dict[str, int] = field(default_factory=dict)  # uuid -> free + Ollama's: F22's cap
 
     @property
     def total(self) -> int:
@@ -234,21 +238,25 @@ class Baseline:
         """This pending release with one measured later (#306 F2) from the reading `devices`:
         an error in either stays; per device, the higher target stands, unless that reading
         can't show this release done even with Ollama's share freed. Then the two releases
-        can't be told apart, and the new one's rise adds to this target (#342 F22)."""
+        can't be told apart, and the new one's rise adds to this target (#342 F22), up to
+        `top`, so a share read again can't push it out of reach."""
         if self.error is not None or new.error is not None:
             return Baseline({}, error=self.error or new.error)
         old = _higher(self.devices, self.unplaced)
+        top = {u: max(self.top.get(u, 0), new.top.get(u, 0)) for u in self.top | new.top}
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
             for uuid, (index, target) in targets.items():
-                got = (devices or {}).get(uuid)
-                if got is not None and uuid in old and got[1] + got[3] < old[uuid][1]:
-                    out[uuid] = (index, old[uuid][1] + target - got[1])
+                got, was = (devices or {}).get(uuid), old.get(uuid, (0, 0))[1]
+                if got is not None and got[1] + got[3] < was:
+                    out[uuid] = (index, max(min(was + target - got[1], top[uuid]), was))
             return out
 
         return Baseline(
-            _higher(self.devices, stack(new.devices)), _higher(self.unplaced, stack(new.unplaced))
+            _higher(self.devices, stack(new.devices)),
+            _higher(self.unplaced, stack(new.unplaced)),
+            top=top,
         )
 
     def discharged(self, devices: Devices) -> bool:
@@ -286,19 +294,18 @@ def gpu_baseline(devices: Devices | str, size_vram: int | None, models: int = 1)
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {why}")
     if size_vram is None:
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: size_vram unknown")
-    over = [d[0] for d in devices.values() if d[1] + d[3] > d[2]]
-    if over and len(devices) > 1:  # its negative rest would hide another's (#342 F26)
-        return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: device {over[0]} {OVER}")
     targets = {u: (d[0], d[1] + _share(d[3])) for u, d in devices.items() if d[3] > 0}
+    top = {u: d[1] + d[3] for u, d in devices.items()}
     credited = sum(d[3] for d in devices.values())
     elsewhere = sum(d[2] - d[1] - d[3] for d in devices.values())
     unseen = max(min(size_vram - (credited if models < 2 else 0), elsewhere), 0)
     if unseen == 0:
-        return Baseline(targets)
+        return Baseline(targets, top=top)
     if len(devices) > 1:
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {_mib(unseen)} MiB {UNPLACED}")
     ((uuid, (index, free, _, used)),) = devices.items()
-    return Baseline(targets, {uuid: (index, free + _share(used) + _share(unseen))})
+    top[uuid] += unseen
+    return Baseline(targets, {uuid: (index, free + _share(used) + _share(unseen))}, top=top)
 
 
 def gpu_recovered(base: Baseline, devices: Devices) -> str | None:
@@ -331,7 +338,8 @@ def gpu_allocated(devices: Devices) -> Baseline:
     """A new allocation a reading after the empty list shows (#342 F11): Ollama's share on a
     device there is a runner loaded since, which may exit before the next listing with its
     memory still held. Each such device must get free memory plus 80% of it back."""
-    return Baseline({u: (d[0], d[1] + _share(d[3])) for u, d in devices.items() if d[3] > 0})
+    base = gpu_baseline(devices, 0)
+    return Baseline(base.devices, top=base.top)
 
 
 def gpu_seen(doc: dict[str, object]) -> Devices | None:

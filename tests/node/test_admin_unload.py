@@ -376,9 +376,8 @@ def test_no_evidence_of_free_gpu_memory_is_never_red(sdir, caplog, doc, why):
     ],
 )
 def test_a_failed_reading_before_the_unload_stays_yellow_until_a_restart(sdir, caplog, doc, why):
-    """No reading before the unload, no target to prove the release against (#310): the
-    reading is tried `BASELINE_TRIES` times before the unloads, then the light stays
-    yellow, and no later reading is taken, since none can prove it."""
+    """No reading before the unload (#310): tried `BASELINE_TRIES` times, then the light
+    stays yellow and no later reading is taken, since none can prove it."""
     ollama = FakeOllama("llama3:8b")
     capacity = FakeCapacity(ollama, doc)
 
@@ -876,9 +875,8 @@ def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkey
 
 @pytest.mark.td("AS23")
 def test_going_online_cancels_a_measurement_inside_the_window(sdir):
-    """#342 F6, F10: going online while a confirmation read's measurement is out cancels
-    it at once. b's release stays unproved, so the next offline period stays yellow, even
-    after c is measured and released there."""
+    """#342 F6, F10: going online cancels a confirmation read's measurement at once, so b's
+    release stays unproved: the next period stays yellow after c's release."""
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
     capacity = FakeCapacity(ollama, two_gpus(2000, 1000, 5000, 0), two_gpus(3000, 0, 5000, 0))
@@ -987,9 +985,8 @@ def test_a_same_name_reload_with_no_empty_read_is_measured_by_its_size(sdir):
 
 @pytest.mark.td("AS23")
 def test_going_online_mid_unload_keeps_the_baseline(sdir):
-    """Self-review 1: `online` cancels the pass while the unload is out; it may have begun
-    the release, so the baseline stands into the next offline period, whose empty first
-    list measures nothing: yellow (#342 F1, F10)."""
+    """Self-review 1: `online` cancels the pass with the unload out, which may have begun
+    the release, so the baseline stands into the next period (#342 F1, F10, F25)."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     ollama.post_gate = anyio.Event()
@@ -1007,7 +1004,6 @@ def test_going_online_mid_unload_keeps_the_baseline(sdir):
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
             assert r.light() == Light("yellow", none, None)
-            # Kept, not lost (#342 F25): a release measured now doesn't turn it red.
             ollama.loaded.append("m")
             ollama.vram["m"] = 1000 * MIB
             capacity.docs = [gpu(2000, 1000), gpu(2800, 0)]
@@ -1323,11 +1319,20 @@ def test_the_baseline_rule():
     both = a.merged(gpu_allocated(b), b)
     assert both.devices == {"GPU-0": (0, 10600)}
     assert gpu_recovered(both, devs((0, 10000, 12000, 0))) is not None
+    # B read again, or larger, never needs more than all of A's 11,000 MiB back.
+    assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
+    for b in (devs((0, 2000, 12000, 3000)), devs((0, 4000, 12000, 1000))):
+        assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
     b = devs((0, 10000, 12000, 1000))  # A's shown back: B's own target
     assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10800)}
-    # A device reading more than its total fails a two-device baseline (#342 F26).
-    odd = gpu_baseline(devs((0, 1300, 2000, 800), (1, 1900, 2000, 0)), 900)
-    assert odd.error == f"GPU memory not confirmed free: {NO_BASELINE}: device 0 {OVER}"
+    b = devs((0, 8800, 12000, 1000))  # just shown: no stacking
+    assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 9800)}
+    # A device reading more than its total, one of two, is read again (#342 F26).
+    odd = device(800, free=1300, total=2000)
+    assert gpu_held(nvidia(odd, device(0, index=1, free=1900, total=2000))) == (
+        f"GPU memory not confirmed free: device 0 {OVER}"
+    )
+    assert OVER not in str(gpu_held(nvidia(odd)))
 
 
 @pytest.mark.td("AS23")
