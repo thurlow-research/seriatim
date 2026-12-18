@@ -452,7 +452,10 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   the reading can name`). A reading that can't be judged (`unavailable`, a transition, a
   device missing its index, `uuid`, free or total memory, or Ollama's share) is taken again
   `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) in all; one still failing, or a
-  `size_vram` that isn't a count, is a failed baseline.
+  `size_vram` that isn't a count, is a failed baseline. So is a reading of two or more
+  devices where one shows more free and Ollama memory than its total (`device <i> reads
+  more free and Ollama memory than its total`, #342 F26): its negative remainder would
+  cancel another device's unplaced memory.
 - **When a baseline is kept.** The pass's own good baseline always is, since a refused
   model may still expire. Its failed one is kept once an unload may have started (accepted,
   a 5xx, a timeout, a lost connection, or `online` cancelling while one is out); if Ollama
@@ -469,7 +472,10 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   it. A later baseline merges in, the higher target standing per device, unless its
   reading shows free memory alone at every pending target; only then is it replaced.
   Ollama's share doesn't count there, as another runner's memory is no sign a departed
-  one's came back, and a reload alone discharges nothing (F19).
+  one's came back, and a reload alone discharges nothing (F19). Where that reading can't
+  show a pending target met even with Ollama's share there freed, the two releases can't
+  be told apart, so the later one's rise (its target less the free memory read) adds to
+  the pending target (#342 F22); the same holds for an allocation the proof's reading shows.
 - **The proof.** After the empty list a fresh reading must show Ollama's measured share at
   0 on every device (otherwise `Ollama holds <n> MiB on device <i>`, F18). Such a share is
   a runner loaded since the list was read, so free memory plus 80% of it joins the pending

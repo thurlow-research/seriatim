@@ -29,6 +29,7 @@ from seriatim_node.admin import (
     NO_PROBE_FOUND,
     NO_RELEASE,
     NOT_CONFIRMED,
+    OVER,
     UNATTRIBUTED,
     UNLOAD_CONFIRM_S,
     UNMEASURED,
@@ -452,9 +453,9 @@ def test_a_confirmed_release_turns_red(sdir):
 
 @pytest.mark.td("AS23")
 def test_a_runner_expired_before_the_baseline_is_still_waited_for(sdir):
-    """#306 F13: the runner expired after `/api/ps` listed it, so Ollama's share reads 0 in
-    the baseline while the driver still holds its memory. `/api/ps`'s `size_vram` sets the
-    total target (2,000 + 80% of 6,000 MiB), so the unchanged 2,000 MiB is never red."""
+    """#306 F13: the runner expired after `/api/ps` listed it, so Ollama's share reads 0
+    while the driver holds its memory. `size_vram` sets the target (2,000 + 80% of
+    6,000 MiB), so the flat 2,000 MiB is never red."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 0))
@@ -538,8 +539,9 @@ def test_a_new_allocation_after_the_list_empties_is_never_red(sdir):
 )
 def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red):
     """#306 F19: the first release (target 6,800 MiB) never came back; a reload after the
-    5 s recovery timeout whose reading doesn't show that target leaves it standing, and one
-    whose reading does (2,000 free + 6,000 Ollama's) merges in an equal target."""
+    5 s recovery timeout whose reading doesn't show that target leaves it standing, plus the
+    reload's own (#342 F22), and one whose reading does (2,000 free + 6,000 Ollama's) merges
+    in an equal target."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
@@ -560,7 +562,7 @@ def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, af
             else:
                 assert r.light() == Light("yellow", "unloading models", None)
                 await r.time.advance(UNLOAD_CONFIRM_S)
-                assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+                assert r.light() == Light("yellow", not_back(5600, ON_0), None)
 
     run(main)
 
@@ -589,9 +591,8 @@ def test_a_model_found_by_the_red_re_check_is_measured_before_its_unload(sdir):
 
 @pytest.mark.td("AS23")
 def test_a_failed_reading_at_the_red_re_check_stands_though_its_unload_is_refused(sdir):
-    """#342 round 2 F7, REQ-19a's exception: a model the red re-check lists is not unloaded
-    there and may leave on its own, so a failed reading of it is kept at once, though the
-    pass's unload of it is later refused (404) and it leaves before any reading."""
+    """#342 round 2 F7: a model the red re-check lists isn't unloaded there, so a failed
+    reading of it is kept at once, though its unload is later refused (404)."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB  # a GPU release, measured: red can follow
     capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(6800, 0))
@@ -730,13 +731,13 @@ def test_a_pending_release_carries_into_a_period_whose_first_list_is_empty(sdir)
             capacity.docs = [gpu(6800, 0)]
             await r.time.advance(60)
             assert r.light() == Light("yellow", none, None)
-            # A model measured in this period: the old target still stands beside its own.
+            # A model measured in this period: the old target stands, its own added (#342 F22).
             ollama.loaded.append("m")
             ollama.vram["m"] = 1000 * MIB
             capacity.docs = [gpu(2000, 1000), gpu(2800, 0)]
             await r.time.advance(60)
-            assert r.light() == Light("yellow", not_back(4000, ON_0), None)
-            capacity.docs = [gpu(6800, 0)]
+            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+            capacity.docs = [gpu(7600, 0)]
             await r.time.advance(60)
             assert r.light().light == "red"
 
@@ -819,7 +820,17 @@ def test_a_model_back_after_another_in_its_place_is_measured_again(sdir):
 def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkeypatch):
     """#342 F6: b, listed during confirmation, is measured though its reading answers
     after the window's end, so the next pass stays yellow while b's memory is held."""
-    monkeypatch.setattr(admin_module, "UNLOAD_CONFIRM_S", 0.05)  # a real-time window
+    windows: list[anyio.CancelScope] = []  # the test closes the window (#342 F23)
+
+    def window(_: float) -> anyio.CancelScope:
+        windows.append(anyio.CancelScope())
+        return windows[-1]
+
+    class Anyio:
+        move_on_after = staticmethod(window)
+        __getattr__ = staticmethod(lambda name: getattr(anyio, name))
+
+    monkeypatch.setattr(admin_module, "anyio", Anyio())
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
     capacity = FakeCapacity(
@@ -852,12 +863,12 @@ def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkey
             with anyio.fail_after(5):
                 while len(capacity.ps_reads_at) < 2:
                     await anyio.sleep(0.01)
-            await anyio.sleep(0.2)  # the window's end passes while b's reading is out
+            windows[-1].cancel()  # the window's end passes while b's reading is out
             late.set()
             with anyio.fail_after(5):
                 while r.light().reason != f"unload failed: {NOT_CONFIRMED}":
                     await anyio.sleep(0.01)
-            await r.time.advance(2)
+            await r.time.advance(UNLOAD_CONFIRM_S + 3)
             assert r.light() == Light("yellow", not_back(800, " on device 1"), None)
 
     run(main)
@@ -996,6 +1007,12 @@ def test_going_online_mid_unload_keeps_the_baseline(sdir):
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
             assert r.light() == Light("yellow", none, None)
+            # Kept, not lost (#342 F25): a release measured now doesn't turn it red.
+            ollama.loaded.append("m")
+            ollama.vram["m"] = 1000 * MIB
+            capacity.docs = [gpu(2000, 1000), gpu(2800, 0)]
+            await r.time.advance(60)
+            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
 
     run(main)
 
@@ -1047,9 +1064,8 @@ def test_a_failed_baseline_stands_once_any_unload_may_have_started(sdir):
 
 @pytest.mark.td("AS23")
 def test_an_estimated_share_never_discharges_a_pending_release(sdir):
-    """#342 F8: the pending target is 8,400 MiB. A reload's WDDM reading credits 6,000 MiB
-    from `/api/ps` (3,000 free + 6,000 would pass it), but an estimate discharges nothing:
-    the target stands, so 8,000 MiB free after the list empties stays yellow."""
+    """#342 F8: a reload's WDDM reading credits 6,000 MiB from `/api/ps` against the
+    8,400 MiB target, but an estimate discharges nothing: 8,000 MiB free stays yellow."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 8000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 8000), gpu(2000, 0))
@@ -1098,9 +1114,8 @@ def test_an_estimated_share_after_the_empty_list_is_no_proof(sdir):
 
 @pytest.mark.td("AS23")
 def test_a_cpu_only_model_sets_no_total_target(sdir):
-    """#342 F4: a listed model with `size_vram` 0 holds no GPU memory, so its baseline has
-    no target; nor is it a release measured, so the flat readings after it prove no more
-    than after an empty first list (#342 round 3 self-review 1): yellow."""
+    """#342 F4: a listed model with `size_vram` 0 sets no target and is no release
+    measured (#342 round 3 self-review 1): yellow."""
     ollama = FakeOllama("cpu-model")
     capacity = FakeCapacity(ollama, gpu(8000, 0), gpu(7900, 0))
 
@@ -1179,10 +1194,8 @@ def test_an_allocation_seen_between_empty_lists_is_waited_for(sdir):
 
 @pytest.mark.td("AS23")
 def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
-    """#342 F13: [a: 800, b: 200] on GPU 0, then [a: 1,000] reloaded on GPU 1, then empty.
-    The summed size_vram is unchanged and a was listed before, but the entry (a, 1,000 MiB)
-    is new, so it is measured: its target on GPU 1 holds the light while it keeps its
-    memory."""
+    """#342 F13: [a: 800, b: 200] on GPU 0, then [a: 1,000] on GPU 1, then empty: the
+    same summed size_vram, but a new entry, so it is measured and holds the light."""
     ollama = FakeOllama("a", "b")
     ollama.vram.update(a=800 * MIB, b=200 * MIB)
     capacity = FakeCapacity(
@@ -1304,6 +1317,17 @@ def test_the_baseline_rule():
     # A share seen after the empty list is a new allocation to wait for (#342 F11).
     seen = gpu_allocated(devs((0, 100, 2000, 0), (1, 300, 2000, 1000)))
     assert seen.devices == {"GPU-1": (1, 1100)} and seen.total == 0
+    # On A's device, B's share seen while A's release is unshown adds to A's target (F22).
+    a = gpu_baseline(devs((0, 5000, 12000, 6000)), 6000)
+    b = devs((0, 4000, 12000, 1000))
+    both = a.merged(gpu_allocated(b), b)
+    assert both.devices == {"GPU-0": (0, 10600)}
+    assert gpu_recovered(both, devs((0, 10000, 12000, 0))) is not None
+    b = devs((0, 10000, 12000, 1000))  # A's shown back: B's own target
+    assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10800)}
+    # A device reading more than its total fails a two-device baseline (#342 F26).
+    odd = gpu_baseline(devs((0, 1300, 2000, 800), (1, 1900, 2000, 0)), 900)
+    assert odd.error == f"GPU memory not confirmed free: {NO_BASELINE}: device 0 {OVER}"
 
 
 @pytest.mark.td("AS23")
@@ -2043,9 +2067,8 @@ def test_listed_memory_no_process_held_is_waited_for_on_its_own_device(sdir):
 
 @pytest.mark.td("AS23")
 def test_an_allocation_seen_after_the_empty_list_is_kept_with_nothing_pending(sdir):
-    """#342 round 4 F11: the first list is empty, so nothing is pending; the reading after
-    it shows a holding 1,000 MiB on GPU 1. a exits with its memory held, then b is listed,
-    measured and released on GPU 0. a's release, seen and kept, is still unproved."""
+    """#342 round 4 F11: with nothing pending, the reading after the empty list shows a on
+    GPU 1; a exits with its memory held, and b's release on GPU 0 doesn't prove a's."""
     ollama = FakeOllama()
     ollama.vram["b"] = 1000 * MIB
     capacity = FakeCapacity(
@@ -2150,10 +2173,8 @@ def test_a_model_back_after_a_shrinking_listing_is_measured_again(sdir):
 
 @pytest.mark.td("AS23")
 def test_a_listing_answered_at_the_deadline_is_still_measured(sdir):
-    """#342 round 4 F17: a is measured on GPU 0 and unloaded; a confirmation read listing b
-    answers at the window's end. The pass fails as before (`still loaded`), but b's release
-    is measured, so the retry, with a's target met and b's memory still held on GPU 1, stays
-    yellow."""
+    """#342 round 4 F17: a confirmation read listing b answers at the window's end; the
+    pass fails, but b is measured, so the retry stays yellow while b's memory is held."""
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
     capacity = FakeCapacity(
@@ -2191,9 +2212,8 @@ def test_a_listing_answered_at_the_deadline_is_still_measured(sdir):
 
 @pytest.mark.td("AS23")
 def test_the_red_recheck_needs_a_release_measured_since_the_last_red(sdir):
-    """#342 round 4 F19: a's measured release turns the light red. A CPU-only model c is
-    loaded, and the free memory reads 2,000 MiB with no share of Ollama's. After c's unload
-    nothing has been measured since the red, so the re-check stays yellow."""
+    """#342 round 4 F19: after a red, a CPU-only model c is loaded and unloaded; nothing
+    was measured since the red, so the re-check stays yellow."""
     ollama = FakeOllama("a")
     ollama.vram["a"] = 1000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 1000), gpu(3000, 0), gpu(2000, 0))

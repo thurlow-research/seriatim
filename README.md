@@ -143,13 +143,15 @@ offline, say, or only CPU-only models) it stays yellow, `… no release measured
 and release a model, or judge from `free_bytes` in `/seriatim/status`. Until then it
 stays yellow with `unload failed: GPU memory not confirmed free: …`, such as `4800 MiB not
 yet back on device 0`. With two models loaded on one GPU it may stay yellow until free
-memory alone covers both. If a measurement fails (`no reading before the unload: …`, or
-`a listed model's release was not measured`), nothing can prove the release: restart the
+memory alone covers both, or until each of two releases seen on one GPU is back. If a
+measurement fails (`no reading before the unload: …`, `a listed model's release was not
+measured`, or `… MiB listed with no process holding it, on no device the reading can
+name`), nothing can prove the release: restart the
 sidecar, which keeps the node offline, to start again (unless Ollama refused every
 unload with a 4xx: then the next attempt measures again). Those cases show the failure at once (if their reading answers
 within the 15 s window; a later one is discarded), as does `no release measured`. A
 probe that fails to answer (`unavailable`), or a reading that shows the memory not yet
-back, Ollama holding memory again, or its share only estimated, is read again each second
+back, `GPU memory changing`, Ollama holding memory again, or its share only estimated, is read again each second
 for up to 15 s. A reading can't tell whose memory came back: if another program frees as
 much on the same GPU while the driver still holds Ollama's, the light can turn red a few
 seconds early (#342 F18; option A, pending the maintainer's reply on #310).
