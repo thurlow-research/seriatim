@@ -101,7 +101,7 @@ def run_wipe(tmp_path: Path, state: dict) -> tuple[subprocess.CompletedProcess, 
         SERIATIM_PPE_COMPOSE_PROJECT=PROJECT,
     )
     # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
-    proc = subprocess.run(  # nosec B603 B607 # bash runs this repo's own workflow step
+    proc = subprocess.run(  # nosec B603, B607 # bash runs this repo's own workflow step
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
         env=env,
         cwd=tmp_path,
