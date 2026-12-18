@@ -257,6 +257,51 @@ request; earlier versions were verified while they were pinned:
 - 0.40.19, verified by the PPE until #198 moved the pin;
 - 0.40.21, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#198).
 
+## Long requests: how to wait
+
+Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #179).
+- **Send `stream: true` for anything that may run long.** Chunks then arrive as the
+  model produces text or thinking, so you see progress. A healthy stream can still go
+  quiet: before its first chunk, while the model loads and the prompt is read, and later
+  while the model writes a tool call, which Ollama (0.40.21, the current pin) holds back
+  until the call is complete.
+- **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
+  and one between chunks after that. Size the second for the longest tool call you expect
+  as well as for token gaps; a short one can cut off healthy work.
+- **Every request that takes a slot has a total limit.** That is inference and the other
+  gated requests (SPEC REQ-5); ungated ones such as `POST /api/pull` take no slot and
+  have no total limit, only a limit on each gap between reads
+  (`SERIATIM_NODE_UNGATED_READ_TIMEOUT_S`, default 300 s). A gated request is cut off
+  once it has held its slot for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12),
+  streamed or not; a stream that is still sending chunks then ends with an error record
+  or is cut off (REQ-24).
+- **With `stream: false` on a gated request, budget for the limit's own error.** Nothing
+  arrives until the whole answer is ready, so the whole wait is silence. When the limit
+  expires, the node first closes its request to Ollama, which can take up to
+  `SERIATIM_NODE_CLOSE_TIMEOUT_S` (default 5 s), and only then sends the error. So set
+  your timeout to at least the hold limit plus that close time plus transit time. If your
+  client times out first, Seriatim sees only a disconnect and cannot tell you the answer
+  was still coming. Anything else between you and the machine, a gateway included, needs
+  a timeout at least that long too.
+- **Keep `stream: true` for a pull that may take a while.** With `stream: false`,
+  `POST /api/pull` sends nothing until the model is fully downloaded, and an ungated
+  request is ended once Ollama has been silent for `SERIATIM_NODE_UNGATED_READ_TIMEOUT_S`
+  (default 300 s). A healthy pull longer than that then fails with
+  `UPSTREAM_PROTOCOL_ERROR`, however long your own timeout is. Streamed, a pull sends
+  progress records as it goes, so the gap limit rarely fires. It is a limit on silence,
+  not proof of a stall: Ollama can stay quiet while it verifies a finished download, and
+  it can repeat a progress record while no bytes arrive. To tell a moving pull from a
+  stuck one, compare the `completed` byte counts of records with the same `digest`
+  while a layer is downloading, not their arrival. A new `digest` starts a new layer
+  with its own count, so a lower number there is no stall. Later `status` values (for
+  example verifying or writing the manifest) carry no byte counts: read them as phases,
+  not as a stall.
+- **A thinking model can spend its whole reply on thinking.** A client that reads only
+  `content` then sees an empty answer, so read the thinking too: `message.thinking` on
+  `/api/chat`; `thinking` on `/api/generate`; on `/v1/chat/completions`,
+  `choices[].message.reasoning` in a complete response and `choices[].delta.reasoning` in
+  streamed chunks.
+
 ## What it does not do
 
 - **No queueing or scheduling.** Seriatim answers "busy" and lets the client decide when to
