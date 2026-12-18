@@ -292,7 +292,10 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   not proof of a stall: Ollama can stay quiet while it verifies a finished download, and
   it can repeat a progress record while no bytes arrive. To tell a moving pull from a
   stuck one, compare the `completed` byte counts of records with the same `digest`
-  while a layer is downloading, not their arrival. A new `digest` starts a new layer
+  while a layer is downloading, not their arrival. Ollama leaves `completed` out of a
+  record while the count is still zero, so a layer's first record can carry a `digest`
+  and no `completed`: read a missing `completed` as 0 before you compare, and don't
+  index it. A new `digest` starts a new layer
   with its own count, so a lower number there is no stall. Later `status` values (for
   example verifying or writing the manifest) carry no byte counts: read them as phases,
   not as a stall.
