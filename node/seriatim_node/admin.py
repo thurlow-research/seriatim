@@ -120,6 +120,8 @@ UNKNOWN_SHARE = "Ollama's share of device"
 FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE)
 ESTIMATED = "share only estimated from /api/ps"
 STILL_RETURNING = "memory may still be returning"
+# A model listed during confirmation whose reading the window's end cut off (#342 round 2 F6).
+CUT_OFF = "a model listed during confirmation was not measured in time"
 UNATTRIBUTED = "not shown back: Ollama listed it with no process holding it"
 # Seriatim's recovery rule (TD-slice-4c §2.3, #306 F13, #342 F6): free memory has risen by
 # at least 80% of what the unloaded runner held. It is stricter than the pinned build's own
@@ -718,7 +720,7 @@ class AdminSwitch:
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
         self._before = None  # the steady check compares readings of this window only
-        measured = set(names)
+        last = set(names)  # the most recent listing, which the last measurement covered
         emptied = False  # an empty read in this window since the last measurement
         vram = self._ps_vram  # the summed `size_vram` at the last measurement
         listed: list[str] = []
@@ -732,15 +734,16 @@ class AdminSwitch:
                         break
                     if listed:
                         self._before = None  # the steady check needs readings in a row
-                        if emptied or self._ps_vram != vram or not set(listed) <= measured:
-                            # Loaded since the pass's first read: measure its release too
-                            # (self-review F1), once, and again for a same-name reload
-                            # seen after an empty read or by its changed `size_vram` (#342
-                            # F3). Not unloaded here, it may leave at any time, so the
-                            # measurement stands at once.
-                            measured |= set(listed)
+                        if emptied or self._ps_vram != vram or not set(listed) <= last:
+                            # Loaded since the last listing: measure its release too
+                            # (self-review F1), and again for a model back after another
+                            # was listed in its place (#342 round 2 F3), or a same-name
+                            # reload seen after an empty read or by its changed `size_vram`
+                            # (#342 F3). Not unloaded here, it may leave at any time, so
+                            # the measurement stands at once.
+                            last = set(listed)
                             emptied, vram = False, self._ps_vram
-                            self._hold(await self._note_listed())
+                            self._hold(await self._measure_in_window(window))
                     else:
                         emptied = True
                         held = await self._gpu_free()
@@ -815,6 +818,21 @@ class AdminSwitch:
         if isinstance(measured, dict) and pending.discharged(measured):
             return base
         return pending.merged(base)
+
+    async def _measure_in_window(self, window: anyio.CancelScope) -> Baseline | None:
+        """`_note_listed` for a model listed during confirmation. If the window's deadline
+        cuts the reading off, the model's release was seen but never measured, so it is held
+        as a failed baseline (#342 round 2 F6): a later empty list can't prove it, as with a
+        reading that failed. Going online cancels another scope, and keeps nothing new."""
+        done = False
+        try:
+            base = await self._note_listed()
+            done = True
+        finally:
+            if not done and window.cancel_called and self._measures():
+                cut = f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {CUT_OFF}"
+                self._hold((self._pending or Baseline({})).merged(Baseline({}, error=cut)))
+        return base
 
     def _hold(self, base: Baseline | None) -> None:
         if base is not None:

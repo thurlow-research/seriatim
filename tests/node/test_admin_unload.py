@@ -24,9 +24,11 @@ from seriatim_node import admin as admin_module
 from seriatim_node import state
 from seriatim_node.admin import (
     BASELINE_TRIES,
+    CUT_OFF,
     ESTIMATED,
     NO_BASELINE,
     NO_PROBE_FOUND,
+    NOT_CONFIRMED,
     RETURN_NOISE,
     UNATTRIBUTED,
     UNLOAD_CONFIRM_S,
@@ -713,6 +715,93 @@ def test_a_same_name_reload_inside_the_window_is_measured_again(sdir):
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             assert r.light() == Light("yellow", not_back(800, ON_0), None)
             assert capacity.ps_reads_at[:3] == [1, 2, 3]  # baseline, empty read, reload
+
+    run(main)
+
+
+def two_gpus(free0: int, share0: int, free1: int, share1: int) -> dict:
+    return nvidia(
+        device(share0 * MIB, free=free0 * MIB),
+        device(share1 * MIB, index=1, free=free1 * MIB),
+    )
+
+
+@pytest.mark.td("AS23")
+def test_a_model_back_after_another_in_its_place_is_measured_again(sdir):
+    """#342 round 2 F3: [a] -> [b] -> [a] -> [], 1,000 MiB each. b's reading (GPU 1) shows
+    a's first release back; a, back on GPU 0, is measured again, though its name and the
+    summed size_vram match the first listing, so b's met target is no proof while the second
+    a still holds its memory."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        two_gpus(2000, 1000, 5000, 0),  # a's baseline: 2,800 MiB on device 0
+        two_gpus(3000, 0, 4000, 1000),  # b listed: a's back, b's target 4,800 on device 1
+        two_gpus(2000, 1000, 5000, 0),  # a listed again: b's back, a's target 2,800 again
+        two_gpus(2000, 0, 5000, 0),  # empty: a's runner gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded[:] = ["a"]
+        elif len(reads) == 4:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(800, ON_0), None)
+            assert capacity.ps_reads_at[:4] == [1, 2, 3, 4]
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_model_whose_reading_the_window_cuts_off_keeps_the_light_yellow(sdir, monkeypatch):
+    """#342 round 2 F6: a is measured and unloaded; b is listed during confirmation, and
+    the window's end cuts its reading off. b's release was seen but never measured, so it
+    is held as a failed baseline: the next pass's empty list, with a's target met, is no
+    proof while b may still hold memory."""
+    monkeypatch.setattr(admin_module, "UNLOAD_CONFIRM_S", 0.05)  # a real-time window
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
+    capacity = FakeCapacity(ollama, gpu(2000, 1000), gpu(3000, 0))
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def never() -> None:
+        if len(capacity.ps_reads_at) == 2:  # b's reading
+            await anyio.Event().wait()
+
+    capacity.before = never
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            with anyio.fail_after(5):
+                while r.light().reason != f"unload failed: {NOT_CONFIRMED}":
+                    await anyio.sleep(0.01)
+            await r.time.advance(2)
+            cut = f"{NO_BASELINE}: {CUT_OFF}"
+            assert r.light() == Light(
+                "yellow", f"unload failed: GPU memory not confirmed free: {cut}", None
+            )
 
     run(main)
 
