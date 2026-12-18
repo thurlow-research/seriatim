@@ -4,9 +4,11 @@ The fake keeps containers, networks and volumes in a JSON file, filters them by 
 Docker does, and refuses to remove a volume a remaining container still holds, as
 `docker volume rm` does (#297)."""
 
+import importlib.util
 import json
 import os
 import shlex
+import shutil
 import subprocess  # nosec B404 # runs this repo's own workflow script
 import sys
 from pathlib import Path
@@ -17,7 +19,28 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "seriatim-ppe"
 COMPOSE = "com.docker.compose.project"
-HELPER = "org.seriatim.ppe.first-init-run"
+
+if "ppe_guard" not in sys.modules:  # test_ppe_guard.py loads it the same way
+    _spec = importlib.util.spec_from_file_location("ppe_guard", ROOT / "tools/ppe_guard.py")
+    sys.modules["ppe_guard"] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules["ppe_guard"])
+guard = sys.modules["ppe_guard"]
+
+
+def emitted_helper_label() -> tuple[str, str]:
+    """The `--label` that ppe_guard's first-init run puts on its container, as (key, value)."""
+    inspected = "\t".join(["image", "1000000000", str(1024**3), json.dumps(["A=b"])])
+    saved = guard.run
+    guard.run = lambda *a, **k: inspected
+    try:
+        cmd, _ = guard.first_init_run("node-a", "arg")
+    finally:
+        guard.run = saved
+    key, _, value = cmd[cmd.index("--label") + 1].partition("=")
+    return key, value
+
+
+HELPER, HELPER_PROJECT = emitted_helper_label()
 
 # The step uses bash 4's `mapfile`; macOS's own bash is 3.2.
 pytestmark = pytest.mark.skipif(
@@ -57,8 +80,10 @@ elif args[:2] == ["volume", "ls"]:
     listing("volumes")
 elif args[:2] == ["rm", "-f"]:
     ids = args[2:]
-    if len(set(ids)) != len(ids):  # Docker fails the second removal: no such container
-        sys.exit("fake docker: no such container")
+    # Stricter than Docker, whose `rm -f` ignores an id it no longer finds: a repeated id
+    # here fails the test, so the wipe must remove each container once.
+    if len(set(ids)) != len(ids):
+        sys.exit("fake docker: an id repeated in one removal")
     state["containers"] = [c for c in state["containers"] if c["id"] not in ids]
 elif args[:2] == ["network", "rm"]:
     state["networks"] = [n for n in state["networks"] if n["id"] not in args[2:]]
@@ -94,15 +119,18 @@ def run_wipe(tmp_path: Path, state: dict) -> tuple[subprocess.CompletedProcess, 
     docker.chmod(0o755)
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state))
-    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
-    env.update(
-        PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
-        FAKE_DOCKER_STATE=str(state_file),
-        SERIATIM_PPE_COMPOSE_PROJECT=PROJECT,
-    )
+    # Nothing inherited: an exported shell function (BASH_FUNC_docker%%) outranks PATH, and
+    # one that calls the real docker would wipe this machine's PPE project.
+    env = {
+        "PATH": f"{bindir}{os.pathsep}{os.defpath}",
+        "FAKE_DOCKER_STATE": str(state_file),
+        "SERIATIM_PPE_COMPOSE_PROJECT": PROJECT,
+    }
+    bash = shutil.which("bash")
+    assert bash is not None
     # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
-    proc = subprocess.run(  # nosec B603, B607 # bash runs this repo's own workflow step
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
+    proc = subprocess.run(  # nosec B603 # bash runs this repo's own workflow step
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -119,13 +147,26 @@ def item(id_: str, owner: str = PROJECT, key: str = COMPOSE, **extra) -> dict:
 VOLUME = f"{PROJECT}_state-a"
 
 
-def test_the_helper_label_is_the_one_ppe_guard_sets():
-    """The wipe's helper label, and the project value it matches, are ppe_guard's own."""
-    guard = (ROOT / "tools/ppe_guard.py").read_text()
-    assert f'RUN_LABEL = "{HELPER}"' in guard
-    assert f'PROJECT = "{PROJECT}"' in guard
-    assert '"--label", f"{RUN_LABEL}={PROJECT}"' in guard
+def test_the_helper_label_is_the_one_ppe_guard_emits():
+    """The label on ppe_guard's first-init run is the wipe's helper label, with the PPE
+    project as its value; the fixtures below use that emitted label."""
+    assert HELPER_PROJECT == PROJECT
     assert f'helper="{HELPER}=$project"' in wipe_script()
+
+
+def test_an_exported_docker_function_gets_no_call(tmp_path, monkeypatch):
+    """The step runs with none of the caller's environment, so an exported `docker`
+    function, which bash would call before the fake on PATH, is never seen."""
+    monkeypatch.setenv("BASH_FUNC_docker%%", "() {  echo intercepted; exit 7\n}")
+    state = {
+        "containers": [item("b" * 64, key=HELPER, volumes=[VOLUME])],
+        "networks": [],
+        "volumes": [item(VOLUME)],
+    }
+    proc, after = run_wipe(tmp_path, state)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "intercepted" not in proc.stdout
+    assert after == {"containers": [], "networks": [], "volumes": []}
 
 
 def test_a_stranded_first_init_helper_is_wiped_with_the_volume_it_holds(tmp_path):
@@ -161,7 +202,7 @@ def test_another_projects_helper_and_volume_are_left_alone(tmp_path):
 
 
 def test_a_container_with_both_labels_is_removed_once(tmp_path):
-    """Both listings name it; the wipe removes it once, as Docker fails a repeated id."""
+    """Both listings name it; the wipe removes it once (the fake fails a repeated id)."""
     both = {"id": "d" * 64, "labels": {COMPOSE: PROJECT, HELPER: PROJECT}, "volumes": [VOLUME]}
     state = {"containers": [both], "networks": [], "volumes": [item(VOLUME)]}
     proc, after = run_wipe(tmp_path, state)
