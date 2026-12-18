@@ -2155,6 +2155,17 @@ def test_a_reused_volume_s_refusal_names_options_but_not_their_values(
     assert "keeps the files" not in err
 
 
+@pytest.mark.parametrize("flags", ["bind", "rbind", "rw,rbind"])
+def test_the_recovery_advice_treats_a_recursive_bind_as_a_bind(flags):
+    """#285 F2: Docker parses `rbind` as a bind, unmounts it before removing the volume, and
+    so keeps the device's files; the advice does not tell the operator to copy them out."""
+    opts = {"type": "none", "o": flags, "device": "/x"}
+    advice = g._rm_advice("v", "local", opts)
+    assert "keeps the files at its bind device" in advice
+    assert "copy out" not in advice
+    assert "copy out anything to keep" in g._rm_advice("v", "local", {"o": "ro", "device": "/x"})
+
+
 def test_a_reused_volume_with_the_checked_driver_and_options_starts(isolated, good, monkeypatch):
     """#285: a volume with the checked driver and options is reused, and so is one of
     Docker's own storage declared with none; `up` makes the checked ones so on a rerun."""

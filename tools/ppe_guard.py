@@ -1571,7 +1571,7 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
     bind = (
         driver == "local"
         and opts.get("type") == "none"
-        and "bind" in opts.get("o", "").split(",")
+        and {"bind", "rbind"} & set(opts.get("o", "").split(","))  # Docker parses both as binds
         and bool(opts.get("device"))
     )
     if bind:
