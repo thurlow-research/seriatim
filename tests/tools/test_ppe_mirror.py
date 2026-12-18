@@ -29,11 +29,18 @@ def compose(*refs: str) -> str:
     return "services:\n" + "".join(f"  s{i}:\n    image: {r}\n" for i, r in enumerate(refs))
 
 
+M_OLLAMA = f"ghcr.io/thurlow-research/ollama:0.40.21@{D1}"
+M_PYTHON = f"ghcr.io/thurlow-research/python:3.12.16-slim-trixie@{D2}"
+
+
 def test_the_repository_files_agree():
-    """ppe/compose.yaml pins exactly the upstream file's images (Dependabot bumps both)."""
+    """ppe/compose.yaml pins exactly the upstream file's images, by their mirror names, so the
+    PPE pulls no image from Docker Hub (#333, #327)."""
     up = (ROOT / "ppe/upstream/compose.yaml").read_text(encoding="utf-8")
-    pm.check(up, (ROOT / "ppe/compose.yaml").read_text(encoding="utf-8"))
+    ppe = (ROOT / "ppe/compose.yaml").read_text(encoding="utf-8")
+    pm.check(up, ppe)
     assert {i.repo for i in pm.upstream(up)} == set(pm.SOURCES)
+    assert pm.references(ppe) and all(r.startswith(f"{pm.MIRROR}/") for r in pm.references(ppe))
 
 
 def test_plan_copies_by_digest_to_the_mirror():
@@ -60,7 +67,7 @@ def test_quoted_yaml_is_read_by_its_meaning(line):
     """Quoting the key or the value doesn't change what Compose runs, or what is checked."""
     text = f"services:\n  a:\n    {line}\n  b:\n    image: {PYTHON}\n"
     assert pm.references(text) == [OLLAMA, PYTHON]
-    pm.check(compose(OLLAMA, PYTHON), text)
+    pm.check(text, compose(M_OLLAMA, M_PYTHON))
 
 
 def test_flow_style_services_are_read():
@@ -262,24 +269,27 @@ def test_upstream_refuses_an_empty_file():
 
 
 def test_check_accepts_the_mirror_names_with_the_same_digests():
-    mirrored = compose(
-        f"ghcr.io/thurlow-research/ollama:0.40.21@{D1}",
-        f"ghcr.io/thurlow-research/python:3.12.16-slim-trixie@{D2}",
-    )
-    pm.check(compose(OLLAMA, PYTHON), mirrored)
+    pm.check(compose(OLLAMA, PYTHON), compose(M_OLLAMA, M_PYTHON))
 
 
 @pytest.mark.parametrize(
     "refs",
     [
-        (OLLAMA,),  # one missing
-        (OLLAMA, PYTHON, f"nicolaka/netshoot:v0.17@{D1}"),  # one extra
-        (OLLAMA, f"python:3.12.16-slim-trixie@{D1}"),  # another digest
-        (OLLAMA, f"ghcr.io/thurlow-research/python:3.12.17-slim-trixie@{D2}"),  # another tag
+        (M_OLLAMA,),  # one missing
+        (M_OLLAMA, M_PYTHON, f"ghcr.io/thurlow-research/netshoot:v0.17@{D1}"),  # one extra
+        (M_OLLAMA, f"ghcr.io/thurlow-research/python:3.12.16-slim-trixie@{D1}"),  # another digest
+        (M_OLLAMA, f"ghcr.io/thurlow-research/python:3.12.17-slim-trixie@{D2}"),  # another tag
     ],
 )
 def test_check_refuses_a_difference(refs):
     with pytest.raises(pm.MirrorError, match="differs"):
+        pm.check(compose(OLLAMA, PYTHON), compose(*refs))
+
+
+@pytest.mark.parametrize("refs", [(OLLAMA, M_PYTHON), (M_OLLAMA, PYTHON)])
+def test_check_refuses_a_docker_hub_name_even_with_the_same_pin(refs):
+    """#333 part 2: the PPE pulls every image from the mirror, never from Docker Hub (#327)."""
+    with pytest.raises(pm.MirrorError, match="is not pulled from the mirror"):
         pm.check(compose(OLLAMA, PYTHON), compose(*refs))
 
 
@@ -293,7 +303,10 @@ def test_main(tmp_path, capsys):
     up.write_text(compose(OLLAMA), encoding="utf-8")
     assert pm.main(["plan", str(up)]) == 0
     assert capsys.readouterr().out.count("\t") == 2
-    assert pm.main(["check", str(up), str(up)]) == 0
+    ppe = tmp_path / "ppe.yaml"
+    ppe.write_text(compose(M_OLLAMA), encoding="utf-8")
+    assert pm.main(["check", str(up), str(ppe)]) == 0
+    assert pm.main(["check", str(up), str(up)]) == 1
     assert pm.main(["check", str(up), str(tmp_path / "missing.yaml")]) == 1
     assert "ppe_mirror:" in capsys.readouterr().err
     assert pm.main(["nonsense"]) == 2
