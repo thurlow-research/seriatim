@@ -275,13 +275,20 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   once it has held its slot for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12),
   streamed or not; a stream that is still sending chunks then ends with an error record
   or is cut off (REQ-24).
-- **With `stream: false`, budget for the limit's own error.** Nothing arrives until the
-  whole answer is ready, so the whole wait is silence. When the limit expires, the node
-  first closes its request to Ollama, which can take up to `SERIATIM_NODE_CLOSE_TIMEOUT_S`
-  (default 5 s), and only then sends the error. So set your timeout to at least the hold
-  limit plus that close time plus transit time. If your client times out first, Seriatim
-  sees only a disconnect and cannot tell you the answer was still coming. Anything else
-  between you and the machine, a gateway included, needs a timeout at least that long too.
+- **With `stream: false` on a gated request, budget for the limit's own error.** Nothing
+  arrives until the whole answer is ready, so the whole wait is silence. When the limit
+  expires, the node first closes its request to Ollama, which can take up to
+  `SERIATIM_NODE_CLOSE_TIMEOUT_S` (default 5 s), and only then sends the error. So set
+  your timeout to at least the hold limit plus that close time plus transit time. If your
+  client times out first, Seriatim sees only a disconnect and cannot tell you the answer
+  was still coming. Anything else between you and the machine, a gateway included, needs
+  a timeout at least that long too.
+- **Keep `stream: true` for a pull that may take a while.** With `stream: false`,
+  `POST /api/pull` sends nothing until the model is fully downloaded, and an ungated
+  request is ended once Ollama has been silent for `SERIATIM_NODE_UNGATED_READ_TIMEOUT_S`
+  (default 300 s). A healthy pull longer than that then fails with
+  `UPSTREAM_PROTOCOL_ERROR`, however long your own timeout is. Streamed, a pull sends
+  progress as it downloads, so the gap limit only ends one that has stalled.
 - **A thinking model can spend its whole reply on thinking.** A client that reads only
   `content` then sees an empty answer, so read the thinking too: `message.thinking` on
   `/api/chat`; `thinking` on `/api/generate`; on `/v1/chat/completions`,
