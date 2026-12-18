@@ -1570,8 +1570,9 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
     rm = f"`docker volume rm {name}`"
     bind = (
         driver == "local"
-        and opts.get("type") == "none"
-        and {"bind", "rbind"} & set(opts.get("o", "").split(","))  # Docker parses both as binds
+        # Docker parses both as binds, and Linux ignores the filesystem type for a bind, so
+        # the stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3).
+        and {"bind", "rbind"} & set(opts.get("o", "").split(","))
         and bool(opts.get("device"))
     )
     if bind:

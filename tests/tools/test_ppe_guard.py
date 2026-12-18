@@ -2155,11 +2155,13 @@ def test_a_reused_volume_s_refusal_names_options_but_not_their_values(
     assert "keeps the files" not in err
 
 
+@pytest.mark.parametrize("fstype", ["none", "ext4", ""])
 @pytest.mark.parametrize("flags", ["bind", "rbind", "rw,rbind"])
-def test_the_recovery_advice_treats_a_recursive_bind_as_a_bind(flags):
-    """#285 F2: Docker parses `rbind` as a bind, unmounts it before removing the volume, and
-    so keeps the device's files; the advice does not tell the operator to copy them out."""
-    opts = {"type": "none", "o": flags, "device": "/x"}
+def test_the_recovery_advice_treats_a_recursive_bind_as_a_bind(flags, fstype):
+    """#285 F2/F3: Docker parses `rbind` as a bind, unmounts it before removing the volume, and
+    so keeps the device's files; Linux ignores the stored filesystem type for a bind, so
+    `ext4` with `bind` is one too. The advice does not tell the operator to copy them out."""
+    opts = {"type": fstype, "o": flags, "device": "/x"}
     advice = g._rm_advice("v", "local", opts)
     assert "keeps the files at its bind device" in advice
     assert "copy out" not in advice
