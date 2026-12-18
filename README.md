@@ -268,14 +268,20 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
 - **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
   and one between chunks after that. Size the second for the longest tool call you expect
   as well as for token gaps; a short one can cut off healthy work.
-- **Every request has a total limit.** A request is cut off once it has held its slot
-  for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12), streamed or not; a stream
-  that is still sending chunks then ends with an error record or is cut off (REQ-24).
-  With `stream: false`, nothing arrives until the whole answer is ready, so the whole wait
-  is silence: allow a little more than that limit, so that the limit's own error reaches
-  you. If your client times out first, Seriatim sees only a disconnect and cannot tell you
-  the answer was still coming. Anything else between you and the machine, a gateway
-  included, needs a timeout at least that long too.
+- **Every request that takes a slot has a total limit.** That is inference and the other
+  gated requests (SPEC REQ-5); ungated ones such as `POST /api/pull` take no slot and
+  have no total limit, only a limit on each gap between reads
+  (`SERIATIM_NODE_UNGATED_READ_TIMEOUT_S`, default 300 s). A gated request is cut off
+  once it has held its slot for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12),
+  streamed or not; a stream that is still sending chunks then ends with an error record
+  or is cut off (REQ-24).
+- **With `stream: false`, budget for the limit's own error.** Nothing arrives until the
+  whole answer is ready, so the whole wait is silence. When the limit expires, the node
+  first closes its request to Ollama, which can take up to `SERIATIM_NODE_CLOSE_TIMEOUT_S`
+  (default 5 s), and only then sends the error. So set your timeout to at least the hold
+  limit plus that close time plus transit time. If your client times out first, Seriatim
+  sees only a disconnect and cannot tell you the answer was still coming. Anything else
+  between you and the machine, a gateway included, needs a timeout at least that long too.
 - **A thinking model can spend its whole reply on thinking.** A client that reads only
   `content` then sees an empty answer, so read the thinking too: `message.thinking` on
   `/api/chat`; `thinking` on `/api/generate`; on `/v1/chat/completions`,
