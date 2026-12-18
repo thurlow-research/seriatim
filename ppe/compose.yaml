@@ -3,8 +3,12 @@
 # Start it only through `ppe/ppe up`, which checks this file's effective configuration first,
 # after staging node-a's code with `python3 -I tools/ppe_stage_node.py`.
 #
-# Images are pinned by digest (multi-arch index); Dependabot's docker-compose ecosystem proposes
-# digest bumps (.github/dependabot.yml, SPEC §7.9).
+# Images are pinned by digest (multi-arch index) and pulled from the PPE's GHCR mirror,
+# ghcr.io/thurlow-research/<name>, public, so the `ppe` job needs no Docker Hub pull (#333,
+# #327). Each is a byte-identical copy of the Docker Hub image pinned, with the same tag and
+# digest, in ppe/upstream/compose.yaml, which Dependabot watches; a test fails if the two
+# files differ or if an image here is not a mirror name. A bump: SPEC §7.9's Dependabot row.
+# The sources:
 #   ollama/ollama:0.40.21  https://hub.docker.com/r/ollama/ollama
 #   nicolaka/netshoot:v0.17 https://github.com/nicolaka/netshoot (ships tcpdump and socat)
 #   python:3.12.16-slim-trixie https://hub.docker.com/_/python (runs the sidecar, node-a)
@@ -20,7 +24,7 @@ name: seriatim-ppe
 
 services:
   ollama-a:
-    image: ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    image: ghcr.io/thurlow-research/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
     environment:
       # Bound to loopback inside its own network namespace, as in production.
       OLLAMA_HOST: "127.0.0.1:11435"
@@ -44,7 +48,7 @@ services:
 
   # Packet capture of the raw bytes Ollama receives.
   cap-a:
-    image: nicolaka/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+    image: ghcr.io/thurlow-research/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
     network_mode: "service:ollama-a"
     cap_drop: [ALL]
     cap_add: [NET_RAW, NET_ADMIN]
@@ -62,7 +66,7 @@ services:
   # Loopback debug port: forwards 0.0.0.0:11434 in ollama-a's namespace to Ollama on
   # 127.0.0.1:11435. Published only on the host's 127.0.0.1 (see ollama-a's ports).
   dbg-a:
-    image: nicolaka/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+    image: ghcr.io/thurlow-research/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
     network_mode: "service:ollama-a"
     cap_drop: [ALL]
     command: ["socat", "TCP-LISTEN:11434,fork,reuseaddr", "TCP:127.0.0.1:11435"]
@@ -83,7 +87,7 @@ services:
   # with every capability dropped: `user`, `read_only` and `security_opt` are not on the
   # guard's allowlist.
   node-a:
-    image: python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    image: ghcr.io/thurlow-research/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
     network_mode: "service:ollama-a"
     cap_drop: [ALL]
     command: ["python", "-m", "seriatim_node"]

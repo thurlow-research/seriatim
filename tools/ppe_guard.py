@@ -930,6 +930,9 @@ _held: list[subprocess.Popen[str]] = []  # the lock this process holds (reentran
 LOCK_HELLO = "import sys; print('held', flush=True)"  # the lock's handshake (Python 3 only)
 LOCK_RUN = ("--network", "none", "--cap-drop", "ALL", "--read-only")  # its container's limits
 LOCK_TRIAL = 10.0  # seconds a trial of a cached image is given at least, if left (#288)
+# node-a's python image, from the PPE's GHCR mirror (#333): the lock's pin, and the repository
+# whose cached images a teardown tries. A Docker Hub `python` image is neither.
+LOCK_REPO = "ghcr.io/thurlow-research/python"
 
 
 LOCK_LINE = 4096  # characters kept of a client's first line, and of its stderr (#288 F7, F10)
@@ -1144,12 +1147,12 @@ def lock_image() -> str:
     neither the image chosen nor an exception already raised (#290)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     pin = str(((config.get("services") or {}).get("node-a") or {}).get("image"))
-    if not re.fullmatch(r"python:\S+@sha256:[0-9a-f]{64}", pin):
+    if not re.fullmatch(rf"{re.escape(LOCK_REPO)}:\S+@sha256:[0-9a-f]{{64}}", pin):
         raise GuardError(f"node-a's image {pin!r} is no digest-pinned python image for the lock")
     with contextlib.suppress(GuardError):
         run("docker", "image", "inspect", "-f", "{{.Id}}", pin, capture=True)
         return pin
-    listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", "python")
+    listing = ("docker", "image", "ls", "--all", "-q", "--no-trunc", LOCK_REPO)
     local = list(dict.fromkeys(run(*listing, capture=True).split()))  # an id once per tag
     until = time.monotonic() + LOCK_STALE
     stalled: list[str] = []

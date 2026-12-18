@@ -3547,7 +3547,7 @@ def test_a_silent_lock_client_is_killed_within_lock_wait(
     assert docker.compose_verbs() == [] and not g._held
 
 
-PIN = "python:3.12-slim@sha256:" + "a" * 64
+PIN = "ghcr.io/thurlow-research/python:3.12-slim@sha256:" + "a" * 64
 
 
 class _Out:
@@ -3667,6 +3667,7 @@ LOCK_CLIENT = {  # how `_lock_client` starts the lock and each trial (#288 F2, F
         (False, "sha256:old\nsha256:x\n", "sha256:old", ["sha256:old"]),
         (False, "", PIN, []),
         (1, "", "x", []),
+        (1, "", "hub", []),  # #333: Docker Hub's python, even pinned, is not the mirror's
         # #283: a cached Python 2 image, or one that gives no handshake as its first line,
         # listed ahead of a usable one is passed over; an id listed once per tag is tried once.
         (
@@ -3704,7 +3705,8 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
     sharing one LOCK_STALE limit, each given an equal share of what is left of it."""
     config = copy.deepcopy(good)
     config["services"] = {"aaa": {"image": "python:3.11@sha256:" + "b" * 64}} | config["services"]
-    config["services"]["node-a"]["image"] = PIN if image != "x" else "python:3.12"
+    bad = {"x": "python:3.12", "hub": "python:3.12-slim@sha256:" + "a" * 64}
+    config["services"]["node-a"]["image"] = bad.get(image, PIN)
     seen, removed, clock = [], [], [1000.0]
     monkeypatch.setattr(g.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(g.subprocess, "Popen", lambda argv, **kw: _Trial(argv, clock, seen, **kw))
@@ -3719,11 +3721,11 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         assert until is None
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
-        assert cmd[-1] == (PIN if cmd[2] == "inspect" else "python")
+        assert cmd[-1] == (PIN if cmd[2] == "inspect" else g.LOCK_REPO)
         return local if cmd[2] == "inspect" or "--all" in cmd else ""  # digest-only: hidden
 
     monkeypatch.setattr(g, "run", fake)
-    if image == "x":
+    if image in bad:
         with pytest.raises(g.GuardError, match="no digest-pinned python image"):
             g.lock_image()
     else:

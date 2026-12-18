@@ -3,8 +3,9 @@
 `ppe/upstream/compose.yaml` lists the PPE's Docker Hub images, each pinned by tag and digest;
 Dependabot watches it. The `ppe-mirror` workflow copies each one, by digest, to
 `ghcr.io/thurlow-research/<name>:<tag>`, so the copy is byte-identical and keeps the digest.
-`ppe/compose.yaml` pins the same tag and digest, either at the Docker Hub name or at its
-GHCR mirror; `check` fails if the two files differ.
+`ppe/compose.yaml` pins the same tag and digest at the GHCR mirror's name, so the PPE pulls
+nothing from Docker Hub (#327); `check` fails if the two files differ or if `ppe/compose.yaml`
+names an image outside the mirror.
 
 Only the repositories in SOURCES may be mirrored: the upstream file can come from a
 non-default branch (a Dependabot bump), so it is data, never a free choice of image.
@@ -173,12 +174,14 @@ def references(text: str) -> list[str]:
 
 def parse(ref: str, *, mirrored: bool = False) -> Image:
     """A digest-pinned reference to an allowed Docker Hub repository, or, if `mirrored`, to
-    its GHCR mirror as well."""
+    its GHCR mirror instead: then a Docker Hub name is refused (#333)."""
     m = REF.fullmatch(ref)
     if not m:
         raise MirrorError(f"{ref!r} is not pinned as <repository>:<tag>@sha256:<digest>")
     repo = m["repo"]
-    if mirrored and repo.startswith(f"{MIRROR}/"):
+    if mirrored:
+        if not repo.startswith(f"{MIRROR}/"):
+            raise MirrorError(f"{ref!r} is not pulled from the mirror {MIRROR}")
         name = repo.removeprefix(f"{MIRROR}/")
         matches = [k for k, v in SOURCES.items() if v == name]
         if not matches:
@@ -204,8 +207,8 @@ def plan(text: str) -> list[str]:
 
 
 def check(upstream_text: str, compose_text: str) -> None:
-    """`ppe/compose.yaml` pins exactly the upstream file's images (by Docker Hub name or by
-    mirror name), no more and no fewer."""
+    """`ppe/compose.yaml` pins exactly the upstream file's images, no more and no fewer, each
+    by its mirror name (#333)."""
     want = set(upstream(upstream_text))
     have = {parse(ref, mirrored=True) for ref in references(compose_text)}
     if have != want:
