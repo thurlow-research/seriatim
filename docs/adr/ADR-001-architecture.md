@@ -148,8 +148,10 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
 - **Re-serialising JSON.** It changes key order, whitespace and number formatting, and the
   result can't be audited on the wire.
 - **A heartbeat or "still working" signal on long requests** (#179). Streaming is the
-  liveness signal: Ollama streams every token, thinking included, so a healthy streamed
-  run is silent only before its first token (the model load and the prompt read).
+  liveness signal: Ollama streams chunks as the model produces text or thinking. A healthy
+  streamed run can still be silent, before its first chunk (the model load and the prompt
+  read) and while Ollama holds back a tool call until it is complete; clients size their
+  idle timeout for that rather than rely on filler lines.
   Injected lines would change the bytes, NDJSON has no comment syntax, so every client
   would have to learn a made-up line, and a node that keeps saying "working" hides a
   stuck model. Ollama's native API has no liveness record to pass through (its
