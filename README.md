@@ -155,7 +155,9 @@ may have started failed (`no reading before the unload: …`), nothing can
 prove the release and the unloader takes no further GPU reading (`/seriatim/status`
 still reports capacity): restart the sidecar, which keeps the node offline, to start
 again. The same holds for a model listed during the 15 s confirmation window or by the
-red re-check whose measurement failed. A failed measurement whose unload Ollama refused (a 4xx)
+red re-check whose measurement failed, or was cut off by `online` (`a listed model's release
+was not measured`). After a red, the re-check needs a new release measured too, so a CPU-only model
+loaded meanwhile leaves it yellow. A failed measurement whose unload Ollama refused (a 4xx)
 started nothing, so the next attempt measures again. Those cases show the failure at once (if their reading answers
 within the 15 s window; a later one is discarded), as does `no release measured`. A
 probe that fails to answer (`unavailable`), or a reading that shows the memory not yet
