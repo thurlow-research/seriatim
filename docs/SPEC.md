@@ -3076,6 +3076,17 @@ command output, and never just says "tests pass".
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
     volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
+  - a named volume of the PPE's own, `state-a` among them, that exists already with a
+    driver or driver options other than the checked ones: Compose reuses an existing volume
+    as it is, so an older configuration's bind device would be mounted unchecked. A bind
+    device must be the checked real path as Docker stored it, not a symlink to it, which
+    Docker would follow when it mounts. The guard reports the volume and the names of the
+    options that differ, never their values, which may hold a mount password, and removes
+    nothing. The operator removes it, after `ppe/ppe down`, to have it made again. Removing
+    a bind-backed volume (driver `local`, a `bind` or `rbind` of a device, whatever filesystem type is stored, which Linux ignores for a bind) keeps the device's files;
+    removing any other, of Docker's own storage, another driver's or unknown, may delete
+    what it holds, so the guard says so and the operator copies out anything to keep
+    first, for example from a one-off container that mounts the volume (#285);
   - a `node-a` that does not mount `state-a`, writable and whole, at `/var/lib/seriatim`,
     or that mounts anything else there or below it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;

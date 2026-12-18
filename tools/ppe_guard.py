@@ -24,8 +24,10 @@ refuses to start if any of these holds:
   a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
   driver is not `local`, or its `driver_opts` are anything but a bind of a device in a
   directory of its own inside ppe/data/, overlapping no other volume's device, bind source
-  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a mount
-  type is not bind, volume or tmpfs;
+  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a
+  volume of this project's exists already with another driver or other driver options,
+  which Compose would reuse unchecked (#250 F33, #285); a mount type is not bind, volume or
+  tmpfs;
 - node-a does not mount `state-a`, writable and whole, at /var/lib/seriatim, or mounts
   anything else there or below it (#250 F32);
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
@@ -1407,16 +1409,9 @@ def _up() -> None:
         # come only just before `compose create` (the module's docstring).
         _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
-    problems = refusals(config) + ownership_refusals(config)
+    problems = refusals(config) + ownership_refusals(config) + reused_volume_refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
-    if STATE_NAME in existing("volume") and volume_device(STATE_NAME):
-        # One made with a bind device before `refusals` refused it is reused as it is, so its
-        # storage is checked too (#250 F33).
-        raise GuardError(
-            f"{STATE_NAME} has a bind device, {volume_device(STATE_NAME)}; node-a's state "
-            "volume must use Docker's own storage: purge the PPE to start it afresh"
-        )
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
     for vol in (config.get("volumes") or {}).values():
         # A bind device, resolved and checked inside ppe/data/, which a `purge` deleted: made
@@ -1499,18 +1494,97 @@ def _up() -> None:
     print(f"ppe: up, with {', '.join(MODELS)}", flush=True)
 
 
-def volume_device(name: str) -> str:
-    """The bind device of an existing volume (`""` for none)."""
+def volume_options(name: str) -> dict:
+    """The driver options of an existing volume (`{}` for none)."""
     out = run("docker", "volume", "inspect", "--format", "{{json .Options}}", name, capture=True)
     try:
         opts = json.loads(out)
     except ValueError:
-        opts = ()
+        raise GuardError(f"{name}'s options came back as unreadable JSON") from None
     if opts is None:  # a volume with no driver options
         opts = {}
     if not isinstance(opts, dict):
-        raise GuardError(f"{name}'s options came back as {out!r}")
-    return str(opts.get("device") or "")
+        # Only the kind: the options may hold a mount password (#285 F1).
+        raise GuardError(f"{name}'s options came back as a JSON {type(opts).__name__}")
+    return opts
+
+
+def volume_device(name: str) -> str:
+    """The bind device of an existing volume (`""` for none)."""
+    return str(volume_options(name).get("device") or "")
+
+
+def volume_driver(name: str) -> str:
+    """The driver of an existing volume."""
+    return run("docker", "volume", "inspect", "--format", "{{.Driver}}", name, capture=True).strip()
+
+
+def reused_volume_refusals(config: dict) -> list[str]:
+    """A named volume of this project that exists already with a driver or driver options
+    other than the checked ones (#285).
+
+    Compose reuses an existing volume as it is: it keeps one whose configuration differs
+    when recreation is declined, and one with no configuration hash. Its storage is then
+    whatever an older configuration gave it, which `refusals` never saw: a bind device that
+    overlaps a current bind source or another volume's device, or, for `state-a`, any device
+    at all (#250 F33). So a reused volume must have exactly the checked driver and options.
+    The device is compared as Docker stores it, unresolved, against the checked real path:
+    one named through a symlink would follow the link when Docker mounts it, wherever it
+    points then. Nothing is removed: the operator decides what its storage holds. Another
+    owner's volume is `ownership_refusals`'.
+    """
+    found = existing("volume")
+    declared = config.get("volumes") or {}
+    out = []
+    for key, name in _named(config, "volumes"):
+        if found.get(name) != PROJECT:
+            continue
+        vol = declared.get(key) or {}
+        want = (
+            vol.get("driver") or "local",
+            {k: str(v) for k, v in (vol.get("driver_opts") or {}).items()},
+        )
+        opts = volume_options(name)
+        have = (volume_driver(name), {str(k): str(v) for k, v in opts.items()})
+        if have != want:
+            out.append(
+                f"volume {key}: {name} {_reuse_mismatch(have, want)}{_rm_advice(name, *have)}"
+            )
+    return out
+
+
+def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
+    """What differs, naming the options but never their values, which may hold a mount
+    password (#285 F1). Driver names are no secret."""
+    differ = sorted(k for k in have[1].keys() | want[1].keys() if have[1].get(k) != want[1].get(k))
+    what = [f"driver {have[0]}, not the checked {want[0]}"] if have[0] != want[0] else []
+    if differ:
+        what.append(f"driver options that differ from the checked ones in {', '.join(differ)}")
+    return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
+
+
+def _rm_advice(name: str, driver: str, opts: dict) -> str:
+    """How to have the volume made again. Removing a bind-backed volume keeps its device's
+    files; removing any other (Docker's own storage, another driver's, or unknown) may delete
+    what it holds, so that is saved first (#285 F2)."""
+    rm = f"`docker volume rm {name}`"
+    bind = (
+        driver == "local"
+        # Docker parses both as binds, and Linux ignores the filesystem type for a bind, so
+        # the stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3).
+        and {"bind", "rbind"} & set(opts.get("o", "").split(","))
+        and bool(opts.get("device"))
+    )
+    if bind:
+        return (
+            f"; after `ppe/ppe down`, remove it with {rm}, which keeps the files at its bind "
+            "device, to have it made again from the configuration"
+        )
+    return (
+        f"; it is no bind of a device, so {rm} may delete what it holds: after `ppe/ppe down`, "
+        "copy out anything to keep (for example from a one-off container that mounts it), "
+        f"then remove it with {rm} to have it made again from the configuration"
+    )
 
 
 def kept_devices(config: dict) -> list[str]:

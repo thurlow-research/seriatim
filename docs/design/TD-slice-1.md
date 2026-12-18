@@ -1913,8 +1913,12 @@ A log line, one per request:
 
     The limits sum to at most 4 CPUs and 6 GiB.
   - **`ppe/ppe up`.** Before anything starts, it checks the effective configuration
-    (`docker compose config`) as SPEC §8.3 requires. In a local run it also checks the
-    hostname against the gitignored `ppe/.allowed-host`. `--ci` is accepted only when
+    (`docker compose config`) as SPEC §8.3 requires. In the same step it inspects each
+    project-owned volume that already exists and refuses to start if the volume's stored
+    driver or options differ from the declaration, even when the declaration itself is valid
+    (#285). The refusal names only the differing option keys, never their values, and leaves
+    the volume untouched. SPEC §8.3 gives the refusal and the recovery steps. In a local
+    run it also checks the hostname against the gitignored `ppe/.allowed-host`. `--ci` is accepted only when
     `GITHUB_ACTIONS=true`. It then pulls `qwen2.5:0.5b`, `qwen2.5:1.5b` and `all-minilm:22m`, with no
     `ollama cp` aliases. From S4c on, `up` creates the containers with none started and runs
     `seriatim-node init-state` in a one-off container with node-a's mounts and limits, not

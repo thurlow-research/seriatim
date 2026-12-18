@@ -521,6 +521,7 @@ class FakeDocker:
         self.marks: set[str] = set()  # PENDING_MARK volumes (#250 F30)
         self.lookalikes: list[str] = []  # #250 F34
         self.options: dict[str, dict] = {}  # #250 F21
+        self.drivers: dict[str, str] = {}  # #285; "local" if absent
         self.record_answer: str | None = None
         # "up", "check", "init-state", "record" or "restart": killed there
         self.interrupt_at: str | None = None
@@ -595,6 +596,9 @@ class FakeDocker:
             if hook:
                 hook()
             return cmd[-1] + "\n"
+        if cmd[:3] == ("docker", "volume", "inspect") and ".Driver" in cmd[4]:
+            assert cmd[-1] in self.volumes
+            return self.drivers.get(cmd[-1], "local") + "\n"
         if cmd[:3] == ("docker", "volume", "inspect") and ".Options" in cmd[4]:
             assert cmd[-1] in self.volumes
             return json.dumps(self.options.get(cmd[-1])) + "\n"
@@ -1459,13 +1463,20 @@ def test_a_purge_keeps_the_marks_while_an_overlapping_up_s_volume_exists(
 
 
 def test_an_existing_state_volume_with_a_bind_device_stops_up(isolated, good, monkeypatch, capsys):
-    """#250 F33: a state volume made with a bind device before the rule is not reused."""
+    """#250 F33, #285: a state volume made with a bind device before the rule, or any
+    other driver options, is not reused."""
     docker = FakeDocker(good)
     docker.volumes.add(g.STATE_NAME)
     docker.options[g.STATE_NAME] = {"type": "none", "o": "bind", "device": "/x"}
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
-    assert f"{g.STATE_NAME} has a bind device, /x" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert (
+        f"volume {g.STATE_VOLUME}: {g.STATE_NAME} exists already with driver options that "
+        "differ from the checked ones in device, o, type" in err
+    )
+    assert "keeps the files at its bind device" in err
+    assert "/x" not in err
     assert docker.compose_verbs() == ["config"]
 
 
@@ -1859,11 +1870,13 @@ def test_volume_device_reads_the_options(monkeypatch, answer, device):
     assert g.volume_device(g.STATE_NAME) == device
 
 
-@pytest.mark.parametrize("answer", ["", "[]", "not json"])
+@pytest.mark.parametrize("answer", ["", "[]", "not json", '["password=s3cret"]', "password=s3cret"])
 def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
+    """#285 F1: the answer, which may hold a mount password, is not repeated."""
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer)
-    with pytest.raises(g.GuardError, match="options came back as"):
+    with pytest.raises(g.GuardError, match="options came back as") as caught:
         g.volume_device(g.STATE_NAME)
+    assert "s3cret" not in str(caught.value)
 
 
 def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
@@ -2057,6 +2070,130 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
         assert docker.compose_verbs() == ["config"] and not docker.volumes
         assert g.main(["purge", "--ci"]) == 0
         docker.calls.clear()
+
+
+@pytest.mark.parametrize(
+    ("left", "declared", "driver"),
+    [
+        ("node", "v", "local"),
+        ("node", None, "local"),
+        (None, "v", "local"),
+        ("v2", "v", "local"),
+        ("v", "v", "plugin"),
+        ("link", "v", "local"),
+    ],
+)
+def test_a_reused_volume_with_another_driver_or_options_stops_up(
+    isolated, good, monkeypatch, capsys, tmp_path, left, declared, driver
+):
+    """#285: a volume an older configuration made keeps its driver and options when Compose
+    reuses it, so its storage (here ppe/data/node, a bind source; a device the checked file
+    lacks; another driver; or the checked device named through a symlink, which Docker
+    would follow when it mounts) is refused before Compose, and the volume and its device
+    are kept."""
+    data = isolated / "data"
+    if declared:
+        opts = {"type": "none", "o": "bind", "device": str(data / declared)}
+        good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    else:
+        good["volumes"]["v"] = {"driver": "local"}
+    name = f"{g.PROJECT}_v"
+    docker = FakeDocker(good)
+    docker.volumes.add(name)
+    docker.drivers[name] = driver
+    if left == "link":
+        (data / "v").mkdir(parents=True)
+        try:
+            (tmp_path / "link").symlink_to(data)
+        except OSError:
+            pytest.skip("symlinks not permitted")
+        device = str(tmp_path / "link" / "v")
+    elif left:
+        (data / left).mkdir(parents=True)
+        device = str(data / left)
+    if left:
+        docker.options[name] = {"type": "none", "o": "bind", "device": device}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    err = capsys.readouterr().err
+    assert f"volume v: {name} exists already with " in err
+    assert (f"driver {driver}, not the checked local" in err) == (driver != "local")
+    assert f"`docker volume rm {name}`" in err
+    # #285 F2: only a local bind keeps its files; a managed or other driver's volume is
+    # copied out first. F1: the stored device is never printed.
+    bind = bool(left) and driver == "local"
+    assert ("keeps the files at its bind device" in err) == bind
+    assert ("copy out anything to keep" in err) == (not bind)
+    assert not left or device not in err
+    assert not declared or str(data / declared) not in err
+    assert docker.compose_verbs() == ["config"]
+    assert name in docker.volumes
+    assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
+    assert not left or (data / ("v" if left == "link" else left)).is_dir()
+
+
+def test_a_reused_volume_s_refusal_names_options_but_not_their_values(
+    isolated, good, monkeypatch, capsys
+):
+    """#285 F1, F2: an older CIFS volume's password stays out of the refusal, which names the
+    options that differ and, since removing it may delete what it holds, says to copy it out."""
+    data = isolated / "data"
+    (data / "v").mkdir(parents=True)
+    opts = {"type": "none", "o": "bind", "device": os.path.realpath(data / "v")}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    name = f"{g.PROJECT}_v"
+    docker = FakeDocker(good)
+    docker.volumes.add(name)
+    docker.options[name] = {"type": "cifs", "o": "username=u,password=s3cret", "device": "//s/x"}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    err = capsys.readouterr().err
+    assert "differ from the checked ones in device, o, type" in err
+    assert "s3cret" not in err
+    assert "//s/x" not in err
+    assert "copy out anything to keep" in err
+    assert "keeps the files" not in err
+
+
+@pytest.mark.parametrize("fstype", ["none", "ext4", ""])
+@pytest.mark.parametrize("flags", ["bind", "rbind", "rw,rbind"])
+def test_the_recovery_advice_treats_a_recursive_bind_as_a_bind(flags, fstype):
+    """#285 F2/F3: Docker parses `rbind` as a bind, unmounts it before removing the volume, and
+    so keeps the device's files; Linux ignores the stored filesystem type for a bind, so
+    `ext4` with `bind` is one too. The advice does not tell the operator to copy them out."""
+    opts = {"type": fstype, "o": flags, "device": "/x"}
+    advice = g._rm_advice("v", "local", opts)
+    assert "keeps the files at its bind device" in advice
+    assert "copy out" not in advice
+    assert "copy out anything to keep" in g._rm_advice("v", "local", {"o": "ro", "device": "/x"})
+
+
+def test_a_reused_volume_with_the_checked_driver_and_options_starts(isolated, good, monkeypatch):
+    """#285: a volume with the checked driver and options is reused, and so is one of
+    Docker's own storage declared with none; `up` makes the checked ones so on a rerun."""
+    data = isolated / "data"
+    (data / "v").mkdir(parents=True)
+    opts = {"type": "none", "o": "bind", "device": os.path.realpath(data / "v")}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["w"] = {}
+    docker = FakeDocker(good)
+    docker.volumes |= {f"{g.PROJECT}_v", f"{g.PROJECT}_w"}
+    docker.options[f"{g.PROJECT}_v"] = dict(opts)
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+    assert g.main(["up", "--ci"]) == 0
+
+
+def test_the_reuse_check_leaves_others_volumes_to_the_ownership_check(monkeypatch):
+    """#285: another owner's volume, or an unlabelled one, is `ownership_refusals`' to name,
+    so it is not inspected here."""
+    config = {"volumes": {"theirs": {}, "bare": {}, "absent": {}}}
+    found = {f"{g.PROJECT}_theirs": "other", f"{g.PROJECT}_bare": ""}
+    calls = []
+    monkeypatch.setattr(g, "existing", lambda kind: found)
+    monkeypatch.setattr(g, "run", lambda *cmd, capture=False: calls.append(cmd) or "{}")
+    assert g.reused_volume_refusals(config) == []
+    assert calls == []
 
 
 @pytest.mark.parametrize("file", ["state-a", "parent"])
