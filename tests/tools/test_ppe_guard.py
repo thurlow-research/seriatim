@@ -3721,12 +3721,17 @@ def test_the_lock_s_image_is_node_a_s_and_a_teardown_needs_no_registry(
         assert until is None
         if cmd[2:4] == ("inspect", "-f") and not cached:
             raise g.GuardError("docker image inspect ... exited 1: No such image")
-        assert cmd[-1] == (PIN if cmd[2] == "inspect" else g.LOCK_REPO)
+        if cmd[2] == "inspect":
+            assert cmd[-1] == PIN
+        else:  # #333: the mirror's python, or Docker Hub's as an older checkout cached it
+            refs = "--filter", "reference=ghcr.io/thurlow-research/python"
+            assert cmd[-4:] == (*refs, "--filter", "reference=python")
         return local if cmd[2] == "inspect" or "--all" in cmd else ""  # digest-only: hidden
 
     monkeypatch.setattr(g, "run", fake)
     if image in bad:
-        with pytest.raises(g.GuardError, match="no digest-pinned python image"):
+        match = "no digest-pinned ghcr.io/thurlow-research/python image"
+        with pytest.raises(g.GuardError, match=match):
             g.lock_image()
     else:
         assert g.lock_image() == image

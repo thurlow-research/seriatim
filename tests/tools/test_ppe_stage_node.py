@@ -38,7 +38,8 @@ def test_the_install_requires_hashes_wheels_only_and_no_resolution():
 
 def test_the_python_version_matches_node_a_s_image():
     compose = (ROOT / "ppe/compose.yaml").read_text(encoding="utf-8")
-    assert f"image: python:{s.PYTHON_VERSION}." in compose
+    # node-a's python, from the PPE's GHCR mirror (#333)
+    assert f"image: ghcr.io/thurlow-research/python:{s.PYTHON_VERSION}." in compose
 
 
 @pytest.fixture

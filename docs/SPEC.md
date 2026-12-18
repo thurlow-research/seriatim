@@ -3179,7 +3179,7 @@ command output, and never just says "tests pass".
       waits for another, from any checkout, socket, account or filesystem: the daemon's one
       running container named `seriatim-ppe-lock` (node-a's digest-pinned image from the
       rendered configuration, which must be the GHCR mirror's `python`, #333; if Docker lacks
-      it, the first local image of that repository, such as an
+      it, the first local image of that repository or of Docker Hub's `python`, such as an
       older checkout's node-a's, tagged or cached by digest alone, whose trial run, started
       as the lock is (the same invocation, pipes and output decoding, under a name of its
       own), prints the lock's handshake as its first line, as the lock reads it, keeps
