@@ -25,8 +25,9 @@ refuses to start if any of these holds:
   driver is not `local`, or its `driver_opts` are anything but a bind of a device in a
   directory of its own inside ppe/data/, overlapping no other volume's device, bind source
   or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a
-  volume of this project's, but `state-a`, exists already with other driver options, which
-  Compose would reuse unchecked (#285); a mount type is not bind, volume or tmpfs;
+  volume of this project's exists already with another driver or other driver options,
+  which Compose would reuse unchecked (#250 F33, #285); a mount type is not bind, volume or
+  tmpfs;
 - node-a does not mount `state-a`, writable and whole, at /var/lib/seriatim, or mounts
   anything else there or below it (#250 F32);
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
@@ -1411,13 +1412,6 @@ def _up() -> None:
     problems = refusals(config) + ownership_refusals(config) + reused_volume_refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
-    if STATE_NAME in existing("volume") and volume_device(STATE_NAME):
-        # One made with a bind device before `refusals` refused it is reused as it is, so its
-        # storage is checked too (#250 F33).
-        raise GuardError(
-            f"{STATE_NAME} has a bind device, {volume_device(STATE_NAME)}; node-a's state "
-            "volume must use Docker's own storage: purge the PPE to start it afresh"
-        )
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
     for vol in (config.get("volumes") or {}).values():
         # A bind device, resolved and checked inside ppe/data/, which a `purge` deleted: made
@@ -1519,41 +1513,45 @@ def volume_device(name: str) -> str:
     return str(volume_options(name).get("device") or "")
 
 
-def _comparable(opts: dict) -> dict[str, str]:
-    """Driver options as strings, with a bind device by its real path, as `resolve_binds`
-    gives the checked ones."""
-    out = {str(k): str(v) for k, v in opts.items()}
-    if out.get("device") and "bind" in out.get("o", "").split(","):
-        out["device"] = os.path.realpath(out["device"])
-    return out
+def volume_driver(name: str) -> str:
+    """The driver of an existing volume."""
+    return run("docker", "volume", "inspect", "--format", "{{.Driver}}", name, capture=True).strip()
 
 
 def reused_volume_refusals(config: dict) -> list[str]:
-    """A named volume of this project, other than node-a's state volume, that exists already
-    with driver options other than the checked ones (#285).
+    """A named volume of this project that exists already with a driver or driver options
+    other than the checked ones (#285).
 
     Compose reuses an existing volume as it is: it keeps one whose configuration differs
-    when recreation is declined, and one with no configuration hash. Its bind device is
-    then whatever an older configuration gave it, which `refusals` never saw, and which can
-    overlap a current bind source or another volume's device. So the options a reused volume
-    has must be the ones checked. Nothing is removed: the operator decides what its storage
-    holds. (The state volume has its own check in `_up`; another owner's volume is refused by
-    `ownership_refusals`.)
+    when recreation is declined, and one with no configuration hash. Its storage is then
+    whatever an older configuration gave it, which `refusals` never saw: a bind device that
+    overlaps a current bind source or another volume's device, or, for `state-a`, any device
+    at all (#250 F33). So a reused volume must have exactly the checked driver and options.
+    The device is compared as Docker stores it, unresolved, against the checked real path:
+    one named through a symlink would follow the link when Docker mounts it, wherever it
+    points then. Nothing is removed: the operator decides what its storage holds. Another
+    owner's volume is `ownership_refusals`'.
     """
     found = existing("volume")
     declared = config.get("volumes") or {}
     out = []
     for key, name in _named(config, "volumes"):
-        if key == STATE_VOLUME or found.get(name) != PROJECT:
+        if found.get(name) != PROJECT:
             continue
-        want = _comparable((declared.get(key) or {}).get("driver_opts") or {})
-        have = _comparable(volume_options(name))
+        vol = declared.get(key) or {}
+        want = (
+            vol.get("driver") or "local",
+            {k: str(v) for k, v in (vol.get("driver_opts") or {}).items()},
+        )
+        opts = volume_options(name)
+        have = (volume_driver(name), {str(k): str(v) for k, v in opts.items()})
         if have != want:
             out.append(
-                f"volume {key}: {name} exists already with driver options {have or 'none'}, "
-                f"not the checked {want or 'none'}, and Compose would reuse it as it is; "
-                f"remove it with `docker volume rm {name}` (a bind device's files are kept) "
-                "to make it again from the configuration"
+                f"volume {key}: {name} exists already with driver {have[0]} and options "
+                f"{have[1] or 'none'}, not the checked {want[0]} and {want[1] or 'none'}, and "
+                "Compose would reuse it as it is; after `ppe/ppe down`, remove it with "
+                f"`docker volume rm {name}` (a bind device's files are kept) to make it again "
+                "from the configuration"
             )
     return out
 
