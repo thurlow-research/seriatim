@@ -291,7 +291,11 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   progress records as it goes, so the gap limit rarely fires. It is a limit on silence,
   not proof of a stall: Ollama can stay quiet while it verifies a finished download, and
   it can repeat a progress record while no bytes arrive. To tell a moving pull from a
-  stuck one, compare the `completed` byte counts across records, not their arrival.
+  stuck one, compare the `completed` byte counts of records with the same `digest`
+  while a layer is downloading, not their arrival. A new `digest` starts a new layer
+  with its own count, so a lower number there is no stall. Later `status` values (for
+  example verifying or writing the manifest) carry no byte counts: read them as phases,
+  not as a stall.
 - **A thinking model can spend its whole reply on thinking.** A client that reads only
   `content` then sees an empty answer, so read the thinking too: `message.thinking` on
   `/api/chat`; `thinking` on `/api/generate`; on `/v1/chat/completions`,
