@@ -120,8 +120,6 @@ UNKNOWN_SHARE = "Ollama's share of device"
 FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE)
 ESTIMATED = "share only estimated from /api/ps"
 STILL_RETURNING = "memory may still be returning"
-# A model listed during confirmation whose reading the window's end cut off (#342 round 2 F6).
-CUT_OFF = "a model listed during confirmation was not measured in time"
 UNATTRIBUTED = "not shown back: Ollama listed it with no process holding it"
 # Seriatim's recovery rule (TD-slice-4c §2.3, #306 F13, #342 F6): free memory has risen by
 # at least 80% of what the unloaded runner held. It is stricter than the pinned build's own
@@ -397,6 +395,7 @@ class AdminSwitch:
         self._pending: Baseline | None = None
         self._before: Devices | None = None
         self._ps_vram: int | None = None  # the last `/api/ps` read's summed size_vram
+        self._measuring: anyio.CancelScope | None = None  # a confirmation read's measurement
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
 
@@ -571,6 +570,8 @@ class AdminSwitch:
             self._wake.set()
         elif self._pass is not None:
             self._pass.cancel()
+            if self._measuring is not None:
+                self._measuring.cancel()  # shielded from the pass's scope (#342 round 2 F6)
 
     def light(self) -> Light:
         """Green online; red once offline, every slot free, a `/api/ps` read of this period
@@ -743,7 +744,7 @@ class AdminSwitch:
                             # the measurement stands at once.
                             last = set(listed)
                             emptied, vram = False, self._ps_vram
-                            self._hold(await self._measure_in_window(window))
+                            self._hold(await self._measure_in_window())
                     else:
                         emptied = True
                         held = await self._gpu_free()
@@ -819,20 +820,20 @@ class AdminSwitch:
             return base
         return pending.merged(base)
 
-    async def _measure_in_window(self, window: anyio.CancelScope) -> Baseline | None:
-        """`_note_listed` for a model listed during confirmation. If the window's deadline
-        cuts the reading off, the model's release was seen but never measured, so it is held
-        as a failed baseline (#342 round 2 F6): a later empty list can't prove it, as with a
-        reading that failed. Going online cancels another scope, and keeps nothing new."""
-        done = False
-        try:
-            base = await self._note_listed()
-            done = True
-        finally:
-            if not done and window.cancel_called and self._measures():
-                cut = f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {CUT_OFF}"
-                self._hold((self._pending or Baseline({})).merged(Baseline({}, error=cut)))
-        return base
+    async def _measure_in_window(self) -> Baseline | None:
+        """`_note_listed` for a model listed during confirmation, shielded from the window's
+        end (#342 round 2 F6): cut off, the model's release would be seen but never measured,
+        and a later empty list could turn red while it still holds memory. The reading runs
+        to its end, bounded by the probe's own limits and `BASELINE_TRIES`, and the window
+        then reports its failure. Going online cancels it (`_period_changed`), and nothing is
+        kept: no unload of that model was sent. None when cancelled."""
+        with anyio.CancelScope(shield=True) as scope:
+            self._measuring = scope
+            try:
+                return await self._note_listed()
+            finally:
+                self._measuring = None
+        return None
 
     def _hold(self, base: Baseline | None) -> None:
         if base is not None:

@@ -147,8 +147,8 @@ when the memory may be back but taken by another program. If the measurement bef
 unload that may have started failed (`no reading before the unload: …`), nothing can
 prove the release and the unloader takes no further GPU reading (`/seriatim/status`
 still reports capacity): restart the sidecar, which keeps the node offline, to start
-again. The same holds for a model loaded while offline whose measurement failed or was
-cut off by the 15 s window. A failed measurement whose unload Ollama refused (a 4xx)
+again. The same holds for a model listed during the 15 s confirmation window or by the
+red re-check whose measurement failed. A failed measurement whose unload Ollama refused (a 4xx)
 started nothing, so the next attempt measures again. Those cases show the failure at once (if their reading answers
 within the 15 s window; a later one is discarded); a probe that fails to answer
 (`unavailable`) is retried each second for up to 15 s.

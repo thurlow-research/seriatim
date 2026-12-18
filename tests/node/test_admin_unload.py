@@ -24,7 +24,6 @@ from seriatim_node import admin as admin_module
 from seriatim_node import state
 from seriatim_node.admin import (
     BASELINE_TRIES,
-    CUT_OFF,
     ESTIMATED,
     NO_BASELINE,
     NO_PROBE_FOUND,
@@ -765,15 +764,21 @@ def test_a_model_back_after_another_in_its_place_is_measured_again(sdir):
 
 
 @pytest.mark.td("AS23")
-def test_a_model_whose_reading_the_window_cuts_off_keeps_the_light_yellow(sdir, monkeypatch):
-    """#342 round 2 F6: a is measured and unloaded; b is listed during confirmation, and
-    the window's end cuts its reading off. b's release was seen but never measured, so it
-    is held as a failed baseline: the next pass's empty list, with a's target met, is no
-    proof while b may still hold memory."""
+def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkeypatch):
+    """#342 round 2 F6: a is measured on device 0 and unloaded; b is listed during
+    confirmation, on device 1, and its reading answers only after the window's end. The
+    reading runs to its end and is held (it shows a's release, so b's target replaces it),
+    so the next pass's empty list, with a's target met and b's memory still held, stays
+    yellow."""
     monkeypatch.setattr(admin_module, "UNLOAD_CONFIRM_S", 0.05)  # a real-time window
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
-    capacity = FakeCapacity(ollama, gpu(2000, 1000), gpu(3000, 0))
+    capacity = FakeCapacity(
+        ollama,
+        two_gpus(2000, 1000, 5000, 0),  # a's baseline: 2,800 MiB on device 0
+        two_gpus(3000, 0, 4000, 1000),  # b's, late: a's back, b's target 4,800 on device 1
+        two_gpus(3000, 0, 4000, 0),  # empty: b's runner gone, its memory not back
+    )
     reads: list[int] = []
 
     def client() -> None:
@@ -784,24 +789,70 @@ def test_a_model_whose_reading_the_window_cuts_off_keeps_the_light_yellow(sdir, 
             ollama.loaded.clear()
 
     ollama.on_ps = client
+    late = anyio.Event()
 
-    async def never() -> None:
+    async def slow() -> None:
         if len(capacity.ps_reads_at) == 2:  # b's reading
-            await anyio.Event().wait()
+            await late.wait()
 
-    capacity.before = never
+    capacity.before = slow
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
             with anyio.fail_after(5):
+                while len(capacity.ps_reads_at) < 2:
+                    await anyio.sleep(0.01)
+            await anyio.sleep(0.2)  # the window's end passes while b's reading is out
+            late.set()
+            with anyio.fail_after(5):
                 while r.light().reason != f"unload failed: {NOT_CONFIRMED}":
                     await anyio.sleep(0.01)
             await r.time.advance(2)
-            cut = f"{NO_BASELINE}: {CUT_OFF}"
-            assert r.light() == Light(
-                "yellow", f"unload failed: GPU memory not confirmed free: {cut}", None
-            )
+            assert r.light() == Light("yellow", not_back(800, " on device 1"), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_going_online_cancels_a_measurement_inside_the_window(sdir):
+    """#342 round 2 F6: going online while a confirmation read's measurement is out (it is
+    shielded from the window's end only) cancels it and keeps nothing from it, so the next
+    offline period's empty list turns red on a's met target."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
+    capacity = FakeCapacity(ollama, two_gpus(2000, 1000, 5000, 0), two_gpus(3000, 0, 5000, 0))
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+
+    ollama.on_ps = client
+
+    out = anyio.Event()  # set only at the end: b's reading answers no sooner
+
+    async def hang() -> None:
+        if len(capacity.ps_reads_at) == 2:
+            await out.wait()
+
+    capacity.before = hang
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            try:
+                await r.sw.set_offline(None, "ops")
+                await r.time.advance(2)
+                assert len(capacity.ps_reads_at) == 2  # b's reading is out
+                await r.sw.set_online("ops")
+                await settle()
+                ollama.loaded.clear()
+                await r.sw.set_offline(None, "ops")
+                await r.time.advance(2)
+                assert r.light().light == "red"
+            finally:
+                out.set()
 
     run(main)
 

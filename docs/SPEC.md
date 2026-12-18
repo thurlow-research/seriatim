@@ -909,12 +909,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       memory then in use outside Ollama; none, no total target). A pending release is
       kept across passes and offline periods until a reading proves it; one measured for
       a model listed by the red re-check or during the confirmation window is kept at
-      once, a failed one too, and so is one the window's end cuts off (`a model listed
-      during confirmation was not measured in time`): such a model is not unloaded there
-      and may leave on its own at any time. Before an unload, a failed reading counts only
-      once an unload that may have started went out (one Ollama refused with a 4xx started
-      nothing). A model listed again after another was listed in its place, or reloaded
-      under the same name, is measured again; a reload discharges a pending release only
+      once, a failed one too: such a model is not unloaded there and may leave on its own
+      at any time. That reading runs to its end though the window closes meanwhile (the
+      window then reports its failure); going online cancels it. Before an unload, a
+      failed reading counts only once an unload that may have started went out (one
+      Ollama refused with a 4xx started nothing). A model listed again after another was
+      listed in its place, or reloaded under the same name after an empty read or with a
+      changed `size_vram`, is measured again; a reload discharges a pending release only
       with a measured reading that shows it. With nothing pending (a first list already
       empty and no earlier release still pending), red needs two readings in a row with
       Ollama's share at 0 and no device's free memory still moving. A failed reading kept
