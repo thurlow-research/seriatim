@@ -2789,7 +2789,10 @@ before S12. It is temporary.
         (`SERIATIM_PPE_COMPOSE_PROJECT`, which must match `^seriatim-ppe(-[a-z0-9]+)*$`, or
         the job fails). The job removes exactly the containers, then the networks, then the
         volumes whose `com.docker.compose.project` label equals that name, and fails if any
-        remain. It never loads a Compose file for the wipe: a promoted file could name an
+        remain. The containers also include any whose `org.seriatim.ppe.first-init-run`
+        label equals that name: the PPE's one-off first-init container has no Compose label,
+        and one cut short between create and start still holds the state volume (#297).
+        It never loads a Compose file for the wipe: a promoted file could name an
         unrelated volume explicitly (`name:`), and `-p` does not namespace explicit names.
       - **All PPE state lives in that project's volumes,** never in a host path, so the
         wipe needs no file deletion on the host.
@@ -3152,7 +3155,8 @@ command output, and never just says "tests pass".
       unstarted, by an `up` cut short between Docker's create and start, is removed by the
       next `up` or `purge`,
       by the id whose label and state were checked; one still running stops either, and a
-      container of that name whose label is not exactly the PPE's is never removed. `up`
+      container of that name whose label is not exactly the PPE's is never removed. A
+      `ppe` deployment's wipe also removes it, by that label (REQ-70, #297). `up`
       then starts the other containers it created with `compose start`, which makes none
       (with no other service, there is none), and node-a's last, by the container id it
       checked, never by a fresh lookup, so it stops if that container is gone or replaced,

@@ -184,11 +184,18 @@ jobs:
           [[ "$project" =~ ^seriatim-ppe(-[a-z0-9]+)*$ ]] \
             || { echo "::error::SERIATIM_PPE_COMPOSE_PROJECT is unset or not a seriatim-ppe project name"; exit 1; }
           label="com.docker.compose.project=$project"
+          # The one-off first-init container that tools/ppe_guard.py's `up` runs carries no
+          # Compose label, only this one, with the project as its value. One cut short
+          # between create and start is never removed by its `--rm`, and still holds the
+          # state volume, so the volume removal would fail (#297).
+          helper="org.seriatim.ppe.first-init-run=$project"
           # Each listing is captured on its own, so a failed docker call aborts the job
           # instead of looking like an empty list. Exact label match only; never a prune.
           list() {  # list <kind>: prints the ids of this project's <kind>, or fails
             case "$1" in
-              containers) docker ps -aq --no-trunc --filter "label=$label" ;;
+              containers)
+                { docker ps -aq --no-trunc --filter "label=$label" \
+                    && docker ps -aq --no-trunc --filter "label=$helper"; } | sort -u ;;
               networks)   docker network ls -q --no-trunc --filter "label=$label" ;;
               volumes)    docker volume ls -q --filter "label=$label" ;;
             esac
