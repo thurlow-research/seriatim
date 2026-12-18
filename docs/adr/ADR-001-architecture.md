@@ -152,7 +152,8 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
   run is silent only before its first token (the model load and the prompt read).
   Injected lines would change the bytes, NDJSON has no comment syntax, so every client
   would have to learn a made-up line, and a node that keeps saying "working" hides a
-  stuck model. Ollama's native API has no keep-alive for generation to pass through.
+  stuck model. Ollama's native API has no liveness record to pass through (its
+  `keep_alive` parameter only sets how long a model stays loaded).
   Clients that must wait long send `stream: true` (README, "Long requests").
 
 ### D5. The gateway is a thin router

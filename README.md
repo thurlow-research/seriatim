@@ -265,11 +265,15 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   loads and the prompt is read.
 - **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
   and a short one between chunks after that.
-- **With `stream: false`, nothing arrives until the whole answer is ready.** Allow up to
-  the machine's hold limit of silence (`SERIATIM_NODE_MAX_HOLD_S`, default 1800 s), or
-  expect a timeout in your client that Seriatim can neither see nor explain.
+- **With `stream: false`, nothing arrives until the whole answer is ready.** Allow a
+  little more than the machine's hold limit of silence (`SERIATIM_NODE_MAX_HOLD_S`,
+  default 1800 s), so that the limit's own error reaches you. If your client times out
+  first, Seriatim sees only a disconnect and cannot tell you the answer was still coming.
+  Anything else between you and the machine, a gateway included, needs a timeout at least
+  that long too.
 - **A thinking model can spend its whole reply on thinking.** A client that reads only
-  `content` then sees an empty answer, so read the thinking too.
+  `content` then sees an empty answer, so read the `thinking` field too (`message.thinking`
+  on `/api/chat`; on `/v1`, the response's reasoning field).
 
 ## What it does not do
 
