@@ -581,6 +581,40 @@ def test_a_model_found_by_the_red_re_check_is_measured_before_its_unload(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_a_failed_reading_at_the_red_re_check_stands_though_its_unload_is_refused(sdir):
+    """#342 round 2 F7, REQ-19a's exception: a model the red re-check lists is not unloaded
+    there and may leave on its own, so a failed reading of it is kept at once, though the
+    pass's unload of it is later refused (404) and it leaves before any reading."""
+    ollama = FakeOllama("llama3:8b")
+    capacity = FakeCapacity(ollama, gpu(2000, 0))
+    unavailable = {"source": "unavailable", "error": "capacity probe timed out"}
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(3)
+            assert r.light().light == "red"
+            ollama.loaded.append("qwen3:14b")
+            ollama.vram["qwen3:14b"] = 4000 * MIB
+            ollama.rejecting.add("qwen3:14b")
+            capacity.docs = [unavailable] * BASELINE_TRIES + [gpu(8000, 0)]
+
+            def gone() -> None:
+                refused = any(b and b["model"] == "qwen3:14b" for _, b in ollama.unloads())
+                if refused and "qwen3:14b" in ollama.loaded:
+                    ollama.loaded.remove("qwen3:14b")  # expired on its own
+
+            ollama.on_ps = gone
+            await r.time.advance(RECHECK_S + BASELINE_TRIES + UNLOAD_CONFIRM_S + 4)
+            why = f"{NO_BASELINE}: capacity probe timed out"
+            assert r.light() == Light(
+                "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
+            )
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
 def test_a_model_loaded_and_gone_inside_the_window_is_never_steady(sdir):
     """Self-review F1: with nothing pending, a model a local client loaded and dropped
     between two empty reads breaks the run of readings, and is measured when listed."""
