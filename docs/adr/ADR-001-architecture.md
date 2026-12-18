@@ -147,6 +147,13 @@ on. The local-only check (REQ-53) and the fail-closed exposure check (REQ-19) co
   it is a translation layer, which is a non-goal, and it changes the bytes.
 - **Re-serialising JSON.** It changes key order, whitespace and number formatting, and the
   result can't be audited on the wire.
+- **A heartbeat or "still working" signal on long requests** (#179). Streaming is the
+  liveness signal: Ollama streams every token, thinking included, so a healthy streamed
+  run is silent only before its first token (the model load and the prompt read).
+  Injected lines would change the bytes, NDJSON has no comment syntax, so every client
+  would have to learn a made-up line, and a node that keeps saying "working" hides a
+  stuck model. Ollama's native API has no keep-alive for generation to pass through.
+  Clients that must wait long send `stream: true` (README, "Long requests").
 
 ### D5. The gateway is a thin router
 

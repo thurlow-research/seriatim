@@ -216,6 +216,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - No `Access-Control-*` header appears on any sidecar response: not on Seriatim's own
     responses (errors, refusals, health), and not on Ollama's, from which every such header is
     removed. Seriatim serves no CORS (ruling S2-R7).
+  - **No heartbeat.** Seriatim MUST NOT add a keep-alive, "still working" or acknowledgement
+    line to a response. Streaming is the liveness signal: with `stream: true` every token is a
+    chunk forwarded at once, and a thinking model streams its thinking too. A heartbeat
+    was considered and rejected (#179; ADR-001 D4): it would change the bytes, NDJSON has
+    no comment syntax for one, and it would hide a stuck model behind a node that keeps
+    saying "working". README's "Long requests" section tells clients how to wait.
 
   *Tests:* H1–H5, S1–S3, P1, P3, P5; TD-slice-2 §8: A14.
 - **REQ-7. Options unchanged.** Seriatim MUST NOT re-serialise a body, add or remove a field, or

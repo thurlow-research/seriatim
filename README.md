@@ -257,6 +257,20 @@ request; earlier versions were verified while they were pinned:
 - 0.40.19, verified by the PPE until #198 moved the pin;
 - 0.40.21, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#198).
 
+## Long requests: how to wait
+
+Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #179).
+- **Send `stream: true` for anything that may run long.** Each token then arrives as it is
+  generated, so a healthy run is silent only before its first token, while the model
+  loads and the prompt is read.
+- **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
+  and a short one between chunks after that.
+- **With `stream: false`, nothing arrives until the whole answer is ready.** Allow up to
+  the machine's hold limit of silence (`SERIATIM_NODE_MAX_HOLD_S`, default 1800 s), or
+  expect a timeout in your client that Seriatim can neither see nor explain.
+- **A thinking model can spend its whole reply on thinking.** A client that reads only
+  `content` then sees an empty answer, so read the thinking too.
+
 ## What it does not do
 
 - **No queueing or scheduling.** Seriatim answers "busy" and lets the client decide when to
