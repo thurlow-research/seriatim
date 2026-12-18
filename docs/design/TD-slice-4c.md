@@ -291,8 +291,8 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 | light | when | `light_reason` |
 |---|---|---|
 | `green` | `offline` is false | null |
-| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded, or the list is empty but the GPU's release is not yet confirmed (the red row's rule) | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>`. An unconfirmed release is `unloading models` while the offline period's first confirmation pass is still open (or `slot stuck` while a slot is stuck, since stuck slots count as quiet and the unload runs), unless an earlier pass of the period already failed (an unload's 404, say): a recorded failure stands until the next pass records its own result, so it shows instead (#317 F1), except at the deadline: once the pass's 15 s window has closed while the pass is still in it (a read still out, or the pass sleeping between reads: `_confirm_by` stays set until `_unload_all` leaves the window), the light reads `unload failed: not confirmed within 15 s` at once, over any earlier failure, before the pass records a result (the deadline paragraph below, #318). That deadline reason comes from the open window, not from a recorded result: it lasts only until the pass leaves the window and records its own result, which then shows in its place (and may be the same text). The result a pass records on an unconfirmed release is `unload failed: GPU memory not confirmed free: <why>` at once for a reading that can't prove a release (`none`, `nvidia-smi` or another source) returned before the deadline; one returned at or after it is discarded, whatever its source. A `/api/ps` confirmation read that fails with no cut also records its own failure at once, whenever it fails, before the close, at it, or after it before the cut takes effect (`GET /api/ps: HTTP 500`, say, #331): the pass ends there and does not wait for the deadline. Otherwise, when the pass reaches the deadline, the window's close decides it, by whether the close cut the pass off (the deadline paragraph below): an `unavailable` reading, read again each `QUIET_POLL_S`, records its reason only if the close came in the sleep just after it; any other cut, during a `/api/ps` or GPU read or in the sleep after a nonempty list, records `not confirmed within 15 s`; and `still loaded after 15 s: <models>` is recorded only when the last list named a model and no cut came (that read answered after the close, or the sleep after it ended at the close); with no cut otherwise, a GPU reading returned at or after the close included (discarded, whatever its source), it records the `unavailable` reason if the pass ended in the sleep after one, else `not confirmed within 15 s`, a window that closed before the first confirmation read included. A recorded failure then stays through the retries until a later pass records its own result or confirms |
-| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and the GPU was then confirmed free (below): on macOS (`darwin`, any Mac, whatever the probe setting: Apple Silicon's unified memory is the supported hand-off; an Intel Mac, outside it, takes the same shortcut, so its red is no proof of a discrete GPU's release, #319) or with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` the empty list suffices, with no reading taken; otherwise a GPU reading after it must show the memory free, and until one does (`auto` finding no probe, a pinned `none`, an NVIDIA reading) the light stays yellow | null |
+| `yellow` | `offline` is true, and a slot is held, draining or stuck, or the models are not yet confirmed unloaded, or the list is empty but the GPU's release is not yet confirmed (the red row's rule) | `jobs finishing` (a slot held or draining), `slot stuck` (a stuck slot), `unloading models`, or `unload failed: <error>`. An unconfirmed release is `unloading models` while the offline period's first confirmation pass is still open (or `slot stuck` while a slot is stuck, since stuck slots count as quiet and the unload runs), unless an earlier pass of the period already failed (an unload's 404, say): a recorded failure stands until the next pass records its own result, so it shows instead (#317 F1), except at the deadline: once the pass's 15 s window has closed while the pass is still in it (a read still out, or the pass sleeping between reads: `_confirm_by` stays set until `_unload_all` leaves the window), the light reads `unload failed: not confirmed within 15 s` at once, over any earlier failure, before the pass records a result (the deadline paragraph below, #318). That deadline reason comes from the open window, not from a recorded result: it lasts only until the pass leaves the window and records its own result, which then shows in its place (and may be the same text). The result a pass records on an unconfirmed release is `unload failed: GPU memory not confirmed free: <why>` at once for a reading that can't prove a release (`none` or another source, an NVIDIA device whose Ollama share is unknown, or a failed baseline, #310) returned before the deadline; one returned at or after it is discarded, whatever its source. A `/api/ps` confirmation read that fails with no cut also records its own failure at once, whenever it fails, before the close, at it, or after it before the cut takes effect (`GET /api/ps: HTTP 500`, say, #331): the pass ends there and does not wait for the deadline. Otherwise, when the pass reaches the deadline, the window's close decides it, by whether the close cut the pass off (the deadline paragraph below): an `unavailable` reading, read again each `QUIET_POLL_S`, records its reason only if the close came in the sleep just after it; any other cut, during a `/api/ps` or GPU read or in the sleep after a nonempty list, records `not confirmed within 15 s`; and `still loaded after 15 s: <models>` is recorded only when the last list named a model and no cut came (that read answered after the close, or the sleep after it ended at the close); with no cut otherwise, a GPU reading returned at or after the close included (discarded, whatever its source), it records the `unavailable` reason if the pass ended in the sleep after one, else `not confirmed within 15 s`, a window that closed before the first confirmation read included. A recorded failure then stays through the retries until a later pass records its own result or confirms |
+| `red` | `offline` is true, every slot is free, a `/api/ps` read made during this offline period, after its unloads, listed nothing, and the GPU was then confirmed free (below): on macOS (`darwin`, any Mac, whatever the probe setting: Apple Silicon's unified memory is the supported hand-off; an Intel Mac, outside it, takes the same shortcut, so its red is no proof of a discrete GPU's release, #319) or with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only` the empty list suffices, with no reading taken; otherwise a GPU reading after it must show the memory free: `apple-metal`, or on NVIDIA the proof of release (below, #310); until one does (`auto` finding no probe, a pinned `none`, an NVIDIA reading short of the proof) the light stays yellow | null |
 
 `cleared_at` is the RFC 3339 time the light last turned red, and null otherwise.
 
@@ -321,7 +321,9 @@ rule with `ValueError`, so a state it writes is always one the next start can re
 2. While offline and not red: every `QUIET_POLL_S` (1 s) it asks `Gate.quiet()` (no slot
    held or draining, so a stuck slot does not block it; a new read-only method that
    expires drains as `slots()` does). Once quiet, it reads `/api/ps` and sends one unload
-   for each listed model, then reads `/api/ps` once a second. Ollama expires a runner
+   for each listed model, then reads `/api/ps` once a second. Before the unloads, when
+   the read listed a model, it measures the GPU for the release they will start (the
+   baseline, below, #310), as the red re-check does when its read lists one. Ollama expires a runner
    after the unload answers, so a model still listed is `unloading models` for up to
    `UNLOAD_CONFIRM_S` (15 s); empty within it,
    with the GPU then confirmed free (below): red. A model still listed after it, or any
@@ -372,12 +374,13 @@ completes uncut). From the close until the pass has left the window the light re
 failed: not confirmed within 15 s` (`_confirm_by` stays set until `_unload_all` leaves
 it). The pass then records its own result, decided by whether the close cut it off (#318).
 Cut off, it records `GPU memory not confirmed free: <why>` if the cut came in the sleep
-just after an `unavailable` GPU reading (`held` is reset before each read), and `not
+just after a GPU reading that is read again (`unavailable`, or a retryable NVIDIA
+reason: §2.3's proof; `held` is reset before each read), and `not
 confirmed within 15 s` for any other cut, even when the last list named a model, since a
 cut-off pass no longer knows that list holds. Not cut off (a read whose answer came at
 or after the close, before the cut took effect, or a sleep that ended at it), it records `still loaded after 15 s: <models>` if
-the last list named a model, the reading's reason if it ended in the sleep after an
-`unavailable` GPU reading, and `not confirmed within 15 s` otherwise: an empty answer, or
+the last list named a model, the reading's reason if it ended in the sleep after a GPU
+reading that is read again, and `not confirmed within 15 s` otherwise: an empty answer, or
 a GPU reading, that came after the close confirms nothing, and a window that closed
 before its first read confirms nothing either. The one exception is a `/api/ps` read that
 fails uncut: whenever its failure is delivered before the cancellation reaches the task,
@@ -419,19 +422,110 @@ shortcut is for Apple Silicon's unified memory, the only Mac SPEC §7.4 deploys.
 Mac, whose Apple probe reports `none` (TD-slice-4b M10), is outside the supported hand-off:
 as `darwin` it takes no reading, so it turns red on the empty list with no proof for a
 discrete GPU. That behaviour predates #313 and is left as it was, since there is no probe
-here to prove a release with on such a Mac (#317 F2). Anything else, an NVIDIA reading included, is no
-proof yet, and the light stays yellow: a reading from a source that can't prove it
-(`nvidia-smi`, `none` or another), returned before the deadline, fails the pass at once, so the GPU isn't probed every
-second through the window, while an `unavailable` one is read again. The proof of release on NVIDIA
-(a baseline that survives a runner expiring during the drain, a new allocation, and a
-reload after the scheduler's own recovery timeout: #306 F13, F18, F19) comes with #310.
-Decided: ship the light with red withheld on NVIDIA rather than a proof with known holes,
-because #306 is at `pr-size`'s limit and ruling A keeps the light yellow wherever the
-evidence is inconclusive; reply to overrule. Unconfirmed, the window goes on: `/api/ps`
+here to prove a release with on such a Mac (#317 F2). Any other source (`none`, or one this
+TD doesn't know) can't prove a release: returned before the deadline it fails the pass at
+once, so the GPU isn't probed every second through the window, while an `unavailable` one
+is read again.
+
+**The proof of release on NVIDIA** (#310; #306 F13, F18, F19). The pinned scheduler waits
+for a GPU's free memory to grow by more than 75% of the unloaded runner's estimated VRAM
+(`waitForVRAMRecovery`), and after its 5 s timeout loads anyway. The sidecar's rule is its
+own and stricter: free memory back by at least 80% of what Ollama held, per device and in
+total, with Ollama's measured share at 0, and no timeout that turns red.
+
+- **The baseline.** `_note_listed` takes a fresh reading before any unload whenever a
+  `/api/ps` read lists a model: the pass's first read, the red re-check's, or a
+  confirmation read with an entry (name and `size_vram`) the last measured listing lacked,
+  or any model after an empty read in the window. Each listing, a shrunken one too, is the
+  next one's reference, so a model back after leaving it is measured again; a same-size
+  reload with no empty read between is not told apart. On each device (by `uuid`) where
+  Ollama holds memory the target is free memory plus 80% of Ollama's share
+  (`free_plus_ollama`, or the `free_plus_ps` estimate, which may set a target but never
+  proves a release); a device where it holds nothing has no target, so another program's
+  allocation there holds nothing. The rest of the summed `size_vram`, capped at the memory
+  in use outside Ollama's processes, is memory no reading can place: a runner that expired
+  after the list was read still holds driver memory with a share of 0. With one model
+  holding VRAM it is the part credited to no Ollama process; with two or more it is all of
+  it, since the reading sums Ollama's memory per device, not per runner. On one device it
+  adds 80% of itself to that device's target; on two or more no reading can name its
+  device, so the baseline fails (`<n> MiB listed with no process holding it, on no device
+  the reading can name`). A reading that can't be judged (`unavailable`, a transition, a
+  device missing its index, `uuid`, free or total memory, or Ollama's share, or one of two
+  or more over its total, #342 F26) is taken again
+  `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) in all; one still failing, or a
+  `size_vram` that isn't a count, is a failed baseline.
+- **When a baseline is kept.** The pass's own good baseline always is, since a refused
+  model may still expire. Its failed one is kept once an unload may have started (accepted,
+  a 5xx, a timeout, a lost connection, or `online` cancelling while one is out); if Ollama
+  refuses every unload with a 4xx it is dropped and the next pass measures again. One
+  taken during the confirmation window or by the red re-check is kept at once, failed or
+  not, since that model isn't unloaded there. Such a measurement runs to its end past the
+  window's close (bounded by the probe's limits and `BASELINE_TRIES`), and a listing
+  answered at the close is measured too; the pass still fails (`not confirmed within 15 s`
+  or `still loaded`). Going online cancels it at once (`_period_changed`; a shutdown waits):
+  the model's release then stays unproved, a failed baseline (`a listed model's release
+  was not measured`) until the sidecar restarts. Going online during the measurement
+  before the pass's own unloads keeps nothing, since no unload was sent.
+- **One pending release,** kept across passes and offline periods until a reading proves
+  it. A later baseline merges in, the higher target standing per device, unless its
+  reading shows free memory alone at every pending target; only then is it replaced.
+  Ollama's share doesn't count there, as another runner's memory is no sign a departed
+  one's came back, and a reload alone discharges nothing (F19). Where that reading can't
+  show a pending target met even with Ollama's share there freed, the two releases can't
+  be told apart, so the later one's rise (its target less the free memory read) adds to
+  the pending target, up to the most free plus Ollama memory measured there (#342 F22);
+  the same holds for an allocation the proof's reading shows.
+- **The proof.** After the empty list a fresh reading must show Ollama's measured share at
+  0 on every device (otherwise `Ollama holds <n> MiB on device <i>`, F18). Such a share is
+  a runner loaded since the list was read, so free memory plus 80% of it joins the pending
+  release on its device, with nothing pending too. Devices are read one by one: one whose
+  share is unknown fails that pass at once, and only that pass (`Ollama's share of device
+  <i> unknown`), and sets
+  nothing, as in a transition. Decided: no failure until a restart for it, because one
+  failed process query would otherwise end every later proof, which an equally blind
+  transition does not; reply to overrule. An estimated share is read again (`device <i>'s
+  Ollama share only estimated from /api/ps`). Every device must be at its target (`<n> MiB
+  not yet back on device <i>`; `<n> MiB not shown back: Ollama listed it with no process
+  holding it` for the unplaced part, which may be back and taken by another program;
+  `device <i> not measured` if the reading lacks it). A proof clears the pending release
+  and the period's measured release, so a later re-check needs a new one; red follows.
+  Known limit (F18, option A pending the maintainer's reply on #310): a reading can't tell
+  whose memory came back, so another program freeing as much on the same device during
+  the driver's lag gives a red a few seconds early.
+- **A release measured in this offline period** (ruling A on #133). Red on NVIDIA needs a
+  good baseline with a target taken in the current offline period, since the GPU was last
+  shown free. With none (an empty first list, a restart while offline, only CPU-only
+  models, a release pending only from an earlier period, or nothing holding GPU memory
+  measured since the last red), the pass fails at once: `GPU memory not confirmed free: no
+  release measured: no model holding GPU memory was listed and measured since the node
+  went offline or the GPU was last shown free`. A runner may have expired just before, and
+  a driver can hold memory flat and return it in one step, so flat readings can't tell
+  that from an idle GPU. A model listed later in the period is measured and proved as
+  usual. The cost, accepted with the ruling: a node that goes offline with nothing loaded,
+  or restarts offline, stays yellow with the reason shown. Decided: no settle timer,
+  because ruling A turned one down (option B) and a longer flat run still allows a false
+  red; reply to overrule.
+- **A failed baseline** proves nothing: the light stays yellow with `GPU memory not
+  confirmed free: no reading before the unload: <why>` until the sidecar restarts. No
+  reading is taken after the empty list, and a later baseline merged with it stays failed;
+  the passes still read `/api/ps`, unload and confirm the list. Decided: no recovery short
+  of a restart, because ruling A keeps the light yellow wherever the evidence is
+  inconclusive, and any later reading may already include part of the release; reply to
+  overrule. The cost is false yellows: two listed models holding VRAM leave all their
+  `size_vram` unplaced, which one GPU rarely meets and two GPUs fail. Nor can a release
+  on one device show that another, where nothing listed held memory, isn't still holding
+  an expired runner's; like a runner that exits while online, that is outside what
+  `/api/ps` and the reading see. Counting Ollama's runner processes per device would let
+  each listed model be credited: a follow-up, as it changes the status contract.
+
+Unconfirmed, the window goes on: `/api/ps`
 and the GPU are read again each `QUIET_POLL_S` until the 15 s close, and then the pass
 records the result the deadline paragraph gives: `unload failed: GPU memory not confirmed
-free: <why>` if the close came in the sleep just after an `unavailable` reading, `not
-confirmed within 15 s` if it cut off a later read or any other sleep, and `still loaded
+free: <why>` if the close came in the sleep just after a GPU reading that is read again
+(`unavailable`, a transition, an estimated share, Ollama holding memory, or memory not yet
+back or not shown back: that reading's reason stands, since it was complete; a reading the
+close cuts off gives none), `not confirmed within 15 s` if it cut off a later read or any
+other sleep, and `still loaded
 after 15 s: <models>` only for a list that named a model with no cut, and `not confirmed
 within 15 s` for any other uncut close, including one whose GPU reading, of any source,
 returned at or after the deadline and was discarded, and one whose window closed before
@@ -719,7 +813,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: an NVIDIA reading, `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13; the NVIDIA proof is #310); a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); on NVIDIA (#310) red only once a reading after the empty list proves a release measured in the period by §2.3's rule, with a test for each case it lists: yellow for a runner expired before the baseline, no release measured (an empty first list, a restart, a pending release from an earlier period, CPU-only models), a new allocation after the list empties, reloads and changed listings (measured again), models listed in the window or by the re-check (measured and kept), `online` cutting a measurement or an unload off, estimated shares, failed baselines (until a restart), unplaced memory, and one runner's share covering another's; red for a confirmed release, a reload whose reading shows the earlier target, and a measured unload after a failed baseline Ollama refused (4xx). A GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS or with `cpu-only`, the empty read alone); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
@@ -819,8 +913,8 @@ REQ-19a's SPEC text for the re-check. S4c-2c (#237) then carries the rest above.
 - **The switch's 200 carries the light read at its commit point** (#306 F8), before the
   unloader can run, so a fresh `offline` answers yellow (§5) even on a node that reaches
   red at once.
-- **Red is withheld on NVIDIA until #310** (#306 F13, F18, F19; §2.3): the proof of release
-  moves to its own PR, since this one is at `pr-size`'s limit.
+- **The NVIDIA proof of release was #310** (#306 F13, F18, F19; §2.3): S4c-3c withheld
+  red on NVIDIA, since its PR was at `pr-size`'s limit; S4c-3c-2 (#310) added the proof.
 - **`SERIATIM_NODE_UNLOAD_RECHECK_S` was S4c-3d** (#306 F7): `pr-size` left no room for
   the setting's files, so S4c-3c re-checked every 30 s as a constant; S4c-3d (#308) made
   it the setting, which the lifespan sets on the switch (§6).

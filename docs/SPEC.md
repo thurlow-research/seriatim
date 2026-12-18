@@ -906,9 +906,33 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       setting (#319). Nor is
       NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU: it stays yellow, and
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
-      supported hand-off. On an NVIDIA node the proof comes with #310; until then the
-      light stays yellow, `unload failed: GPU memory not confirmed free: <why>`, retried as
-      above, and the operator judges from `free_bytes`. While the first confirmation is
+      supported hand-off. On an NVIDIA node the proof is Seriatim's own recovery rule
+      (#310), stricter than the pinned scheduler's (growth over 75%, then it loads anyway
+      after 5 s). While the models are listed, before their unloads, the sidecar measures
+      each device's free memory and Ollama's share and reads the models' `size_vram`. Red
+      needs a reading after the empty list with Ollama's measured share at 0 on every
+      device (any share is a new allocation, whose release then joins the pending one; an
+      estimate from `/api/ps` proves nothing), and free memory back by at least 80% of what
+      Ollama held on each device, `size_vram` no process held included (a reading can't
+      tell whose memory came back, so another program's coincident release can give an
+      early red: #342 F18, pending the maintainer on #310). Such memory that
+      can't be placed on one device fails the measurement, as does, on two or more, a
+      device that keeps reading more than its total (#342 F26). A pending release is kept across
+      passes and offline periods until free memory alone proves it, and a later release
+      on a device where it isn't shown adds to its target (#342 F22); a model listed
+      later (during the confirmation window, by the red re-check, or reloaded) is measured
+      too. Red also needs a release measured in the current offline period since the GPU
+      was last shown free: with none (an empty first list, a restart while offline, only
+      CPU-only models) the light stays yellow, `GPU memory not confirmed free: no release
+      measured: …`, since flat readings can't tell an idle GPU from a driver still holding
+      an exited runner's memory. A failed measurement proves nothing once an unload that
+      may have started went out (one Ollama refused with a 4xx started nothing), at once if
+      taken in the window or by the re-check, whose model isn't unloaded there, or if
+      `online` cut it off: the light stays yellow (`GPU memory not confirmed free: no
+      reading before the unload: <why>`, `… a listed model's release was not measured`, or
+      the unplaced memory's reason) until the sidecar restarts. TD-slice-4c §2.3 has the rule.
+      Until proved the light stays yellow, `unload failed: GPU memory not confirmed free:
+      <why>`, retried as above (TD-slice-4c §2.3). While the first confirmation is
       still open the reason is `unloading models`, or `slot stuck` while a slot is stuck,
       or an earlier pass's failure if this offline period already had one (a 404 below,
       say), which shows ahead of `slot stuck`, until this pass's own result replaces it. Once this pass's 15 s window closes while the pass is still in it (a read
@@ -916,16 +940,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       confirmed within 15 s` at once, in place of any of these, until the pass leaves the
       window and records its own result, which then shows (#318). The pass records `GPU
       memory not confirmed free` at once for a reading that can't prove a release (`none`,
-      `nvidia-smi`) if it returns before the deadline; one returned at or after it is
+      an NVIDIA device whose Ollama share is unknown, a failed baseline, no release
+      measured in this period) if it returns
+      before the deadline; one returned at or after it is
       discarded, whatever its source. Otherwise the close decides, by whether it cut the
       pass off. Cut off,
-      the pass records an `unavailable` reading's reason (taken again each second) only if
-      the cut came in the wait just after that reading, and `not confirmed within 15 s`
+      the pass records the reason of a reading taken again each second (`unavailable`, a
+      transition, an estimated share, Ollama holding memory, memory not yet back or not
+      shown back) only if the cut came in the wait just after that reading, and `not confirmed within 15 s`
       for any other cut: during a read, or in the wait after a list that named a model.
       Not cut off (a read whose answer came at or after the close, before the cut took
       effect, or a wait that ended at it), it records `still loaded after 15 s: <models>` if the last
-      list named a model, the `unavailable` reading's reason if it ended in the wait after
-      one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
+      list named a model, such a reading's reason if it ended in the wait after one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
       the close (discarded, whatever its source) and a window that closed before its
       first read included. The one exception: a list read that fails without being cut
       off, before the close, at it, or after it before the cut took effect, ends the pass
