@@ -116,18 +116,19 @@ NO_PROBE_FOUND = (
 
 NO_BASELINE = "no reading before the unload"
 UNKNOWN_SHARE = "Ollama's share of device"
+# Ruling A on #133, as the overseer applied it to #342's F1 and F10: red needs a release
+# measured in this offline period. Flat readings with nothing listed can't tell a driver
+# still holding an exited runner's memory from an idle GPU.
+NO_RELEASE = "no release measured: no model was listed and measured since the node went offline"
+UNPLACED = "listed with no process holding it, on no device the reading can name"
 # Reasons no later reading in the window can change: the pass fails at once on them.
-FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE)
+FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE, NO_RELEASE, UNPLACED)
 ESTIMATED = "share only estimated from /api/ps"
-STILL_RETURNING = "memory may still be returning"
 UNATTRIBUTED = "not shown back: Ollama listed it with no process holding it"
 # Seriatim's recovery rule (TD-slice-4c §2.3, #306 F13, #342 F6): free memory has risen by
 # at least 80% of what the unloaded runner held. It is stricter than the pinned build's own
 # `waitForVRAMRecovery` (aggregate growth over 75%, then it loads anyway after its timeout).
 RECOVERED_SHARE = (4, 5)
-# With no release pending, two readings in a row whose free memory moved by less than this on
-# every device show that nothing is still being returned (#310).
-RETURN_NOISE = 64 * MIB
 # A reading before the unloads that fails is taken again, `QUIET_POLL_S` apart, up to this
 # many times in all: nothing is released until the unloads go out (self-review F4).
 BASELINE_TRIES = 3
@@ -184,8 +185,8 @@ def _share(n: int) -> int:
 def gpu_held(doc: dict[str, object]) -> Devices | str | None:
     """A capacity reading taken after the empty list (TD-slice-4c §2.3; ruling A on #133:
     red needs proof): None when there is nothing to wait for, the reason when it can't
-    prove a release, or an NVIDIA reading's devices, for `gpu_recovered` or the steady
-    check. Apple's unified memory has nothing to wait for. `none` is no evidence of a node
+    prove a release, or an NVIDIA reading's devices, for `gpu_recovered`.
+    Apple's unified memory has nothing to wait for. `none` is no evidence of a node
     without a GPU (#313), so it stays yellow: with no warning it is `auto` finding no probe,
     which a discrete GPU whose tool is missing reads the same, or a pinned `none`, which
     turns the probe off on a node that may still have a GPU (#317 F2); with one it is a
@@ -236,31 +237,34 @@ class Baseline:
         return Baseline(devices, max(self.total, new.total))
 
     def discharged(self, devices: Devices) -> bool:
-        """A reading taken while models are listed shows this release done (#310, #306 F19):
-        on each device, and in total, free memory plus Ollama's share reaches its target.
-        A reload alone proves nothing: after its 5 s recovery timeout the pinned scheduler
-        loads on whatever memory is free."""
+        """A reading taken while models are listed shows this release done (#310): on each
+        device, and in total, free memory alone reaches its target. Ollama's share is not
+        counted: another listed runner's memory is no evidence that a departed one's came
+        back (#342 F14). A reload alone proves nothing (#306 F19): after its 5 s recovery
+        timeout the pinned scheduler loads on whatever memory is free."""
         if self.error is not None:
             return False
         for uuid, (_, target) in self.devices.items():
             got = devices.get(uuid)
-            if got is None or got[1] + got[3] < target:
+            if got is None or got[1] < target:
                 return False
-        return sum(d[1] + d[3] for d in devices.values()) >= self.total
+        return sum(d[1] for d in devices.values()) >= self.total
 
 
-def gpu_baseline(devices: Devices | str, size_vram: int | None) -> Baseline:
-    """The release an unload is about to start, measured while its models are listed
-    (#310): on each device where Ollama holds memory, free memory plus 80% of its share. A
-    device where Ollama holds nothing gets no target of its own, so another program's
-    allocation there can't hold the light (F2). The total catches a runner that expired
-    before the reading, whose share already reads 0 while the driver may still hold its
-    memory (#306 F13): only the part of `/api/ps`'s summed `size_vram` the reading credits
-    to no Ollama process, capped at the memory then in use outside Ollama's processes, is
-    waited for there, as free memory plus 80% of that part over the devices' summed free
-    memory and their targets. With none (`size_vram` all credited, or 0 for a CPU-only
-    model), there is no total target, so another program's allocation can't hold the
-    light through it either (#342 F4)."""
+def gpu_baseline(devices: Devices | str, size_vram: int | None, models: int = 1) -> Baseline:
+    """The release an unload is about to start, measured while its `models` (those `/api/ps`
+    lists with VRAM) are listed (#310): on each device where Ollama holds memory, free memory
+    plus 80% of its share. A device where Ollama holds nothing gets no target of its own, so
+    another program's allocation there can't hold the light. The rest of `/api/ps`'s summed
+    `size_vram` catches a runner that expired before the reading, whose share already reads
+    0 while the driver may still hold its memory (#306 F13), capped at the memory then in
+    use outside Ollama's processes. With one such model it is what the reading credits to
+    no Ollama process; with two or more all of it, since one runner's measured overhead can
+    cover another's missing share (#342 F4). On one device it is waited for there, as a
+    total target. On two or more the reading can't name the device that holds it, so no
+    reading can prove its release (#342 F2): the baseline fails, and stays yellow until the
+    sidecar restarts. With none left (all credited, or 0 for a CPU-only model) there is no
+    total target, so another program's allocation can't hold the light through it."""
     if isinstance(devices, str):
         why = devices.removeprefix(f"{GPU_NOT_CONFIRMED}: ")
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {why}")
@@ -269,9 +273,11 @@ def gpu_baseline(devices: Devices | str, size_vram: int | None) -> Baseline:
     targets = {u: (d[0], d[1] + _share(d[3])) for u, d in devices.items() if d[3] > 0}
     credited = sum(d[3] for d in devices.values())
     elsewhere = sum(d[2] - d[1] - d[3] for d in devices.values())
-    unseen = max(min(size_vram - credited, elsewhere), 0)
+    unseen = max(min(size_vram - (credited if models < 2 else 0), elsewhere), 0)
     if unseen == 0:
         return Baseline(targets)
+    if len(devices) > 1:
+        return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {_mib(unseen)} MiB {UNPLACED}")
     free = sum(d[1] for d in devices.values()) + sum(_share(d[3]) for d in devices.values())
     return Baseline(targets, free + _share(unseen))
 
@@ -298,17 +304,11 @@ def gpu_recovered(base: Baseline, devices: Devices) -> str | None:
     return None
 
 
-def gpu_steady(before: Devices | None, now: Devices) -> str | None:
-    """With no release pending (a first list already empty), the evidence that nothing is
-    still being returned (#310): a reading before this one, in the same window, on the
-    same devices, and no device's free memory moved by `RETURN_NOISE` or more since, up or
-    down: a drop is an allocation, perhaps a runner that has come and gone."""
-    if before is None or before.keys() != now.keys():
-        return f"{GPU_NOT_CONFIRMED}: {STILL_RETURNING}"
-    for uuid, (index, free, _, _) in now.items():
-        if abs(free - before[uuid][1]) >= RETURN_NOISE:
-            return f"{GPU_NOT_CONFIRMED}: {STILL_RETURNING} on device {index}"
-    return None
+def gpu_allocated(devices: Devices) -> Baseline:
+    """A new allocation a reading after the empty list shows (#342 F11): Ollama's share on a
+    device there is a runner loaded since, which may exit before the next listing with its
+    memory still held. Each such device must get free memory plus 80% of it back."""
+    return Baseline({u: (d[0], d[1] + _share(d[3])) for u, d in devices.items() if d[3] > 0})
 
 
 class UnloadError(Exception):
@@ -391,10 +391,14 @@ class AdminSwitch:
         self._logged_error: str | None = None
         self._confirm_by: float | None = None  # the confirmation window's end, while open
         # The GPU release pending since an unload (#310): kept across passes and offline
-        # periods until a reading proves it, and the steady check's last reading.
+        # periods until a reading proves it, and the offline period whose listing it last
+        # measured: red needs one of the current period (#342 F1, F10).
         self._pending: Baseline | None = None
-        self._before: Devices | None = None
+        self._measured_in: int | None = None
         self._ps_vram: int | None = None  # the last `/api/ps` read's summed size_vram
+        self._ps_models = 0  # how many models it listed with VRAM (#342 F4)
+        # The last read's (name, size_vram) entries (#342 F13), None when a size is missing.
+        self._ps_listing: frozenset[tuple[str, int]] | None = None
         self._measuring: anyio.CancelScope | None = None  # a confirmation read's measurement
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
@@ -720,10 +724,8 @@ class AdminSwitch:
         # On macOS, or with `cpu-only`, `_gpu_free` takes no reading (#313, #317 F2).
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
-        self._before = None  # the steady check compares readings of this window only
-        last = set(names)  # the most recent listing, which the last measurement covered
+        last = self._ps_listing  # the most recent listing, which the last measurement covered
         emptied = False  # an empty read in this window since the last measurement
-        vram = self._ps_vram  # the summed `size_vram` at the last measurement
         listed: list[str] = []
         held: str | None = None
         try:
@@ -734,16 +736,16 @@ class AdminSwitch:
                     if self._clock() >= deadline:
                         break
                     if listed:
-                        self._before = None  # the steady check needs readings in a row
-                        if emptied or self._ps_vram != vram or not set(listed) <= last:
+                        now = self._ps_listing
+                        if emptied or now is None or last is None or not now <= last:
                             # Loaded since the last listing: measure its release too
                             # (self-review F1), and again for a model back after another
                             # was listed in its place (#342 round 2 F3), or a same-name
                             # reload seen after an empty read or by its changed `size_vram`
-                            # (#342 F3). Not unloaded here, it may leave at any time, so
+                            # (#342 F3), though the listing's summed size is unchanged
+                            # (#342 F13). Not unloaded here, it may leave at any time, so
                             # the measurement stands at once.
-                            last = set(listed)
-                            emptied, vram = False, self._ps_vram
+                            last, emptied = now, False
                             self._hold(await self._measure_in_window())
                     else:
                         emptied = True
@@ -787,36 +789,44 @@ class AdminSwitch:
     async def _note_listed(self) -> Baseline | None:
         """A read listed models: before their unload, measure the release it will start
         (#310), and return the pending release this measurement makes, for `_hold`. A
-        pending release that this reading shows done (with Ollama's share measured, not
-        estimated: #342 F8) is replaced; otherwise the new one merges in, so neither a
-        model whose unload was sent and may still be freeing (#306 F2) nor a same-name
-        reload (#306 F19) discharges an earlier obligation. None when nothing is measured:
-        no sampler or a source with no release to prove, or a failed baseline already
-        pending, which no later reading can change until a restart (#342 F9)."""
+        pending release that this reading shows done by free memory alone (#342 F14) is
+        replaced; otherwise the new one merges in, so neither a model whose unload was sent
+        and may still be freeing (#306 F2) nor a same-name reload (#306 F19), nor another
+        runner's share, discharges an earlier obligation. A good measurement marks this
+        offline period as measured (`_gpu_free`). A measurement that going online cuts off
+        leaves a release no reading saw, which may expire with its memory held before the
+        next listing, so it holds a failed baseline (#342 F10). None when nothing is
+        measured: no sampler or a source with no release to prove, or a failed baseline
+        already pending, which no later reading can change until a restart (#342 F9)."""
         if not self._measures():
             return None
         pending = self._pending
         if pending is not None and pending.error is not None:
             return None
-        for attempt in range(BASELINE_TRIES):
-            if attempt:
-                await self._sleep(QUIET_POLL_S)
-            doc = await self._fresh()
-            source = doc.get("source")
-            if source != "nvidia-smi" and source != "unavailable":
-                return None  # no release to prove: `gpu_held` judges these sources alone
-            devices = (
-                _read_devices(doc, estimate=True)
-                if source == "nvidia-smi"
-                else str(doc.get("error"))
-            )
-            if not isinstance(devices, str):
-                break
-        base = gpu_baseline(devices, self._ps_vram)
-        if pending is None:
-            return base
-        measured = _read_devices(doc) if source == "nvidia-smi" else None
-        if isinstance(measured, dict) and pending.discharged(measured):
+        size_vram, models = self._ps_vram, self._ps_models
+        try:
+            for attempt in range(BASELINE_TRIES):
+                if attempt:
+                    await self._sleep(QUIET_POLL_S)
+                doc = await self._fresh()
+                source = doc.get("source")
+                if source != "nvidia-smi" and source != "unavailable":
+                    return None  # no release to prove: `gpu_held` judges these sources alone
+                devices = (
+                    _read_devices(doc, estimate=True)
+                    if source == "nvidia-smi"
+                    else str(doc.get("error"))
+                )
+                if not isinstance(devices, str):
+                    break
+        except anyio.get_cancelled_exc_class():
+            cut = Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: cut off by going online")
+            self._pending = (pending or Baseline({})).merged(cut)
+            raise
+        base = gpu_baseline(devices, size_vram, models)
+        if base.error is None:
+            self._measured_in = self._period
+        if pending is None or (not isinstance(devices, str) and pending.discharged(devices)):
             return base
         return pending.merged(base)
 
@@ -825,8 +835,8 @@ class AdminSwitch:
         end (#342 round 2 F6): cut off, the model's release would be seen but never measured,
         and a later empty list could turn red while it still holds memory. The reading runs
         to its end, bounded by the probe's own limits and `BASELINE_TRIES`, and the window
-        then reports its failure. Going online cancels it (`_period_changed`), and nothing is
-        kept: no unload of that model was sent. None when cancelled."""
+        then reports its failure. Going online cancels it (`_period_changed`); `_note_listed`
+        then holds a failed baseline (#342 F10). None when cancelled."""
         with anyio.CancelScope(shield=True) as scope:
             self._measuring = scope
             try:
@@ -841,22 +851,29 @@ class AdminSwitch:
 
     async def _gpu_free(self) -> str | None:
         """After the empty list, a fresh reading judged by `gpu_held`, then, on NVIDIA, by
-        `gpu_recovered` against the pending release, or with none pending by `gpu_steady`
-        (#310). A failed baseline proves nothing until the sidecar restarts (ruling A on
-        #133). None when no reading is taken (`_measures`)."""
+        `gpu_recovered` against the pending release (#310). Red needs a release measured in
+        this offline period (ruling A on #133; #342 F1, F10): with none, an NVIDIA reading
+        fails the pass, since flat readings can't tell an idle GPU from a driver holding an exited
+        runner's memory. A failed baseline proves nothing until the sidecar restarts. A
+        share Ollama holds now is a runner loaded since the empty list, and its release is
+        added to the pending one (#342 F11). None when no reading is taken (`_measures`)."""
         if not self._measures():
             return None
         base = self._pending
         if base is not None and base.error is not None:
             return base.error
-        held = gpu_held(await self._fresh())
-        if held is None or isinstance(held, str):
-            self._before = None  # the steady check needs readings in a row (self-review F1)
+        doc = await self._fresh()
+        held = gpu_held(doc)
+        if held is None:
+            return None
+        if isinstance(held, str):
+            seen = _read_devices(doc, estimate=True) if doc.get("source") == "nvidia-smi" else None
+            if base is not None and isinstance(seen, dict):
+                self._pending = base.merged(gpu_allocated(seen))
             return held
-        if base is not None:
-            return gpu_recovered(base, held)
-        before, self._before = self._before, held
-        return gpu_steady(before, held)
+        if base is None or self._measured_in != self._period:
+            return f"{GPU_NOT_CONFIRMED}: {NO_RELEASE}"
+        return gpu_recovered(base, held)
 
     async def _call(self, method: str, path: str, body: dict[str, object] | None) -> httpx.Response:
         """One of the sidecar's own calls, bounded as a whole by `UNLOAD_TIMEOUT_S` (httpx's timeout
@@ -903,7 +920,10 @@ class AdminSwitch:
             # The release a baseline waits for in total (#310); unknown unless every entry
             # gives it as a count.
             vram = [m.get("size_vram") for m in models]
-            self._ps_vram = sum(vram) if all(_count(v) for v in vram) else None
+            known = all(_count(v) for v in vram)
+            self._ps_vram = sum(vram) if known else None
+            self._ps_models = sum(1 for v in vram if not _count(v) or v > 0)
+            self._ps_listing = frozenset(zip(names, vram, strict=True)) if known else None
             return names
         except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209
             raise UnloadError("GET /api/ps: unreadable body") from e

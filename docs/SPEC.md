@@ -904,21 +904,31 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `size_vram`, trying a failed reading up to three times; red needs a reading after
       the empty list with Ollama's measured share at 0 on every device (any share is a new
       allocation; an estimate proves nothing) and free memory risen by at least 80% of
-      that share on each device where Ollama held memory, and in total by 80% of the part
-      of the summed `size_vram` no Ollama process held at the reading (capped at the
-      memory then in use outside Ollama; none, no total target). A pending release is
+      that share on each device where Ollama held memory, and in total by 80% of the
+      summed `size_vram` no reading could place (capped at the memory then in use outside
+      Ollama): with one model holding VRAM listed, the part no Ollama process held; with
+      two or more, all of it, since one runner's overhead can cover another's missing share;
+      none, no total target. On two or more GPUs such memory can't be placed on a device,
+      so the measurement fails (`<n> MiB listed with no process holding it, on no device
+      the reading can name`). A share Ollama holds after the empty list is a runner loaded
+      since, and its release joins the pending one. A pending release is
       kept across passes and offline periods until a reading proves it; one measured for
       a model listed by the red re-check or during the confirmation window is kept at
       once, a failed one too: such a model is not unloaded there and may leave on its own
       at any time. That reading runs to its end though the window closes meanwhile (the
-      window then reports its failure); going online cancels it. Before an unload, a
+      window then reports its failure); going online cancels it, and a measurement it
+      cuts off fails (`no reading before the unload: cut off by going online`). Before an
+      unload, a
       failed reading counts only once an unload that may have started went out (one
       Ollama refused with a 4xx started nothing). A model listed again after another was
       listed in its place, or reloaded under the same name after an empty read or with a
-      changed `size_vram`, is measured again; a reload discharges a pending release only
-      with a measured reading that shows it. With nothing pending (a first list already
-      empty and no earlier release still pending), red needs two readings in a row with
-      Ollama's share at 0 and no device's free memory still moving. A failed reading kept
+      changed `size_vram` (the summed size unchanged included), is measured again; a later
+      measurement discharges a pending release only when free memory alone, not counting
+      Ollama's share, meets it. Red needs a release measured in the current offline
+      period: with none (a first list already empty, a sidecar restarted offline, or a
+      release pending only from an earlier period), the light stays yellow, `GPU memory not
+      confirmed free: no release measured: …`, since flat readings can't tell an idle GPU
+      from a driver still holding an exited runner's memory. A failed reading kept
       pending proves nothing: the light stays yellow, `GPU memory not confirmed free: no
       reading before the unload: <why>`, until the sidecar restarts, and the unloader
       takes no GPU reading until then (`/seriatim/status` still reports capacity).
@@ -931,17 +941,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       confirmed within 15 s` at once, in place of any of these, until the pass leaves the
       window and records its own result, which then shows (#318). The pass records `GPU
       memory not confirmed free` at once for a reading that can't prove a release (`none`,
-      an NVIDIA device whose Ollama share is unknown, a failed baseline) if it returns
+      an NVIDIA device whose Ollama share is unknown, a failed baseline, no release
+      measured in this period) if it returns
       before the deadline; one returned at or after it is
       discarded, whatever its source. Otherwise the close decides, by whether it cut the
       pass off. Cut off,
-      the pass records an `unavailable` reading's reason (taken again each second) only if
-      the cut came in the wait just after that reading, and `not confirmed within 15 s`
+      the pass records the reason of a reading taken again each second (`unavailable`, a
+      transition, an estimated share, Ollama holding memory, memory not yet back or not
+      shown back) only if the cut came in the wait just after that reading, and `not confirmed within 15 s`
       for any other cut: during a read, or in the wait after a list that named a model.
       Not cut off (a read whose answer came at or after the close, before the cut took
       effect, or a wait that ended at it), it records `still loaded after 15 s: <models>` if the last
-      list named a model, the `unavailable` reading's reason if it ended in the wait after
-      one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
+      list named a model, such a reading's reason if it ended in the wait after one, and `not confirmed within 15 s` otherwise, a GPU reading returned at or after
       the close (discarded, whatever its source) and a window that closed before its
       first read included. The one exception: a list read that fails without being cut
       off, before the close, at it, or after it before the cut took effect, ends the pass

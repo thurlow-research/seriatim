@@ -27,16 +27,17 @@ from seriatim_node.admin import (
     ESTIMATED,
     NO_BASELINE,
     NO_PROBE_FOUND,
+    NO_RELEASE,
     NOT_CONFIRMED,
-    RETURN_NOISE,
     UNATTRIBUTED,
     UNLOAD_CONFIRM_S,
+    UNPLACED,
     AdminSwitch,
     Light,
+    gpu_allocated,
     gpu_baseline,
     gpu_held,
     gpu_recovered,
-    gpu_steady,
 )
 from seriatim_node.gate import Gate, Lease
 
@@ -472,36 +473,44 @@ def test_a_runner_expired_before_the_baseline_is_still_waited_for(sdir):
 
 
 @pytest.mark.td("AS23")
-def test_an_already_empty_first_list_waits_until_nothing_is_returning(sdir):
-    """Nothing listed, so no baseline: a runner may have expired just before. Red needs two
-    readings in a row with no rise of `RETURN_NOISE` in free memory, and Ollama's share 0."""
+def test_an_already_empty_first_list_is_never_red_on_nvidia(sdir):
+    """#342 F1: nothing listed, so no release measured in this offline period. A runner may
+    have expired just before, its memory held flat by the driver and then returned in one
+    step; flat readings can't tell that from an idle GPU, so the light stays yellow, before
+    the step and after it (ruling A on #133)."""
     ollama = FakeOllama()
-    capacity = FakeCapacity(ollama, gpu(2000, 0), gpu(4000, 0), gpu(6000, 0))
+    capacity = FakeCapacity(ollama, gpu(2000, 0), gpu(2000, 0), gpu(2000, 0), gpu(8000, 0))
+    why = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
-            await r.time.advance(2.5)
-            assert r.light() == Light("yellow", "unloading models", None)
-            await r.time.advance(1)
-            assert r.light().light == "red"  # 6,000 then 6,000: nothing still returning
-            assert len(capacity.ps_reads_at) == 4
+            await r.time.advance(2)
+            assert r.light() == Light("yellow", why, None)
+            await r.time.advance(120)  # the retries read the GPU again: flat, then the step
+            assert r.light() == Light("yellow", why, None)
+            assert len(capacity.ps_reads_at) >= 4
 
     run(main)
 
 
 @pytest.mark.td("AS23")
-def test_an_already_empty_first_list_still_returning_stays_yellow(sdir):
+def test_a_model_measured_after_an_empty_first_list_can_turn_red(sdir):
+    """#342 F1: the period's first list is empty, a local client then loads a model, and the
+    retry measures and unloads it: that release, proved, turns the light red."""
     ollama = FakeOllama()
-    docs = [gpu(1000 + 100 * i, 0) for i in range(40)]  # 100 MiB more each second
-    capacity = FakeCapacity(ollama, *docs)
+    capacity = FakeCapacity(ollama, gpu(2000, 0))
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
-            await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            why = "unload failed: GPU memory not confirmed free: memory may still be returning"
-            assert r.light() == Light("yellow", f"{why} on device 0", None)
+            await r.time.advance(2)
+            assert r.light().reason == f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
+            ollama.loaded.append("llama3:8b")
+            ollama.vram["llama3:8b"] = 6000 * MIB
+            capacity.docs = [gpu(2000, 6000), gpu(6800, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
 
     run(main)
 
@@ -615,9 +624,9 @@ def test_a_failed_reading_at_the_red_re_check_stands_though_its_unload_is_refuse
 
 
 @pytest.mark.td("AS23")
-def test_a_model_loaded_and_gone_inside_the_window_is_never_steady(sdir):
+def test_a_model_loaded_and_gone_between_empty_reads_is_measured(sdir):
     """Self-review F1: with nothing pending, a model a local client loaded and dropped
-    between two empty reads breaks the run of readings, and is measured when listed."""
+    between two empty reads is measured when listed, and its release waited for."""
     ollama = FakeOllama()
     capacity = FakeCapacity(ollama, gpu(8000, 0))
     reads: list[int] = []
@@ -638,7 +647,10 @@ def test_a_model_loaded_and_gone_inside_the_window_is_never_steady(sdir):
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             assert r.light() == Light("yellow", not_back(2400, ON_0), None)
-            assert capacity.ps_reads_at[:2] == [2, 3]  # the steady check, then x measured
+            assert capacity.ps_reads_at[:2] == [
+                2,
+                3,
+            ]  # the first empty read's reading, then x measured
 
     run(main)
 
@@ -711,9 +723,20 @@ def test_a_pending_release_carries_into_a_period_whose_first_list_is_empty(sdir)
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             await r.sw.set_online("ops")
-            await r.sw.set_offline(None, "ops")  # nothing listed now: the target stands
+            await r.sw.set_offline(None, "ops")  # nothing listed now: no release measured
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+            none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
+            assert r.light() == Light("yellow", none, None)
+            # #342 F10: the old target met proves nothing of what ran while online.
+            capacity.docs = [gpu(6800, 0)]
+            await r.time.advance(60)
+            assert r.light() == Light("yellow", none, None)
+            # A model measured in this period: the old target still stands beside its own.
+            ollama.loaded.append("m")
+            ollama.vram["m"] = 1000 * MIB
+            capacity.docs = [gpu(2000, 1000), gpu(2800, 0)]
+            await r.time.advance(60)
+            assert r.light() == Light("yellow", not_back(4000, ON_0), None)
             capacity.docs = [gpu(6800, 0)]
             await r.time.advance(60)
             assert r.light().light == "red"
@@ -850,9 +873,10 @@ def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkey
 
 @pytest.mark.td("AS23")
 def test_going_online_cancels_a_measurement_inside_the_window(sdir):
-    """#342 round 2 F6: going online while a confirmation read's measurement is out (it is
-    shielded from the window's end only) cancels it and keeps nothing from it, so the next
-    offline period's empty list turns red on a's met target."""
+    """#342 round 2 F6, F10: going online while a confirmation read's measurement is out
+    (it is shielded from the window's end only) cancels it at once. b was listed but never
+    measured, and may expire with its memory held, so a failed baseline stands: the next
+    offline period's empty list stays yellow though a's target is met."""
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
     capacity = FakeCapacity(ollama, two_gpus(2000, 1000, 5000, 0), two_gpus(3000, 0, 5000, 0))
@@ -884,7 +908,10 @@ def test_going_online_cancels_a_measurement_inside_the_window(sdir):
                 ollama.loaded.clear()
                 await r.sw.set_offline(None, "ops")
                 await r.time.advance(2)
-                assert r.light().light == "red"
+                why = f"{NO_BASELINE}: cut off by going online"
+                assert r.light() == Light(
+                    "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
+                )
             finally:
                 out.set()
 
@@ -957,7 +984,8 @@ def test_a_same_name_reload_with_no_empty_read_is_measured_by_its_size(sdir):
 @pytest.mark.td("AS23")
 def test_going_online_mid_unload_keeps_the_baseline(sdir):
     """Self-review 1: `online` cancels the pass while the unload is out; it may have begun
-    the release, so the baseline stands into the next offline period."""
+    the release, so the baseline stands into the next offline period, whose empty first
+    list measures nothing: yellow (#342 F1, F10)."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     ollama.post_gate = anyio.Event()
@@ -973,7 +1001,8 @@ def test_going_online_mid_unload_keeps_the_baseline(sdir):
             ollama.loaded.clear()  # gone, its memory not back
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", not_back(4800, ON_0), None)
+            none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
+            assert r.light() == Light("yellow", none, None)
 
     run(main)
 
@@ -1092,21 +1121,172 @@ def test_a_cpu_only_model_sets_no_total_target(sdir):
     run(main)
 
 
+@pytest.mark.td("AS23")
+def test_an_unseen_release_on_a_two_gpu_node_fails_the_baseline(sdir):
+    """#342 F2: a listed 4,000 MiB runner expired before the baseline, so no device shows
+    Ollama's share and the reading can't name the device still holding it. Another
+    program's release on GPU 1 would meet a total target; instead the baseline fails, and
+    the light stays yellow until the sidecar restarts."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 4000 * MIB
+    capacity = FakeCapacity(ollama, two_gpus(2000, 0, 5000, 0), two_gpus(2000, 0, 8200, 0))
+    why = f"unload failed: GPU memory not confirmed free: 4000 MiB {UNPLACED}"
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", why, None)
+            await r.time.advance(120)
+            assert r.light() == Light("yellow", why, None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_one_runners_overhead_never_covers_another_runners_missing_share(sdir):
+    """#342 F4: a (160 MiB) and b (800 MiB) are listed; a's runner has exited on GPU 0 with
+    its memory held, and b is measured at 1,100 MiB on GPU 1, overhead included. With two
+    models listed none of the listed size counts as credited, and on two GPUs it can't be
+    placed: yellow, though b's memory comes back."""
+    ollama = FakeOllama("a", "b")
+    ollama.vram.update(a=160 * MIB, b=800 * MIB)
+    capacity = FakeCapacity(ollama, two_gpus(2000, 0, 5000, 1100), two_gpus(2000, 0, 6100, 0))
+    why = f"unload failed: GPU memory not confirmed free: 960 MiB {UNPLACED}"
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", why, None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_allocation_seen_between_empty_lists_is_waited_for(sdir):
+    """#342 F11: a's release on GPU 0 is back after the empty list, but the reading shows
+    Ollama holding 1,000 MiB on GPU 1: b, loaded since and never listed. That reading is
+    no proof, and b's release joins the pending one, so when b's runner is gone with its
+    memory held, a's met target is no proof either."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 6000 * MIB
+    capacity = FakeCapacity(
+        ollama,
+        two_gpus(2000, 6000, 4000, 0),  # a's baseline: 6,800 MiB on device 0
+        two_gpus(6800, 0, 3000, 1000),  # b on device 1: its target 3,800
+        two_gpus(6800, 0, 3000, 0),  # b's runner gone, its memory not back
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(800, " on device 1"), None)
+            capacity.docs = [two_gpus(6800, 0, 3800, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
+    """#342 F13: [a: 800, b: 200] on GPU 0, then [a: 1,000] reloaded on GPU 1, then empty.
+    The summed size_vram is unchanged and a was listed before, but the entry (a, 1,000 MiB)
+    is new, so it is measured: its target on GPU 1 holds the light while it keeps its
+    memory."""
+    ollama = FakeOllama("a", "b")
+    ollama.vram.update(a=800 * MIB, b=200 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        # The baseline: 2,800 MiB on device 0, with nothing in use outside Ollama, so two
+        # listed models leave no unplaced memory (#342 F4).
+        nvidia(
+            device(1000 * MIB, free=2000 * MIB, total=3000 * MIB),
+            device(0, index=1, free=5000 * MIB, total=5000 * MIB),
+        ),
+        two_gpus(2800, 0, 4000, 1000),  # a reloaded on device 1: its target 4,800
+        two_gpus(2800, 0, 4000, 0),  # empty: a's runner gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["a"]
+            ollama.vram["a"] = 1000 * MIB
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(800, " on device 1"), None)
+            assert capacity.ps_reads_at[:3] == [1, 2, 3]
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_another_runners_share_never_discharges_a_departed_runners_release(sdir):
+    """#342 F14: a (1,000 MiB) and b (5,000 MiB) on one GPU with 2,000 MiB free: target
+    6,800. b's unload is refused and a leaves with its memory held. b's next reading,
+    2,000 free plus its 5,000, would pass 6,800 counting b's share; free memory alone
+    doesn't, so the target stands, and b's 4,000 MiB back is no proof."""
+    ollama = FakeOllama("a", "b")
+    ollama.vram.update(a=1000 * MIB, b=5000 * MIB)
+    ollama.rejecting.add("b")
+    # Nothing in use outside Ollama at the baseline, so two listed models leave no
+    # unplaced memory (#342 F4).
+    capacity = FakeCapacity(ollama, gpu(2000, 6000, 8000))
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(1)
+            reason = r.light().reason
+            assert reason is not None and "HTTP 404" in reason
+            ollama.rejecting.discard("b")
+            ollama.loaded[:] = ["b"]
+            capacity.docs = [gpu(2000, 5000, 8000), gpu(6000, 0, 8000)]
+            await r.time.advance(UNLOAD_CONFIRM_S + 3)
+            assert r.light() == Light("yellow", not_back(800, ON_0), None)
+            capacity.docs = [gpu(6800, 0, 8000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
 def test_the_baseline_rule():
     def devs(*d: tuple[int, int, int, int]) -> dict:
         return {f"GPU-{i}": (i, f, t, u) for i, (f, t, u) in enumerate(x[1:] for x in d)}
 
-    # Per device free + 80% of Ollama's share; in total free + 80% of size_vram, capped by
-    # what was in use (a runner whose memory came back before the reading isn't waited for).
-    # A device where Ollama holds nothing has no target of its own (self-review F2).
-    base = gpu_baseline(devs((0, 100, 1000, 500), (1, 200, 1000, 0)), 1000)
+    # Per device free + 80% of Ollama's share; in total free + 80% of the size_vram no
+    # process holds, capped by what was in use. A device where Ollama holds nothing has no
+    # target of its own (self-review F2).
+    base = gpu_baseline(devs((0, 100, 2000, 500)), 1000)
     assert base.devices == {"GPU-0": (0, 500)}
-    assert base.total == 300 + 800
+    assert base.total == 100 + 400 + 400
     capped = gpu_baseline(devs((0, 990, 1000, 0)), 5000)
     assert capped.total == 990 + 8
     # Only `size_vram` no process holds is waited for in total (#342 F4): none, no target.
     assert gpu_baseline(devs((0, 100, 1000, 500)), 500).total == 0
     assert gpu_baseline(devs((0, 990, 1000, 0)), 0).total == 0
+    # With two models holding VRAM listed, credited memory covers none of it (#342 F4):
+    # one runner's overhead can't stand in for another's missing share.
+    assert gpu_baseline(devs((0, 100, 2000, 1100)), 960).total == 0
+    assert gpu_baseline(devs((0, 100, 2000, 1100)), 960, 2).total == 100 + 880 + 640
+    # On two devices no reading can name the device holding it (#342 F2): the baseline fails.
+    two = gpu_baseline(devs((0, 100, 1000, 500), (1, 200, 1000, 0)), 1000)
+    assert two.error == f"GPU memory not confirmed free: 1 MiB {UNPLACED}"
+    assert two.devices == {} and not two.discharged(devs((0, 1000, 1000, 0), (1, 1000, 1000, 0)))
+    # All of it credited, two devices: per-device targets only.
+    assert gpu_baseline(devs((0, 100, 1000, 500), (1, 200, 1000, 0)), 500).error is None
     assert gpu_recovered(capped, devs((0, 997, 1000, 0))) == (
         f"GPU memory not confirmed free: 1 MiB {UNATTRIBUTED}"
     )
@@ -1114,34 +1294,31 @@ def test_the_baseline_rule():
         f"GPU memory not confirmed free: {NO_BASELINE}: x"
     )
     # Recovery: each device, then the total.
-    assert gpu_recovered(base, devs((0, 500, 1000, 0), (1, 600, 1000, 0))) is None
-    assert gpu_recovered(base, devs((0, 499, 1000, 0), (1, 900, 1000, 0))) == (
+    assert gpu_recovered(base, devs((0, 900, 2000, 0))) is None
+    assert gpu_recovered(base, devs((0, 499, 2000, 0))) == (
         "GPU memory not confirmed free: 1 MiB not yet back on device 0"
     )
-    assert gpu_recovered(base, devs((0, 500, 1000, 0), (1, 200, 1000, 0))) == (
+    assert gpu_recovered(base, devs((0, 600, 2000, 0))) == (
         f"GPU memory not confirmed free: 1 MiB {UNATTRIBUTED}"
     )
-    assert gpu_recovered(base, devs((0, 1100, 1100, 0))) is None
     assert gpu_recovered(base, {"GPU-1": (1, 900, 1000, 0)}) == (
         "GPU memory not confirmed free: device 0 not measured"
     )
-    # Merging keeps the higher target; an error stays; discharge needs free + share.
-    later = gpu_baseline(devs((0, 50, 1000, 1000)), 0)
+    # Merging keeps the higher target; an error stays.
+    later = gpu_baseline(devs((0, 50, 2000, 1000)), 1000)
     merged = base.merged(later)
     assert merged.devices["GPU-0"] == (0, 850) and merged.total == base.total
     assert base.merged(gpu_baseline("x", 0)).error is not None
-    assert base.discharged(devs((0, 100, 1000, 400), (1, 200, 1000, 800)))
-    assert not base.discharged(devs((0, 100, 1000, 399), (1, 200, 1000, 800)))
-    assert not base.discharged({"GPU-1": (1, 100, 1000, 400)})
-    assert not merged.merged(gpu_baseline("x", 0)).discharged(devs((0, 1000, 1000, 0)))
-    # Steady: a reading before, the same devices, no rise of RETURN_NOISE.
-    a = devs((0, 1000, 2000, 0))
-    assert gpu_steady(None, a) is not None
-    assert gpu_steady(devs((0, 1000 - RETURN_NOISE + 1, 2000, 0)), a) is None
-    assert gpu_steady(devs((0, 1000 - RETURN_NOISE, 2000, 0)), a) is not None
-    assert gpu_steady(devs((0, 1000, 2000, 0), (1, 0, 1, 0)), a) is not None
-    assert gpu_steady(devs((0, 1000 + RETURN_NOISE - 1, 2000, 0)), a) is None
-    assert gpu_steady(devs((0, 1000 + RETURN_NOISE, 2000, 0)), a) is not None  # a drop
+    # Discharge needs free memory alone at each target (#342 F14): a listed runner's share
+    # is no evidence that a departed one's came back.
+    assert base.discharged(devs((0, 900, 2000, 0)))
+    assert not base.discharged(devs((0, 899, 2000, 0)))
+    assert not base.discharged(devs((0, 500, 2000, 4000)))
+    assert not base.discharged({"GPU-1": (1, 1000, 1000, 0)})
+    assert not merged.merged(gpu_baseline("x", 0)).discharged(devs((0, 2000, 2000, 0)))
+    # A share seen after the empty list is a new allocation to wait for (#342 F11).
+    seen = gpu_allocated(devs((0, 100, 2000, 0), (1, 300, 2000, 1000)))
+    assert seen.devices == {"GPU-1": (1, 1100)} and seen.total == 0
 
 
 @pytest.mark.td("AS23")

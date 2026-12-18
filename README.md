@@ -138,20 +138,27 @@ NVIDIA machine red waits for proof that the memory is back (#310): the sidecar m
 GPU before it unloads, and turns red once a reading after the empty list shows free memory
 risen by at least 80% of what Ollama held (Seriatim's rule, stricter than Ollama's own
 75% check, which loads anyway after 5 s) with nothing of Ollama's left on any GPU, as
-measured from its processes, not estimated from `/api/ps`; with nothing loaded at the
-start and no earlier release still pending, once two readings in a row show free memory
-no longer moving. Until then it stays
+measured from its processes, not estimated from `/api/ps`. It needs a release measured
+since the node went offline: with nothing loaded then (after a sidecar restart while
+offline, say) it stays yellow, `… no release measured: …`, since the GPU can't show that a
+model which just expired has given its memory back; load and release a model, or judge
+from `free_bytes` in `/seriatim/status`. Until then it stays
 yellow with `unload failed: GPU memory not confirmed free: …`, such as `4800 MiB not yet
 back on device 0`, or `… not shown back: Ollama listed it with no process holding it`
-when the memory may be back but taken by another program. If the measurement before an
-unload that may have started failed (`no reading before the unload: …`), nothing can
+when the memory may be back but taken by another program. With two GPUs, or two models
+loaded, memory Ollama listed that no process held can't be placed (`… on no device the
+reading can name`), and that measurement counts as failed. If the measurement before an
+unload that may have started failed (`no reading before the unload: …`, or `… cut off by
+going online`), nothing can
 prove the release and the unloader takes no further GPU reading (`/seriatim/status`
 still reports capacity): restart the sidecar, which keeps the node offline, to start
 again. The same holds for a model listed during the 15 s confirmation window or by the
 red re-check whose measurement failed. A failed measurement whose unload Ollama refused (a 4xx)
 started nothing, so the next attempt measures again. Those cases show the failure at once (if their reading answers
-within the 15 s window; a later one is discarded); a probe that fails to answer
-(`unavailable`) is retried each second for up to 15 s.
+within the 15 s window; a later one is discarded), as does `no release measured`. A
+probe that fails to answer (`unavailable`), or a reading that shows the memory not yet
+back, Ollama holding memory again, or its share only estimated, is read again each second
+for up to 15 s.
 
 What follows applies to every machine, macOS and `cpu-only` included. Each attempt first
 reads the model list and sends the unloads. A failure on that first list (an `HTTP 500`,
@@ -172,8 +179,8 @@ Otherwise the window's close decides the attempt's own result. If the close didn
 the attempt off (a check answered at or after the close, before the cut took effect, or
 a wait that ended at it) and its last model-list check named a model, the result is
 `still loaded after 15 s: <models>`, whether or not a GPU reading was ever taken (#328).
-If the close came while the attempt waited just after an `unavailable` probe, it is the
-probe's reason. Any other close, a cut in the wait after a check that listed a model
+If the close came while the attempt waited just after a GPU reading that is read again
+(above), it is that reading's reason, such as `4800 MiB not yet back on device 0`. Any other close, a cut in the wait after a check that listed a model
 included, gives `not confirmed within 15 s`.
 A slot whose work never closed (`light_reason` `slot stuck`) keeps the light yellow even
 after the models are unloaded, because the sidecar can't prove that work has stopped in

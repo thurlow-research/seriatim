@@ -374,12 +374,13 @@ completes uncut). From the close until the pass has left the window the light re
 failed: not confirmed within 15 s` (`_confirm_by` stays set until `_unload_all` leaves
 it). The pass then records its own result, decided by whether the close cut it off (#318).
 Cut off, it records `GPU memory not confirmed free: <why>` if the cut came in the sleep
-just after an `unavailable` GPU reading (`held` is reset before each read), and `not
+just after a GPU reading that is read again (`unavailable`, or a retryable NVIDIA
+reason: §2.3's proof; `held` is reset before each read), and `not
 confirmed within 15 s` for any other cut, even when the last list named a model, since a
 cut-off pass no longer knows that list holds. Not cut off (a read whose answer came at
 or after the close, before the cut took effect, or a sleep that ended at it), it records `still loaded after 15 s: <models>` if
-the last list named a model, the reading's reason if it ended in the sleep after an
-`unavailable` GPU reading, and `not confirmed within 15 s` otherwise: an empty answer, or
+the last list named a model, the reading's reason if it ended in the sleep after a GPU
+reading that is read again, and `not confirmed within 15 s` otherwise: an empty answer, or
 a GPU reading, that came after the close confirms nothing, and a window that closed
 before its first read confirms nothing either. The one exception is a `/api/ps` read that
 fails uncut: whenever its failure is delivered before the cancellation reaches the task,
@@ -436,21 +437,28 @@ no timeout that turns red. A baseline is measured before the unloads:
 - **The baseline.** When a `/api/ps` read lists a model (the pass's first read, the red
   re-check's, a confirmation read listing a model the previous listing didn't (a model
   back after another was listed in its place included: #342 round 2 F3), or one listing
-  any model after an empty read in the same window or with a summed `size_vram` changed
-  since the last measurement, a same-name reload included: #342 F3; a reload of the same
-  size with no empty read between is not told apart),
+  any model after an empty read in the same window or with an entry, a name and its
+  `size_vram`, the last measured listing didn't have, a same-name reload included, though
+  the summed size is unchanged: #342 F3, F13; a reload of the same size with no empty read
+  between is not told apart),
   `_note_listed` takes a fresh reading before any unload. On each device (by `uuid`)
   where Ollama holds memory the target is its free memory plus 80% of Ollama's share
   (`free_plus_ollama`, or the probe's `free_plus_ps` estimate, credited from `/api/ps` on
   Windows' WDDM or after a failed process query: an estimate may set a target, but never
   proves a release or a discharge, #342 F8); a device where it holds nothing has no target
-  of its own, so another program's allocation there holds nothing. A total target is set
-  only for the part of that read's summed `size_vram` the reading credits to no Ollama
-  process, capped at the memory then in use outside Ollama's processes: the devices' free
-  memory plus 80% of Ollama's shares plus 80% of that part. It holds a runner that expired
-  after the list was read: its share already reads 0 while the driver may still hold its
-  memory (F13). With no such part (every `size_vram` credited, or 0 for a CPU-only model)
-  there is no total target, so another program's allocation can't hold the light (#342 F4).
+  of its own, so another program's allocation there holds nothing. The rest of that
+  read's summed `size_vram`, capped at the memory then in use outside Ollama's processes,
+  is memory no reading can place: a runner that expired after the list was read, whose
+  share already reads 0 while the driver may still hold its memory (F13). With one model
+  holding VRAM listed it is the part the reading credits to no Ollama process; with two
+  or more it is all of it, since one runner's measured overhead can cover another's
+  missing share (#342 F4: the reading sums Ollama's memory per device, not per runner).
+  On one device it sets a total target: free memory plus 80% of Ollama's share plus 80% of
+  that part. On two or more no reading can name the device that holds it, so another
+  program's release on another device could meet any total (#342 F2): the baseline fails
+  (`<n> MiB listed with no process holding it, on no device the reading can name`). With
+  none (every `size_vram` credited with one model listed, or 0 for a CPU-only model)
+  there is no total target, so another program's allocation can't hold the light.
   A reading that can't be judged (`unavailable`, a transition, a device without its index,
   `uuid`, free and total memory, or Ollama's share unknown) is taken again,
   `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) times in all, since nothing is released
@@ -470,34 +478,43 @@ no timeout that turns red. A baseline is measured before the unloads:
   seen and never measured, so a later empty list could turn red while it still holds
   memory. It runs to its end, bounded by the probe's own limits and `BASELINE_TRIES`, is
   kept, and the window then reports `not confirmed within 15 s`. Going online cancels it
-  (`_period_changed`) and keeps nothing from it, since no unload of that model was sent;
-  a shutdown waits for it.
+  (`_period_changed`) at once; a shutdown waits for it. A measurement going online cuts
+  off, this one or the pass's own before its unloads, leaves a listed model no reading
+  saw, which may expire with its memory held before anything lists it again, so it holds
+  a failed baseline (`no reading before the unload: cut off by going online`, #342 F10).
 - **One pending release.** The baseline is kept across passes and offline periods until a
   reading proves it. A later one (a model found by the re-check, #306 F2, or listed again
   in a later period) merges in, the higher target standing per device and in total,
-  unless its own reading, with Ollama's share measured on every device, shows the pending
-  release done: on each device and in total, free memory plus Ollama's share at the
-  pending target. Only then is it replaced. A reload alone discharges nothing, because
-  after its 5 s timeout the scheduler loads on whatever is free (F19).
+  unless its own reading shows the pending release done: on each device and in total,
+  free memory alone at the pending target. Only then is it replaced. Ollama's share is
+  not counted: another listed runner's memory is no evidence that a departed one's came
+  back (#342 F14). A reload alone discharges nothing, because after its 5 s timeout the
+  scheduler loads on whatever is free (F19).
 - **The proof.** After the empty list a fresh reading must show Ollama's measured share at
   0 on every device, since any share is a new allocation and never a release (F18:
-  `GPU memory not confirmed free: Ollama holds <n> MiB on device <i>`); an estimated one
-  is read again (`device <i>'s Ollama share only estimated from /api/ps`). Every device
+  `GPU memory not confirmed free: Ollama holds <n> MiB on device <i>`). That allocation is
+  a runner loaded since the list was read, which may exit before any read lists it, so on
+  each such device free memory plus 80% of the share joins the pending release (#342
+  F11). An estimated share is read again (`device <i>'s Ollama share only estimated from /api/ps`). Every device
   must be at its target (`<n> MiB not yet back on device <i>`) and the total at its own
   (`<n> MiB not shown back: Ollama listed it with no process holding it`: inconclusive,
   since the memory may be back and taken by another program). The proof clears the
   pending release; red follows.
-- **Nothing pending** (a first list already empty, or a sidecar restarted offline): a
-  runner may have expired just before, with its memory still coming back. Red needs two
-  readings in a row in the same window, on the same devices, with Ollama's share at 0
-  and no device's free memory moved by `RETURN_NOISE` (64 MiB) or more, up or down, since
-  the one before (`… memory may still be returning`). A read that lists a model, or a
-  reading that can't be judged, breaks the run: a model a client loaded and dropped in
-  between is measured when listed, and its release waited for. Decided: 64 MiB, because the smallest
-  runner's CUDA context is several hundred MiB, so a release in progress rises by more,
-  while an idle desktop's own allocations move by less; reply to overrule. Whether two
-  flat readings are enough, given a driver that holds an exited runner's memory flat and
-  then returns it in one step, is open with the maintainer (#342 F1, F2).
+- **A release measured in this offline period** (#342 F1, F10; ruling A on #133, as the
+  overseer applied it on #342 and the proxy's work-up on #310 recommended). Red on NVIDIA
+  needs a good baseline taken in the current offline period. With none (a first list
+  already empty, a sidecar restarted offline, or a release pending only from an earlier
+  period), the pass fails at once with `GPU memory not confirmed free: no release
+  measured: no model was listed and measured since the node went offline`: a runner may
+  have expired just before, and a driver can hold its memory flat and then return it in
+  one step, so flat readings can't tell that from an idle GPU; and a release pending from
+  an earlier period says nothing of runners that came and went while the node was
+  online. A model listed later in the period is measured, unloaded and proved as usual.
+  The cost is accepted with the ruling: a node that goes offline with nothing loaded, or
+  restarts while offline, stays yellow with the reason shown, and `free_bytes` stays
+  readable in `/seriatim/status`. Decided: no settle timer, because ruling A turned one
+  down (option B on #133) and a longer flat run still allows a false red; reply to
+  overrule.
 - **A failed baseline** that was kept proves nothing, since there is no target: the light
   stays yellow with `GPU memory not confirmed free: no reading before the unload: <why>`
   until the sidecar restarts. No GPU reading is taken after the empty list, and a later
@@ -506,13 +523,21 @@ no timeout that turns red. A baseline is measured before the unloads:
   no recovery short of a restart, because ruling A keeps the light yellow wherever the
   evidence is inconclusive, and any later reading could already include part of the
   release; reply to overrule. An unknown Ollama share after the empty list (`free_only`)
-  fails the pass at once for the same reason.
+  fails the pass at once for the same reason. Strictness costs false yellows here: with
+  two models holding VRAM listed, the uncredited total is all of their `size_vram`, so a
+  routine two-model go-offline on one GPU rarely meets it, and on two GPUs fails the
+  baseline. Counting each device's Ollama runner processes in the capacity reading would
+  let the sidecar credit each listed model; that is a follow-up (a status contract
+  change), not this PR's.
 
 Unconfirmed, the window goes on: `/api/ps`
 and the GPU are read again each `QUIET_POLL_S` until the 15 s close, and then the pass
 records the result the deadline paragraph gives: `unload failed: GPU memory not confirmed
-free: <why>` if the close came in the sleep just after an `unavailable` reading, `not
-confirmed within 15 s` if it cut off a later read or any other sleep, and `still loaded
+free: <why>` if the close came in the sleep just after a GPU reading that is read again
+(`unavailable`, a transition, an estimated share, Ollama holding memory, or memory not yet
+back or not shown back: that reading's reason stands, since it was complete; a reading the
+close cuts off gives none), `not confirmed within 15 s` if it cut off a later read or any
+other sleep, and `still loaded
 after 15 s: <models>` only for a list that named a model with no cut, and `not confirmed
 within 15 s` for any other uncut close, including one whose GPU reading, of any source,
 returned at or after the deadline and was discarded, and one whose window closed before
@@ -800,7 +825,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); on NVIDIA (#310, the overseer's replays on `a27c388`) red once a reading after the empty list shows the release, and yellow for: a zero-share baseline after a runner expired (the `size_vram` total holds it), an already-empty first list whose free memory is still rising (red once two readings in a row show no rise), a new allocation after the list empties (Ollama's share above 0), a same-name reload after the 5 s recovery timeout (the earlier target stands), a model found by the red re-check (measured before its unload), a same-name reload listed after an empty read inside the window (measured again, #342 F3), a model listed again after another was listed in its place, with the same name and summed `size_vram` (measured again, #342 round 2 F3), a model listed during confirmation whose reading answers after the window's end (measured and kept, #342 round 2 F6), going online while that reading is out (cancelled, nothing kept: red on the next period's met target), a failed reading at the red re-check whose model's unload is then refused (it stands, REQ-19a's exception, #342 round 2 F7), a reading after the empty list whose Ollama share is only estimated from `/api/ps` (read again, #342 F8), a pending release that a reload's estimated reading would discharge (it stands), a same-name reload with no empty read whose `size_vram` changed (measured again), going online while an unload is out and offline again (the baseline stands), a good baseline whose unload Ollama refused before the model expired (it stands), and a failed or unreadable baseline before an unload that may have started, one of two refused included (until a restart, with no later reading, #342 F5, F9); a confirmed release, a reload whose reading shows the earlier target, a CPU-only model's release beside another program's allocation (no total target, #342 F4), and a measured unload after a failed baseline whose unload Ollama refused (4xx, #342 F5), turn red; a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); on NVIDIA (#310, the overseer's replays on `a27c388`) red once a reading after the empty list shows the release, and yellow for: a zero-share baseline after a runner expired (the `size_vram` total holds it), an already-empty first list, before and after a flat-then-step return (no release measured in the period, #342 F1), and red once a model listed later in that period is measured and proved, a new allocation after the list empties (Ollama's share above 0), a same-name reload after the 5 s recovery timeout (the earlier target stands), a model found by the red re-check (measured before its unload), a same-name reload listed after an empty read inside the window (measured again, #342 F3), a model listed again after another was listed in its place, with the same name and summed `size_vram` (measured again, #342 round 2 F3), a model listed during confirmation whose reading answers after the window's end (measured and kept, #342 round 2 F6), going online while that reading is out (cancelled, a failed baseline kept: yellow in the next period though the earlier target is met, #342 F10), a failed reading at the red re-check whose model's unload is then refused (it stands, REQ-19a's exception, #342 round 2 F7), a reading after the empty list whose Ollama share is only estimated from `/api/ps` (read again, #342 F8), a pending release that a reload's estimated reading would discharge (it stands), a same-name reload with no empty read whose `size_vram` changed (measured again), going online while an unload is out and offline again (the baseline stands; the next period's empty first list measures nothing), a pending release carried into a period whose first list is empty (no release measured; red once a model measured in that period and the earlier target are both back), a good baseline whose unload Ollama refused before the model expired (it stands), a failed or unreadable baseline before an unload that may have started, one of two refused included (until a restart, with no later reading, #342 F5, F9), memory listed with no process holding it on a two-GPU node (a failed baseline, #342 F2), two listed models where one runner's overhead covers the other's missing share (none counted as credited, #342 F4), Ollama holding memory on another device after the empty list (its release joins the pending one, #342 F11), a listing whose entries changed with the summed `size_vram` unchanged (measured again, #342 F13), and a listed runner's share that would discharge a departed one's release (free memory alone discharges, #342 F14); a confirmed release, a reload whose reading shows the earlier target, a CPU-only model's release beside another program's allocation (no total target, #342 F4), and a measured unload after a failed baseline whose unload Ollama refused (4xx, #342 F5), turn red; a GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS or with `cpu-only`, the empty read alone); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
