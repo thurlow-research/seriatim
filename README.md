@@ -140,16 +140,18 @@ risen by at least 80% of what Ollama held (Seriatim's rule, stricter than Ollama
 75% check, which loads anyway after 5 s) with nothing of Ollama's left on any GPU, as
 measured from its processes, not estimated from `/api/ps`. It needs a release measured
 since the node went offline: with nothing loaded then (after a sidecar restart while
-offline, say) it stays yellow, `… no release measured: …`, since the GPU can't show that a
+offline, say, or only CPU-only models) it stays yellow, `… no release measured: …`, since
+the GPU can't show that a
 model which just expired has given its memory back; load and release a model, or judge
 from `free_bytes` in `/seriatim/status`. Until then it stays
 yellow with `unload failed: GPU memory not confirmed free: …`, such as `4800 MiB not yet
 back on device 0`, or `… not shown back: Ollama listed it with no process holding it`
-when the memory may be back but taken by another program. With two GPUs, or two models
-loaded, memory Ollama listed that no process held can't be placed (`… on no device the
-reading can name`), and that measurement counts as failed. If the measurement before an
-unload that may have started failed (`no reading before the unload: …`, or `… cut off by
-going online`), nothing can
+when the memory may be back but taken by another program. With two models loaded, none
+of their memory counts as accounted for by Ollama's processes, so on one GPU the light
+may stay yellow until free memory alone covers both, or a restart; on two GPUs, memory
+Ollama listed that no process held can't be placed (`… on no device the reading can
+name`), and that measurement counts as failed. If the measurement before an unload that
+may have started failed (`no reading before the unload: …`), nothing can
 prove the release and the unloader takes no further GPU reading (`/seriatim/status`
 still reports capacity): restart the sidecar, which keeps the node offline, to start
 again. The same holds for a model listed during the 15 s confirmation window or by the

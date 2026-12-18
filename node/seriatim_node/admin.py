@@ -119,7 +119,10 @@ UNKNOWN_SHARE = "Ollama's share of device"
 # Ruling A on #133, as the overseer applied it to #342's F1 and F10: red needs a release
 # measured in this offline period. Flat readings with nothing listed can't tell a driver
 # still holding an exited runner's memory from an idle GPU.
-NO_RELEASE = "no release measured: no model was listed and measured since the node went offline"
+NO_RELEASE = (
+    "no release measured: no model holding GPU memory was listed and measured since the node "
+    "went offline or the GPU was last shown free"
+)
 UNPLACED = "listed with no process holding it, on no device the reading can name"
 # Reasons no later reading in the window can change: the pass fails at once on them.
 FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE, NO_RELEASE, UNPLACED)
@@ -142,8 +145,9 @@ def _read_devices(doc: dict[str, object], *, estimate: bool = False) -> Devices 
     a device without its index, uuid, free and total memory and Ollama's own share. The
     share is measured (`free_plus_ollama`) or, where `estimate` allows it, the probe's
     `free_plus_ps` credit from `/api/ps` (WDDM's `[N/A]` rows, a failed process query). An
-    estimate sets a baseline's target, but it can't show a release or a discharge: an
-    empty `/api/ps` credits 0 while a process may still hold memory (#342 F8)."""
+    estimate sets a baseline's target, but it can't show a release: an empty `/api/ps`
+    credits 0 while a process may still hold memory (#342 F8). A discharge reads free
+    memory alone, which is measured either way (#342 F14)."""
     if doc.get("transition"):
         return f"{GPU_NOT_CONFIRMED}: GPU memory changing"
     devices = doc.get("devices")
@@ -793,39 +797,36 @@ class AdminSwitch:
         replaced; otherwise the new one merges in, so neither a model whose unload was sent
         and may still be freeing (#306 F2) nor a same-name reload (#306 F19), nor another
         runner's share, discharges an earlier obligation. A good measurement marks this
-        offline period as measured (`_gpu_free`). A measurement that going online cuts off
-        leaves a release no reading saw, which may expire with its memory held before the
-        next listing, so it holds a failed baseline (#342 F10). None when nothing is
-        measured: no sampler or a source with no release to prove, or a failed baseline
-        already pending, which no later reading can change until a restart (#342 F9)."""
+        offline period as measured (`_gpu_free`), if it has a target. A measurement that
+        going online cuts off keeps nothing: the next period must measure its own release
+        before it can turn red (#342 F10). None when nothing is measured: no sampler or a
+        source with no release to prove, or a failed baseline already pending, which no
+        later reading can change until a restart (#342 F9)."""
         if not self._measures():
             return None
         pending = self._pending
         if pending is not None and pending.error is not None:
             return None
-        size_vram, models = self._ps_vram, self._ps_models
-        try:
-            for attempt in range(BASELINE_TRIES):
-                if attempt:
-                    await self._sleep(QUIET_POLL_S)
-                doc = await self._fresh()
-                source = doc.get("source")
-                if source != "nvidia-smi" and source != "unavailable":
-                    return None  # no release to prove: `gpu_held` judges these sources alone
-                devices = (
-                    _read_devices(doc, estimate=True)
-                    if source == "nvidia-smi"
-                    else str(doc.get("error"))
-                )
-                if not isinstance(devices, str):
-                    break
-        except anyio.get_cancelled_exc_class():
-            cut = Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: cut off by going online")
-            self._pending = (pending or Baseline({})).merged(cut)
-            raise
+        size_vram, models, period = self._ps_vram, self._ps_models, self._period
+        for attempt in range(BASELINE_TRIES):
+            if attempt:
+                await self._sleep(QUIET_POLL_S)
+            doc = await self._fresh()
+            source = doc.get("source")
+            if source != "nvidia-smi" and source != "unavailable":
+                return None  # no release to prove: `gpu_held` judges these sources alone
+            devices = (
+                _read_devices(doc, estimate=True)
+                if source == "nvidia-smi"
+                else str(doc.get("error"))
+            )
+            if not isinstance(devices, str):
+                break
         base = gpu_baseline(devices, size_vram, models)
-        if base.error is None:
-            self._measured_in = self._period
+        if base.error is None and (base.devices or base.total):
+            # Only a release with something to wait for counts: a CPU-only model's measured
+            # nothing, and flat readings after it prove no more than after an empty list.
+            self._measured_in = period
         if pending is None or (not isinstance(devices, str) and pending.discharged(devices)):
             return base
         return pending.merged(base)
@@ -835,8 +836,8 @@ class AdminSwitch:
         end (#342 round 2 F6): cut off, the model's release would be seen but never measured,
         and a later empty list could turn red while it still holds memory. The reading runs
         to its end, bounded by the probe's own limits and `BASELINE_TRIES`, and the window
-        then reports its failure. Going online cancels it (`_period_changed`); `_note_listed`
-        then holds a failed baseline (#342 F10). None when cancelled."""
+        then reports its failure. Going online cancels it (`_period_changed`) and keeps
+        nothing: the next period measures its own (#342 F10). None when cancelled."""
         with anyio.CancelScope(shield=True) as scope:
             self._measuring = scope
             try:

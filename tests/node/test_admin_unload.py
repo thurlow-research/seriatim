@@ -573,7 +573,8 @@ def test_a_model_found_by_the_red_re_check_is_measured_before_its_unload(sdir):
     """#306 F2: a model loaded while red is measured by the re-check that lists it, so its
     release is waited for too."""
     ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, gpu(2000, 0))
+    ollama.vram["llama3:8b"] = 6000 * MIB  # a GPU release, measured: red can follow
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(6800, 0))
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
@@ -595,7 +596,8 @@ def test_a_failed_reading_at_the_red_re_check_stands_though_its_unload_is_refuse
     there and may leave on its own, so a failed reading of it is kept at once, though the
     pass's unload of it is later refused (404) and it leaves before any reading."""
     ollama = FakeOllama("llama3:8b")
-    capacity = FakeCapacity(ollama, gpu(2000, 0))
+    ollama.vram["llama3:8b"] = 6000 * MIB  # a GPU release, measured: red can follow
+    capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(6800, 0))
     unavailable = {"source": "unavailable", "error": "capacity probe timed out"}
 
     async def main() -> None:
@@ -874,9 +876,10 @@ def test_a_model_listed_late_in_the_window_is_measured_past_its_end(sdir, monkey
 @pytest.mark.td("AS23")
 def test_going_online_cancels_a_measurement_inside_the_window(sdir):
     """#342 round 2 F6, F10: going online while a confirmation read's measurement is out
-    (it is shielded from the window's end only) cancels it at once. b was listed but never
-    measured, and may expire with its memory held, so a failed baseline stands: the next
-    offline period's empty list stays yellow though a's target is met."""
+    (it is shielded from the window's end only) cancels it at once, keeping nothing. b was
+    listed but never measured, and may expire with its memory held, so the next offline
+    period's empty first list, which measures nothing, stays yellow though a's target is
+    met."""
     ollama = FakeOllama("a")
     ollama.vram.update(a=1000 * MIB, b=1000 * MIB)
     capacity = FakeCapacity(ollama, two_gpus(2000, 1000, 5000, 0), two_gpus(3000, 0, 5000, 0))
@@ -908,10 +911,8 @@ def test_going_online_cancels_a_measurement_inside_the_window(sdir):
                 ollama.loaded.clear()
                 await r.sw.set_offline(None, "ops")
                 await r.time.advance(2)
-                why = f"{NO_BASELINE}: cut off by going online"
-                assert r.light() == Light(
-                    "yellow", f"unload failed: GPU memory not confirmed free: {why}", None
-                )
+                none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
+                assert r.light() == Light("yellow", none, None)
             finally:
                 out.set()
 
@@ -1107,8 +1108,9 @@ def test_an_estimated_share_after_the_empty_list_is_no_proof(sdir, why):
 
 @pytest.mark.td("AS23")
 def test_a_cpu_only_model_sets_no_total_target(sdir):
-    """#342 F4: a listed model with `size_vram` 0 holds no GPU memory, so another
-    program's 100 MiB allocation after the baseline holds nothing back."""
+    """#342 F4: a listed model with `size_vram` 0 holds no GPU memory, so its baseline has
+    no target; nor is it a release measured, so the flat readings after it prove no more
+    than after an empty first list (#342 round 3 self-review 1): yellow."""
     ollama = FakeOllama("cpu-model")
     capacity = FakeCapacity(ollama, gpu(8000, 0), gpu(7900, 0))
 
@@ -1116,7 +1118,8 @@ def test_a_cpu_only_model_sets_no_total_target(sdir):
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
             await r.time.advance(3)
-            assert r.light().light == "red"
+            none = f"unload failed: GPU memory not confirmed free: {NO_RELEASE}"
+            assert r.light() == Light("yellow", none, None)
 
     run(main)
 

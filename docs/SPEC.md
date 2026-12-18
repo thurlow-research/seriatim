@@ -916,17 +916,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       a model listed by the red re-check or during the confirmation window is kept at
       once, a failed one too: such a model is not unloaded there and may leave on its own
       at any time. That reading runs to its end though the window closes meanwhile (the
-      window then reports its failure); going online cancels it, and a measurement it
-      cuts off fails (`no reading before the unload: cut off by going online`). Before an
-      unload, a
+      window then reports its failure); going online cancels it, keeping nothing. Before
+      an unload, a
       failed reading counts only once an unload that may have started went out (one
       Ollama refused with a 4xx started nothing). A model listed again after another was
       listed in its place, or reloaded under the same name after an empty read or with a
       changed `size_vram` (the summed size unchanged included), is measured again; a later
       measurement discharges a pending release only when free memory alone, not counting
-      Ollama's share, meets it. Red needs a release measured in the current offline
-      period: with none (a first list already empty, a sidecar restarted offline, or a
-      release pending only from an earlier period), the light stays yellow, `GPU memory not
+      Ollama's share, meets it. Red needs a release with a target (a model holding GPU
+      memory) measured in the current offline period since the GPU was last shown free:
+      with none (a first list already empty, a sidecar restarted offline, only CPU-only
+      models, or a release pending only from an earlier period), the light stays yellow, `GPU memory not
       confirmed free: no release measured: …`, since flat readings can't tell an idle GPU
       from a driver still holding an exited runner's memory. A failed reading kept
       pending proves nothing: the light stays yellow, `GPU memory not confirmed free: no
