@@ -6,7 +6,7 @@ Docker does, and refuses to remove a volume a remaining container still holds, a
 
 import json
 import os
-import shutil
+import shlex
 import subprocess  # nosec B404 # runs this repo's own workflow script
 import sys
 from pathlib import Path
@@ -19,8 +19,9 @@ PROJECT = "seriatim-ppe"
 COMPOSE = "com.docker.compose.project"
 HELPER = "org.seriatim.ppe.first-init-run"
 
+# The step uses bash 4's `mapfile`; macOS's own bash is 3.2.
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None,
+    not sys.platform.startswith("linux"),
     reason="the wipe is a bash step on the Linux PPE runner",
 )
 
@@ -56,6 +57,8 @@ elif args[:2] == ["volume", "ls"]:
     listing("volumes")
 elif args[:2] == ["rm", "-f"]:
     ids = args[2:]
+    if len(set(ids)) != len(ids):  # Docker fails the second removal: no such container
+        sys.exit("fake docker: no such container")
     state["containers"] = [c for c in state["containers"] if c["id"] not in ids]
 elif args[:2] == ["network", "rm"]:
     state["networks"] = [n for n in state["networks"] if n["id"] not in args[2:]]
@@ -81,19 +84,25 @@ def wipe_script() -> str:
 def run_wipe(tmp_path: Path, state: dict) -> tuple[subprocess.CompletedProcess, dict]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    fake = tmp_path / "fake_docker.py"
+    fake.write_text(FAKE_DOCKER)
+    # A bash stub, so no interpreter path has to fit a shebang line.
     docker = bindir / "docker"
-    docker.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}")
+    docker.write_text(
+        f'#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fake))} "$@"\n'
+    )
     docker.chmod(0o755)
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state))
-    env = {
-        **os.environ,
-        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
-        "FAKE_DOCKER_STATE": str(state_file),
-        "SERIATIM_PPE_COMPOSE_PROJECT": PROJECT,
-    }
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+    env.update(
+        PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        FAKE_DOCKER_STATE=str(state_file),
+        SERIATIM_PPE_COMPOSE_PROJECT=PROJECT,
+    )
+    # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
     proc = subprocess.run(  # nosec B603 B607 # bash runs this repo's own workflow step
-        ["bash", "-c", wipe_script()],
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -149,6 +158,15 @@ def test_another_projects_helper_and_volume_are_left_alone(tmp_path):
     proc, after = run_wipe(tmp_path, state)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert after == {"containers": [other], "networks": [], "volumes": [other_volume]}
+
+
+def test_a_container_with_both_labels_is_removed_once(tmp_path):
+    """Both listings name it; the wipe removes it once, as Docker fails a repeated id."""
+    both = {"id": "d" * 64, "labels": {COMPOSE: PROJECT, HELPER: PROJECT}, "volumes": [VOLUME]}
+    state = {"containers": [both], "networks": [], "volumes": [item(VOLUME)]}
+    proc, after = run_wipe(tmp_path, state)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert after == {"containers": [], "networks": [], "volumes": []}
 
 
 @pytest.mark.parametrize("label", [COMPOSE, HELPER])
