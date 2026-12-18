@@ -911,10 +911,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       was last shown free: with none (an empty first list, a restart while offline, only
       CPU-only models) the light stays yellow, `GPU memory not confirmed free: no release
       measured: …`, since flat readings can't tell an idle GPU from a driver still holding
-      an exited runner's memory. A failed measurement, once an unload that may have started
-      went out, or one `online` cut off, proves nothing: the light stays yellow, `GPU memory
-      not confirmed free: no reading before the unload: <why>` or `… a listed model's
-      release was not measured`, until the sidecar restarts. TD-slice-4c §2.3 has the rule.
+      an exited runner's memory. A failed measurement proves nothing once an unload that
+      may have started went out (one Ollama refused with a 4xx started nothing), at once if
+      taken in the window or by the re-check, whose model isn't unloaded there, or if
+      `online` cut it off: the light stays yellow (`GPU memory not confirmed free: no
+      reading before the unload: <why>`, `… a listed model's release was not measured`, or
+      the unplaced memory's reason) until the sidecar restarts. TD-slice-4c §2.3 has the rule.
       Until proved the light stays yellow, `unload failed: GPU memory not confirmed free:
       <why>`, retried as above (TD-slice-4c §2.3). While the first confirmation is
       still open the reason is `unloading models`, or `slot stuck` while a slot is stuck,

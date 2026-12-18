@@ -539,7 +539,7 @@ def test_a_new_allocation_after_the_list_empties_is_never_red(sdir):
 def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red):
     """#306 F19: the first release (target 6,800 MiB) never came back; a reload after the
     5 s recovery timeout whose reading doesn't show that target leaves it standing, and one
-    whose reading does (2,000 free + 6,000 Ollama's) replaces it."""
+    whose reading does (2,000 free + 6,000 Ollama's) merges in an equal target."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
