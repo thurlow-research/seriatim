@@ -1563,19 +1563,24 @@ def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
     return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
 
 
+def _is_bind(driver: str, opts: dict) -> bool:
+    """Whether a stored volume is a bind of a device: driver `local`, a device, and `bind` or
+    `rbind` among the `o` values. Docker parses both as binds, and Linux ignores the
+    filesystem type for a bind, so the stored `type` is not checked: `ext4` with `bind` is
+    still a bind (#285 F3). A CIFS or NFS volume is none (#353)."""
+    return (
+        driver == "local"
+        and bool({"bind", "rbind"} & set(str(opts.get("o", "")).split(",")))
+        and bool(opts.get("device"))
+    )
+
+
 def _rm_advice(name: str, driver: str, opts: dict) -> str:
     """How to have the volume made again. Removing a bind-backed volume keeps its device's
     files; removing any other (Docker's own storage, another driver's, or unknown) may delete
     what it holds, so that is saved first (#285 F2)."""
     rm = f"`docker volume rm {name}`"
-    bind = (
-        driver == "local"
-        # Docker parses both as binds, and Linux ignores the filesystem type for a bind, so
-        # the stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3).
-        and {"bind", "rbind"} & set(opts.get("o", "").split(","))
-        and bool(opts.get("device"))
-    )
-    if bind:
+    if _is_bind(driver, opts):
         return (
             f"; after `ppe/ppe down`, remove it with {rm}, which keeps the files at its bind "
             "device, to have it made again from the configuration"
@@ -1587,16 +1592,24 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
     )
 
 
-def kept_devices(config: dict) -> list[str]:
-    """Each existing named volume's bind device outside this checkout's ppe/data/, which
-    `purge` leaves (#250 F21)."""
+def kept_devices(config: dict) -> tuple[list[str], list[str]]:
+    """What `purge` does to each existing named volume that is not inside ppe/data/: the bind
+    devices it leaves (#250 F21) as `name: device`, and the volumes that are no bind of a
+    device, by name alone, since their stored options may hold a mount password or name a
+    host (#353). A volume with no device is not named."""
     found = existing("volume")
-    out = []
+    kept, other = [], []
     for _, name in _named(config, "volumes"):
-        device = volume_device(name) if name in found else ""
-        if device and not _inside(device, DATA_DIR):
-            out.append(f"{name}: {device}")
-    return out
+        if name not in found:
+            continue
+        opts = volume_options(name)
+        device = str(opts.get("device") or "")
+        if _is_bind(volume_driver(name), opts):
+            if not _inside(device, DATA_DIR):
+                kept.append(f"{name}: {device}")
+        elif device:
+            other.append(name)
+    return kept, other
 
 
 def checked_down(*flags: str) -> dict:
@@ -1608,7 +1621,15 @@ def checked_down(*flags: str) -> dict:
     if problems:
         raise GuardError("refusing to remove:\n  - " + "\n  - ".join(problems))
     if "--volumes" in flags:
-        for kept in kept_devices(config):
+        binds, other = kept_devices(config)
+        for name in other:
+            print(
+                f"ppe: removing {name}, which is no bind of a device: its removal may delete "
+                "what it holds",
+                file=sys.stderr,
+                flush=True,
+            )
+        for kept in binds:
             print(
                 f"ppe: keeping {kept}: another checkout's bind device, outside {DATA_DIR}; "
                 "its files survive this purge (purge that checkout to reset them)",

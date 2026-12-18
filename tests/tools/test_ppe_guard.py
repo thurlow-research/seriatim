@@ -1751,6 +1751,28 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     assert docker.recorded and docker.written
 
 
+def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch, capsys):
+    """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
+    outside ppe/data/ is still named as kept (#250 F21)."""
+    good["volumes"]["v"] = {"driver": "local"}
+    good["volumes"]["w"] = {"driver": "local"}
+    config = good
+    stored = {
+        f"{g.PROJECT}_v": (
+            "local",
+            {"type": "cifs", "o": "addr=h.example,password=s3cret", "device": "//h.example/share"},
+        ),
+        f"{g.PROJECT}_w": ("local", {"type": "none", "o": "bind", "device": "/elsewhere/w"}),
+    }
+    monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
+    monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
+    monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
+    kept, other = g.kept_devices(config)
+    assert kept == [f"{g.PROJECT}_w: /elsewhere/w"]
+    assert other == [f"{g.PROJECT}_v"]
+    assert not any("h.example" in x or "s3cret" in x for x in kept + other)
+
+
 @pytest.mark.parametrize("answer", ["", "[]", "not json"])
 def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, answer):
     docker = FakeDocker(good)
