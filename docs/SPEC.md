@@ -897,46 +897,24 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       NVIDIA's `none` when `CUDA_VISIBLE_DEVICES` hides every GPU: it stays yellow, and
       the reason gives the probe's warning, not a missing probe (#317). Unified memory means Apple Silicon (§7.4); an Intel Mac is outside the
       supported hand-off. On an NVIDIA node the proof is Seriatim's own recovery rule
-      (#310), stricter than the pinned scheduler's (aggregate growth over 75%, then it
-      loads anyway after 5 s; #342 F6): before the unloads, while the models are listed,
-      the sidecar measures each device's free memory and Ollama's share (on Windows' WDDM,
-      or after a failed process query, estimated from `/api/ps`) and reads the models'
-      `size_vram`, trying a failed reading up to three times; red needs a reading after
-      the empty list with Ollama's measured share at 0 on every device (any share is a new
-      allocation; an estimate proves nothing) and free memory risen by at least 80% of
-      that share on each device where Ollama held memory, and by 80% of the summed
-      `size_vram` no reading could place (capped at the memory then in use outside
-      Ollama) on the one device the reading saw: with one model holding VRAM listed, the
-      part no Ollama process held; with two or more, all of it, since one runner's overhead
-      can cover another's missing share; none, no such target. On two or more GPUs such memory can't be placed on a device,
-      so the measurement fails (`<n> MiB listed with no process holding it, on no device
-      the reading can name`). A share Ollama holds after the empty list is a runner loaded
-      since, and its release joins the pending one, with none pending too, device by
-      device, so a device whose share it can't attribute hides no other's. A pending
-      release is
-      kept across passes and offline periods until a reading proves it; one measured for
-      a model listed by the red re-check or during the confirmation window is kept at
-      once, a failed one too: such a model is not unloaded there and may leave on its own
-      at any time. That reading runs to its end though the window closes meanwhile (the
-      window then reports its failure), a listing answered at the window's end included;
-      going online cancels it, and that model's release stays unproved until the sidecar
-      restarts (`a listed model's release was not measured`). Before
-      an unload, a
-      failed reading counts only once an unload that may have started went out (one
-      Ollama refused with a 4xx started nothing). A model listed again after another was
-      listed in its place or after a listing it was missing from, or reloaded under the same name after an empty read or with a
-      changed `size_vram` (the summed size unchanged included), is measured again; a later
-      measurement discharges a pending release only when free memory alone, not counting
-      Ollama's share, meets it. Red needs a release with a target (a model holding GPU
-      memory) measured in the current offline period since the GPU was last shown free:
-      with none (a first list already empty, a sidecar restarted offline, only CPU-only
-      models, a release pending only from an earlier period, or, after a red, nothing
-      holding GPU memory measured since it), the light stays yellow, `GPU memory not
-      confirmed free: no release measured: …`, since flat readings can't tell an idle GPU
-      from a driver still holding an exited runner's memory. A failed reading kept
-      pending proves nothing: the light stays yellow, `GPU memory not confirmed free: no
-      reading before the unload: <why>`, until the sidecar restarts, and the unloader
-      takes no GPU reading until then (`/seriatim/status` still reports capacity).
+      (#310), stricter than the pinned scheduler's (growth over 75%, then it loads anyway
+      after 5 s). While the models are listed, before their unloads, the sidecar measures
+      each device's free memory and Ollama's share and reads the models' `size_vram`. Red
+      needs a reading after the empty list with Ollama's measured share at 0 on every
+      device (any share is a new allocation, whose release then joins the pending one; an
+      estimate from `/api/ps` proves nothing), and free memory back by at least 80% of what
+      Ollama held on each device, `size_vram` no process held included. Such memory that
+      can't be placed on one device fails the measurement. A pending release is kept
+      across passes and offline periods until free memory alone proves it; a model listed
+      later (during the confirmation window, by the red re-check, or reloaded) is measured
+      too. Red also needs a release measured in the current offline period since the GPU
+      was last shown free: with none (an empty first list, a restart while offline, only
+      CPU-only models) the light stays yellow, `GPU memory not confirmed free: no release
+      measured: …`, since flat readings can't tell an idle GPU from a driver still holding
+      an exited runner's memory. A failed measurement, once an unload that may have started
+      went out, or one `online` cut off, proves nothing: the light stays yellow, `GPU memory
+      not confirmed free: no reading before the unload: <why>` or `… a listed model's
+      release was not measured`, until the sidecar restarts. TD-slice-4c §2.3 has the rule.
       Until proved the light stays yellow, `unload failed: GPU memory not confirmed free:
       <why>`, retried as above (TD-slice-4c §2.3). While the first confirmation is
       still open the reason is `unloading models`, or `slot stuck` while a slot is stuck,

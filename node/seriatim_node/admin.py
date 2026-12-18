@@ -116,27 +116,22 @@ NO_PROBE_FOUND = (
 
 NO_BASELINE = "no reading before the unload"
 UNKNOWN_SHARE = "Ollama's share of device"
-# Ruling A on #133, as the overseer applied it to #342's F1 and F10: red needs a release
-# measured in this offline period. Flat readings with nothing listed can't tell a driver
-# still holding an exited runner's memory from an idle GPU.
+# Ruling A on #133 (#342 F1, F10): red needs a release measured in this offline period.
 NO_RELEASE = (
     "no release measured: no model holding GPU memory was listed and measured since the node "
     "went offline or the GPU was last shown free"
 )
 UNPLACED = "listed with no process holding it, on no device the reading can name"
-# An observation whose release can never be measured (#342 round 4 F10): a listing whose
-# measurement going online cut off. Like a failed baseline, it holds until the sidecar restarts.
+# A listing whose measurement going online cut off (#342 F10): held until a restart.
 UNMEASURED = "a listed model's release was not measured"
 # Reasons no later reading in the window can change: the pass fails at once on them.
 FINAL = (NO_PROOF, NO_BASELINE, UNKNOWN_SHARE, NO_RELEASE, UNPLACED, UNMEASURED)
 ESTIMATED = "share only estimated from /api/ps"
 UNATTRIBUTED = "not shown back: Ollama listed it with no process holding it"
-# Seriatim's recovery rule (TD-slice-4c §2.3, #306 F13, #342 F6): free memory has risen by
-# at least 80% of what the unloaded runner held. It is stricter than the pinned build's own
-# `waitForVRAMRecovery` (aggregate growth over 75%, then it loads anyway after its timeout).
+# Seriatim's recovery rule (TD-slice-4c §2.3): free memory back by at least 80% of what
+# the unloaded runner held, stricter than Ollama's `waitForVRAMRecovery` (75%, then a timeout).
 RECOVERED_SHARE = (4, 5)
-# A reading before the unloads that fails is taken again, `QUIET_POLL_S` apart, up to this
-# many times in all: nothing is released until the unloads go out (self-review F4).
+# Tries in all for a reading before the unloads, `QUIET_POLL_S` apart.
 BASELINE_TRIES = 3
 
 # A device as read: uuid -> (index, free, total, Ollama's share).
@@ -145,12 +140,9 @@ Devices = dict[str, tuple[int, int, int, int]]
 
 def _read_devices(doc: dict[str, object], *, estimate: bool = False) -> Devices | str:
     """An NVIDIA reading's devices, or why it can't be judged: a transition, no device, or
-    a device without its index, uuid, free and total memory and Ollama's own share. The
-    share is measured (`free_plus_ollama`) or, where `estimate` allows it, the probe's
-    `free_plus_ps` credit from `/api/ps` (WDDM's `[N/A]` rows, a failed process query). An
-    estimate sets a baseline's target, but it can't show a release: an empty `/api/ps`
-    credits 0 while a process may still hold memory (#342 F8). A discharge reads free
-    memory alone, which is measured either way (#342 F14)."""
+    a device without its index, uuid, free and total memory and Ollama's share. The share
+    is measured (`free_plus_ollama`) or, where `estimate` allows, the `free_plus_ps` credit
+    from `/api/ps`, which sets a target but can't show a release (#342 F8)."""
     if doc.get("transition"):
         return f"{GPU_NOT_CONFIRMED}: GPU memory changing"
     devices = doc.get("devices")
@@ -225,10 +217,8 @@ def gpu_held(doc: dict[str, object]) -> Devices | str | None:
 @dataclass(frozen=True)
 class Baseline:
     """A release pending since an unload (#310): the free memory each device (by uuid) must
-    reach to prove it, or `error`, a reading before the unload that failed, so no release can
-    be proved until the sidecar restarts. `unplaced` holds, by the uuid of the one device the
-    reading saw, the target for listed memory no process held (#342 F2): bound to that
-    device, so a device that appears later can't meet it."""
+    reach to prove it, or `error`, a failed reading, which holds until a restart.
+    `unplaced` is the one device's target for listed memory no process held (#342 F2)."""
 
     devices: dict[str, tuple[int, int]]  # uuid -> (index, free-memory target)
     unplaced: dict[str, tuple[int, int]] = field(default_factory=dict)  # as `devices`
@@ -247,11 +237,9 @@ class Baseline:
         return Baseline(_higher(self.devices, new.devices), _higher(self.unplaced, new.unplaced))
 
     def discharged(self, devices: Devices) -> bool:
-        """A reading taken while models are listed shows this release done (#310): on each
-        device, free memory alone reaches its targets. Ollama's share is not counted: another
-        listed runner's memory is no evidence that a departed one's came back (#342 F14). A
-        reload alone proves nothing (#306 F19): after its 5 s recovery timeout the pinned
-        scheduler loads on whatever memory is free."""
+        """A reading taken while models are listed shows this release done: free memory
+        alone, not Ollama's share (#342 F14), at every target. A reload alone proves nothing
+        (#306 F19)."""
         if self.error is not None:
             return False
         return all(
@@ -273,19 +261,11 @@ def _higher(
 
 def gpu_baseline(devices: Devices | str, size_vram: int | None, models: int = 1) -> Baseline:
     """The release an unload is about to start, measured while its `models` (those `/api/ps`
-    lists with VRAM) are listed (#310): on each device where Ollama holds memory, free memory
-    plus 80% of its share. A device where Ollama holds nothing gets no target of its own, so
-    another program's allocation there can't hold the light. The rest of `/api/ps`'s summed
-    `size_vram` catches a runner that expired before the reading, whose share already reads
-    0 while the driver may still hold its memory (#306 F13), capped at the memory then in
-    use outside Ollama's processes. With one such model it is what the reading credits to
-    no Ollama process; with two or more all of it, since one runner's measured overhead can
-    cover another's missing share (#342 F4). On one device it is waited for there, as that
-    device's target (#342 round 4 F2). On two or more the reading can't name the device
-    that holds it, so no reading can prove its release (#342 F2): the baseline fails, and
-    stays yellow until the sidecar restarts. With none left (all credited, or 0 for a
-    CPU-only model) there is no unplaced target, so another program's allocation can't hold
-    the light through it."""
+    lists with VRAM) are listed (TD-slice-4c §2.3, #310): per device where Ollama holds
+    memory, free memory plus 80% of its share. The rest of the summed `size_vram`, capped
+    at the memory in use outside Ollama, is a runner that expired before the reading
+    (#306 F13): all of it with two or more models (#342 F4). On one device it joins that
+    device's target; on two or more no reading can place it, so the baseline fails (F2)."""
     if isinstance(devices, str):
         why = devices.removeprefix(f"{GPU_NOT_CONFIRMED}: ")
         return Baseline({}, error=f"{GPU_NOT_CONFIRMED}: {NO_BASELINE}: {why}")
@@ -339,12 +319,8 @@ def gpu_allocated(devices: Devices) -> Baseline:
 def gpu_seen(doc: dict[str, object]) -> Baseline | None:
     """What an NVIDIA reading after the empty list that can't prove a release shows Ollama
     holding (#342 F11): `gpu_allocated` over the devices it attributes, read one by one so
-    one device it can't attribute never hides another's allocation (round 4 F11). A device
-    whose share it can't read sets nothing, as in a transition: that reading fails the pass
-    alone (`UNKNOWN_SHARE`), and the next listing or reading covers a runner there. Decided:
-    no failure until a restart for it, because a process query that fails once (or the
-    probe's cross-check) would otherwise end every later proof, which a transition, just as
-    blind, does not; reply to overrule. None for a reading with no device figures."""
+    one it can't attribute hides no other's allocation and sets nothing, as in a transition
+    (TD-slice-4c §2.3's Decided). None for a reading with no device figures."""
     devices = doc.get("devices")
     if doc.get("transition") or not isinstance(devices, list):
         return None
@@ -781,14 +757,9 @@ class AdminSwitch:
                     if listed:
                         now = self._ps_listing
                         if emptied or now is None or last is None or not now <= last:
-                            # Loaded since the last listing: measure its release too
-                            # (self-review F1), and again for a model back after another
-                            # was listed in its place (#342 round 2 F3), or a same-name
-                            # reload seen after an empty read or by its changed `size_vram`
-                            # (#342 F3), though the listing's summed size is unchanged
-                            # (#342 F13). Not unloaded here, it may leave at any time, so
-                            # the measurement stands at once, an answer that came too late
-                            # to confirm the pass too (#342 F17).
+                            # An entry the last listing lacked (#342 F3, F13): measured and
+                            # kept at once, since it isn't unloaded here, a late answer too
+                            # (F17).
                             self._hold(await self._measure_in_window())
                         # Every listing is the next one's reference, one that shrank too, so
                         # a model back after leaving it is measured again (#342 F15).
