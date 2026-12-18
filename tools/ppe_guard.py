@@ -24,8 +24,9 @@ refuses to start if any of these holds:
   a network driver is not the default `bridge`, or a network has `driver_opts`; a volume
   driver is not `local`, or its `driver_opts` are anything but a bind of a device in a
   directory of its own inside ppe/data/, overlapping no other volume's device, bind source
-  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a mount
-  type is not bind, volume or tmpfs;
+  or DATA_OWN entry (#250 F21, F27, F31); `state-a` has any `driver_opts` (#250 F33); a
+  volume of this project's, but `state-a`, exists already with other driver options, which
+  Compose would reuse unchecked (#285); a mount type is not bind, volume or tmpfs;
 - node-a does not mount `state-a`, writable and whole, at /var/lib/seriatim, or mounts
   anything else there or below it (#250 F32);
 - the per-service limits, each times the service's `scale` or `deploy.replicas`, sum to more
@@ -1407,7 +1408,7 @@ def _up() -> None:
         # come only just before `compose create` (the module's docstring).
         _replace(node_toml, (PPE_DIR / "node.toml").read_bytes(), 0o644)
     config = resolve_binds(json.loads(compose("config", "--format", "json", capture=True)))
-    problems = refusals(config) + ownership_refusals(config)
+    problems = refusals(config) + ownership_refusals(config) + reused_volume_refusals(config)
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
     if STATE_NAME in existing("volume") and volume_device(STATE_NAME):
@@ -1499,8 +1500,8 @@ def _up() -> None:
     print(f"ppe: up, with {', '.join(MODELS)}", flush=True)
 
 
-def volume_device(name: str) -> str:
-    """The bind device of an existing volume (`""` for none)."""
+def volume_options(name: str) -> dict:
+    """The driver options of an existing volume (`{}` for none)."""
     out = run("docker", "volume", "inspect", "--format", "{{json .Options}}", name, capture=True)
     try:
         opts = json.loads(out)
@@ -1510,7 +1511,51 @@ def volume_device(name: str) -> str:
         opts = {}
     if not isinstance(opts, dict):
         raise GuardError(f"{name}'s options came back as {out!r}")
-    return str(opts.get("device") or "")
+    return opts
+
+
+def volume_device(name: str) -> str:
+    """The bind device of an existing volume (`""` for none)."""
+    return str(volume_options(name).get("device") or "")
+
+
+def _comparable(opts: dict) -> dict[str, str]:
+    """Driver options as strings, with a bind device by its real path, as `resolve_binds`
+    gives the checked ones."""
+    out = {str(k): str(v) for k, v in opts.items()}
+    if out.get("device") and "bind" in out.get("o", "").split(","):
+        out["device"] = os.path.realpath(out["device"])
+    return out
+
+
+def reused_volume_refusals(config: dict) -> list[str]:
+    """A named volume of this project, other than node-a's state volume, that exists already
+    with driver options other than the checked ones (#285).
+
+    Compose reuses an existing volume as it is: it keeps one whose configuration differs
+    when recreation is declined, and one with no configuration hash. Its bind device is
+    then whatever an older configuration gave it, which `refusals` never saw, and which can
+    overlap a current bind source or another volume's device. So the options a reused volume
+    has must be the ones checked. Nothing is removed: the operator decides what its storage
+    holds. (The state volume has its own check in `_up`; another owner's volume is refused by
+    `ownership_refusals`.)
+    """
+    found = existing("volume")
+    declared = config.get("volumes") or {}
+    out = []
+    for key, name in _named(config, "volumes"):
+        if key == STATE_VOLUME or found.get(name) != PROJECT:
+            continue
+        want = _comparable((declared.get(key) or {}).get("driver_opts") or {})
+        have = _comparable(volume_options(name))
+        if have != want:
+            out.append(
+                f"volume {key}: {name} exists already with driver options {have or 'none'}, "
+                f"not the checked {want or 'none'}, and Compose would reuse it as it is; "
+                f"remove it with `docker volume rm {name}` (a bind device's files are kept) "
+                "to make it again from the configuration"
+            )
+    return out
 
 
 def kept_devices(config: dict) -> list[str]:

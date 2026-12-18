@@ -2059,6 +2059,89 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
         docker.calls.clear()
 
 
+@pytest.mark.parametrize(
+    ("left", "declared"),
+    [("node", "v"), ("node", None), (None, "v"), ("v2", "v")],
+)
+def test_a_reused_volume_with_other_options_stops_up(
+    isolated, good, monkeypatch, capsys, left, declared
+):
+    """#285: a volume an older configuration made keeps its options when Compose reuses it,
+    so its bind device (here ppe/data/node, a bind source, or one the checked file lacks) is
+    refused before Compose, and the volume and its device are kept."""
+    data = isolated / "data"
+    if declared:
+        opts = {"type": "none", "o": "bind", "device": str(data / declared)}
+        good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    else:
+        good["volumes"]["v"] = {"driver": "local"}
+    name = f"{g.PROJECT}_v"
+    docker = FakeDocker(good)
+    docker.volumes.add(name)
+    if left:
+        (data / left).mkdir(parents=True)
+        docker.options[name] = {"type": "none", "o": "bind", "device": str(data / left)}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    err = capsys.readouterr().err
+    assert f"volume v: {name} exists already with driver options" in err
+    assert f"`docker volume rm {name}`" in err
+    assert docker.compose_verbs() == ["config"]
+    assert name in docker.volumes and not any(
+        c[:3] == ("docker", "volume", "rm") for c in docker.calls
+    )
+    assert not left or (data / left).is_dir()
+
+
+def test_a_reused_volume_with_the_checked_options_starts(isolated, good, monkeypatch, tmp_path):
+    """#285: the same options, its device named through a symlink to the checked real path,
+    is reused; so is a volume of Docker's own storage declared with none."""
+    data = isolated / "data"
+    (data / "v").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(data)
+    opts = {"type": "none", "o": "bind", "device": str(data / "v")}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    good["volumes"]["w"] = {"driver": "local"}
+    docker = FakeDocker(good)
+    docker.volumes |= {f"{g.PROJECT}_v", f"{g.PROJECT}_w"}
+    docker.options[f"{g.PROJECT}_v"] = opts | {"device": str(link / "v")}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 0
+
+
+def test_the_reuse_check_leaves_the_state_volume_and_others_volumes_to_their_own_checks(
+    monkeypatch,
+):
+    """#285: state-a's storage has `_up`'s own check, and another owner's volume is
+    `ownership_refusals`' to name, so neither is inspected here."""
+    config = {
+        "volumes": {
+            g.STATE_VOLUME: {},
+            "theirs": {"driver_opts": {"type": "none", "o": "bind", "device": "/x"}},
+        }
+    }
+    found = {g.STATE_NAME: g.PROJECT, f"{g.PROJECT}_theirs": "other"}
+    calls = []
+    monkeypatch.setattr(g, "existing", lambda kind: found)
+    monkeypatch.setattr(g, "run", lambda *cmd, capture=False: calls.append(cmd) or "{}")
+    assert g.reused_volume_refusals(config) == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("opts", "want"),
+    [
+        ({}, {}),
+        ({"o": "bind", "device": "/a/../b"}, {"o": "bind", "device": "/b"}),
+        ({"o": "nobind", "device": "/a/../b"}, {"o": "nobind", "device": "/a/../b"}),
+        ({"type": "none", "size": 5}, {"type": "none", "size": "5"}),
+    ],
+)
+def test_options_compare_as_strings_with_a_bind_device_s_real_path(opts, want):
+    assert g._comparable(opts) == want
+
+
 @pytest.mark.parametrize("file", ["state-a", "parent"])
 def test_a_file_at_the_bind_device_stops_up(isolated, good, monkeypatch, capsys, file):
     """#250 F29: a file at or above the bind device's path is a guard error, before Compose."""

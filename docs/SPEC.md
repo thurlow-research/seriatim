@@ -3076,6 +3076,10 @@ command output, and never just says "tests pass".
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
     volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
+  - a named volume of the PPE's own, other than `state-a`, that exists already with driver
+    options other than the checked ones: Compose reuses an existing volume as it is, so an
+    older configuration's bind device would be mounted unchecked. The guard reports it and
+    removes nothing; the operator removes the volume to have it made again (#285);
   - a `node-a` that does not mount `state-a`, writable and whole, at `/var/lib/seriatim`,
     or that mounts anything else there or below it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
