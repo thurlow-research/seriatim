@@ -6,7 +6,6 @@ Docker does, and refuses to remove a volume a remaining container still holds, a
 
 import importlib.util
 import json
-import os
 import shlex
 import shutil
 import subprocess  # nosec B404 # runs this repo's own workflow script
@@ -17,7 +16,9 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECT = "seriatim-ppe"
+# A project no deployment uses: if a regression let the step reach the real docker, it would
+# find nothing of the PPE project's to remove.
+PROJECT = "seriatim-ppe-wipetest"
 COMPOSE = "com.docker.compose.project"
 
 if "ppe_guard" not in sys.modules:  # test_ppe_guard.py loads it the same way
@@ -106,28 +107,35 @@ def wipe_script() -> str:
     return step["run"]
 
 
-def run_wipe(tmp_path: Path, state: dict) -> tuple[subprocess.CompletedProcess, dict]:
+def run_wipe(
+    tmp_path: Path, state: dict, docker_executable: bool = True
+) -> tuple[subprocess.CompletedProcess, dict]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     fake = tmp_path / "fake_docker.py"
     fake.write_text(FAKE_DOCKER)
-    # A bash stub, so no interpreter path has to fit a shebang line.
+    bash = shutil.which("bash")
+    sort = shutil.which("sort")
+    assert bash is not None and sort is not None
+    # A bash stub, so no Python interpreter path has to fit a shebang line.
     docker = bindir / "docker"
     docker.write_text(
-        f'#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fake))} "$@"\n'
+        f'#!{bash}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fake))} "$@"\n'
     )
-    docker.chmod(0o755)
+    docker.chmod(0o755 if docker_executable else 0o644)
+    # The step's only other command; a link runs from its own mount, not tmp_path's.
+    (bindir / "sort").symlink_to(sort)
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state))
     # Nothing inherited: an exported shell function (BASH_FUNC_docker%%) outranks PATH, and
-    # one that calls the real docker would wipe this machine's PPE project.
+    # one that calls the real docker would wipe this machine's PPE project. PATH is the stub
+    # directory alone: if the stub cannot run (tmp_path on a noexec mount), bash fails on it
+    # rather than finding the system docker.
     env = {
-        "PATH": f"{bindir}{os.pathsep}{os.defpath}",
+        "PATH": str(bindir),
         "FAKE_DOCKER_STATE": str(state_file),
         "SERIATIM_PPE_COMPOSE_PROJECT": PROJECT,
     }
-    bash = shutil.which("bash")
-    assert bash is not None
     # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
     proc = subprocess.run(  # nosec B603 # bash runs this repo's own workflow step
         [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
@@ -147,11 +155,26 @@ def item(id_: str, owner: str = PROJECT, key: str = COMPOSE, **extra) -> dict:
 VOLUME = f"{PROJECT}_state-a"
 
 
-def test_the_helper_label_is_the_one_ppe_guard_emits():
-    """The label on ppe_guard's first-init run is the wipe's helper label, with the PPE
-    project as its value; the fixtures below use that emitted label."""
-    assert HELPER_PROJECT == PROJECT
-    assert f'helper="{HELPER}=$project"' in wipe_script()
+def test_ppe_guard_labels_its_helper_with_the_ppe_project():
+    """ppe_guard's first-init run carries the PPE project as its label's value; the fixtures
+    below use that emitted label key, so the stranded-helper test checks the wipe selects it."""
+    assert HELPER_PROJECT == guard.PROJECT
+
+
+def test_a_docker_stub_that_cannot_run_fails_closed(tmp_path):
+    """A stub bash cannot execute (as on a noexec tmp_path) is the only docker on PATH: the
+    listing fails and nothing is removed, rather than the system docker being found."""
+    state = {
+        "containers": [item("b" * 64, key=HELPER, volumes=[VOLUME])],
+        "networks": [],
+        "volumes": [item(VOLUME)],
+    }
+    proc, after = run_wipe(tmp_path, state, docker_executable=False)
+    assert proc.returncode != 0
+    assert "listing PPE containers failed" in proc.stdout
+    # bash names the one docker it found, the stub, and cannot run it.
+    assert f"{tmp_path / 'bin' / 'docker'}: Permission denied" in proc.stderr
+    assert after == state
 
 
 def test_an_exported_docker_function_gets_no_call(tmp_path, monkeypatch):
