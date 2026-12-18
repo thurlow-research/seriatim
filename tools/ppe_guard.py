@@ -1588,10 +1588,11 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
 
 
 def kept_devices(config: dict) -> tuple[list[str], list[str]]:
-    """What `purge` does to each existing named volume that is not inside ppe/data/: the bind
-    devices it leaves (#250 F21) as `name: device`, and the volumes that are no bind of a
-    device, by name alone, since their stored options may hold a mount password or name a
-    host (#353). A volume with no device is not named."""
+    """What `purge` does to each existing named volume: the bind devices it leaves, when they
+    are not inside ppe/data/ (#250 F21), as `name: device`; and every volume that has a device
+    but is no bind, by name alone (no path check, since such a device is no path), because its
+    stored options may hold a mount password or name a host (#353). A volume with no device is
+    not named."""
     found = existing("volume")
     kept, other = [], []
     for _, name in _named(config, "volumes"):

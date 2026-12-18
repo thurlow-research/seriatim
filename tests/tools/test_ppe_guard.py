@@ -1777,13 +1777,19 @@ def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monke
 
 def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypatch, capsys):
     """#353: the purge line for a non-bind volume carries no device and no options."""
+    good["volumes"]["v"] = {"name": f"{g.PROJECT}_v"}
     docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_v")
+    docker.options[f"{g.PROJECT}_v"] = {
+        "type": "cifs",
+        "o": "addr=h.example,password=s3cret",
+        "device": "//h.example/share",
+    }
     monkeypatch.setattr(g, "run", docker)
-    monkeypatch.setattr(g, "kept_devices", lambda config: ([], [f"{g.PROJECT}_v"]))
     assert g.main(["purge", "--ci"]) == 0
     err = capsys.readouterr().err
     assert f"removing {g.PROJECT}_v, which is no bind of a device" in err
-    assert "h.example" not in err and "s3cret" not in err
+    assert "h.example" not in err and "s3cret" not in err and "//h" not in err
 
 
 @pytest.mark.parametrize("answer", ["", "[]", "not json"])
