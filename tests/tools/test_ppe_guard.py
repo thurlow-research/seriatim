@@ -1754,8 +1754,6 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
 def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch, capsys):
     """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
     outside ppe/data/ is still named as kept (#250 F21)."""
-    good["volumes"]["v"] = {"driver": "local"}
-    good["volumes"]["w"] = {"driver": "local"}
     config = good
     stored = {
         f"{g.PROJECT}_v": (
@@ -1763,14 +1761,29 @@ def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monke
             {"type": "cifs", "o": "addr=h.example,password=s3cret", "device": "//h.example/share"},
         ),
         f"{g.PROJECT}_w": ("local", {"type": "none", "o": "bind", "device": "/elsewhere/w"}),
+        f"{g.PROJECT}_x": ("local", {}),
+        f"{g.PROJECT}_y": ("local", {"type": "ext4", "o": "rbind", "device": "/elsewhere/y"}),
+        f"{g.PROJECT}_z": ("local", {"type": "none", "o": "bind", "device": str(g.DATA_DIR / "z")}),
     }
+    config["volumes"] = {k.removeprefix(f"{g.PROJECT}_"): {"name": k} for k in stored}
     monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
     monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
     monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
     kept, other = g.kept_devices(config)
-    assert kept == [f"{g.PROJECT}_w: /elsewhere/w"]
+    assert kept == [f"{g.PROJECT}_w: /elsewhere/w", f"{g.PROJECT}_y: /elsewhere/y"]
     assert other == [f"{g.PROJECT}_v"]
     assert not any("h.example" in x or "s3cret" in x for x in kept + other)
+
+
+def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypatch, capsys):
+    """#353: the purge line for a non-bind volume carries no device and no options."""
+    docker = FakeDocker(good)
+    monkeypatch.setattr(g, "run", docker)
+    monkeypatch.setattr(g, "kept_devices", lambda config: ([], [f"{g.PROJECT}_v"]))
+    assert g.main(["purge", "--ci"]) == 0
+    err = capsys.readouterr().err
+    assert f"removing {g.PROJECT}_v, which is no bind of a device" in err
+    assert "h.example" not in err and "s3cret" not in err
 
 
 @pytest.mark.parametrize("answer", ["", "[]", "not json"])
@@ -1884,12 +1897,17 @@ def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
 
 
 @pytest.mark.parametrize(
-    ("answer", "device"),
-    [("null", ""), ("{}", ""), ('{"o": "bind"}', ""), ('{"device": "/x"}', "/x")],
+    ("answer", "opts"),
+    [
+        ("null", {}),
+        ("{}", {}),
+        ('{"o": "bind"}', {"o": "bind"}),
+        ('{"device": "/x"}', {"device": "/x"}),
+    ],
 )
-def test_volume_device_reads_the_options(monkeypatch, answer, device):
+def test_volume_options_reads_the_options(monkeypatch, answer, opts):
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer + "\n")
-    assert g.volume_device(g.STATE_NAME) == device
+    assert g.volume_options(g.STATE_NAME) == opts
 
 
 @pytest.mark.parametrize("answer", ["", "[]", "not json", '["password=s3cret"]', "password=s3cret"])
@@ -1897,7 +1915,7 @@ def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
     """#285 F1: the answer, which may hold a mount password, is not repeated."""
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer)
     with pytest.raises(g.GuardError, match="options came back as") as caught:
-        g.volume_device(g.STATE_NAME)
+        g.volume_options(g.STATE_NAME)
     assert "s3cret" not in str(caught.value)
 
 

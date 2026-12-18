@@ -1509,11 +1509,6 @@ def volume_options(name: str) -> dict:
     return opts
 
 
-def volume_device(name: str) -> str:
-    """The bind device of an existing volume (`""` for none)."""
-    return str(volume_options(name).get("device") or "")
-
-
 def volume_driver(name: str) -> str:
     """The driver of an existing volume."""
     return run("docker", "volume", "inspect", "--format", "{{.Driver}}", name, capture=True).strip()
@@ -1615,7 +1610,8 @@ def kept_devices(config: dict) -> tuple[list[str], list[str]]:
 def checked_down(*flags: str) -> dict:
     """`compose down`, from the rendered configuration once no network or volume it would
     remove is outside the project's namespace or another project's. Returns the configuration.
-    With `--volumes`, it first names the bind devices whose files it keeps (#250 F21)."""
+    With `--volumes`, it first names the bind devices whose files it keeps (#250 F21) and, by
+    name alone, each volume that is no bind of a device (#353)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     problems = namespace_refusals(config) + ownership_refusals(config)
     if problems:
