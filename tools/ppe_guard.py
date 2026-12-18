@@ -1500,11 +1500,12 @@ def volume_options(name: str) -> dict:
     try:
         opts = json.loads(out)
     except ValueError:
-        opts = ()
+        raise GuardError(f"{name}'s options came back as unreadable JSON") from None
     if opts is None:  # a volume with no driver options
         opts = {}
     if not isinstance(opts, dict):
-        raise GuardError(f"{name}'s options came back as {out!r}")
+        # Only the kind: the options may hold a mount password (#285 F1).
+        raise GuardError(f"{name}'s options came back as a JSON {type(opts).__name__}")
     return opts
 
 
@@ -1547,13 +1548,42 @@ def reused_volume_refusals(config: dict) -> list[str]:
         have = (volume_driver(name), {str(k): str(v) for k, v in opts.items()})
         if have != want:
             out.append(
-                f"volume {key}: {name} exists already with driver {have[0]} and options "
-                f"{have[1] or 'none'}, not the checked {want[0]} and {want[1] or 'none'}, and "
-                "Compose would reuse it as it is; after `ppe/ppe down`, remove it with "
-                f"`docker volume rm {name}` (a bind device's files are kept) to make it again "
-                "from the configuration"
+                f"volume {key}: {name} {_reuse_mismatch(have, want)}{_rm_advice(name, *have)}"
             )
     return out
+
+
+def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
+    """What differs, naming the options but never their values, which may hold a mount
+    password (#285 F1). Driver names are no secret."""
+    differ = sorted(k for k in have[1].keys() | want[1].keys() if have[1].get(k) != want[1].get(k))
+    what = [f"driver {have[0]}, not the checked {want[0]}"] if have[0] != want[0] else []
+    if differ:
+        what.append(f"driver options that differ from the checked ones in {', '.join(differ)}")
+    return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
+
+
+def _rm_advice(name: str, driver: str, opts: dict) -> str:
+    """How to have the volume made again. Removing a bind-backed volume keeps its device's
+    files; removing any other (Docker's own storage, another driver's, or unknown) may delete
+    what it holds, so that is saved first (#285 F2)."""
+    rm = f"`docker volume rm {name}`"
+    bind = (
+        driver == "local"
+        and opts.get("type") == "none"
+        and "bind" in opts.get("o", "").split(",")
+        and bool(opts.get("device"))
+    )
+    if bind:
+        return (
+            f"; after `ppe/ppe down`, remove it with {rm}, which keeps the files at its bind "
+            "device, to have it made again from the configuration"
+        )
+    return (
+        f"; it is no bind of a device, so {rm} may delete what it holds: after `ppe/ppe down`, "
+        "copy out anything to keep (for example from a one-off container that mounts it), "
+        f"then remove it with {rm} to have it made again from the configuration"
+    )
 
 
 def kept_devices(config: dict) -> list[str]:

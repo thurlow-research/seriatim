@@ -1471,8 +1471,12 @@ def test_an_existing_state_volume_with_a_bind_device_stops_up(isolated, good, mo
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     err = capsys.readouterr().err
-    assert f"volume {g.STATE_VOLUME}: {g.STATE_NAME} exists already with driver local" in err
-    assert "'device': '/x'" in err
+    assert (
+        f"volume {g.STATE_VOLUME}: {g.STATE_NAME} exists already with driver options that "
+        "differ from the checked ones in device, o, type" in err
+    )
+    assert "keeps the files at its bind device" in err
+    assert "/x" not in err
     assert docker.compose_verbs() == ["config"]
 
 
@@ -1866,11 +1870,13 @@ def test_volume_device_reads_the_options(monkeypatch, answer, device):
     assert g.volume_device(g.STATE_NAME) == device
 
 
-@pytest.mark.parametrize("answer", ["", "[]", "not json"])
+@pytest.mark.parametrize("answer", ["", "[]", "not json", '["password=s3cret"]', "password=s3cret"])
 def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
+    """#285 F1: the answer, which may hold a mount password, is not repeated."""
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer)
-    with pytest.raises(g.GuardError, match="options came back as"):
+    with pytest.raises(g.GuardError, match="options came back as") as caught:
         g.volume_device(g.STATE_NAME)
+    assert "s3cret" not in str(caught.value)
 
 
 def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
@@ -2110,12 +2116,43 @@ def test_a_reused_volume_with_another_driver_or_options_stops_up(
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["up", "--ci"]) == 1
     err = capsys.readouterr().err
-    assert f"volume v: {name} exists already with driver {driver} and options" in err
+    assert f"volume v: {name} exists already with " in err
+    assert (f"driver {driver}, not the checked local" in err) == (driver != "local")
     assert f"`docker volume rm {name}`" in err
+    # #285 F2: only a local bind keeps its files; a managed or other driver's volume is
+    # copied out first. F1: the stored device is never printed.
+    bind = bool(left) and driver == "local"
+    assert ("keeps the files at its bind device" in err) == bind
+    assert ("copy out anything to keep" in err) == (not bind)
+    assert not left or device not in err
+    assert not declared or str(data / declared) not in err
     assert docker.compose_verbs() == ["config"]
     assert name in docker.volumes
     assert not any(c[:3] == ("docker", "volume", "rm") for c in docker.calls)
     assert not left or (data / ("v" if left == "link" else left)).is_dir()
+
+
+def test_a_reused_volume_s_refusal_names_options_but_not_their_values(
+    isolated, good, monkeypatch, capsys
+):
+    """#285 F1, F2: an older CIFS volume's password stays out of the refusal, which names the
+    options that differ and, since removing it may delete what it holds, says to copy it out."""
+    data = isolated / "data"
+    (data / "v").mkdir(parents=True)
+    opts = {"type": "none", "o": "bind", "device": os.path.realpath(data / "v")}
+    good["volumes"]["v"] = {"driver": "local", "driver_opts": opts}
+    name = f"{g.PROJECT}_v"
+    docker = FakeDocker(good)
+    docker.volumes.add(name)
+    docker.options[name] = {"type": "cifs", "o": "username=u,password=s3cret", "device": "//s/x"}
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["up", "--ci"]) == 1
+    err = capsys.readouterr().err
+    assert "differ from the checked ones in device, o, type" in err
+    assert "s3cret" not in err
+    assert "//s/x" not in err
+    assert "copy out anything to keep" in err
+    assert "keeps the files" not in err
 
 
 def test_a_reused_volume_with_the_checked_driver_and_options_starts(isolated, good, monkeypatch):

@@ -3080,8 +3080,13 @@ command output, and never just says "tests pass".
     driver or driver options other than the checked ones: Compose reuses an existing volume
     as it is, so an older configuration's bind device would be mounted unchecked. A bind
     device must be the checked real path as Docker stored it, not a symlink to it, which
-    Docker would follow when it mounts. The guard reports the volume and removes nothing;
-    the operator removes it, after `ppe/ppe down`, to have it made again (#285);
+    Docker would follow when it mounts. The guard reports the volume and the names of the
+    options that differ, never their values, which may hold a mount password, and removes
+    nothing. The operator removes it, after `ppe/ppe down`, to have it made again. Removing
+    a bind-backed volume (driver `local`, a `bind` of a device) keeps the device's files;
+    removing any other, of Docker's own storage, another driver's or unknown, may delete
+    what it holds, so the guard says so and the operator copies out anything to keep
+    first, for example from a one-off container that mounts the volume (#285);
   - a `node-a` that does not mount `state-a`, writable and whole, at `/var/lib/seriatim`,
     or that mounts anything else there or below it;
   - a service mount type other than `bind`, `volume` and `tmpfs`;
