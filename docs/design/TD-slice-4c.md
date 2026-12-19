@@ -493,7 +493,10 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   it adds nothing (#375). Such readings keep their own history, apart from the listed rises: a
   reading whose rise the target already covered adds nothing, so a larger share after it adds its
   whole rise, not the difference (#375 F1). A reading that sets a device's first target counts
-  its whole rise as added, so the same share growing adds only the growth (#375 F1). A reading after the
+  its whole rise as added, so the same share growing adds only the growth (#375 F1). A nonempty
+  listing ends the run though no GPU source is measured with it (source `none`), so
+  the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
+  A reading after the
   empty list that measures no Ollama share on a device ends this deduplication on that
   device, keeping the targets: the runners read there are gone, so a later allocation, named or
   not, adds its own rise though its name and size match (#373 F1, F2). It is per device: a

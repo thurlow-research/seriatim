@@ -977,7 +977,11 @@ class AdminSwitch:
             doc = await self._fresh()
             source = doc.get("source")
             if source != "nvidia-smi" and source != "unavailable":
-                return None  # no release to prove: `gpu_held` judges these sources alone
+                # No release to prove: `gpu_held` judges these sources alone. The listing was
+                # read all the same, so it ends the unnamed run (#375 F1).
+                if pending is not None:
+                    self._pending = replace(pending, unnamed={})
+                return None
             devices = (
                 _read_devices(doc, estimate=True)
                 if source == "nvidia-smi"
