@@ -1570,13 +1570,16 @@ def _is_bind(driver: str, opts: dict) -> bool:
     nor is a `remount` flag."""
     flags = set(str(opts.get("o", "")).split(","))
     device = str(opts.get("device") or "")
+    # A drive letter is the host's own spelling of an absolute path (the tests on Windows);
+    # on Linux `splitdrive` takes nothing off, so the rest is the whole device.
+    rest = os.path.splitdrive(device)[1]
     return (
         driver == "local"
         and bool({"bind", "rbind"} & flags)
         and "remount" not in flags
-        and device.startswith("/")
-        and not device.startswith("//")
-        and ":" not in device
+        and rest[:1] in ("/", "\\")
+        and not device.startswith(("//", "\\\\"))
+        and ":" not in rest
     )
 
 
