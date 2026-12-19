@@ -3073,7 +3073,9 @@ command output, and never just says "tests pass".
     Docker's removal of a bind-backed volume leaves the device's files, so a device
     elsewhere would keep the volume's data past a `purge`
     (`up` makes the device again; `purge` names each such device it leaves, and names a
-    volume that has a device but is no bind, an older CIFS or NFS one, by name alone,
+    volume that has a device but is no proven local bind (a bind flag with an absolute
+    local path as its device; an older CIFS or NFS one, the `none` placeholder or a
+    remount-only option is not), by name alone,
     never with its options, which may hold a host or a password); the device is a
     directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or

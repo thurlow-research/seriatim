@@ -1559,14 +1559,24 @@ def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
 
 
 def _is_bind(driver: str, opts: dict) -> bool:
-    """Whether a stored volume is a bind of a device: driver `local`, a device, and `bind` or
-    `rbind` among the `o` values. Docker parses both as binds, and Linux ignores the
-    filesystem type for a bind, so the stored `type` is not checked: `ext4` with `bind` is
-    still a bind (#285 F3). A CIFS or NFS volume is none (#353)."""
+    """Whether a stored volume is proof of a bind of a local path: driver `local`, `bind` or
+    `rbind` among the `o` values, no `remount`, and a device that is an absolute path. Docker
+    parses both flags as binds, and Linux ignores the filesystem type for a bind, so the
+    stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3). The test is
+    conservative, because a wrong yes tells the operator the files survive or prints a
+    network share (#353 F1, F2): a device that is not a plain absolute path (the `none`
+    placeholder, which Moby treats as a remount request and which leaves the data in Docker's
+    own directory, a `//host/share` or `host:/path` share, a relative name) is no proof, and
+    nor is a `remount` flag."""
+    flags = set(str(opts.get("o", "")).split(","))
+    device = str(opts.get("device") or "")
     return (
         driver == "local"
-        and bool({"bind", "rbind"} & set(str(opts.get("o", "")).split(",")))
-        and bool(opts.get("device"))
+        and bool({"bind", "rbind"} & flags)
+        and "remount" not in flags
+        and device.startswith("/")
+        and not device.startswith("//")
+        and ":" not in device
     )
 
 
@@ -1612,7 +1622,7 @@ def checked_down(*flags: str) -> dict:
     """`compose down`, from the rendered configuration once no network or volume it would
     remove is outside the project's namespace or another project's. Returns the configuration.
     With `--volumes`, it first names the bind devices whose files it keeps (#250 F21) and, by
-    name alone, each volume that is no bind of a device (#353)."""
+    name alone, each volume with a stored device that is not a proven local bind (#353)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     problems = namespace_refusals(config) + ownership_refusals(config)
     if problems:
