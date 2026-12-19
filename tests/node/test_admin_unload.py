@@ -1336,6 +1336,79 @@ def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
     run(main)
 
 
+@pytest.mark.td("AS23")
+def test_a_zero_share_on_one_device_ends_its_deduplication_while_another_shows_one(sdir):
+    """#373 F1: two devices; on device 0 b's 600 MiB share adds 480 MiB, then device 0 reads no
+    share while device 1 still shows one, and c, the same size, appears on device 0: it adds
+    its own rise (stacked 10,760 MiB), so red at 10,400 MiB would leave c's 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 6000 * MIB
+
+    def two(f0: int, s0: int, f1: int, s1: int) -> dict:
+        return nvidia(
+            device(s0 * MIB, free=f0 * MIB, total=12000 * MIB),
+            device(s1 * MIB, index=1, free=f1 * MIB, total=12000 * MIB),
+        )
+
+    capacity = FakeCapacity(
+        ollama,
+        two(5000, 6000, 11000, 0),  # a's baseline on device 0: 9,800 MiB
+        two(8600, 600, 11000, 0),  # b on device 0: stacked 10,280
+        two(8600, 0, 10400, 600),  # b's runner gone; device 1 shows a share
+        two(9200, 600, 10400, 600),  # c on device 0, the same size: stacked 10,760
+        two(10400, 0, 10900, 0),  # c's runner gone, its memory not back
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "yellow"
+            capacity.docs = [two(10400, 0, 10900, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "yellow"
+            capacity.docs = [two(10760, 0, 10900, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_device_the_reading_omits_keeps_its_deduplication(sdir):
+    """#373 F2: b's 600 MiB share on device 0 stacks to 10,280 MiB; a reading that lists only
+    device 1 measures nothing on device 0, so it ends nothing there, and the same allocation
+    read again adds nothing: red at the established 10,280 MiB."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 6000 * MIB
+
+    def dev0(free: int, share: int) -> dict:
+        return nvidia(
+            device(share * MIB, free=free * MIB, total=12000 * MIB),
+            device(0, index=1, free=11000 * MIB, total=12000 * MIB),
+        )
+
+    only1 = nvidia(device(0, index=1, free=11000 * MIB, total=12000 * MIB))
+    capacity = FakeCapacity(
+        ollama,
+        dev0(5000, 6000),  # a's baseline on device 0: 9,800 MiB
+        dev0(8600, 600),  # b on device 0: stacked 10,280
+        only1,  # device 0 not measured
+        dev0(8600, 600),  # the same allocation read again: adds nothing
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "yellow"
+            capacity.docs = [dev0(10280, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
 def test_the_baseline_rule():
     def devs(*d: tuple[int, int, int, int]) -> dict:
         return {f"GPU-{i}": (i, f, t, u) for i, (f, t, u) in enumerate(x[1:] for x in d)}

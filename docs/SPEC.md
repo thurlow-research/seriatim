@@ -928,8 +928,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       on a device where free memory alone doesn't show it adds to its target once: a share
       read again from the same listing, with the same names and sizes in the same offline
       period, adds nothing; a runner not listed before adds the reading's whole rise, though
-      another's has the same size; a reading after the empty list with no share ends that
-      deduplication, so a later allocation adds its own rise whatever its name and size; and
+      another's has the same size; a reading after the empty list with no share on a device ends that
+      device's deduplication (a device the reading omits keeps its own, and one that still
+      shows a share keeps its own), so a later allocation there adds its own rise whatever
+      its name and size; and
       a stacked target never falls below the new reading's own (#342 F22, #346, #373); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
       too. Red also needs a release measured in the current offline period since the GPU

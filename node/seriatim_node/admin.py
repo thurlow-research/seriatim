@@ -292,6 +292,19 @@ class Baseline:
             },
         )
 
+    def ended(self, measured: set[str]) -> Baseline:
+        """This release after a reading measured no Ollama share on the devices `measured`: the
+        runners read there have gone, so a later one is a new allocation even if its name and
+        size match. The targets stay; what ends is the deduplication of a rise already added,
+        on those devices only, so a device the reading omits keeps its own (#373 F1, F2). The
+        listings covered (`seen`) stay. An estimated zero ends it too, which can only delay
+        red."""
+        return replace(
+            self,
+            counted={u: r for u, r in self.counted.items() if u not in measured},
+            listed={u: r for u, r in self.listed.items() if u not in measured},
+        )
+
     def discharged(self, devices: Devices) -> bool:
         """A reading taken while models are listed shows this release done: free memory
         alone, not Ollama's share (#342 F14), at every target. A reload alone proves nothing
@@ -966,13 +979,18 @@ class AdminSwitch:
             if doc.get("source") == "nvidia-smi" and (seen := gpu_seen(doc)) is not None:
                 # Kept with no release pending too (#342 F11): the runner may exit before
                 # the next listing, its memory still held, while another's release is proved.
+                # A device measured with no share ends its own deduplication, though another
+                # still shows one (#373 F1).
+                if base is not None:
+                    zero = {u for u, (_, _, _, used) in seen.items() if used == 0}
+                    base = base.ended(zero)
                 self._pending = (base or Baseline({})).merged(gpu_allocated(seen), seen)
             return held
         if base is not None:
-            # No share on any device: the runners read so far have gone, so a later one is a
-            # new allocation even if its name and size match. The targets stay; what ends is
-            # the deduplication of a rise already added (#373 F1, F2).
-            base = replace(base, counted={}, seen=frozenset(), listed={})
+            # No share on any device measured: the runners read there have gone, so a later one
+            # is a new allocation even if its name and size match. The targets stay; what ends
+            # is the deduplication of a rise already added, on the devices read (#373 F1, F2).
+            base = base.ended(set(held))
             self._pending = base
         if base is None or self._measured_in != self._period:
             return f"{GPU_NOT_CONFIRMED}: {NO_RELEASE}"
