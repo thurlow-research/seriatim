@@ -35,6 +35,7 @@ from seriatim_node.admin import (
     UNMEASURED,
     UNPLACED,
     AdminSwitch,
+    Baseline,
     Light,
     gpu_allocated,
     gpu_baseline,
@@ -1342,6 +1343,19 @@ def test_the_baseline_rule():
     assert eq.devices == {"GPU-0": (0, 10600)}
     assert gpu_recovered(eq, devs((0, 10000, 12000, 0))) is not None
     assert eq.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10600)}
+    # A single device's unplaced target takes the device's rise once, not twice (#346).
+    pend = gpu_baseline(devs((0, 8000, 30000, 100)), 100)
+    seen = devs((0, 7000, 30000, 3000))
+    one = pend.merged(gpu_baseline(seen, 8000), seen)
+    assert one.unplaced == {"GPU-0": (0, 14480)}
+    assert gpu_recovered(one, devs((0, 12100, 30000, 0))) is not None
+    # A share first read with free memory already at the old target is counted too: read
+    # again once free memory falls short, it isn't added a second time (#346).
+    top8 = Baseline({"GPU-0": (0, 8000)}, top={"GPU-0": 8000})
+    r = devs((0, 8000, 20000, 1000))
+    first = top8.merged(gpu_allocated(r), r)
+    assert first.devices == {"GPU-0": (0, 8800)}
+    assert first.merged(gpu_allocated(r), r).devices == {"GPU-0": (0, 8800)}
     # A device reading more than its total, one of two, is read again (#342 F26).
     odd = device(800, free=1300, total=2000)
     assert gpu_held(nvidia(odd, device(0, index=1, free=1900, total=2000))) == (

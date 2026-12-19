@@ -250,16 +250,21 @@ class Baseline:
         old = _higher(self.devices, self.unplaced)
         top = {u: max(self.top.get(u, 0), new.top.get(u, 0)) for u in self.top | new.top}
 
-        counted = dict(self.counted)
+        before, counted = self.counted, dict(self.counted)
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
             for uuid, (index, target) in targets.items():
                 got, was = (devices or {}).get(uuid), old.get(uuid, (0, 0))[1]
-                if got is not None and got[1] < was:
-                    add = max(target - got[1] - counted.get(uuid, 0), 0)
-                    counted[uuid] = counted.get(uuid, 0) + add
+                if got is None:
+                    continue
+                rise = max(target - got[1], 0)
+                if got[1] < was:
+                    add = max(rise - before.get(uuid, 0), 0)
                     out[uuid] = (index, max(min(was + add, top[uuid]), was))
+                # Seen either way, so read again it adds nothing (devices and unplaced
+                # memory share one device's rise, so the larger of the two is kept).
+                counted[uuid] = max(counted.get(uuid, 0), rise)
             return out
 
         return Baseline(

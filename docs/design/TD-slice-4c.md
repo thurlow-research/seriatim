@@ -478,8 +478,9 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   same holds for an allocation the proof's reading shows. A rise already added on a device
   isn't added again: a share read again is taken as the same runner, and a larger one adds
   only the difference (#346). Decided: that over adding it on every retry, because the
-  target would otherwise reach its cap with no new runner; the cost is that a second runner
-  of the same size, read after the first, adds nothing; reply to overrule.
+  target would otherwise reach its cap with no new runner; the cost is that a later runner whose
+  rise is no larger than the largest already added on that device adds nothing; reply to
+  overrule.
 - **The proof.** After the empty list a fresh reading must show Ollama's measured share at
   0 on every device (otherwise `Ollama holds <n> MiB on device <i>`, F18). Such a share is
   a runner loaded since the list was read, so free memory plus 80% of it joins the pending
