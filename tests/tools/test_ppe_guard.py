@@ -48,6 +48,13 @@ def svc(cpus="1", memory=str(GIB), **extra) -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def _linux_guard(monkeypatch):
+    """The bind rules are the Linux daemon's (#366): run them as a POSIX CLI, on any host,
+    except where a test sets `_WINDOWS` itself."""
+    monkeypatch.setattr(g, "_WINDOWS", False)
+
+
 @pytest.fixture
 def ppe(tmp_path) -> Path:
     d = tmp_path / "ppe"
@@ -1751,6 +1758,24 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     assert docker.recorded and docker.written
 
 
+def test_a_windows_cli_s_purge_names_every_volume_by_name_only(isolated, good, monkeypatch):
+    """#366 (F1): a Windows CLI proves no bind, so purge keeps no device to name and lists each
+    stored volume by name; no device or option value is repeated. Runs on every platform."""
+    stored = {
+        f"{g.PROJECT}_w": ("local", {"type": "none", "o": "bind", "device": "/elsewhere/w"}),
+        f"{g.PROJECT}_c": ("local", {"type": "cifs", "o": "password=s3cret", "device": "//h/s"}),
+    }
+    good["volumes"] = {k.removeprefix(f"{g.PROJECT}_"): {"name": k} for k in stored}
+    monkeypatch.setattr(g, "_WINDOWS", True)
+    monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
+    monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
+    monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
+    kept, other = g.kept_devices(good)
+    assert kept == []
+    assert sorted(other) == sorted(stored)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch):
     """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
     outside ppe/data/ is still named as kept (#250 F21)."""
@@ -1820,21 +1845,35 @@ def test_a_two_slash_local_bind_is_kept_and_named(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "device",
+    ["/x", "///x", "C:\\data\\x", "C:/data/x", "\\\\h\\share\\dir", "//h/share/dir"],
+)
+def test_a_windows_cli_proves_no_bind(monkeypatch, device):
+    """#366: Docker reads the stored options on the daemon's side, and a Windows CLI can't tell
+    which daemon that is or probe its paths: a drive-shaped value, a UNC share, a root path
+    and a three-slash root all stay name-only."""
+    monkeypatch.setattr(g, "_WINDOWS", True)
+    assert g._is_bind("local", {"o": "bind", "device": device}) is False
+
+
+@pytest.mark.parametrize(
     ("device", "expect"),
     [
-        ("C:\\data\\x", True),
-        ("\u00e9:\\data\\x", False),
         ("/x", True),
-        ("C:/data/x", True),
+        ("///x", True),
+        ("/x/a:b", True),
+        ("C:\\data\\x", False),
+        ("C:/data/x", False),
         ("\\\\h\\share\\dir", False),
-        ("/\\h/share/dir", False),
-        ("\\/h\\share\\dir", False),
-        ("//h/share/dir", False),
+        ("/\\h/share/dir", True),
+        ("x/y", False),
+        ("", False),
     ],
 )
-def test_a_windows_unc_device_is_never_a_kept_bind(monkeypatch, device, expect):
-    """#354 F4: only a one-letter drive is local; a UNC share in any mix of slashes is not."""
-    monkeypatch.setattr(g, "_WINDOWS", True)
+def test_the_device_is_read_as_a_posix_path_whatever_the_host(monkeypatch, device, expect):
+    """#366: the Linux daemon reads the device as a POSIX path: only a leading `/` is a root,
+    a drive letter is not, and a backslash is an ordinary filename character."""
+    monkeypatch.setattr(g, "_WINDOWS", False)
     assert g._is_bind("local", {"o": "bind", "device": device}) is expect
 
 
@@ -1859,8 +1898,8 @@ def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypat
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["purge", "--ci"]) == 0
     err = capsys.readouterr().err
-    assert f"removing {g.PROJECT}_v, which is no bind of a device" in err
-    assert f"removing {g.PROJECT}_m, which is no bind of a device" in err
+    assert f"removing {g.PROJECT}_v, which is no proven bind of a device" in err
+    assert f"removing {g.PROJECT}_m, which is no proven bind of a device" in err
     assert "keeping" not in err
     assert "h.example" not in err and "s3cret" not in err and "//h" not in err
 
@@ -1937,6 +1976,7 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
     assert not any("init-state" in c for c in docker.calls)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     isolated, good, monkeypatch, capsys, tmp_path
 ):
@@ -2210,6 +2250,10 @@ def test_a_reused_volume_with_another_driver_or_options_stops_up(
     lacks; another driver; or the checked device named through a symlink, which Docker
     would follow when it mounts) is refused before Compose, and the volume and its device
     are kept."""
+    windows = os.name == "nt"
+    if windows:
+        # a Windows tmp path is no POSIX path, so run the Windows CLI's name-only advice (#366)
+        monkeypatch.setattr(g, "_WINDOWS", True)
     data = isolated / "data"
     if declared:
         opts = {"type": "none", "o": "bind", "device": str(data / declared)}
@@ -2240,7 +2284,7 @@ def test_a_reused_volume_with_another_driver_or_options_stops_up(
     assert f"`docker volume rm {name}`" in err
     # #285 F2: only a local bind keeps its files; a managed or other driver's volume is
     # copied out first. F1: the stored device is never printed.
-    bind = bool(left) and driver == "local"
+    bind = bool(left) and driver == "local" and not windows
     assert ("keeps the files at its bind device" in err) == bind
     assert ("copy out anything to keep" in err) == (not bind)
     assert not left or device not in err

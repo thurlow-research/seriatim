@@ -3132,9 +3132,13 @@ command output, and never just says "tests pass".
     (`up` makes the device again; `purge` names each such device it leaves, and names a
     volume that has a device but is no proven local bind, by name alone. One rule
     serves purge and recovery: driver `local`, a `bind` or `rbind` among the `o` values
-    and no `remount`, and a device that is a local absolute path (an ASCII drive letter
-    on the Windows test host, which spells a path as it does; a UNC or `host:/path` share
-    is not one). The driver and flags are read first, before any path is probed. The
+    and no `remount`, and a device that is a POSIX absolute path, as the Linux Docker
+    daemon reads it (a drive-shaped value, a UNC or `host:/path` share is not one). The PPE
+    runs on a Linux daemon, which reads the stored options; the guard's own operating
+    system does not change that, except that a guard run as a Windows CLI cannot tell the
+    daemon or probe its paths, so it proves no bind and names every volume that has a
+    device by name alone (#366). The driver and flags are read first, before any path is
+    probed. The
     stored filesystem type is ignored, as Linux ignores it for a bind, with one exception:
     a device with exactly two leading slashes, which Moby may rewrite for a CIFS or NFS
     label, counts only with the `none` label (or none) and a directory that exists on the
@@ -3330,8 +3334,10 @@ command output, and never just says "tests pass".
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
       afresh and initialises it. A `purge` from another checkout on the same daemon
-      deletes only its own `ppe/data/`, so it names any other volume's bind device it
-      keeps. `up` names the sidecar's container, created and not started, before it reads the
+      deletes only its own `ppe/data/`, so it names the bind device of any other volume it
+      keeps, where the stored options prove a bind (by the classification rule above; a
+      Windows CLI proves none and names only the volume). `up` names the sidecar's
+      container, created and not started, before it reads the
       label and takes the first-init step's mounts from that container, so if the volume is
       replaced after the read, the step fails, because Docker removes no volume a container
       uses, even one not started.
