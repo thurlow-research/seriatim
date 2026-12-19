@@ -272,7 +272,9 @@ def test_g8_startup_quarantine():
 
 
 @pytest.mark.td("G8")
-def test_g8_fractional_drain_is_capped_at_its_ceiling():
+def test_g8_fractional_drain_first_call_rounds_up():
+    # Verifies the round-up of a fractional remainder (1.25 -> 2); it passes with the cap
+    # removed. The cap itself is verified by the 600 s case above.
     clock = Clock(15845.03494819458)
     gate = Gate(1, 1, 1.25, 600.0, clock=clock, wall=Clock(0.0))
     assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=2)
