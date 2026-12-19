@@ -1758,6 +1758,7 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     assert docker.recorded and docker.written
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch):
     """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
     outside ppe/data/ is still named as kept (#250 F21)."""
