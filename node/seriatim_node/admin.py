@@ -235,6 +235,7 @@ class Baseline:
     # (period, name, size_vram) of the latest listing read; None for a reading with no listing
     last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
+    sampled: bool = False  # the latest reading merged was a share seen with no listing (#375)
 
     @property
     def total(self) -> int:
@@ -264,10 +265,12 @@ class Baseline:
             for u, r in self.listed.items():
                 before[u] = max(before.get(u, 0), r)
         # A reading with no listing (a share seen after the empty list) has no names to tell
-        # runners apart, so only its rise tells a reread.
+        # runners apart, so only its rise tells a reread, and only of an earlier such reading:
+        # the first one after a listing is a runner loaded since that read, not a listed
+        # runner again (#375).
         # A runner absent from the previous listing was observed to leave, so its return is
         # new, however many listings carried it before.
-        reread = new.last is None or new.last <= (self.last or frozenset())
+        reread = self.sampled if new.last is None else new.last <= (self.last or frozenset())
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
@@ -290,6 +293,7 @@ class Baseline:
             top=top,
             counted=counted,
             last=self.last if new.last is None else new.last,
+            sampled=new.last is None,
             listed={
                 u: max(self.listed.get(u, 0), new.listed.get(u, 0))
                 for u in self.listed | new.listed

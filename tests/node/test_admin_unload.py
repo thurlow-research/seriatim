@@ -1295,6 +1295,80 @@ def test_a_zero_share_reading_ends_the_deduplication_of_an_earlier_rise(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_a_share_first_seen_after_a_listed_runner_is_a_new_allocation(sdir):
+    """#375: b listed (600 MiB), the list empty, and a 600 MiB share on the first reading after
+    it, with no name: a runner loaded since that read, so it adds its own 480 MiB rise, though b's
+    rise is the same size. Red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8400, 600, 12000),  # the empty list, another 600 MiB share: stacked 9,960
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_unnamed_share_read_again_adds_nothing(sdir):
+    """#375: after a listed runner, a 600 MiB share seen twice in a row with no listing between
+    adds its 480 MiB rise once: the second reading has the same rise, so it is a reread."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8400, 600, 12000),  # a new share: stacked 9,960
+        gpu(8400, 600, 12000),  # the same share read again: adds nothing
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
 def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
     """#373 F1: b listed (600 MiB), the list empty with no share read, b listed again with
     the same name and size: the reading with no share shows the first runner gone, so the
