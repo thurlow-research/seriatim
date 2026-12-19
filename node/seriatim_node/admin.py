@@ -968,6 +968,12 @@ class AdminSwitch:
                 # the next listing, its memory still held, while another's release is proved.
                 self._pending = (base or Baseline({})).merged(gpu_allocated(seen), seen)
             return held
+        if base is not None:
+            # No share on any device: the runners read so far have gone, so a later one is a
+            # new allocation even if its name and size match. The targets stay; what ends is
+            # the deduplication of a rise already added (#373 F1, F2).
+            base = replace(base, counted={}, seen=frozenset(), listed={})
+            self._pending = base
         if base is None or self._measured_in != self._period:
             return f"{GPU_NOT_CONFIRMED}: {NO_RELEASE}"
         return gpu_recovered(base, held)

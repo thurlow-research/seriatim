@@ -1266,6 +1266,76 @@ def test_another_runners_share_never_discharges_a_departed_runners_release(sdir)
     run(main)
 
 
+@pytest.mark.td("AS23")
+def test_a_zero_share_reading_ends_the_deduplication_of_an_earlier_rise(sdir):
+    """#373 F2: a share (600 MiB) seen after the empty list adds its 480 MiB rise; a reading
+    with no share then shows that runner gone, so a later allocation of the same size is a
+    new one and adds its own rise. Red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 5000 * MIB
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: target 8,480; stacked 9,480
+        gpu(8000, 0, 12000),  # b's runner gone, its memory not back
+        gpu(8400, 600, 12000),  # c, the same size: stacked 9,960
+        gpu(9600, 0, 12000),  # c's runner gone, its memory not back
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
+    """#373 F1: b listed (600 MiB), the list empty with no share read, b listed again with
+    the same name and size: the reading with no share shows the first runner gone, so the
+    second adds its own rise, and red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8000, 0, 12000),  # the empty list: b's runner gone, its memory not back
+        gpu(8400, 600, 12000),  # b listed again: stacked 9,960
+        gpu(9600, 0, 12000),  # gone again, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+        elif len(reads) == 4:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 5:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]  # exactly the two runners' rises, no more
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
 def test_the_baseline_rule():
     def devs(*d: tuple[int, int, int, int]) -> dict:
         return {f"GPU-{i}": (i, f, t, u) for i, (f, t, u) in enumerate(x[1:] for x in d)}
