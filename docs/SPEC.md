@@ -935,7 +935,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       only by its rise from an earlier such share on the same device since that listing: the
       first adds its whole rise though a listed runner's was the same size, the same share
       read again adds nothing, a larger one adds its rise less the total already added to the
-      target during that run (cumulative, not just the preceding sample's addition: rises of 240,
+      target during the run since that listing (cumulative, not just the preceding sample's addition: rises of 240,
       400 and 480 MiB add 240, 160 and 80), and a listing ends the run (#375, #379); and
       a stacked target never falls below the new reading's own (#342 F22, #346, #373); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
