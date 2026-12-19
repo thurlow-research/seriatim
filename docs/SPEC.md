@@ -3135,7 +3135,7 @@ command output, and never just says "tests pass".
     Docker would follow when it mounts. The guard reports the volume and the names of the
     options that differ, never their values, which may hold a mount password, and removes
     nothing. The operator removes it, after `ppe/ppe down`, to have it made again. Removing
-    a bind-backed volume (as defined above for `purge`, including its exception for a device with exactly two leading slashes, which counts only with the `none` label or none and an existing directory) keeps the device's files;
+    a bind-backed volume (as defined above, the one rule that serves purge and recovery, two-slash exception included) keeps the device's files;
     removing any other, of Docker's own storage, another driver's or unknown, may delete
     what it holds, so the guard says so and the operator copies out anything to keep
     first, for example from a one-off container that mounts the volume (#285);
