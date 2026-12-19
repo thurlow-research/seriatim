@@ -1872,13 +1872,17 @@ A log line, one per request:
           notice.
         - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
           survivor from its diff as `message-only` (one line, a `raise` (not `SystemExit`),
-          `.problem(` or `log.<level>(` call, same callee or exception type, only string,
-          `None` or operator tokens differ, `None` only replacing a string, and no
-          keyword-argument string changed), `platform-unreachable` (every source line with
-          that text is in the branch of a `sys.platform` or `os.name` test that this
-          platform never takes; found by text, because mutmut's hunk numbers count from the
-          function's start) or `behavioural` (everything else, including any diff it can't
-          read: more than one line, a statement spanning lines, source that doesn't parse).
+          `.problem(` or `log.<level>(` call that parses; its AST is identical once a string
+          or `None` given directly as a positional argument, and the literal pieces of an
+          f-string given directly as one, are blanked, so a string inside any expression
+          (a key, a comparison, a nested call) or a keyword value is behaviour),
+          `platform-unreachable` (every source line with that text is in the branch of a
+          `sys.platform` or `os.name` test that this platform never takes, not a branch that
+          shares its line with the test; found by text on the parser's own line numbering,
+          because mutmut's hunk numbers count from the function's start; and only when no
+          test that ran fakes the platform, since a faked branch can hold a real test gap)
+          or `behavioural` (everything else, including any diff it can't read: more than one
+          line, a statement spanning lines, source that doesn't parse).
           It changes no score and no threshold. #324 is delivered in two PRs: this one, the
           classifier, and a second that puts the classes in the job summary and the JSON
           next to the shard fragments; nothing uses the classes until then. Tests:

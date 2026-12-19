@@ -30,7 +30,16 @@ def g():
 
 
 def diff(old: str, new: str, line: int = 9, before: int = 0) -> str:
-    return f"--- a/m.py\n+++ b/m.py\n@@ -{line - before},4 +{line - before},4 @@\n-{old}\n+{new}\n"
+    """A one-line change as mutmut writes it: counts match the body, no context."""
+    return f"--- a/m.py\n+++ b/m.py\n@@ -{line - before},1 +{line - before},1 @@\n-{old}\n+{new}\n"
+
+
+def func_diff(before: list[str], old: str, new: str, after: list[str]) -> str:
+    """A function-relative hunk with context, numbered from the function's first line."""
+    n = len(before) + 1 + len(after)
+    body = "".join(f" {c}\n" for c in before) + f"-{old}\n+{new}\n"
+    body += "".join(f" {c}\n" for c in after)
+    return f"--- a/m.py\n+++ b/m.py\n@@ -1,{n} +1,{n} @@\n{body}"
 
 
 def test_message_only_raise_string():
@@ -164,3 +173,56 @@ def test_unrelated_calls_and_systemexit_are_behavioural():
 def test_log_message_still_message_only():
     d = diff('    log.info("a %s", x)', '    log.info("XXa %sXX", x)')
     assert survivors.classify(d, None, "linux") == survivors.MESSAGE_ONLY
+
+
+def test_a_lookup_inside_an_fstring_message_is_behavioural():  # F1
+    a = "        raise ValueError(f\"bad {doc['format']}\")"
+    b = "        raise ValueError(f\"bad {doc['XXformatXX']}\")"
+    assert not survivors.message_only(a, b)
+    c = '        raise ValueError(f"bad {x}")'
+    d = '        raise ValueError(f"XXbad XX{x}")'
+    assert survivors.message_only(c, d)
+    assert not survivors.message_only('    log.info(fmt("a"), x)', '    log.info(fmt("XXaXX"), x)')
+    assert not survivors.message_only(
+        '    log.info("a" % k["z"])', '    log.info("a" % k["XXzXX"])'
+    )
+
+
+def test_an_inline_guard_and_its_body_are_not_unreachable():  # F2
+    src = 'import sys\n\ndef f():\n    if sys.platform == "win32": return 1\n    return 0\n'
+    d = diff('    if sys.platform == "win32": return 1', '    if sys.platform != "win32": return 1')
+    assert survivors.classify(d, src, "linux") == survivors.BEHAVIOURAL
+
+
+def test_unparsable_source_is_behavioural_even_for_a_message_diff():  # F3
+    d = diff('    raise ValueError("a")', '    raise ValueError("XXaXX")')
+    assert survivors.classify(d, "def (:", "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(d, None, "linux") == survivors.MESSAGE_ONLY
+
+
+def test_faked_platform_in_the_tests_makes_the_class_abstain():  # F5
+    d = diff("    y = 1", "    y = None", line=1)
+    fake = 'def test_x(monkeypatch):\n    monkeypatch.setattr(sys, "platform", "win32")\n'
+    assert survivors.classify(d, PLAT, "linux", [fake]) == survivors.BEHAVIOURAL
+    assert survivors.classify(d, PLAT, "linux", ["def test_y():\n    pass\n"]) == (
+        survivors.PLATFORM_UNREACHABLE
+    )
+    for text in ('with patch("sys.platform", "win32"):', "os.name = 'nt'"):
+        assert survivors.platform_is_faked([text])
+    assert not survivors.platform_is_faked(["assert sys.platform == 'x'"])
+
+
+def test_unicode_line_separators_do_not_shift_the_line_numbers():  # F6
+    src = 's = "a\u2028b\u2028c"\nimport sys\ny = 7\nif sys.platform == "win32":\n    y = 1\n'
+    assert survivors.classify(diff("y = 7", "y = 8", line=3), src, "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(diff("    y = 1", "    y = 2", line=5), src, "linux") == (
+        survivors.PLATFORM_UNREACHABLE
+    )
+
+
+def test_function_relative_hunk_with_context():  # F7
+    d = func_diff(
+        ["def f(x):", '    if sys.platform == "win32":'], "        y = 1", "        y = 2", []
+    )
+    assert survivors.classify(d, SOURCE, "linux") == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(d, SOURCE, "win32") == survivors.BEHAVIOURAL

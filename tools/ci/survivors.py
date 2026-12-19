@@ -4,7 +4,8 @@ Report only: nothing here changes the score or the 75 % threshold.  A survivor
 is exactly one of:
 
 - ``message-only``: the mutant changes one line, a ``raise``, ``.problem(`` or
-  ``log.`` call, and only its message (string literals or ``None``).  Wording is never asserted.
+  ``log.`` call, and only message text: a string or ``None`` given directly as an
+  argument, or the literal pieces of an f-string given directly as one.
 - ``platform-unreachable``: the mutated line sits in the body of an ``if`` that
   tests ``sys.platform`` or ``os.name`` for a platform other than this run's.
 - ``behavioural``: everything else; the real candidates for a new test.
@@ -17,10 +18,8 @@ Standard library only.
 from __future__ import annotations
 
 import ast
-import io
 import re
 import sys
-import tokenize
 from collections import Counter
 
 MESSAGE_ONLY = "message-only"
@@ -29,11 +28,6 @@ BEHAVIOURAL = "behavioural"
 CLASSES = (BEHAVIOURAL, PLATFORM_UNREACHABLE, MESSAGE_ONLY)
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
-_STRING_TYPES = {tokenize.STRING} | {
-    getattr(tokenize, n)
-    for n in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END")
-    if hasattr(tokenize, n)
-}
 _PLATFORM_NAMES = {("sys", "platform"), ("os", "name")}
 
 
@@ -43,7 +37,7 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
     new: list[str] = []
     lineno: int | None = None
     cursor: int | None = None
-    for raw in diff.splitlines():
+    for raw in _lines(diff):
         m = HUNK_RE.match(raw)
         if m:
             cursor = int(m.group(1))
@@ -61,69 +55,71 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
     return old, new, lineno
 
 
-def _tokens(line: str) -> list[tokenize.TokenInfo] | None:
-    out: list[tokenize.TokenInfo] = []
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(line.strip() + "\n").readline):
-            if tok.type not in (tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER):
-                out.append(tok)
-    except (tokenize.TokenError, IndentationError, SyntaxError):
-        return None
-    return out
-
-
 _CALL_RE = re.compile(
     r"^(?:raise\s+(?!SystemExit\b)[A-Za-z_][\w.]*\("
     r"|(?:self\.)?_?(?:log|logger)\.(?:debug|info|warning|error|exception|critical)\("
     r"|.*\.problem\()"
 )
+_LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "problem"}
 
 
 def _is_call_line(first: str) -> bool:
     return _CALL_RE.match(first) is not None
 
 
-def _keyword_strings(toks: list[tokenize.TokenInfo]) -> Counter:
-    """Strings given as keyword-argument values (``type="x"``): behaviour, not wording."""
-    out: Counter = Counter()
-    for i, t in enumerate(toks):
-        if t.type in _STRING_TYPES and i >= 2 and toks[i - 1].string == "=":
-            out[t.string] += 1
-    return out
+def _message_call(tree: ast.AST) -> ast.Call | None:
+    """The outermost raise, ``.problem`` or log call of a one-line statement."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            return node.exc
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _LOG_METHODS
+        ):
+            return node
+    return None
+
+
+def _shape(line: str) -> str | None:
+    """The line's AST with message text blanked, or None when it cannot be read.
+
+    Only a string or ``None`` given directly as a positional argument, or the literal
+    pieces of an f-string given directly as one, count as message text.  A string inside
+    an expression (a subscript key, a call argument, a comparison) stays in the dump, so
+    changing it changes the shape.
+    """
+    try:
+        tree = ast.parse(line.strip())
+    except (SyntaxError, ValueError):
+        return None
+    call = _message_call(tree)
+    if call is None:
+        return None
+    args: list[ast.expr] = []
+    for arg in call.args:
+        if isinstance(arg, ast.Constant) and (isinstance(arg.value, str) or arg.value is None):
+            args.append(ast.Constant(value="<message>"))
+        elif isinstance(arg, ast.JoinedStr):
+            parts = [
+                ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
+                for v in arg.values
+            ]
+            args.append(ast.JoinedStr(values=parts))
+        else:
+            args.append(arg)
+    call.args = args
+    return ast.dump(tree)
 
 
 def message_only(old: str, new: str) -> bool:
     """Only message text differs between two lines of a raise, problem or log call."""
-    first = old.strip()
-    if not _is_call_line(first):
+    if not _is_call_line(old.strip()) or not _is_call_line(new.strip()):
         return False
-    # the callee (and so an exception's type) must be untouched
-    if first.split("(")[0] != new.strip().split("(")[0]:
+    if old.strip() == new.strip():
         return False
-    a, b = _tokens(old), _tokens(new)
-    if a is None or b is None:
-        return False
-    if _keyword_strings(a) != _keyword_strings(b):
-        return False
-    ca = Counter((t.type, t.string) for t in a)
-    cb = Counter((t.type, t.string) for t in b)
-    removed, added = list((ca - cb).elements()), list((cb - ca).elements())
-    diff = removed + added
-    if not diff:
-        return False
-    for kind, text in diff:
-        if (
-            kind in _STRING_TYPES
-            or kind == tokenize.OP
-            or (kind == tokenize.NAME and text == "None")
-        ):
-            continue
-        return False  # a name, number or other token changed: behaviour
-    if ("None" in (t for k, t in added if k == tokenize.NAME)) and not any(
-        k in _STRING_TYPES for k, _ in removed
-    ):
-        return False  # None replaced something that was not a message
-    return any(kind != tokenize.OP for kind, _ in diff)
+    a, b = _shape(old), _shape(new)
+    return a is not None and a == b
 
 
 def _platform_test(test: ast.expr) -> tuple[tuple[str, str], str, bool] | None:
@@ -147,6 +143,23 @@ def _platform_test(test: ast.expr) -> tuple[tuple[str, str], str, bool] | None:
     return None
 
 
+def _lines(source: str) -> list[str]:
+    """Split as the parser counts lines: only ``\\n``, ``\\r\\n`` and ``\\r`` end one."""
+    return re.split(r"\r\n|\r|\n", source)
+
+
+_FAKE_RE = re.compile(
+    r"""setattr\(\s*(?:sys\s*,\s*["']platform["']|os\s*,\s*["']name["'])"""
+    r"|(?:sys\.platform|os\.name)\s*=(?!=)"
+    r"|patch(?:\.object)?\([^)]*(?:sys\.platform|os\.name|sys\s*,\s*[\"']platform)"
+)
+
+
+def platform_is_faked(test_sources: list[str]) -> bool:
+    """Do the tests set ``sys.platform`` or ``os.name``?  Then a branch can run on any host."""
+    return any(_FAKE_RE.search(t) for t in test_sources)
+
+
 def platform_unreachable(source: str, line: str, platform: str = sys.platform) -> bool:
     """Is every line of the source that reads ``line`` in a branch this platform never takes?
 
@@ -155,10 +168,10 @@ def platform_unreachable(source: str, line: str, platform: str = sys.platform) -
     """
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return False
     want = line.strip()
-    hits = [i for i, t in enumerate(source.splitlines(), 1) if t.strip() == want]
+    hits = [i for i, t in enumerate(_lines(source), 1) if t.strip() == want]
     if not want or not hits:
         return False
     values = {
@@ -175,17 +188,35 @@ def platform_unreachable(source: str, line: str, platform: str = sys.platform) -
         key, constant, negated = t
         takes_body = (values[key] == constant) != negated
         dead = node.orelse if takes_body else node.body
-        if dead:
+        if dead and dead[0].lineno > node.test.end_lineno:  # not an inline ``if c: stmt``
             dead_spans.append((dead[0].lineno, dead[-1].end_lineno or dead[-1].lineno))
     return all(any(lo <= h <= hi for lo, hi in dead_spans) for h in hits)
 
 
-def classify(diff: str, source: str | None = None, platform: str = sys.platform) -> str:
-    """The class of one survivor, from its unified diff and the file's source."""
+def classify(
+    diff: str,
+    source: str | None = None,
+    platform: str = sys.platform,
+    test_sources: list[str] | None = None,
+) -> str:
+    """The class of one survivor, from its unified diff and the file's source.
+
+    ``test_sources`` are the texts of the tests that ran.  If any of them fakes the platform,
+    no branch is provably unreachable and the platform class abstains.
+    """
     old, new, _ = changed_lines(diff)
     if len(old) != 1 or len(new) != 1:
         return BEHAVIOURAL
-    if source is not None and platform_unreachable(source, old[0], platform):
+    if source is not None:
+        try:
+            ast.parse(source)
+        except (SyntaxError, ValueError):
+            return BEHAVIOURAL  # unreadable source: never claim more than behavioural
+    if (
+        source is not None
+        and not platform_is_faked(test_sources or [])
+        and platform_unreachable(source, old[0], platform)
+    ):
         return PLATFORM_UNREACHABLE
     if message_only(old[0], new[0]):
         return MESSAGE_ONLY
