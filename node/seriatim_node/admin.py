@@ -318,6 +318,10 @@ class Baseline:
                         add = rise
                     out[uuid] = (index, max(min(was + add, top[uuid]), was, target))
                     applied[uuid] = max(applied.get(uuid, 0), min(add, out[uuid][1] - was))
+                elif uuid not in old:
+                    # The reading sets this device's first target: its whole rise is in it, so
+                    # a later growth of the same share must not count that part twice.
+                    applied[uuid] = max(applied.get(uuid, 0), rise)
                 # Seen either way, so read again it adds nothing (devices and unplaced
                 # memory share one device's rise, so the larger of the two is kept).
                 counted[uuid] = max(counted.get(uuid, 0), rise)

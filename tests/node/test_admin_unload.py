@@ -1440,6 +1440,22 @@ def test_three_growing_unnamed_shares_stack_only_their_total_rise(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_a_share_that_sets_a_devices_first_target_counts_its_rise_when_it_grows(sdir):
+    """#375 overseer F1: listed a on device u (target 9,000); device v gets its first target from
+    an unnamed 600 MiB share at 7,900 free (8,380), then the share grows to 700 at 7,800 free.
+    The rise grew 480 -> 560, so only 80 more is added (8,460), not the whole 560 (cap 8,500)."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000)
+    first = _dev(7900, 600, uuid="v")
+    p = p.merged(gpu_allocated(first), first)
+    assert p.devices["v"][1] == 8380 * MIB
+    assert p.unnamed["v"] == (480 * MIB, 480 * MIB)
+    grown = _dev(7800, 700, uuid="v")
+    p = p.merged(gpu_allocated(grown), grown)
+    assert p.devices["v"][1] == 8460 * MIB
+
+
+@pytest.mark.td("AS23")
 def test_an_unnamed_sample_that_added_nothing_is_not_recorded_as_added(sdir):
     """#375 review F1: a smaller share after a larger one adds nothing, so a later, larger one
     isn't short by what it never added. One device, total 12,000 MiB."""

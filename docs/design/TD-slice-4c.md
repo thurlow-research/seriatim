@@ -492,7 +492,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   its whole rise though a listed runner's was the same size, and the same share read again after
   it adds nothing (#375). Such readings keep their own history, apart from the listed rises: a
   reading whose rise the target already covered adds nothing, so a larger share after it adds its
-  whole rise, not the difference (#375 F1). A reading after the
+  whole rise, not the difference (#375 F1). A reading that sets a device's first target counts
+  its whole rise as added, so the same share growing adds only the growth (#375 F1). A reading after the
   empty list that measures no Ollama share on a device ends this deduplication on that
   device, keeping the targets: the runners read there are gone, so a later allocation, named or
   not, adds its own rise though its name and size match (#373 F1, F2). It is per device: a
