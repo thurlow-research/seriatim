@@ -280,8 +280,10 @@ def test_g8_fractional_drain_is_capped_at_its_ceiling():
 
 @pytest.mark.td("G8")
 def test_g8_fractional_drain_rounds_up():
-    gate, _, _ = make(drain_s=2.5, ready=False)
+    gate, clock, _ = make(drain_s=2.5, ready=False)
     assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=3)
+    clock.advance(1.5)
+    assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=1)
 
 
 OPS = st.lists(

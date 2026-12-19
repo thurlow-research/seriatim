@@ -3075,12 +3075,16 @@ command output, and never just says "tests pass".
     (`up` makes the device again; `purge` names each such device it leaves, and names a
     volume that has a device but is no proven local bind, by name alone. One rule
     serves purge and recovery: driver `local`, a `bind` or `rbind` among the `o` values
-    and no `remount`, and a device that is a local absolute path (a drive letter on
-    Windows; two leading slashes only where Linux finds the directory; a UNC or `host:/path`
-    share is not one). The stored filesystem type is ignored, as Linux ignores it for a bind,
-    so a CIFS label on a genuine local bind does not change the result, while a share
-    device, the `none` placeholder and a remount-only option are no proof,
-    never with its options, which may hold a host or a password); the device is a
+    and no `remount`, and a device that is a local absolute path (an ASCII drive letter
+    on the Windows test host, which spells a path as it does; a UNC or `host:/path` share
+    is not one). The driver and flags are read first, before any path is probed. The
+    stored filesystem type is ignored, as Linux ignores it for a bind, with one exception:
+    a device with exactly two leading slashes, which Moby may rewrite for a CIFS or NFS
+    label, counts only with the `none` label (or none) and a directory that exists on the
+    host running the guard (a regular file does not). A share device, the `none`
+    placeholder and a remount-only option are no proof. The name-only line prints the
+    volume's name and nothing else: never its device or its options, which may hold a host
+    or a password); the device is a
     directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another

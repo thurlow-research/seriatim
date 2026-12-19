@@ -1565,7 +1565,8 @@ def _is_bind(driver: str, opts: dict) -> bool:
     """Whether a stored volume is proof of a bind of a local path: driver `local`, `bind` or
     `rbind` among the `o` values, no `remount`, and a device that is an absolute path. Docker
     parses both flags as binds, and Linux ignores the filesystem type for a bind, so the
-    stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3). The test is
+    stored `type` is not checked, except for a two-slash device (below): `ext4` with `bind`
+    is still a bind (#285 F3). The test is
     conservative, because a wrong yes tells the operator the files survive or prints a
     network share (#353 F1, F2): a device that is not a plain absolute path (the `none`
     placeholder, which Moby treats as a remount request and which leaves the data in Docker's
@@ -1573,33 +1574,30 @@ def _is_bind(driver: str, opts: dict) -> bool:
     on Linux) is no proof, and nor is a `remount` flag. A colon inside an absolute path is
     ordinary, and three or more leading slashes are the one root."""
     flags = set(str(opts.get("o", "")).split(","))
+    if driver != "local" or not ({"bind", "rbind"} & flags) or "remount" in flags:
+        return False  # settled by the stored driver and flags, before any path is probed
     device = str(opts.get("device") or "")
-    # A drive letter is the host's own spelling of an absolute path (the tests on Windows). A
-    # backslash is a root only after a drive: on Linux it is a filename character, so `\\x`
-    # is relative. Parsed by hand, not with `splitdrive`, whose reading of three leading
-    # slashes differs between Windows and Linux. Only a one-letter drive is a local drive
-    # (`C:`), and only on Windows. Any mix of two leading slashes or backslashes is a UNC
-    # share and never counts (#354 F4). On Windows a one-letter `h:/path` NFS spelling reads
-    # as a drive: the host cannot tell.
+    # A drive letter is the host's own spelling of an absolute path (the tests on Windows); only
+    # an ASCII one-letter drive counts, and only on Windows. A backslash is a root only after
+    # a drive: on Linux it is a filename character, so `\\x` is relative. Parsed by hand, not
+    # with `splitdrive`, whose reading of three leading slashes differs between Windows and
+    # Linux. Any mix of two leading slashes or backslashes is a UNC share and never counts
+    # (#354 F4).
     windows = _WINDOWS
-    if windows and device[1:2] == ":" and device[:1].isalpha():
+    if windows and device[1:2] == ":" and device[:1].isascii() and device[:1].isalpha():
         root = device[2:3] in ("/", "\\")
     else:
         root = device[:1] == "/" and not (windows and device[:2] == "/\\")
-    # Exactly two leading slashes may name a share, but Linux resolves `//x` to `/x`, so on
-    # Linux such a device that exists here is a local bind (#354 F3). Three or more are the
-    # one root. A colon is an ordinary path character (#354 F1).
-    share = device.startswith("//") and not device.startswith("///")
-    if share and os.name == "posix" and os.path.exists(device):
-        share = False
-    return (
-        driver == "local"
-        and bool({"bind", "rbind"} & flags)
-        and "remount" not in flags
-        and root
-        and not share
-        and not device.startswith("\\\\")
-    )
+    if not root or device.startswith("\\\\"):
+        return False
+    # Exactly two leading slashes may name a share. Moby can rewrite a CIFS or NFS device, so
+    # the stored label decides what a successful lookup here proves: only the `none` label (or
+    # none) with a directory that exists here is a local bind, which Linux resolves as `/x`.
+    # Anything else with two slashes stays name-only (#354 F2, F3, F5). Three or more leading
+    # slashes are the one root, and a colon is an ordinary path character (#354 F1).
+    if device.startswith("//") and not device.startswith("///"):
+        return not windows and str(opts.get("type") or "none") == "none" and os.path.isdir(device)
+    return True
 
 
 def _rm_advice(name: str, driver: str, opts: dict) -> str:

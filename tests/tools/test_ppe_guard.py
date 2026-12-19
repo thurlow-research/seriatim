@@ -1796,19 +1796,35 @@ def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monke
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux resolves two leading slashes to one")
-def test_a_two_slash_local_bind_is_kept_and_named(tmp_path):
-    """#354 F3: `//dir` is `/dir` on Linux, so an existing one is a local bind; a missing
-    two-slash device is still taken for a share."""
+def test_a_two_slash_local_bind_is_kept_and_named(tmp_path, monkeypatch):
+    """#354 F2, F3, F5: `//dir` is `/dir` on Linux, so an existing directory with the `none`
+    label is a local bind. A CIFS label, a regular file and a missing path are not, and a
+    known non-bind never probes the filesystem."""
     device = "//" + str(tmp_path).lstrip("/")
     opts = {"type": "none", "o": "bind", "device": device}
     assert g._is_bind("local", opts)
+    assert g._is_bind("local", {"o": "bind", "device": device})
+    assert not g._is_bind("local", {**opts, "type": "cifs"})
     assert not g._is_bind("local", {**opts, "device": "//absent.example/share"})
+    plain = tmp_path / "file"
+    plain.write_text("x", encoding="utf-8")
+    assert not g._is_bind("local", {**opts, "device": "//" + str(plain).lstrip("/")})
+
+    def boom(_):
+        raise AssertionError("probed the filesystem")
+
+    monkeypatch.setattr(g.os.path, "isdir", boom)
+    assert not g._is_bind("local", {**opts, "o": ""})
+    assert not g._is_bind("local", {**opts, "o": "bind,remount"})
+    assert not g._is_bind("nfs", opts)
 
 
 @pytest.mark.parametrize(
     ("device", "expect"),
     [
         ("C:\\data\\x", True),
+        ("\u00e9:\\data\\x", False),
+        ("/x", True),
         ("C:/data/x", True),
         ("\\\\h\\share\\dir", False),
         ("/\\h/share/dir", False),
