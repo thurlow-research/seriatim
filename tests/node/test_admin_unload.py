@@ -2270,5 +2270,6 @@ def test_one_inconsistent_confirmation_sample_saves_no_target_from_its_device(sd
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             assert r.light().light == "red"
+            assert len(capacity.ps_reads_at) >= 3  # every sample was read
 
     run(main)
