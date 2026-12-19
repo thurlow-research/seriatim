@@ -3316,8 +3316,10 @@ command output, and never just says "tests pass".
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
       afresh and initialises it. A `purge` from another checkout on the same daemon
-      deletes only its own `ppe/data/`, so it names any other volume's bind device it
-      keeps. `up` names the sidecar's container, created and not started, before it reads the
+      deletes only its own `ppe/data/`, so it names the bind device of any other volume it
+      keeps, where the stored options prove a bind (by the classification rule above; a
+      Windows CLI proves none and names only the volume). `up` names the sidecar's
+      container, created and not started, before it reads the
       label and takes the first-init step's mounts from that container, so if the volume is
       replaced after the read, the step fails, because Docker removes no volume a container
       uses, even one not started.

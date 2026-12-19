@@ -1758,6 +1758,23 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     assert docker.recorded and docker.written
 
 
+def test_a_windows_cli_s_purge_names_every_volume_by_name_only(isolated, good, monkeypatch):
+    """#366 (F1): a Windows CLI proves no bind, so purge keeps no device to name and lists each
+    stored volume by name; no device or option value is repeated. Runs on every platform."""
+    stored = {
+        f"{g.PROJECT}_w": ("local", {"type": "none", "o": "bind", "device": "/elsewhere/w"}),
+        f"{g.PROJECT}_c": ("local", {"type": "cifs", "o": "password=s3cret", "device": "//h/s"}),
+    }
+    good["volumes"] = {k.removeprefix(f"{g.PROJECT}_"): {"name": k} for k in stored}
+    monkeypatch.setattr(g, "_WINDOWS", True)
+    monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
+    monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
+    monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
+    kept, other = g.kept_devices(good)
+    assert kept == []
+    assert sorted(other) == sorted(stored)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch):
     """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
@@ -2225,7 +2242,6 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
         ("link", "v", "local"),
     ],
 )
-@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_a_reused_volume_with_another_driver_or_options_stops_up(
     isolated, good, monkeypatch, capsys, tmp_path, left, declared, driver
 ):
@@ -2234,6 +2250,10 @@ def test_a_reused_volume_with_another_driver_or_options_stops_up(
     lacks; another driver; or the checked device named through a symlink, which Docker
     would follow when it mounts) is refused before Compose, and the volume and its device
     are kept."""
+    windows = os.name == "nt"
+    if windows:
+        # a Windows tmp path is no POSIX path, so run the Windows CLI's name-only advice (#366)
+        monkeypatch.setattr(g, "_WINDOWS", True)
     data = isolated / "data"
     if declared:
         opts = {"type": "none", "o": "bind", "device": str(data / declared)}
@@ -2264,7 +2284,7 @@ def test_a_reused_volume_with_another_driver_or_options_stops_up(
     assert f"`docker volume rm {name}`" in err
     # #285 F2: only a local bind keeps its files; a managed or other driver's volume is
     # copied out first. F1: the stored device is never printed.
-    bind = bool(left) and driver == "local"
+    bind = bool(left) and driver == "local" and not windows
     assert ("keeps the files at its bind device" in err) == bind
     assert ("copy out anything to keep" in err) == (not bind)
     assert not left or device not in err
