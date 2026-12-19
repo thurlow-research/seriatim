@@ -353,7 +353,10 @@ def gpu_seen(doc: dict[str, object]) -> Devices | None:
     seen: Devices = {}
     for d in devices:
         one = _read_devices({"devices": [d]}, estimate=True)
-        if not isinstance(one, str):  # unattributed or not fully measured: no target
+        # Unattributed, not fully measured, or over its total, which no device can hold: no
+        # target, so an impossible reading saves none (#344). `_read_devices` rejects the
+        # last only across two or more devices, and this reads each one alone.
+        if not isinstance(one, str) and not any(v[1] + v[3] > v[2] for v in one.values()):
             seen.update(one)
     return seen
 

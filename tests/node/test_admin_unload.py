@@ -2242,3 +2242,48 @@ def test_the_red_recheck_needs_a_release_measured_since_the_last_red(sdir):
             assert r.light() == Light("yellow", none, None)
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_one_inconsistent_confirmation_sample_saves_no_target_from_its_device(sdir):
+    """#344: on a 2,000 MiB device 0 one sample read 1,800 MiB free plus 800 MiB Ollama's
+    share, which no device can hold. It sets no release target there, so later samples
+    with both devices free prove the release on device 1 and the light goes red."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 1000 * MIB
+
+    def pair(free0: int, share0: int, free1: int, share1: int) -> dict:
+        return nvidia(
+            device(share0 * MIB, free=free0 * MIB, total=2000 * MIB),
+            device(share1 * MIB, index=1, free=free1 * MIB),
+        )
+
+    capacity = FakeCapacity(
+        ollama,
+        pair(2000, 0, 2000, 1000),  # the baseline: 2,800 MiB on device 1
+        pair(1800, 800, 2000, 0),  # inconsistent on device 0
+        pair(2000, 0, 3000, 0),  # then valid proof, both devices free
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "red"
+            assert len(capacity.ps_reads_at) >= 3  # every sample was read
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_gpu_seen_keeps_a_device_that_exactly_fills_its_total_and_drops_one_over_it():
+    """#344: free plus Ollama's share equal to the total is a possible reading and kept;
+    one byte over is impossible and saves nothing, while a valid device beside it stays."""
+    exact = device(800 * MIB, index=0, free=1200 * MIB, total=2000 * MIB)
+    over = device(801 * MIB, index=1, free=1200 * MIB, total=2000 * MIB)
+    fine = device(100 * MIB, index=2, free=500 * MIB, total=2000 * MIB)
+    seen = admin_module.gpu_seen(nvidia(exact, over, fine))
+    assert seen == {
+        "GPU-0": (0, 1200 * MIB, 2000 * MIB, 800 * MIB),
+        "GPU-2": (2, 500 * MIB, 2000 * MIB, 100 * MIB),
+    }
