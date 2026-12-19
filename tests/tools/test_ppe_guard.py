@@ -48,6 +48,13 @@ def svc(cpus="1", memory=str(GIB), **extra) -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def _linux_guard(monkeypatch):
+    """The bind rules are the Linux daemon's (#366): run them as a POSIX CLI, on any host,
+    except where a test sets `_WINDOWS` itself."""
+    monkeypatch.setattr(g, "_WINDOWS", False)
+
+
 @pytest.fixture
 def ppe(tmp_path) -> Path:
     d = tmp_path / "ppe"
@@ -1820,21 +1827,35 @@ def test_a_two_slash_local_bind_is_kept_and_named(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "device",
+    ["/x", "///x", "C:\\data\\x", "C:/data/x", "\\\\h\\share\\dir", "//h/share/dir"],
+)
+def test_a_windows_cli_proves_no_bind(monkeypatch, device):
+    """#366: Docker reads the stored options on the daemon's side, and a Windows CLI can't tell
+    which daemon that is or probe its paths: a drive-shaped value, a UNC share, a root path
+    and a three-slash root all stay name-only."""
+    monkeypatch.setattr(g, "_WINDOWS", True)
+    assert g._is_bind("local", {"o": "bind", "device": device}) is False
+
+
+@pytest.mark.parametrize(
     ("device", "expect"),
     [
-        ("C:\\data\\x", True),
-        ("\u00e9:\\data\\x", False),
         ("/x", True),
-        ("C:/data/x", True),
+        ("///x", True),
+        ("/x/a:b", True),
+        ("C:\\data\\x", False),
+        ("C:/data/x", False),
         ("\\\\h\\share\\dir", False),
-        ("/\\h/share/dir", False),
-        ("\\/h\\share\\dir", False),
-        ("//h/share/dir", False),
+        ("/\\h/share/dir", True),
+        ("x/y", False),
+        ("", False),
     ],
 )
-def test_a_windows_unc_device_is_never_a_kept_bind(monkeypatch, device, expect):
-    """#354 F4: only a one-letter drive is local; a UNC share in any mix of slashes is not."""
-    monkeypatch.setattr(g, "_WINDOWS", True)
+def test_the_device_is_read_as_a_posix_path_whatever_the_host(monkeypatch, device, expect):
+    """#366: the Linux daemon reads the device as a POSIX path: only a leading `/` is a root,
+    a drive letter is not, and a backslash is an ordinary filename character."""
+    monkeypatch.setattr(g, "_WINDOWS", False)
     assert g._is_bind("local", {"o": "bind", "device": device}) is expect
 
 
