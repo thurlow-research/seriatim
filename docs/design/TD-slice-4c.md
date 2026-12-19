@@ -484,7 +484,10 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   nothing, as in a transition. One reading free plus Ollama's share over its total, which
   no device can hold (#344), is different: it adds no target for that device, but the pass
   stays retryable, so a later valid sample in the same confirmation window can still prove
-  the release, and so does a reading over its total on any node, one device included (#364). Decided: that device's share is dropped, not capped at
+  the release. On any device count, one device included, the invalid confirmation sample sets no
+  target there, and only a later valid reading can prove the release. A baseline reading over its
+  total is read again too (#364): it fails the baseline only once all three attempts have, and a valid
+  retry supplies the baseline. Decided: that device's share is dropped, not capped at
   its total, because a target no reading can reach holds the light yellow until a restart;
   reply to overrule. Decided: no failure until a restart for it, because one
   failed process query would otherwise end every later proof, which an equally blind

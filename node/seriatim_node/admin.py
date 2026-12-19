@@ -166,7 +166,7 @@ def _read_devices(doc: dict[str, object], *, estimate: bool = False) -> Devices 
             return f"{GPU_NOT_CONFIRMED}: device {index} not fully measured"
         out[uuid] = (index, free, total, used)  # type: ignore[assignment]  # checked above
     over = [d[0] for d in out.values() if d[1] + d[3] > d[2]]
-    if over:  # its negative rest would hide another's (#342 F26); no target is reachable (#364)
+    if over:  # its negative rest would hide another's (#342 F26); the readings are inconsistent, and a larger discrepancy can make a target no reading reaches (#364)
         return f"{GPU_NOT_CONFIRMED}: device {over[0]} {OVER}"  # read again
     return out
 

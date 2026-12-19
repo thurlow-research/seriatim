@@ -152,7 +152,11 @@ unload with a 4xx: then the next attempt measures again). Those cases show the f
 within the 15 s window; a later one is discarded), as does `no release measured`. A
 probe that fails to answer (`unavailable`), or a reading that shows the memory not yet
 back, `GPU memory changing`, Ollama holding memory again, or its share only estimated, is read again each second
-for up to 15 s. A reading can't tell whose memory came back: if another program frees as
+for up to 15 s. So is a reading that shows a device with more free and Ollama memory than its
+total (`device <i> reads more free and Ollama memory than its total`), on one GPU or several:
+before the unload it gets up to three attempts, and only then fails the baseline (restart, as
+above); after the empty list it sets no target on that device, and a later valid reading in the
+same window can still turn the light red. A reading can't tell whose memory came back: if another program frees as
 much on the same GPU while the driver still holds Ollama's, the light can turn red a few
 seconds early (#342 F18; option A, pending the maintainer's reply on #310).
 
