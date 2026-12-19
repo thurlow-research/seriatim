@@ -254,7 +254,9 @@ the caller, not a background task (invariant 4).
 **Startup quarantine (REQ-12a).** `__init__` puts every slot in `DRAINING`, with
 `drain_until = clock() + drain_s`, and sets `starting_until` to the same time. While
 `clock() < starting_until`, `try_acquire` returns
-`Starting(retry_after_s=ceil(starting_until - clock()))`.
+`Starting(retry_after_s=min(ceil(starting_until - clock()), ceil(drain_s)))`. The header is a
+whole number of seconds, so a fractional `drain_s` (1.25) rounds up (2); the cap keeps float
+rounding on a coarse clock (Windows) from adding a second to a whole `drain_s` (600 → 601).
 
 **`try_acquire`** returns one of:
 - `Starting` while starting;
@@ -1342,7 +1344,7 @@ also run on `windows-latest` and `macos-latest`.
 | G5 | `finish` twice: first `True`, second `False`, and the slot is not freed twice. With slots 1, an old lease finished again after a new lease is taken does not free the new one. `stuck()` then `finish()` → still `STUCK` | 10, 11 |
 | G6 | `slots()` shows the state, holder and remaining drain, and from TD-slice-3's S3-3 the holder's `model`. `overdue()` lists a holder only once `max_hold_s + grace` has passed (injected clock). `any_stuck()` is true after `stuck()` | 17, 18 |
 | G7 | 1000 tasks call `try_acquire` concurrently with `asyncio.gather` (slots 1, after quarantine) → exactly one `Lease` | 2 |
-| G8 | A new `Gate` returns `Starting(retry_after_s=ceil(drain_s))` until `drain_s` passes; `starting()` is true until then | 12a |
+| G8 | A new `Gate` returns `Starting(retry_after_s=ceil(drain_s))` until `drain_s` passes, for a whole and a fractional `drain_s` (2.5 → 3, 1.25 → 2), and never more than `ceil(drain_s)` even at a clock reading where `(t + drain_s) - t` is a hair over `drain_s`; `starting()` is true until then | 12a |
 | G9 | Hypothesis: random sequences of acquire, finish(clean), finish(drain), stuck and clock steps (slots 1–4) keep `held + draining + stuck ≤ slots`, and never return a `Lease` while no slot is `FREE` | 2, 10, 11 |
 | G10 | `Gate(slots=0)` and `Gate(drain_s=0)` raise `ValueError`, as do `retry_after_s < 1`, `max_hold_s ≤ 0`, and NaN for any of the four | 2, 10 |
 | G11 | Monotonic time only. With an injected monotonic clock and a separate wall clock, moving the wall clock by ±1 day changes nothing in `try_acquire`, the drain or `overdue()`. The overdue boundary is strict: a holder at exactly `max_hold_s + grace_s` is not overdue; one at that plus 1 ms is | 10, 18 |
@@ -1385,7 +1387,7 @@ also run on `windows-latest` and `macos-latest`.
 | B2 | Request 1 ends cleanly → a new request 2 gets 200 at once | 10 |
 | B3 | Raw socket: request 1 is held; request 2 sends only the headers, with `Content-Length: 10485760` → the 429 arrives without any body being sent | 3 |
 | B4 | slots 2: two held requests proceed and the third gets 429; after one finishes cleanly, a fourth gets 200 | 2 |
-| B5 | During startup quarantine: gated → 503 `NODE_STARTING` with `Retry-After ≤ drain_s` and `X-Seriatim-Gate: refused`, and the request body is never read; `GET /api/tags` → 200; health → 503 with `starting` | 12a, 18 |
+| B5 | During startup quarantine: gated → 503 `NODE_STARTING` with `Retry-After ≤ ceil(drain_s)` and `X-Seriatim-Gate: refused`, and the request body is never read; `GET /api/tags` → 200; health → 503 with `starting` | 12a, 18 |
 | B6 | Raw socket, `Expect: 100-continue` with `Content-Length: 10485760`: while busy → 429, and while starting → 503 `NODE_STARTING`. In both, no `100 Continue` is sent first, so the client never sends its body | 3, 12a |
 | B7 | The size check comes before admission: an honest `Content-Length` over `max_body_bytes` while every slot is `HELD` → 413, not 429; during the startup quarantine → 413, not 503 | 20, 3 |
 | E1 | `ollama_url` points at a closed port → 502 `UPSTREAM_UNAVAILABLE` with `replay_safe: true`; the next request also gets 502, not 429, because the slot was freed: nothing was sent | 26, 10 |

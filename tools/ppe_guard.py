@@ -1575,10 +1575,17 @@ def _is_bind(driver: str, opts: dict) -> bool:
     # on Linux `splitdrive` takes nothing off, so the rest is the whole device. A backslash
     # is a root only after a drive: on Linux it is a filename character, so `\\x` is relative.
     drive, rest = os.path.splitdrive(device)
-    root = rest[:1] == "/" or (bool(drive) and rest[:1] == "\\")
-    # Exactly two leading slashes may name a share; three or more are the one root, as on
-    # Linux (`///archive` is `/archive`). A colon is an ordinary path character (#354 F1).
+    # Only a one-letter drive is a local drive (`C:`). Any other drive part is a UNC share, in
+    # any mix of slash directions, so it never counts, whatever follows it (#354 F4). On
+    # Windows a one-letter `h:/path` NFS spelling reads as a drive: the host cannot tell.
+    letter = len(drive) == 2 and drive[1] == ":" and drive[0].isalpha()
+    root = (rest[:1] == "/" and (letter or not drive)) or (letter and rest[:1] == "\\")
+    # Exactly two leading slashes may name a share, but Linux resolves `//x` to `/x`, so on
+    # Linux such a device that exists here is a local bind (#354 F3). Three or more are the
+    # one root. A colon is an ordinary path character (#354 F1).
     share = device.startswith("//") and not device.startswith("///")
+    if share and os.name == "posix" and os.path.exists(device):
+        share = False
     return (
         driver == "local"
         and bool({"bind", "rbind"} & flags)

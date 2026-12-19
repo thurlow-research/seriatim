@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -1793,6 +1794,33 @@ def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monke
     )
     assert not any("h.example" in x or "s3cret" in x for x in kept)
     assert not any("none" in x or "/x/r" in x for x in kept)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux resolves two leading slashes to one")
+def test_a_two_slash_local_bind_is_kept_and_named(tmp_path):
+    """#354 F3: `//dir` is `/dir` on Linux, so an existing one is a local bind; a missing
+    two-slash device is still taken for a share."""
+    device = "//" + str(tmp_path).lstrip("/")
+    opts = {"type": "none", "o": "bind", "device": device}
+    assert g._is_bind("local", opts)
+    assert not g._is_bind("local", {**opts, "device": "//absent.example/share"})
+
+
+@pytest.mark.parametrize(
+    ("device", "expect"),
+    [
+        ("C:\\data\\x", True),
+        ("C:/data/x", True),
+        ("\\\\h\\share\\dir", False),
+        ("/\\h/share/dir", False),
+        ("\\/h\\share\\dir", False),
+        ("//h/share/dir", False),
+    ],
+)
+def test_a_windows_unc_device_is_never_a_kept_bind(monkeypatch, device, expect):
+    """#354 F4: only a one-letter drive is local; a UNC share in any mix of slashes is not."""
+    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
+    assert g._is_bind("local", {"o": "bind", "device": device}) is expect
 
 
 def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypatch, capsys):

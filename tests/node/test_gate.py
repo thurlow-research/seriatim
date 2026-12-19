@@ -272,6 +272,13 @@ def test_g8_startup_quarantine():
 
 
 @pytest.mark.td("G8")
+def test_g8_fractional_drain_is_capped_at_its_ceiling():
+    clock = Clock(15845.03494819458)
+    gate = Gate(1, 1, 1.25, 600.0, clock=clock, wall=Clock(0.0))
+    assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=2)
+
+
+@pytest.mark.td("G8")
 def test_g8_fractional_drain_rounds_up():
     gate, _, _ = make(drain_s=2.5, ready=False)
     assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=3)
