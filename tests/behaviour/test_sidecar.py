@@ -1080,7 +1080,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         state = switch("offline", {"reason": "P13"})
         assert state["offline"] is True
         # The switch's own answer must not claim the GPU is free either.
-        assert state.get("light") != "red", state
+        assert state.get("light") == "yellow", state
         # New gated work is refused first, before anything reaches Ollama.
         refused = httpx.post(
             f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
@@ -1101,18 +1101,17 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
 
         def yellow_with_reason() -> dict | None:
             doc = status(admin())["admin_state"]
-            # Red offline would tell the operator the GPU can be handed over: fail at once.
-            assert doc["light"] != "red", doc
+            # Green or red offline would tell the operator the GPU can be handed over: fail at once.
+            assert doc["light"] == "yellow", doc
             return doc if doc["light_reason"] == NO_PROBE_REASON and not listed() else None
 
         doc = wait_for("the unloads and the yellow light", yellow_with_reason)
         assert isinstance(doc, dict)
         assert listed() == []  # a generation model and an embedding model, both gone
         last = status(admin())
-        assert last["admin_state"]["light"] != "red", last["admin_state"]
+        assert last["admin_state"]["light"] == "yellow", last["admin_state"]
         assert last["loaded_models"] == []
         assert doc["light"] == "yellow" and doc["cleared_at"] is None, doc
-        assert doc["light"] != "red", doc
         # A restart keeps the switch offline, in the same epoch; gated work stays refused.
         epoch = doc["epoch"]
         restart_node()
@@ -1122,7 +1121,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
                 doc = status(admin())["admin_state"]
             except (httpx.TransportError, AssertionError):
                 return None
-            assert doc["light"] != "red", doc
+            assert doc["light"] == "yellow", doc
             return doc
 
         after = wait_for("node-a's status after the restart", offline_again)
