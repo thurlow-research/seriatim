@@ -232,6 +232,8 @@ class Baseline:
     error: str | None = None
     top: dict[str, int] = field(default_factory=dict)  # uuid -> free + Ollama's: F22's cap
     counted: dict[str, int] = field(default_factory=dict)  # uuid -> rise already added (#346)
+    seen: frozenset[tuple[int, str, int]] = frozenset()  # (period, name, size_vram) it covers
+    listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
 
     @property
     def total(self) -> int:
@@ -243,14 +245,25 @@ class Baseline:
         an error in either stays; per device, the higher target stands, unless that reading
         doesn't show this release done by free memory alone. Then the two releases can't be
         told apart, and the new one's rise adds to this target (#342 F22, #346), up to `top`.
-        A rise already added (`counted`) isn't added again, so a share read again, as the
-        same runner, can't push the target out of reach."""
+        A rise already added (`counted`) isn't added again when the new reading lists only
+        runners this release already covers (`seen`: same name, same size), so a share read
+        again can't push the target out of reach. A listing with a runner not seen before
+        adds its whole rise, though another's has the same size (#373 F1). The stacked
+        target never falls below the new reading's own (F3)."""
         if self.error is not None or new.error is not None:
             return Baseline({}, error=self.error or new.error)
         old = _higher(self.devices, self.unplaced)
         top = {u: max(self.top.get(u, 0), new.top.get(u, 0)) for u in self.top | new.top}
 
-        before, counted = self.counted, dict(self.counted)
+        counted = dict(self.counted)
+        # A listing read again counts the rise its first reading carried too (#373 F2).
+        before = dict(self.counted)
+        if new.seen:
+            for u, r in self.listed.items():
+                before[u] = max(before.get(u, 0), r)
+        # A reading with no listing (a share seen after the empty list) has no names to tell
+        # runners apart, so only its rise tells a reread.
+        reread = new.seen <= self.seen
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
@@ -260,8 +273,8 @@ class Baseline:
                     continue
                 rise = max(target - got[1], 0)
                 if got[1] < was:
-                    add = max(rise - before.get(uuid, 0), 0)
-                    out[uuid] = (index, max(min(was + add, top[uuid]), was))
+                    add = max(rise - before.get(uuid, 0), 0) if reread else rise
+                    out[uuid] = (index, max(min(was + add, top[uuid]), was, target))
                 # Seen either way, so read again it adds nothing (devices and unplaced
                 # memory share one device's rise, so the larger of the two is kept).
                 counted[uuid] = max(counted.get(uuid, 0), rise)
@@ -272,6 +285,11 @@ class Baseline:
             _higher(self.unplaced, stack(new.unplaced)),
             top=top,
             counted=counted,
+            seen=self.seen | new.seen,
+            listed={
+                u: max(self.listed.get(u, 0), new.listed.get(u, 0))
+                for u in self.listed | new.listed
+            },
         )
 
     def discharged(self, devices: Devices) -> bool:
@@ -297,7 +315,25 @@ def _higher(
     return out
 
 
-def gpu_baseline(devices: Devices | str, size_vram: int | None, models: int = 1) -> Baseline:
+def gpu_baseline(
+    devices: Devices | str,
+    size_vram: int | None,
+    models: int = 1,
+    listing: frozenset[tuple[int, str, int]] = frozenset(),
+) -> Baseline:
+    """`_baseline` for the `listing` (period, name, size) read with it, and the rise it already
+    counts, so a retry reading the same runners adds nothing (#373 F2)."""
+    base = _baseline(devices, size_vram, models)
+    if base.error is not None or isinstance(devices, str):
+        return base
+    listed = {
+        u: max(t[u][1] - devices[u][1] for t in (base.devices, base.unplaced) if u in t)
+        for u in base.devices.keys() | base.unplaced.keys()
+    }
+    return replace(base, listed=listed, seen=listing)
+
+
+def _baseline(devices: Devices | str, size_vram: int | None, models: int = 1) -> Baseline:
     """The release an unload is about to start, measured while its `models` (those `/api/ps`
     lists with VRAM) are listed (TD-slice-4c §2.3, #310): per device where Ollama holds
     memory, free memory plus 80% of its share. The rest of the summed `size_vram`, capped
@@ -881,7 +917,10 @@ class AdminSwitch:
             )
             if not isinstance(devices, str):
                 break
-        base = gpu_baseline(devices, size_vram, models)
+        # Listings are tagged with their offline period: a runner loaded again after going
+        # online is a new one, though its name and size match (#373 F2).
+        listing = frozenset((period, *e) for e in self._ps_listing or () if e[1] > 0)
+        base = gpu_baseline(devices, size_vram, models, listing)
         if base.error is None and (base.devices or base.unplaced):
             # Only a release with something to wait for counts: a CPU-only model's measured
             # nothing, and flat readings after it prove no more than after an empty list.

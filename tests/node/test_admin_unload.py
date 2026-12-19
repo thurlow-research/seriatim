@@ -1239,8 +1239,8 @@ def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
 @pytest.mark.td("AS23")
 def test_another_runners_share_never_discharges_a_departed_runners_release(sdir):
     """#342 F14: b's reading would meet a's target only counting b's own share; free memory
-    alone doesn't, so the target stands, and b's rise adds to it up to the 8,000 MiB most
-    seen there (#346)."""
+    alone doesn't, so the target stands. b was in the listing the 6,800 MiB target came from, so
+    its retry adds nothing (#373 F2)."""
     ollama = FakeOllama("a", "b")
     ollama.vram.update(a=1000 * MIB, b=5000 * MIB)
     ollama.rejecting.add("b")
@@ -1258,7 +1258,7 @@ def test_another_runners_share_never_discharges_a_departed_runners_release(sdir)
             ollama.loaded[:] = ["b"]
             capacity.docs = [gpu(2000, 5000, 8000), gpu(6000, 0, 8000)]
             await r.time.advance(UNLOAD_CONFIRM_S + 3)
-            assert r.light() == Light("yellow", not_back(2000, ON_0), None)
+            assert r.light() == Light("yellow", not_back(800, ON_0), None)
             capacity.docs = [gpu(8000, 0, 8000)]
             await r.time.advance(60)
             assert r.light().light == "red"
@@ -2369,3 +2369,49 @@ def test_a_single_device_baseline_that_stays_over_its_total_fails_until_a_restar
             assert NO_BASELINE in str(light.reason) and OVER in str(light.reason)
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_stacked_target_tells_runners_by_listing_and_keeps_the_fresh_floor():
+    """#373: F1 an equal-sized runner with another name adds its own rise; F2 a retry of the
+    first listing adds nothing; F3 the merged target never falls below the fresh one."""
+
+    def devs(free: int, held: int) -> dict:
+        return {"GPU-0": (0, free, 12000, held)}
+
+    def base(free: int, held: int, name: str, period: int = 0) -> Baseline:
+        return gpu_baseline(devs(free, held), held, 1, frozenset({(period, name, held)}))
+
+    # F1: A, then B (600), then C (600): C's rise adds though it matches B's.
+    pend = base(3000, 8000, "A")
+    assert pend.devices == {"GPU-0": (0, 9400)}
+    b = devs(8800, 600)
+    pend = pend.merged(base(8800, 600, "B"), b)
+    assert pend.devices == {"GPU-0": (0, 9880)}
+    c = devs(9800, 600)
+    pend = pend.merged(base(9800, 600, "C"), c)
+    assert pend.devices == {"GPU-0": (0, 10360)}
+    assert gpu_recovered(pend, devs(10100, 0)) is not None
+
+    # F2: the same listing read again in the same period adds nothing.
+    first = base(5000, 6000, "A")
+    assert first.devices == {"GPU-0": (0, 9800)}
+    again = first.merged(base(5000, 6000, "A"), devs(5000, 6000))
+    assert again.devices == {"GPU-0": (0, 9800)}
+    # ...but the same name and size loaded in a later period is a new runner.
+    later = first.merged(base(5000, 6000, "A", period=1), devs(5000, 6000))
+    assert later.devices["GPU-0"][1] > 9800
+
+    # F3: a retry of a listing keeps the fresh reading's own target as a floor, so the
+    # other program exiting can't turn the light red with 4,200 MiB still held.
+    low = gpu_baseline({"GPU-0": (0, 3000, 12000, 6000)}, 6000, 1, frozenset({(0, "A", 6000)}))
+    assert low.devices == {"GPU-0": (0, 7800)}
+    retry = low.merged(base(6000, 6000, "A"), devs(6000, 6000))
+    assert retry.devices == {"GPU-0": (0, 10800)}
+    assert gpu_recovered(retry, devs(7800, 0)) is not None
+    # B grows to 1,300 MiB: a different size, so a new runner, stacked and capped.
+    pend = base(3000, 8000, "A").merged(base(8000, 1000, "B"), devs(8000, 1000))
+    assert pend.devices == {"GPU-0": (0, 10200)}
+    grown = pend.merged(base(9700, 1300, "B"), devs(9700, 1300))
+    assert grown.devices["GPU-0"][1] >= 10740
+    assert gpu_recovered(grown, devs(10500, 0)) is not None

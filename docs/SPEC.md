@@ -926,7 +926,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       device that keeps reading more than its total (#342 F26, #364: on one device too). A reading after the empty list that shows one device over its total sets no target there (#344). A pending release is kept across
       passes and offline periods until free memory alone proves it, and a later release
       on a device where free memory alone doesn't show it adds to its target once: a share
-      read again adds nothing, a larger one only the difference (#342 F22, #346); a model listed
+      read again from the same listing, with the same names and sizes in the same offline
+      period, adds nothing; a runner not listed before adds the reading's whole rise, though
+      another's has the same size; and a stacked target never falls below the new reading's own
+      (#342 F22, #346, #373); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
       too. Red also needs a release measured in the current offline period since the GPU
       was last shown free: with none (an empty first list, a restart while offline, only
