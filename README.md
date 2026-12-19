@@ -280,8 +280,12 @@ request; earlier versions were verified while they were pinned:
 ## Long requests: how to wait
 
 Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #179).
-- **Send `stream: true` for anything that may run long.** Chunks then arrive as the
-  model produces text or thinking, so you see progress. A healthy stream can still go
+- **Send `stream: true` for anything that may run long and can stream.** That means
+  generation (`/api/generate`, `/api/chat`, `/v1/chat/completions`) and `POST /api/pull`.
+  Chunks then arrive as the model produces text or thinking, so you see progress.
+  `/api/embed` is different: it has no streaming response, so a long batch still returns
+  one JSON body after the whole batch completes, even if the request says `stream: true`.
+  Treat it like `stream: false` (see the single-response bullet below). A healthy stream can still go
   quiet: before its first chunk, while the model loads and the prompt is read, and later
   while the model writes a tool call, which Ollama (0.40.21, the current pin) holds back
   until the call is complete.
@@ -295,7 +299,8 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   once it has held its slot for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12),
   streamed or not; a stream that is still sending chunks then ends with an error record
   or is cut off (REQ-24).
-- **With `stream: false` on a gated request, budget for the limit's own error.** Nothing
+- **With `stream: false` on a gated request, or on a gated endpoint that always returns a
+  single response (`/api/embed`), budget for the limit's own error.** Nothing
   arrives until the whole answer is ready, so the whole wait is silence. When the limit
   expires, the node first closes its request to Ollama, which can take up to
   `SERIATIM_NODE_CLOSE_TIMEOUT_S` (default 5 s), and only then sends the error. So set
