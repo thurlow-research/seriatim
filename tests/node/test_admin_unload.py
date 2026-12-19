@@ -1391,8 +1391,52 @@ def test_a_sample_measuring_no_share_is_not_an_earlier_sample(sdir):
     p2 = _listed(two, "b", 600).merged(_listed(two, "b", 600), two)
     other = _dev(8000, 600, uuid="v")
     after = p2.merged(gpu_allocated(other), other)
-    assert after.sampled == frozenset({"v"})
-    assert "v" in after.devices
+    assert set(after.unnamed) == {"v"}
+    assert after.devices["v"][1] == (8000 + 480) * MIB  # its own target
+    # F2: u's own sample doesn't make v's first one a reread: v adds its own rise (up to its cap)
+    both = {**_dev(8000, 600), **_dev(7000, 600, uuid="v")}
+    p3 = _listed(both, "b", 600).merged(_listed(both, "b", 600), both)
+    mix = {**_dev(8000, 600), **_dev(6000, 600, uuid="v")}
+    p3 = p3.merged(gpu_allocated({"u": mix["u"]}), {"u": mix["u"]})
+    before = p3.devices["v"][1]
+    p3 = p3.merged(gpu_allocated({"v": mix["v"]}), {"v": mix["v"]})
+    assert p3.devices["v"][1] > before  # a reread would add nothing
+
+
+@pytest.mark.td("AS23")
+def test_a_growing_unnamed_share_adds_its_rise_over_an_earlier_listed_one(sdir):
+    """#375 F1: b listed with a 100 MiB share, a sample at the pending target (no new rise), then
+    600 MiB with no listing: the listed 100 MiB rise doesn't mask the unnamed growth, so the
+    target stacks the whole 480 MiB (a per-device target assertion; red at 9,800 would be early)."""
+    del sdir
+    a = _dev(5000, 5000)
+    p = _listed(a, "a", 5000).merged(_listed(_dev(8000, 100), "b", 100), _dev(8000, 100))
+    first = p.devices["u"][1]
+    same = _dev(first // MIB + 1, 100)
+    p = p.merged(gpu_allocated(same), same)
+    held = p.devices["u"][1]  # the sample's own target: it added no rise
+    assert held == (first // MIB + 1 + 80) * MIB
+    assert p.unnamed["u"] == (80 * MIB, 0)
+    grown = _dev(8000, 600)
+    after = p.merged(gpu_allocated(grown), grown)
+    assert after.devices["u"][1] == held + 480 * MIB
+
+
+@pytest.mark.td("AS23")
+def test_an_unnamed_sample_that_added_nothing_is_not_recorded_as_added(sdir):
+    """#375 review F1: a smaller share after a larger one adds nothing, so a later, larger one
+    isn't short by what it never added. One device, total 12,000 MiB."""
+    del sdir
+    p = _listed(_dev(5000, 7000), "a", 7000).merged(
+        _listed(_dev(8000, 600), "b", 600), _dev(8000, 600)
+    )
+    for free, share in ((11100, 600), (10000, 300)):
+        s = _dev(free, share)
+        p = p.merged(gpu_allocated(s), s)
+    covered = p.devices["u"][1]
+    s = _dev(10000, 750)
+    p = p.merged(gpu_allocated(s), s)
+    assert p.devices["u"][1] - covered == min(600 * MIB, 12000 * MIB - covered)
 
 
 @pytest.mark.td("AS23")
@@ -1405,10 +1449,10 @@ def test_a_listing_ends_the_run_of_unnamed_samples(sdir):
     )
     s1 = _dev(8200, 300)
     p = p.merged(gpu_allocated(s1), s1)
-    assert p.sampled == frozenset({"u"})
+    assert set(p.unnamed) == {"u"}
     c = _dev(8400, 300)
     p = p.merged(_listed(c, "c", 300), c)
-    assert p.sampled == frozenset()
+    assert not p.unnamed
     s2 = _dev(8600, 300)
     assert p.merged(gpu_allocated(s2), s2).devices["u"][1] > p.devices["u"][1]
 

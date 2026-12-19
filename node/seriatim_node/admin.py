@@ -221,6 +221,28 @@ def gpu_held(doc: dict[str, object]) -> Devices | str | None:
     return devices
 
 
+def _unnamed_run(
+    run: dict[str, tuple[int, int]],
+    new: Baseline,
+    devices: Devices | None,
+    applied: dict[str, int],
+) -> dict[str, tuple[int, int]]:
+    """The unnamed run after the reading `new` (#375): a listing ends it; a reading with no
+    listing records, per device it measured, its rise as seen and the part it added to the
+    target. A reading at or above the pending target adds nothing, so a later, larger
+    share isn't masked by it, though the same rise read again still adds nothing (#346)."""
+    if new.last is not None:
+        return {}
+    out = dict(run)
+    for uuid, (_, target) in new.devices.items():
+        got = (devices or {}).get(uuid)
+        rise = max(target - got[1], 0) if got is not None else 0
+        added = applied.get(uuid, 0)
+        seen0, added0 = out.get(uuid, (0, 0))
+        out[uuid] = (max(seen0, rise), max(added0, added))
+    return out
+
+
 @dataclass(frozen=True)
 class Baseline:
     """A release pending since an unload (#310): the free memory each device (by uuid) must
@@ -235,9 +257,10 @@ class Baseline:
     # (period, name, size_vram) of the latest listing read; None for a reading with no listing
     last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
-    sampled: frozenset[str] = (
-        frozenset()
-    )  # devices a share was seen on since the last listing (#375)
+    # uuid -> (largest rise seen, largest rise added to the target) of the readings with no
+    # listing since the last listing: the unnamed run's own history, apart from `counted`, which
+    # listed rises feed too (#375 F1)
+    unnamed: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -276,6 +299,8 @@ class Baseline:
         # new, however many listings carried it before.
         listed_again = new.last is not None and new.last <= (self.last or frozenset())
 
+        applied: dict[str, int] = {}  # uuid -> what this reading added to the target (#375)
+
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
             for uuid, (index, target) in targets.items():
@@ -284,9 +309,15 @@ class Baseline:
                     continue
                 rise = max(target - got[1], 0)
                 if got[1] < was:
-                    reread = listed_again if new.last is not None else uuid in self.sampled
-                    add = max(rise - before.get(uuid, 0), 0) if reread else rise
+                    if new.last is not None:
+                        add = max(rise - before.get(uuid, 0), 0) if listed_again else rise
+                    elif uuid in self.unnamed:
+                        seen, added = self.unnamed[uuid]
+                        add = max(rise - added, 0) if rise > seen else 0
+                    else:
+                        add = rise
                     out[uuid] = (index, max(min(was + add, top[uuid]), was, target))
+                    applied[uuid] = max(applied.get(uuid, 0), min(add, out[uuid][1] - was))
                 # Seen either way, so read again it adds nothing (devices and unplaced
                 # memory share one device's rise, so the larger of the two is kept).
                 counted[uuid] = max(counted.get(uuid, 0), rise)
@@ -298,9 +329,7 @@ class Baseline:
             top=top,
             counted=counted,
             last=self.last if new.last is None else new.last,
-            sampled=frozenset(self.sampled | new.devices.keys())
-            if new.last is None
-            else frozenset(),
+            unnamed=_unnamed_run(self.unnamed, new, devices, applied),
             listed={
                 u: max(self.listed.get(u, 0), new.listed.get(u, 0))
                 for u in self.listed | new.listed
@@ -318,6 +347,7 @@ class Baseline:
             self,
             counted={u: r for u, r in self.counted.items() if u not in measured},
             listed={u: r for u, r in self.listed.items() if u not in measured},
+            unnamed={u: r for u, r in self.unnamed.items() if u not in measured},
         )
 
     def discharged(self, devices: Devices) -> bool:
