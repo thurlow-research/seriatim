@@ -534,13 +534,19 @@ def test_a_new_allocation_after_the_list_empties_is_never_red(sdir):
 
 @pytest.mark.td("AS23")
 @pytest.mark.parametrize(
-    ("reload", "after", "red"), [((1000, 1000), 2000, False), ((2000, 6000), 6800, True)]
+    ("reload", "after", "red", "short"),
+    [
+        ((1000, 1000), 2000, False, 5600),
+        ((2000, 6000), 6800, False, 1200),
+        ((2000, 6000), 8000, True, 0),
+    ],
 )
-def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red):
+def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red, short):
     """#306 F19: the first release (target 6,800 MiB) never came back; a reload after the
     5 s recovery timeout whose reading doesn't show that target leaves it standing, plus the
-    reload's own (#342 F22), and one whose reading does (2,000 free + 6,000 Ollama's) merges
-    in an equal target."""
+    reload's own (#342 F22). A reload whose free memory plus Ollama's share only equals that
+    target adds its rise too (#346): the reading can't tell it from another runner, so the
+    release waits for all the memory back."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
@@ -561,7 +567,7 @@ def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, af
             else:
                 assert r.light() == Light("yellow", "unloading models", None)
                 await r.time.advance(UNLOAD_CONFIRM_S)
-                assert r.light() == Light("yellow", not_back(5600, ON_0), None)
+                assert r.light() == Light("yellow", not_back(short, ON_0), None)
 
     run(main)
 
@@ -1061,7 +1067,9 @@ def test_a_failed_baseline_stands_once_any_unload_may_have_started(sdir):
 @pytest.mark.td("AS23")
 def test_an_estimated_share_never_discharges_a_pending_release(sdir):
     """#342 F8: a reload's WDDM reading credits 6,000 MiB from `/api/ps` against the
-    8,400 MiB target, but an estimate discharges nothing: 8,000 MiB free stays yellow."""
+    8,400 MiB target, but an estimate discharges nothing: 8,000 MiB free stays yellow. Its
+    free memory (3,000) doesn't show the earlier release back, so the reload's rise adds to
+    the target, up to the 10,000 MiB most seen there (#346)."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 8000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 8000), gpu(2000, 0))
@@ -1077,7 +1085,7 @@ def test_an_estimated_share_never_discharges_a_pending_release(sdir):
             capacity.docs = [wddm, gpu(8000, 0)]
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", not_back(400, ON_0), None)
+            assert r.light() == Light("yellow", not_back(2000, ON_0), None)
 
     run(main)
 
@@ -1230,7 +1238,8 @@ def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
 @pytest.mark.td("AS23")
 def test_another_runners_share_never_discharges_a_departed_runners_release(sdir):
     """#342 F14: b's reading would meet a's target only counting b's own share; free memory
-    alone doesn't, so the target stands."""
+    alone doesn't, so the target stands, and b's rise adds to it up to the 8,000 MiB most
+    seen there (#346)."""
     ollama = FakeOllama("a", "b")
     ollama.vram.update(a=1000 * MIB, b=5000 * MIB)
     ollama.rejecting.add("b")
@@ -1248,8 +1257,8 @@ def test_another_runners_share_never_discharges_a_departed_runners_release(sdir)
             ollama.loaded[:] = ["b"]
             capacity.docs = [gpu(2000, 5000, 8000), gpu(6000, 0, 8000)]
             await r.time.advance(UNLOAD_CONFIRM_S + 3)
-            assert r.light() == Light("yellow", not_back(800, ON_0), None)
-            capacity.docs = [gpu(6800, 0, 8000)]
+            assert r.light() == Light("yellow", not_back(2000, ON_0), None)
+            capacity.docs = [gpu(8000, 0, 8000)]
             await r.time.advance(60)
             assert r.light().light == "red"
 
@@ -1319,14 +1328,20 @@ def test_the_baseline_rule():
     both = a.merged(gpu_allocated(b), b)
     assert both.devices == {"GPU-0": (0, 10600)}
     assert gpu_recovered(both, devs((0, 10000, 12000, 0))) is not None
-    # B read again, or larger, never needs more than all of A's 11,000 MiB back.
-    assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
-    for b in (devs((0, 2000, 12000, 3000)), devs((0, 4000, 12000, 1000))):
-        assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
+    # B read again as the same runner adds no more (#346); a larger one adds only the
+    # difference, and none ever needs more than all of A's 11,000 MiB back.
+    assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10600)}
+    big = devs((0, 2000, 12000, 3000))
+    assert both.merged(gpu_allocated(big), big).devices == {"GPU-0": (0, 11000)}
     b = devs((0, 10000, 12000, 1000))  # A's shown back: B's own target
     assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10800)}
-    b = devs((0, 8800, 12000, 1000))  # just shown: no stacking
-    assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 9800)}
+    # Free plus B reaching A's target doesn't show A back (#346): B's rise adds to it, so
+    # B's exit with its memory still held can't turn the light red.
+    b = devs((0, 8800, 12000, 1000))
+    eq = a.merged(gpu_allocated(b), b)
+    assert eq.devices == {"GPU-0": (0, 10600)}
+    assert gpu_recovered(eq, devs((0, 10000, 12000, 0))) is not None
+    assert eq.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10600)}
     # A device reading more than its total, one of two, is read again (#342 F26).
     odd = device(800, free=1300, total=2000)
     assert gpu_held(nvidia(odd, device(0, index=1, free=1900, total=2000))) == (

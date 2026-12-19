@@ -231,6 +231,7 @@ class Baseline:
     unplaced: dict[str, tuple[int, int]] = field(default_factory=dict)  # as `devices`
     error: str | None = None
     top: dict[str, int] = field(default_factory=dict)  # uuid -> free + Ollama's: F22's cap
+    counted: dict[str, int] = field(default_factory=dict)  # uuid -> rise already added (#346)
 
     @property
     def total(self) -> int:
@@ -240,26 +241,32 @@ class Baseline:
     def merged(self, new: Baseline, devices: Devices | None = None) -> Baseline:
         """This pending release with one measured later (#306 F2) from the reading `devices`:
         an error in either stays; per device, the higher target stands, unless that reading
-        can't show this release done even with Ollama's share freed. Then the two releases
-        can't be told apart, and the new one's rise adds to this target (#342 F22), up to
-        `top`, so a share read again can't push it out of reach."""
+        doesn't show this release done by free memory alone. Then the two releases can't be
+        told apart, and the new one's rise adds to this target (#342 F22, #346), up to `top`.
+        A rise already added (`counted`) isn't added again, so a share read again, as the
+        same runner, can't push the target out of reach."""
         if self.error is not None or new.error is not None:
             return Baseline({}, error=self.error or new.error)
         old = _higher(self.devices, self.unplaced)
         top = {u: max(self.top.get(u, 0), new.top.get(u, 0)) for u in self.top | new.top}
 
+        counted = dict(self.counted)
+
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
             for uuid, (index, target) in targets.items():
                 got, was = (devices or {}).get(uuid), old.get(uuid, (0, 0))[1]
-                if got is not None and got[1] + got[3] < was:
-                    out[uuid] = (index, max(min(was + target - got[1], top[uuid]), was))
+                if got is not None and got[1] < was:
+                    add = max(target - got[1] - counted.get(uuid, 0), 0)
+                    counted[uuid] = counted.get(uuid, 0) + add
+                    out[uuid] = (index, max(min(was + add, top[uuid]), was))
             return out
 
         return Baseline(
             _higher(self.devices, stack(new.devices)),
             _higher(self.unplaced, stack(new.unplaced)),
             top=top,
+            counted=counted,
         )
 
     def discharged(self, devices: Devices) -> bool:

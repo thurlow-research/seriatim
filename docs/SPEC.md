@@ -925,7 +925,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       can't be placed on one device fails the measurement, as does a
       device that keeps reading more than its total (#342 F26, #364: on one device too). A reading after the empty list that shows one device over its total sets no target there (#344). A pending release is kept across
       passes and offline periods until free memory alone proves it, and a later release
-      on a device where it isn't shown adds to its target (#342 F22); a model listed
+      on a device where free memory alone doesn't show it adds to its target, once per
+      share read (#342 F22, #346); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
       too. Red also needs a release measured in the current offline period since the GPU
       was last shown free: with none (an empty first list, a restart while offline, only

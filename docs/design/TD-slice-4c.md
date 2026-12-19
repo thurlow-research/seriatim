@@ -470,11 +470,16 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   it. A later baseline merges in, the higher target standing per device, unless its
   reading shows free memory alone at every pending target; only then is it replaced.
   Ollama's share doesn't count there, as another runner's memory is no sign a departed
-  one's came back, and a reload alone discharges nothing (F19). Where that reading can't
-  show a pending target met even with Ollama's share there freed, the two releases can't
-  be told apart, so the later one's rise (its target less the free memory read) adds to
-  the pending target, up to the most free plus Ollama memory measured there (#342 F22);
-  the same holds for an allocation the proof's reading shows.
+  one's came back, and a reload alone discharges nothing (F19). Where that reading's free
+  memory alone doesn't show a pending target met (Ollama's share there is no evidence,
+  even when free memory plus it reaches the target, #346), the two releases can't be told
+  apart, so the later one's rise (its target less the free memory read) adds to the
+  pending target, up to the most free plus Ollama memory measured there (#342 F22); the
+  same holds for an allocation the proof's reading shows. A rise already added on a device
+  isn't added again: a share read again is taken as the same runner, and a larger one adds
+  only the difference (#346). Decided: that over adding it on every retry, because the
+  target would otherwise reach its cap with no new runner; the cost is that a second runner
+  of the same size, read after the first, adds nothing; reply to overrule.
 - **The proof.** After the empty list a fresh reading must show Ollama's measured share at
   0 on every device (otherwise `Ollama holds <n> MiB on device <i>`, F18). Such a share is
   a runner loaded since the list was read, so free memory plus 80% of it joins the pending
