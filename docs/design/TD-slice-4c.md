@@ -6,11 +6,11 @@ in: #131 (a `control` key scope, option a), #133 (always unload on offline; the 
 light) and #134 (report other programs' GPU memory on online, option b). #132 (offline
 holds) was closed with no change.
 
-Enforced: no
+Enforced: yes
 
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4c's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
-**last** one, S4c-4, sets this line to `yes`, so from then on every ID of §8 must have a
+**last** one, S4c-4, set this line to `yes`, so from then on every ID of §8 must have a
 passing test.)
 
 **How to read this draft.** SPEC REQ-19a already fixes the switch, its persistence and its
@@ -917,7 +917,7 @@ Each PR branches from `main`; none is stacked.
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
 | S4c-3c | the light, the unloader (its re-check every 30 s, a constant), their SPEC text, README's maintenance section and ADR-001 §10's S4c scope; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28 |
 | S4c-3d | `SERIATIM_NODE_UNLOAD_RECHECK_S` (§6) in place of S4c-3c's constant, its REQ-23 row and `.env.example` line; split from S4c-3c (#306) to keep `pr-size`'s 15 files | completes AS34 (its re-check part) |
-| S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
+| S4c-4 | the PPE's P13 in `test_sidecar.py` (after P12, before P11 and P7, which restart node-a), ADR §10's row, `Enforced: yes`. **Done** | P13 |
 
 An ID split between PRs is marked by each PR that tests a part of it and completed only by
 the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the

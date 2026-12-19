@@ -1,5 +1,6 @@
 """S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), S3's, P8 and P9 (TD-slice-3 §8), and
-S4a's, P10 and P11 (TD-slice-4a §8), and S4b's, P12 (TD-slice-4b §8), run only by the `ppe` job
+S4a's, P10 and P11 (TD-slice-4a §8), S4b's, P12 (TD-slice-4b §8), and S4c's, P13 (TD-slice-4c §8),
+run only by the `ppe` job
 against a PPE started with `ppe/ppe up --ci`.
 
 Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
@@ -1037,6 +1038,110 @@ def test_p12_status_reports_the_real_probe_s_none_on_the_cpu_only_node():
         f"{(answered - at) / 1000:.1f} s before the answer, second "
         f"{'cached' if at2 == at else 'remeasured'}"
     )
+
+
+def switch(action: str, body: dict | None = None) -> dict:
+    """`POST /seriatim/admin/<action>` with the `admin` key: the switch's answer, a 200."""
+    r = httpx.post(
+        f"{BASE_URL}/seriatim/admin/{action}", json=body, headers=admin(), timeout=WAIT_S
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def listed() -> list[str]:
+    """The names Ollama lists as loaded, read straight from it (the unloads are its)."""
+    r = httpx.get(f"{DIRECT_URL}/api/ps", timeout=30)
+    assert r.status_code == 200, r.text
+    return [m["name"] for m in r.json()["models"]]
+
+
+@pytest.mark.td("P13")
+def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_probe():
+    wait_free()
+    # Both model types loaded through the sidecar, so each holds a runner when it goes offline.
+    gen = httpx.post(
+        f"{BASE_URL}/api/chat",
+        json=chat("Hi", 1, stream=False) | {"keep_alive": "10m"},
+        headers=infer(),
+        timeout=GENERATION_TIMEOUT,
+    )
+    assert gen.status_code == 200, gen.text
+    emb = httpx.post(
+        f"{BASE_URL}/api/embed",
+        json={"model": EMBED_MODEL, "input": ["x"], "keep_alive": "10m"},
+        headers=infer(),
+        timeout=GENERATION_TIMEOUT,
+    )
+    assert emb.status_code == 200, emb.text
+    assert {MODEL, EMBED_MODEL} <= set(listed())
+    try:
+        wait_free()
+        state = switch("offline", {"reason": "P13"})
+        assert state["offline"] is True
+        # New gated work is refused first, before anything reaches Ollama.
+        refused = httpx.post(
+            f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
+        )
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["error_code"] == "NODE_OFFLINE"
+        assert refused.headers["x-seriatim-gate"] == "refused"
+        # A pull is ungated and still served (the model is present, so it answers at once).
+        pull = httpx.post(
+            f"{BASE_URL}/api/pull",
+            json={"model": EMBED_MODEL, "stream": False},
+            headers=admin(),
+            timeout=WAIT_S,
+        )
+        assert pull.status_code == 200, pull.text
+        assert pull.headers["x-seriatim-gate"] == "ungated"
+
+        def yellow_with_reason() -> dict | None:
+            doc = status(admin())["admin_state"]
+            failed = str(doc["light_reason"]).startswith("unload failed: ")
+            return doc if failed and not listed() else None
+
+        doc = wait_for("the unloads and the yellow light", yellow_with_reason)
+        assert isinstance(doc, dict)
+        assert listed() == []  # a generation model and an embedding model, both gone
+        assert status(admin())["loaded_models"] == []
+        assert doc["light"] == "yellow" and doc["cleared_at"] is None, doc
+        assert doc["light_reason"].startswith(
+            "unload failed: GPU memory not confirmed free: no proof of release from 'none': "
+        ), doc
+        # A restart keeps the switch offline, in the same epoch; gated work stays refused.
+        epoch = doc["epoch"]
+        restart_node()
+
+        def offline_again() -> dict | None:
+            try:
+                return status(admin())["admin_state"]
+            except (httpx.TransportError, AssertionError):
+                return None
+
+        after = wait_for("node-a's status after the restart", offline_again)
+        assert isinstance(after, dict)
+        assert after["offline"] is True and after["epoch"] == epoch, after
+        again = httpx.post(
+            f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
+        )
+        assert again.status_code == 503 and again.json()["error_code"] == "NODE_OFFLINE", again.text
+    finally:
+        # Whatever happened above, node-a is back online for the tests that follow.
+        wait_for("node-a to answer", lambda: _answers(), timeout=DRAIN_S + WAIT_S)
+        online = switch("online")
+        assert online["offline"] is False and online["light"] == "green", online
+    wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
+    wait_free()
+    assert status(admin())["admin_state"]["light"] == "green"
+    summary(f"P13: offline refused NODE_OFFLINE, unloaded to empty, light {doc['light']}")
+
+
+def _answers() -> bool:
+    try:
+        return httpx.get(f"{BASE_URL}/seriatim/health", timeout=5).status_code in (200, 503)
+    except httpx.TransportError:
+        return False
 
 
 def namespace_address() -> str:
