@@ -219,8 +219,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **No heartbeat.** Seriatim MUST NOT add a liveness line (a heartbeat, "still working" or
     acknowledgement) to a response. REQ-24's single final error record, followed by an
     abort, is not one. Streaming is the liveness signal on an endpoint that can stream:
-    with `stream: true` Ollama sends chunks as the model produces text or thinking, and
-    the sidecar forwards each chunk incrementally (above). Embeddings do not stream
+    with `stream: true` a generation request gets chunks as the model produces text or
+    thinking, and pull and push send progress records (status, byte counts); the sidecar
+    forwards every chunk or record incrementally (above). Embeddings do not stream
     (Ollama 0.40.21): a `POST /api/embed` batch returns one JSON body when it completes,
     whatever `stream` says, so a caller treats it like `stream: false`. A healthy stream can still be silent, before its first chunk
     and while Ollama holds back a tool call until it is complete; the sidecar adds nothing

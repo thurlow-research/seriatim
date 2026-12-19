@@ -282,8 +282,8 @@ request; earlier versions were verified while they were pinned:
 Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #179).
 - **Send `stream: true` for anything that may run long and can stream.** Generation
   does: `/api/generate`, `/api/chat`, `/v1/chat/completions` and `/v1/completions`. Chunks
-  then arrive as the model produces text or thinking, so you see progress. (Pull and the
-  other admin requests stream progress records, which are not the same signal: see the
+  then arrive as the model produces text or thinking, so you see progress. (Pull and push
+  stream progress records, which are not the same signal: see the
   pull bullet below.) A healthy stream can still go
   quiet: before its first chunk, while the model loads and the prompt is read, and later
   while the model writes a tool call, which Ollama (0.40.21, the current pin) holds back
