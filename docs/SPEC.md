@@ -1251,7 +1251,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     light yellow until the re-check confirms, while a red reached during the read stands
     (#314);
     `online` cancels the unload; a stuck slot stays yellow; a restart while offline is
-    yellow through the quarantine.
+    yellow through the quarantine;
+  - **P13** (#351): the PPE through the sidecar, with the real `auto`: a chat is refused
+    with `NODE_OFFLINE`, a pull is served, `/api/ps` empties, the light is yellow with its
+    no-probe reason, a restart stays offline in the same epoch, and `online` is green.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 
@@ -3381,7 +3384,11 @@ command output, and never just says "tests pass".
   S4a-R17). P12 checks capacity (from S4b): status with the `infer` key reports `source:
   none`, no figures and no devices, `default_num_ctx` as configured, and a `measured_at`
   inside REQ-16's 5 s cache, the same on a second request unless the cache aged out between
-  them (ruling S4b-R1).
+  them (ruling S4b-R1). P13 checks the offline switch through the sidecar (from S4c): with
+  a generation and an embedding model loaded, `offline` refuses a chat with `NODE_OFFLINE`
+  and still serves a pull, `/api/ps` empties, the light stays yellow because the real `auto`
+  finds no probe there, a restart stays offline in the same epoch, and `online` turns the
+  light green (REQ-19a).
   P-GW1–P-GW7 cover the gateway (from S10).
 
 ### 8.4 CI checks (rules as checks, not prose)
