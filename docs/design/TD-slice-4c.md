@@ -496,6 +496,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   its whole rise as added, so the same share growing adds only the growth (#375 F1). A nonempty
   listing ends the run though no GPU source is measured with it (source `none`), so
   the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
+  That listing also becomes the previous one, so a runner it lacks has left and its return adds
+  its own rise (#375 F1).
   A reading after the
   empty list that measures no Ollama share on a device ends this deduplication on that
   device, keeping the targets: the runners read there are gone, so a later allocation, named or

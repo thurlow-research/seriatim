@@ -978,9 +978,11 @@ class AdminSwitch:
             source = doc.get("source")
             if source != "nvidia-smi" and source != "unavailable":
                 # No release to prove: `gpu_held` judges these sources alone. The listing was
-                # read all the same, so it ends the unnamed run (#375 F1).
-                if pending is not None:
-                    self._pending = replace(pending, unnamed={})
+                # read all the same, so it ends the unnamed run (#375 F1) and becomes the
+                # previous listing, so a runner it lacks has been seen to leave (#375 F1b).
+                if pending is not None and pending.error is None:
+                    seen = frozenset((period, *e) for e in self._ps_listing or () if e[1] > 0)
+                    self._pending = replace(pending, unnamed={}, last=seen)
                 return None
             devices = (
                 _read_devices(doc, estimate=True)

@@ -1576,6 +1576,46 @@ def test_a_listing_with_no_gpu_source_still_ends_the_unnamed_run(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_a_listing_with_no_gpu_source_becomes_the_previous_listing(sdir):
+    """#375 overseer F1 (round 4): a listed (9,000), b listed with a 600 MiB share (9,480), c
+    listed while the probe reports no source, b back with the same name and size: c's listing
+    showed b gone, so b's return adds its own 480 (9,960) and red at 9,600 MiB free would
+    leave 360 MiB held. 12,000 MiB device."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, c=300 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: 9,480
+        {"source": "none", "devices": []},  # c listed, no measurement
+        gpu(8400, 600, 12000),  # b back: 9,960
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    sequence = {2: ["b"], 3: ["c"], 4: ["b"], 5: []}  # read number -> loaded runners
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) in sequence:
+            ollama.loaded[:] = sequence[len(reads)]
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            capacity.docs = [gpu(9600, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "yellow"
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
 def test_the_same_model_back_after_an_empty_list_and_an_inconclusive_probe_is_new(sdir):
     """#373 F1: b listed (600 MiB), the list empty and the GPU probe unavailable, b listed again
     with the same name and size: the empty list was a departure, so the second adds its own
