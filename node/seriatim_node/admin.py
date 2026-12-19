@@ -867,6 +867,10 @@ class AdminSwitch:
                         break
                     if not listed:
                         emptied = True
+                        # An empty list is a departure for named runners whatever the GPU
+                        # probe after it shows, so one back later is a new allocation
+                        # (#373 F1).
+                        self._note_departure(frozenset())
                         held = await self._gpu_free()
                         if self._clock() >= deadline:
                             held = None  # a reading after the window confirms nothing

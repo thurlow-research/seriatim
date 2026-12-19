@@ -480,7 +480,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   release covers, the first baseline's included: its rise isn't added again (#346, #373 F2),
   so a retry after a 404 leaves the target alone. A listing with a runner not in the
   previous one (a new name, a new size, a later offline period, or a runner that left a
-  listing, with others still listed or none with VRAM, and is back: its departure was seen,
+  listing, with others still listed or none with VRAM, or an empty list whose GPU probe proved
+  nothing, and is back: its departure was seen,
   so its return is a new allocation, #373 F1; a listing the window reads but doesn't measure
   still becomes the previous one) adds its whole rise, though
   another runner's rise on the device is the same size (#373 F1); a reading with no listing,
