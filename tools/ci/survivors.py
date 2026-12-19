@@ -96,20 +96,39 @@ def _shape(line: str) -> str | None:
     call = _message_call(tree)
     if call is None:
         return None
-    args: list[ast.expr] = []
-    for arg in call.args:
-        if isinstance(arg, ast.Constant) and (isinstance(arg.value, str) or arg.value is None):
-            args.append(ast.Constant(value="<message>"))
-        elif isinstance(arg, ast.JoinedStr):
-            parts = [
-                ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
-                for v in arg.values
-            ]
-            args.append(ast.JoinedStr(values=parts))
-        else:
-            args.append(arg)
+    # Only the first positional argument is message text, and only for a call whose
+    # signature says so: a log or ``.problem`` call, or a raise with that one argument.
+    # Further arguments are values (``%`` substitutions, ``errno``, ``filename``) and stay.
+    if not call.args or (not isinstance(call.func, ast.Attribute) and len(call.args) > 1):
+        return None
+    args: list[ast.expr] = list(call.args)
+    first = args[0]
+    if isinstance(first, ast.Constant) and (isinstance(first.value, str) or first.value is None):
+        args[0] = ast.Constant(value="<message>")
+    elif isinstance(first, ast.JoinedStr):
+        parts = [
+            ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
+            for v in first.values
+        ]
+        args[0] = ast.JoinedStr(values=parts)
     call.args = args
     return ast.dump(tree)
+
+
+_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[a-zA-Z%]")
+
+
+def _placeholders(line: str) -> list[str] | None:
+    """The ``%`` conversions in the line's string literals, in order, or None if unreadable."""
+    try:
+        tree = ast.parse(line.strip())
+    except (SyntaxError, ValueError):
+        return None
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found += _PLACEHOLDER_RE.findall(node.value)
+    return sorted(found)
 
 
 def message_only(old: str, new: str) -> bool:
@@ -119,7 +138,10 @@ def message_only(old: str, new: str) -> bool:
     if old.strip() == new.strip():
         return False
     a, b = _shape(old), _shape(new)
-    return a is not None and a == b
+    if a is None or a != b:
+        return False
+    # A changed ``%`` conversion changes how the message formats: that is behaviour.
+    return _placeholders(old) == _placeholders(new)
 
 
 def _platform_test(test: ast.expr) -> tuple[tuple[str, str], str, bool] | None:
@@ -149,9 +171,9 @@ def _lines(source: str) -> list[str]:
 
 
 _FAKE_RE = re.compile(
-    r"""setattr\(\s*(?:sys\s*,\s*["']platform["']|os\s*,\s*["']name["'])"""
+    r"""(?:setattr|patch|object|dict)\b[^\n]*?"""
+    r"""(?:sys\.platform|os\.name|\bsys\b\s*,\s*["']platform["']|\bos\b\s*,\s*["']name["'])"""
     r"|(?:sys\.platform|os\.name)\s*=(?!=)"
-    r"|patch(?:\.object)?\([^)]*(?:sys\.platform|os\.name|sys\s*,\s*[\"']platform)"
 )
 
 
@@ -214,7 +236,8 @@ def classify(
             return BEHAVIOURAL  # unreadable source: never claim more than behavioural
     if (
         source is not None
-        and not platform_is_faked(test_sources or [])
+        and test_sources is not None  # no test text is no evidence the branch is unreached
+        and not platform_is_faked(test_sources)
         and platform_unreachable(source, old[0], platform)
     ):
         return PLATFORM_UNREACHABLE

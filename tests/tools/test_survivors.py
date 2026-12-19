@@ -83,26 +83,26 @@ def test_identical_or_unreadable_lines_are_behavioural():
 
 def test_platform_unreachable_on_linux_and_not_on_windows():
     d = diff("        y = 1", "        y = 2", line=5)
-    assert survivors.classify(d, SOURCE, "linux") == survivors.PLATFORM_UNREACHABLE
-    assert survivors.classify(d, SOURCE, "win32") == survivors.BEHAVIOURAL
+    assert survivors.classify(d, SOURCE, "linux", []) == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(d, SOURCE, "win32", []) == survivors.BEHAVIOURAL
     live = diff("        y = 2", "        y = 3", line=7)
-    assert survivors.classify(live, SOURCE, "linux") == survivors.BEHAVIOURAL
-    assert survivors.classify(live, SOURCE, "win32") == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(live, SOURCE, "linux", []) == survivors.BEHAVIOURAL
+    assert survivors.classify(live, SOURCE, "win32", []) == survivors.PLATFORM_UNREACHABLE
 
 
 def test_negated_platform_test():
     d = diff('        return {"key": 1}', '        return {"XXkeyXX": 1}', line=14)
-    assert survivors.classify(d, SOURCE, "linux") == survivors.BEHAVIOURAL
-    assert survivors.classify(d, SOURCE, "win32") == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(d, SOURCE, "linux", []) == survivors.BEHAVIOURAL
+    assert survivors.classify(d, SOURCE, "win32", []) == survivors.PLATFORM_UNREACHABLE
 
 
 def test_behavioural_default_and_multi_line_diff():
     assert (
-        survivors.classify(diff("    return y", "    return None", line=10), SOURCE, "linux")
+        survivors.classify(diff("    return y", "    return None", line=10), SOURCE, "linux", [])
         == survivors.BEHAVIOURAL
     )
     two = "@@ -1,2 +1,2 @@\n-a\n-b\n+c\n+d\n"
-    assert survivors.classify(two, SOURCE, "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(two, SOURCE, "linux", []) == survivors.BEHAVIOURAL
 
 
 def test_unparsable_source_is_not_platform_unreachable():
@@ -135,11 +135,11 @@ else:
 def test_hunk_numbers_from_function_start_do_not_misplace_line():
     # line 4 of the function is live code; the file's line 4 is not what matters
     d = diff("    return x + 5", "    return x - 5", line=2)
-    assert survivors.classify(d, PLAT, "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(d, PLAT, "linux", []) == survivors.BEHAVIOURAL
 
 
 def test_win32_branch_found_by_text_on_linux():
-    assert survivors.classify(diff("    y = 1", "    y = None", line=1), PLAT, "linux") == (
+    assert survivors.classify(diff("    y = 1", "    y = None", line=1), PLAT, "linux", []) == (
         survivors.PLATFORM_UNREACHABLE
     )
 
@@ -147,9 +147,9 @@ def test_win32_branch_found_by_text_on_linux():
 def test_non_windows_comparison_takes_the_right_branch():
     live = diff("    z = 1", "    z = 2", line=1)
     dead = diff("    z = 2", "    z = 3", line=1)
-    assert survivors.classify(live, PLAT, "linux") == survivors.BEHAVIOURAL
-    assert survivors.classify(dead, PLAT, "linux") == survivors.PLATFORM_UNREACHABLE
-    assert survivors.classify(live, PLAT, "darwin") == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(live, PLAT, "linux", []) == survivors.BEHAVIOURAL
+    assert survivors.classify(dead, PLAT, "linux", []) == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(live, PLAT, "darwin", []) == survivors.PLATFORM_UNREACHABLE
 
 
 def test_event_level_and_keyword_strings_are_behavioural():
@@ -214,8 +214,11 @@ def test_faked_platform_in_the_tests_makes_the_class_abstain():  # F5
 
 def test_unicode_line_separators_do_not_shift_the_line_numbers():  # F6
     src = 's = "a\u2028b\u2028c"\nimport sys\ny = 7\nif sys.platform == "win32":\n    y = 1\n'
-    assert survivors.classify(diff("y = 7", "y = 8", line=3), src, "linux") == survivors.BEHAVIOURAL
-    assert survivors.classify(diff("    y = 1", "    y = 2", line=5), src, "linux") == (
+    assert (
+        survivors.classify(diff("y = 7", "y = 8", line=3), src, "linux", [])
+        == survivors.BEHAVIOURAL
+    )
+    assert survivors.classify(diff("    y = 1", "    y = 2", line=5), src, "linux", []) == (
         survivors.PLATFORM_UNREACHABLE
     )
 
@@ -224,5 +227,46 @@ def test_function_relative_hunk_with_context():  # F7
     d = func_diff(
         ["def f(x):", '    if sys.platform == "win32":'], "        y = 1", "        y = 2", []
     )
-    assert survivors.classify(d, SOURCE, "linux") == survivors.PLATFORM_UNREACHABLE
-    assert survivors.classify(d, SOURCE, "win32") == survivors.BEHAVIOURAL
+    assert survivors.classify(d, SOURCE, "linux", []) == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(d, SOURCE, "win32", []) == survivors.BEHAVIOURAL
+
+
+def test_changed_percent_conversion_is_behavioural():  # round 2 F1
+    d = diff(
+        '    log.warning("unload failed: %s", error)',
+        '    log.warning("UNLOAD FAILED: %S", error)',
+    )
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+    same = diff(
+        '    log.warning("unload failed: %s", error)',
+        '    log.warning("XXunload failed: %sXX", error)',
+    )
+    assert survivors.classify(same, None, "linux") == survivors.MESSAGE_ONLY
+
+
+def test_structured_raise_arguments_are_kept():  # round 2 F2
+    d = diff(
+        '    raise FileNotFoundError(errno.ENOENT, "missing", "state.json")',
+        '    raise FileNotFoundError(errno.ENOENT, "missing", "XXstate.jsonXX")',
+    )
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+    two = diff('    raise E("a", "b")', '    raise E("a", "XXbXX")')
+    assert survivors.classify(two, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_other_patch_forms_make_the_class_abstain():  # round 2 F3
+    for text in (
+        'with patch.object(os, "name", "nt"):',
+        'monkeypatch.setattr("sys.platform", "win32")',
+        'mock.patch.dict(sys.modules); sys.platform = "win32"',
+    ):
+        assert survivors.platform_is_faked([text]), text
+    d = diff("    y = 1", "    y = None", line=1)
+    fake = ['def test_x(monkeypatch):\n    monkeypatch.setattr("sys.platform", "win32")\n']
+    assert survivors.classify(d, PLAT, "linux", fake) == survivors.BEHAVIOURAL
+
+
+def test_unavailable_test_sources_abstain():  # round 2 F4
+    d = diff("    y = 1", "    y = None", line=1)
+    assert survivors.classify(d, PLAT, "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(d, PLAT, "linux", []) == survivors.PLATFORM_UNREACHABLE
