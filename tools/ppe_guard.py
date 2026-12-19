@@ -1566,20 +1566,26 @@ def _is_bind(driver: str, opts: dict) -> bool:
     conservative, because a wrong yes tells the operator the files survive or prints a
     network share (#353 F1, F2): a device that is not a plain absolute path (the `none`
     placeholder, which Moby treats as a remount request and which leaves the data in Docker's
-    own directory, a `//host/share` or `host:/path` share, a relative name) is no proof, and
-    nor is a `remount` flag."""
+    own directory, a `//host/share` or `host:/path` share, a relative name, a lone backslash
+    on Linux) is no proof, and nor is a `remount` flag. A colon inside an absolute path is
+    ordinary, and three or more leading slashes are the one root."""
     flags = set(str(opts.get("o", "")).split(","))
     device = str(opts.get("device") or "")
     # A drive letter is the host's own spelling of an absolute path (the tests on Windows);
-    # on Linux `splitdrive` takes nothing off, so the rest is the whole device.
-    rest = os.path.splitdrive(device)[1]
+    # on Linux `splitdrive` takes nothing off, so the rest is the whole device. A backslash
+    # is a root only after a drive: on Linux it is a filename character, so `\\x` is relative.
+    drive, rest = os.path.splitdrive(device)
+    root = rest[:1] == "/" or (bool(drive) and rest[:1] == "\\")
+    # Exactly two leading slashes may name a share; three or more are the one root, as on
+    # Linux (`///archive` is `/archive`). A colon is an ordinary path character (#354 F1).
+    share = device.startswith("//") and not device.startswith("///")
     return (
         driver == "local"
         and bool({"bind", "rbind"} & flags)
         and "remount" not in flags
-        and rest[:1] in ("/", "\\")
-        and not device.startswith(("//", "\\\\"))
-        and ":" not in rest
+        and root
+        and not share
+        and not device.startswith("\\\\")
     )
 
 

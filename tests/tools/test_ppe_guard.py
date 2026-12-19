@@ -1771,14 +1771,26 @@ def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monke
         f"{g.PROJECT}_n": ("local", {"type": "none", "o": "bind", "device": "none"}),
         f"{g.PROJECT}_r": ("local", {"type": "none", "o": "bind,remount", "device": "/x/r"}),
         f"{g.PROJECT}_rel": ("local", {"type": "none", "o": "bind", "device": "rel/path"}),
+        # #354 F1-F3: a colon in a POSIX path and three leading slashes are real binds; a lone
+        # leading backslash is a relative name on Linux
+        f"{g.PROJECT}_c": ("local", {"type": "none", "o": "bind", "device": "/archive/ppe:old"}),
+        f"{g.PROJECT}_t": ("local", {"type": "none", "o": "bind", "device": "///archive/ppe-old"}),
+        f"{g.PROJECT}_b": ("local", {"type": "none", "o": "bind", "device": "\\archive\\b"}),
     }
     config["volumes"] = {k.removeprefix(f"{g.PROJECT}_"): {"name": k} for k in stored}
     monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
     monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
     monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
     kept, other = g.kept_devices(config)
-    assert kept == [f"{g.PROJECT}_w: /elsewhere/w", f"{g.PROJECT}_y: /elsewhere/y"]
-    assert sorted(other) == sorted(f"{g.PROJECT}_{k}" for k in ("v", "s1", "s2", "n", "r", "rel"))
+    assert sorted(kept) == [
+        f"{g.PROJECT}_c: /archive/ppe:old",
+        f"{g.PROJECT}_t: ///archive/ppe-old",
+        f"{g.PROJECT}_w: /elsewhere/w",
+        f"{g.PROJECT}_y: /elsewhere/y",
+    ]
+    assert sorted(other) == sorted(
+        f"{g.PROJECT}_{k}" for k in ("v", "s1", "s2", "n", "r", "rel", "b")
+    )
     assert not any("h.example" in x or "s3cret" in x for x in kept)
     assert not any("none" in x or "/x/r" in x for x in kept)
 
