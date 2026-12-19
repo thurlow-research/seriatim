@@ -1871,14 +1871,18 @@ A log line, one per request:
           None in scope (a constant-only change): no shards, and the "no mutants to score"
           notice.
         - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
-          survivor from its diff as `message-only` (one line, a `raise`, `.problem(` or `log.`
-          call, same callee or exception type, only string, `None` or punctuation tokens
-          differ, and `None` replaces a string), `platform-unreachable` (the line is in the
-          branch of a `sys.platform` or `os.name` test that this platform never takes) or
-          `behavioural` (everything else, including any diff it can't read: more than one
-          line, a statement spanning lines, source that doesn't parse). It changes no score
-          and no threshold. Wiring it into the job summary and the JSON next to the shard
-          fragments is the next PR of #324. Tests: `tests/tools/test_survivors.py`.
+          survivor from its diff as `message-only` (one line, a `raise` (not `SystemExit`),
+          `.problem(` or `log.<level>(` call, same callee or exception type, only string,
+          `None` or operator tokens differ, `None` only replacing a string, and no
+          keyword-argument string changed), `platform-unreachable` (every source line with
+          that text is in the branch of a `sys.platform` or `os.name` test that this
+          platform never takes; found by text, because mutmut's hunk numbers count from the
+          function's start) or `behavioural` (everything else, including any diff it can't
+          read: more than one line, a statement spanning lines, source that doesn't parse).
+          It changes no score and no threshold. #324 is delivered in two PRs: this one, the
+          classifier, and a second that puts the classes in the job summary and the JSON
+          next to the shard fragments; nothing uses the classes until then. Tests:
+          `tests/tools/test_survivors.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's

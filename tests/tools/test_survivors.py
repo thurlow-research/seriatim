@@ -1,4 +1,4 @@
-"""Tests for the survivor classifier (#324; SPEC REQ-61). Report only."""
+"""Tests for the survivor classifier (#324). Report only."""
 
 from __future__ import annotations
 
@@ -106,3 +106,61 @@ def test_summarise_counts_every_class_behavioural_first():
     got = survivors.summarise(["message-only", "behavioural", "message-only"])
     assert list(got) == ["behavioural", "platform-unreachable", "message-only"]
     assert list(got.values()) == [1, 0, 2]
+
+
+PLAT = """\
+import sys
+
+def f(x):
+    return x + 5
+
+if sys.platform == "win32":
+    y = 1
+if sys.platform != "darwin":
+    z = 1
+else:
+    z = 2
+"""
+
+
+def test_hunk_numbers_from_function_start_do_not_misplace_line():
+    # line 4 of the function is live code; the file's line 4 is not what matters
+    d = diff("    return x + 5", "    return x - 5", line=2)
+    assert survivors.classify(d, PLAT, "linux") == survivors.BEHAVIOURAL
+
+
+def test_win32_branch_found_by_text_on_linux():
+    assert survivors.classify(diff("    y = 1", "    y = None", line=1), PLAT, "linux") == (
+        survivors.PLATFORM_UNREACHABLE
+    )
+
+
+def test_non_windows_comparison_takes_the_right_branch():
+    live = diff("    z = 1", "    z = 2", line=1)
+    dead = diff("    z = 2", "    z = 3", line=1)
+    assert survivors.classify(live, PLAT, "linux") == survivors.BEHAVIOURAL
+    assert survivors.classify(dead, PLAT, "linux") == survivors.PLATFORM_UNREACHABLE
+    assert survivors.classify(live, PLAT, "darwin") == survivors.PLATFORM_UNREACHABLE
+
+
+def test_event_level_and_keyword_strings_are_behavioural():
+    a = '    self.log.event("e", level="WARNING", message=m)'
+    b = '    self.log.event("e", level=None, message=m)'
+    assert survivors.classify(diff(a, b), None, "linux") == survivors.BEHAVIOURAL
+    c = '    err.problem("m", type="urn:x:timeout")'
+    d = '    err.problem("m", type="XXurn:x:timeoutXX")'
+    assert survivors.classify(diff(c, d), None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_unrelated_calls_and_systemexit_are_behavioural():
+    for a, b in [
+        ('    m = catalog.lookup("qwen")', '    m = catalog.lookup("XXqwenXX")'),
+        ('    log.setLevel("DEBUG")', '    log.setLevel("XXDEBUGXX")'),
+        ('    raise SystemExit("bad")', "    raise SystemExit(None)"),
+    ]:
+        assert survivors.classify(diff(a, b), None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_log_message_still_message_only():
+    d = diff('    log.info("a %s", x)', '    log.info("XXa %sXX", x)')
+    assert survivors.classify(d, None, "linux") == survivors.MESSAGE_ONLY

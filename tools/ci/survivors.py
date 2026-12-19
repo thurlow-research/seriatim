@@ -1,11 +1,10 @@
-"""Classify the surviving mutants of a mutation run (SPEC REQ-61, issue #324).
+"""Classify the surviving mutants of a mutation run (issue #324).
 
 Report only: nothing here changes the score or the 75 % threshold.  A survivor
 is exactly one of:
 
 - ``message-only``: the mutant changes one line, a ``raise``, ``.problem(`` or
-  ``log.`` call, and only its message (string literals, ``None`` or a dropped
-  argument).  The suite deliberately never asserts wording.
+  ``log.`` call, and only its message (string literals or ``None``).  Wording is never asserted.
 - ``platform-unreachable``: the mutated line sits in the body of an ``if`` that
   tests ``sys.platform`` or ``os.name`` for a platform other than this run's.
 - ``behavioural``: everything else; the real candidates for a new test.
@@ -36,7 +35,6 @@ _STRING_TYPES = {tokenize.STRING} | {
     if hasattr(tokenize, n)
 }
 _PLATFORM_NAMES = {("sys", "platform"), ("os", "name")}
-_WINDOWS_VALUES = {"win32", "nt", "cygwin"}
 
 
 def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
@@ -74,14 +72,24 @@ def _tokens(line: str) -> list[tokenize.TokenInfo] | None:
     return out
 
 
+_CALL_RE = re.compile(
+    r"^(?:raise\s+(?!SystemExit\b)[A-Za-z_][\w.]*\("
+    r"|(?:self\.)?_?(?:log|logger)\.(?:debug|info|warning|error|exception|critical)\("
+    r"|.*\.problem\()"
+)
+
+
 def _is_call_line(first: str) -> bool:
-    head = first.split("(")[0]
-    return (
-        first.startswith("raise ")
-        or ".problem(" in first
-        or first.startswith("log.")
-        or "log." in head
-    )
+    return _CALL_RE.match(first) is not None
+
+
+def _keyword_strings(toks: list[tokenize.TokenInfo]) -> Counter:
+    """Strings given as keyword-argument values (``type="x"``): behaviour, not wording."""
+    out: Counter = Counter()
+    for i, t in enumerate(toks):
+        if t.type in _STRING_TYPES and i >= 2 and toks[i - 1].string == "=":
+            out[t.string] += 1
+    return out
 
 
 def message_only(old: str, new: str) -> bool:
@@ -94,6 +102,8 @@ def message_only(old: str, new: str) -> bool:
         return False
     a, b = _tokens(old), _tokens(new)
     if a is None or b is None:
+        return False
+    if _keyword_strings(a) != _keyword_strings(b):
         return False
     ca = Counter((t.type, t.string) for t in a)
     cb = Counter((t.type, t.string) for t in b)
@@ -116,8 +126,8 @@ def message_only(old: str, new: str) -> bool:
     return any(kind != tokenize.OP for kind, _ in diff)
 
 
-def _platform_test(test: ast.expr) -> tuple[bool, bool] | None:
-    """For ``sys.platform == "win32"`` style tests: (is_windows_value, negated)."""
+def _platform_test(test: ast.expr) -> tuple[tuple[str, str], str, bool] | None:
+    """For ``sys.platform == "win32"`` style tests: (name, constant, negated)."""
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1):
         return None
     left, right = test.left, test.comparators[0]
@@ -129,41 +139,53 @@ def _platform_test(test: ast.expr) -> tuple[bool, bool] | None:
         and isinstance(right.value, str)
     ):
         return None
+    key = (left.value.id, left.attr)
     if isinstance(test.ops[0], ast.Eq):
-        return right.value in _WINDOWS_VALUES, False
+        return key, right.value, False
     if isinstance(test.ops[0], ast.NotEq):
-        return right.value in _WINDOWS_VALUES, True
+        return key, right.value, True
     return None
 
 
-def platform_unreachable(source: str, lineno: int, platform: str = sys.platform) -> bool:
-    """Is the line in a branch this platform never takes (a ``win32`` branch on Linux)?"""
+def platform_unreachable(source: str, line: str, platform: str = sys.platform) -> bool:
+    """Is every line of the source that reads ``line`` in a branch this platform never takes?
+
+    mutmut's hunk numbers count from the start of the mutated function, not the file,
+    so the line is found by its text; an ambiguous or missing match is not unreachable.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return False
-    here_windows = platform.startswith("win")
+    want = line.strip()
+    hits = [i for i, t in enumerate(source.splitlines(), 1) if t.strip() == want]
+    if not want or not hits:
+        return False
+    values = {
+        ("sys", "platform"): platform,
+        ("os", "name"): "nt" if platform.startswith("win") else "posix",
+    }
+    dead_spans: list[tuple[int, int]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.If):
             continue
         t = _platform_test(node.test)
         if t is None:
             continue
-        windows_value, negated = t
-        # the branch the test selects when this platform is what it is
-        takes_body = (windows_value == here_windows) != negated
+        key, constant, negated = t
+        takes_body = (values[key] == constant) != negated
         dead = node.orelse if takes_body else node.body
-        if dead and dead[0].lineno <= lineno <= (dead[-1].end_lineno or dead[-1].lineno):
-            return True
-    return False
+        if dead:
+            dead_spans.append((dead[0].lineno, dead[-1].end_lineno or dead[-1].lineno))
+    return all(any(lo <= h <= hi for lo, hi in dead_spans) for h in hits)
 
 
 def classify(diff: str, source: str | None = None, platform: str = sys.platform) -> str:
     """The class of one survivor, from its unified diff and the file's source."""
-    old, new, lineno = changed_lines(diff)
+    old, new, _ = changed_lines(diff)
     if len(old) != 1 or len(new) != 1:
         return BEHAVIOURAL
-    if source is not None and lineno is not None and platform_unreachable(source, lineno, platform):
+    if source is not None and platform_unreachable(source, old[0], platform):
         return PLATFORM_UNREACHABLE
     if message_only(old[0], new[0]):
         return MESSAGE_ONLY
