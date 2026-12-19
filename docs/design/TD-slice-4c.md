@@ -501,9 +501,11 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   between (not an AS23 case): rises of 240, 200 and 300 MiB add 240, 0 and 60 MiB, since the
   covered 200 leaves the 240 already credited and the 300 adds its rise less that 240. This
   holds when the 240 and 300 readings each leave free memory below the pending target (the 200
-  reading leaves it at or above), and the device's total leaves room under the cap for 240 plus 60
-  MiB over the first target's floor, so the cap trims neither addition; with less room, the
-  cap trims the final 60 MiB (#380 F1). A nonempty
+  reading leaves it at or above), and at each of those two readings the cap (the most free plus
+  Ollama memory measured on the device) is at or above the pending target at that reading plus
+  its addition, so the cap trims neither; where it isn't, that reading adds only what fits under
+  the cap, and the run's credit is the amount actually added, so a later rise is measured from
+  that, not from the untrimmed figure (#380 F1). A nonempty
   listing ends the run though no GPU source is measured with it (source `none`), so
   the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
   That listing also becomes the previous one, so a runner it lacks has left and its return adds
