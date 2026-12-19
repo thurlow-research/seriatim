@@ -1566,37 +1566,30 @@ def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
     return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
 
 
-_WINDOWS = os.name == "nt"  # a name, so the tests can read a device as Windows does
+_WINDOWS = os.name == "nt"  # a name, so the tests can run the guard as a Windows CLI
 
 
 def _is_bind(driver: str, opts: dict) -> bool:
-    """Whether a stored volume is proof of a bind of a local path: driver `local`, `bind` or
-    `rbind` among the `o` values, no `remount`, and a device that is an absolute path. Docker
-    parses both flags as binds, and Linux ignores the filesystem type for a bind, so the
-    stored `type` is not checked, except for a two-slash device (below): `ext4` with `bind`
-    is still a bind (#285 F3). The test is
+    """Whether a stored volume is proof of a bind of a local path. The PPE runs on a Linux
+    Docker daemon, and the daemon, not this process, reads the stored options: its local
+    driver takes `bind` or `rbind` among the `o` values, ignores the stored filesystem type
+    for a bind, and reads the device as a POSIX path (#366). So the test follows the daemon's
+    semantics on every host: driver `local`, a `bind` or `rbind` flag, no `remount`, and a
+    device that starts with `/`. Docker's Windows local driver refuses options, and a Windows
+    CLI may face either daemon with a path this process cannot probe, so a guard run on
+    Windows proves no bind and names every device-bearing volume by name alone. The test is
     conservative, because a wrong yes tells the operator the files survive or prints a
     network share (#353 F1, F2): a device that is not a plain absolute path (the `none`
     placeholder, which Moby treats as a remount request and which leaves the data in Docker's
-    own directory, a `//host/share` or `host:/path` share, a relative name, a lone backslash
-    on Linux) is no proof, and nor is a `remount` flag. A colon inside an absolute path is
-    ordinary, and three or more leading slashes are the one root."""
+    own directory, a `host:/path` share, a relative name, a drive letter, a backslash) is no
+    proof, and nor is a `remount` flag. A colon inside an absolute path is ordinary."""
     flags = set(str(opts.get("o", "")).split(","))
     if driver != "local" or not ({"bind", "rbind"} & flags) or "remount" in flags:
         return False  # settled by the stored driver and flags, before any path is probed
+    if _WINDOWS:
+        return False
     device = str(opts.get("device") or "")
-    # A drive letter is the host's own spelling of an absolute path (the tests on Windows); only
-    # an ASCII one-letter drive counts, and only on Windows. A backslash is a root only after
-    # a drive: on Linux it is a filename character, so `\\x` is relative. Parsed by hand, not
-    # with `splitdrive`, whose reading of three leading slashes differs between Windows and
-    # Linux. Any mix of two leading slashes or backslashes is a UNC share and never counts
-    # (#354 F4).
-    windows = _WINDOWS
-    if windows and device[1:2] == ":" and device[:1].isascii() and device[:1].isalpha():
-        root = device[2:3] in ("/", "\\")
-    else:
-        root = device[:1] == "/" and not (windows and device[:2] == "/\\")
-    if not root or device.startswith("\\\\"):
+    if device[:1] != "/":
         return False
     # Exactly two leading slashes may name a share. Moby can rewrite a CIFS or NFS device, so
     # the stored label decides what a successful lookup here proves: only the `none` label (or
@@ -1604,7 +1597,7 @@ def _is_bind(driver: str, opts: dict) -> bool:
     # Anything else with two slashes stays name-only (#354 F2, F3, F5). Three or more leading
     # slashes are the one root, and a colon is an ordinary path character (#354 F1).
     if device.startswith("//") and not device.startswith("///"):
-        return not windows and str(opts.get("type") or "none") == "none" and os.path.isdir(device)
+        return str(opts.get("type") or "none") == "none" and os.path.isdir(device)
     return True
 
 
@@ -1619,7 +1612,8 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
             "device, to have it made again from the configuration"
         )
     return (
-        f"; it is no bind of a device, so {rm} may delete what it holds: after `ppe/ppe down`, "
+        f"; it is no proven bind of a device, so {rm} may delete what it holds: "
+        "after `ppe/ppe down`, "
         "copy out anything to keep (for example from a one-off container that mounts it), "
         f"then remove it with {rm} to have it made again from the configuration"
     )
@@ -1659,7 +1653,8 @@ def checked_down(*flags: str) -> dict:
         binds, other = kept_devices(config)
         for name in other:
             print(
-                f"ppe: removing {name}, which is no bind of a device: its removal may delete "
+                f"ppe: removing {name}, which is no proven bind of a device: its removal may "
+                "delete "
                 "what it holds",
                 file=sys.stderr,
                 flush=True,
