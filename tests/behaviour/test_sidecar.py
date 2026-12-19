@@ -1099,6 +1099,8 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
 
         def yellow_with_reason() -> dict | None:
             doc = status(admin())["admin_state"]
+            # Red offline would tell the operator the GPU can be handed over: fail at once.
+            assert doc["light"] != "red", doc
             return doc if doc["light_reason"] == NO_PROBE_REASON and not listed() else None
 
         doc = wait_for("the unloads and the yellow light", yellow_with_reason)
@@ -1113,9 +1115,11 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
 
         def offline_again() -> dict | None:
             try:
-                return status(admin())["admin_state"]
+                doc = status(admin())["admin_state"]
             except (httpx.TransportError, AssertionError):
                 return None
+            assert doc["light"] != "red", doc
+            return doc
 
         after = wait_for("node-a's status after the restart", offline_again)
         assert isinstance(after, dict)
@@ -1147,13 +1151,6 @@ def _try_online() -> dict | None:
         return switch("online")
     except (httpx.TransportError, AssertionError):
         return None
-
-
-def _answers() -> bool:
-    try:
-        return httpx.get(f"{BASE_URL}/seriatim/health", timeout=5).status_code in (200, 503)
-    except httpx.TransportError:
-        return False
 
 
 def namespace_address() -> str:
