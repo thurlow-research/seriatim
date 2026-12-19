@@ -2273,3 +2273,17 @@ def test_one_inconsistent_confirmation_sample_saves_no_target_from_its_device(sd
             assert len(capacity.ps_reads_at) >= 3  # every sample was read
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_gpu_seen_keeps_a_device_that_exactly_fills_its_total_and_drops_one_over_it():
+    """#344: free plus Ollama's share equal to the total is a possible reading and kept;
+    one byte over is impossible and saves nothing, while a valid device beside it stays."""
+    exact = device(800 * MIB, index=0, free=1200 * MIB, total=2000 * MIB)
+    over = device(801 * MIB, index=1, free=1200 * MIB, total=2000 * MIB)
+    fine = device(100 * MIB, index=2, free=500 * MIB, total=2000 * MIB)
+    seen = admin_module.gpu_seen(nvidia(exact, over, fine))
+    assert seen == {
+        "GPU-0": (0, 1200 * MIB, 2000 * MIB, 800 * MIB),
+        "GPU-2": (2, 500 * MIB, 2000 * MIB, 100 * MIB),
+    }
