@@ -926,8 +926,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       device that keeps reading more than its total (#342 F26, #364: on one device too). A reading after the empty list that shows one device over its total sets no target there (#344). A pending release is kept across
       passes and offline periods until free memory alone proves it, and a later release
       on a device where free memory alone doesn't show it adds to its target once: a share
-      read again from the same listing, with the same names and sizes in the same offline
-      period, adds nothing; a runner not listed before adds the reading's whole rise, though
+      read again from the previous listing, with the same names and sizes in the same offline
+      period, adds nothing; a runner not in the previous listing (new, or gone and back) adds the reading's whole rise, though
       another's has the same size; a reading after the empty list with no share on a device ends that
       device's deduplication (a device the reading omits keeps its own, and one that still
       shows a share keeps its own), so a later allocation there adds its own rise whatever

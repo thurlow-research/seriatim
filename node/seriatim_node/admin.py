@@ -232,7 +232,8 @@ class Baseline:
     error: str | None = None
     top: dict[str, int] = field(default_factory=dict)  # uuid -> free + Ollama's: F22's cap
     counted: dict[str, int] = field(default_factory=dict)  # uuid -> rise already added (#346)
-    seen: frozenset[tuple[int, str, int]] = frozenset()  # (period, name, size_vram) it covers
+    # (period, name, size_vram) of the latest listing read; None for a reading with no listing
+    last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
 
     @property
@@ -246,10 +247,11 @@ class Baseline:
         doesn't show this release done by free memory alone. Then the two releases can't be
         told apart, and the new one's rise adds to this target (#342 F22, #346), up to `top`.
         A rise already added (`counted`) isn't added again when the new reading lists only
-        runners this release already covers (`seen`: same name, same size), so a share read
-        again can't push the target out of reach. A listing with a runner not seen before
-        adds its whole rise, though another's has the same size (#373 F1). The stacked
-        target never falls below the new reading's own (F3)."""
+        runners the previous listing (`last`) already showed (same name, same size), so a share
+        read again can't push the target out of reach. A runner that left a listing and is back
+        in a later one is a new allocation, though its name and size match (#373 F1).
+        A listing with a runner not in it adds its whole rise, though another's has the same
+        size. The stacked target never falls below the new reading's own (F3)."""
         if self.error is not None or new.error is not None:
             return Baseline({}, error=self.error or new.error)
         old = _higher(self.devices, self.unplaced)
@@ -258,12 +260,14 @@ class Baseline:
         counted = dict(self.counted)
         # A listing read again counts the rise its first reading carried too (#373 F2).
         before = dict(self.counted)
-        if new.seen:
+        if new.last:
             for u, r in self.listed.items():
                 before[u] = max(before.get(u, 0), r)
         # A reading with no listing (a share seen after the empty list) has no names to tell
         # runners apart, so only its rise tells a reread.
-        reread = new.seen <= self.seen
+        # A runner absent from the previous listing was observed to leave, so its return is
+        # new, however many listings carried it before.
+        reread = new.last is None or new.last <= (self.last or frozenset())
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
@@ -285,7 +289,7 @@ class Baseline:
             _higher(self.unplaced, stack(new.unplaced)),
             top=top,
             counted=counted,
-            seen=self.seen | new.seen,
+            last=self.last if new.last is None else new.last,
             listed={
                 u: max(self.listed.get(u, 0), new.listed.get(u, 0))
                 for u in self.listed | new.listed
@@ -297,7 +301,7 @@ class Baseline:
         runners read there have gone, so a later one is a new allocation even if its name and
         size match. The targets stay; what ends is the deduplication of a rise already added,
         on those devices only, so a device the reading omits keeps its own (#373 F1, F2). The
-        listings covered (`seen`) stay. An estimated zero ends it too, which can only delay
+        latest listing (`last`) stays. An estimated zero ends it too, which can only delay
         red."""
         return replace(
             self,
@@ -343,7 +347,7 @@ def gpu_baseline(
         u: max(t[u][1] - devices[u][1] for t in (base.devices, base.unplaced) if u in t)
         for u in base.devices.keys() | base.unplaced.keys()
     }
-    return replace(base, listed=listed, seen=listing)
+    return replace(base, listed=listed, last=listing)
 
 
 def _baseline(devices: Devices | str, size_vram: int | None, models: int = 1) -> Baseline:
@@ -854,6 +858,8 @@ class AdminSwitch:
                             # kept at once, since it isn't unloaded here, a late answer too
                             # (F17).
                             self._hold(await self._measure_in_window())
+                        else:
+                            self._note_departure(now)
                         # Every listing is the next one's reference, one that shrank too, so
                         # a model back after leaving it is measured again (#342 F15).
                         last, emptied = now, False
@@ -941,6 +947,15 @@ class AdminSwitch:
         if pending is None or (not isinstance(devices, str) and pending.discharged(devices)):
             return base
         return pending.merged(base, None if isinstance(devices, str) else devices)
+
+    def _note_departure(self, now: frozenset[tuple[str, int]]) -> None:
+        """A listing the window read but didn't measure, because nothing in it is new: it becomes
+        the pending release's latest one, so a runner it lacks has been seen to leave, and its
+        return is a new allocation (#373 F1)."""
+        pending = self._pending
+        if pending is not None and pending.error is None:
+            listing = frozenset((self._period, *e) for e in now if e[1] > 0)
+            self._pending = replace(pending, last=listing)
 
     async def _measure_in_window(self) -> Baseline | None:
         """`_note_listed` for a model listed during confirmation or at the red re-check,
