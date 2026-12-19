@@ -239,7 +239,7 @@ def _unnamed_run(
         rise = max(target - got[1], 0) if got is not None else 0
         added = applied.get(uuid, 0)
         seen0, added0 = out.get(uuid, (0, 0))
-        out[uuid] = (max(seen0, rise), max(added0, added))
+        out[uuid] = (max(seen0, rise), added0 + added)
     return out
 
 
@@ -257,7 +257,7 @@ class Baseline:
     # (period, name, size_vram) of the latest listing read; None for a reading with no listing
     last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
-    # uuid -> (largest rise seen, largest rise added to the target) of the readings with no
+    # uuid -> (largest rise seen, total added to the target) of the readings with no
     # listing since the last listing: the unnamed run's own history, apart from `counted`, which
     # listed rises feed too (#375 F1)
     unnamed: dict[str, tuple[int, int]] = field(default_factory=dict)

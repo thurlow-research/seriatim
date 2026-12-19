@@ -1423,6 +1423,23 @@ def test_a_growing_unnamed_share_adds_its_rise_over_an_earlier_listed_one(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_three_growing_unnamed_shares_stack_only_their_total_rise(sdir):
+    """#375 overseer F1: a listed 5,000 MiB then b listed at 100 MiB (9,080), then unnamed shares
+    of 300, 500 and 600 MiB at the same free memory. Each adds only its growth (240, 160, 80), so
+    the target reaches 9,560 MiB, not 9,720: the credit recorded is the total already stacked."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000).merged(
+        _listed(_dev(8000, 100), "b", 100), _dev(8000, 100)
+    )
+    assert p.devices["u"][1] == 9080 * MIB
+    for share, want in ((300, 9320), (500, 9480), (600, 9560)):
+        s = _dev(8800, share)
+        p = p.merged(gpu_allocated(s), s)
+        assert p.devices["u"][1] == want * MIB
+    assert p.unnamed["u"] == (480 * MIB, 480 * MIB)
+
+
+@pytest.mark.td("AS23")
 def test_an_unnamed_sample_that_added_nothing_is_not_recorded_as_added(sdir):
     """#375 review F1: a smaller share after a larger one adds nothing, so a later, larger one
     isn't short by what it never added. One device, total 12,000 MiB."""
