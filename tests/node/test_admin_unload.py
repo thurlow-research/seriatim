@@ -1332,7 +1332,8 @@ def test_the_baseline_rule():
     assert gpu_held(nvidia(odd, device(0, index=1, free=1900, total=2000))) == (
         f"GPU memory not confirmed free: device 0 {OVER}"
     )
-    assert OVER not in str(gpu_held(nvidia(odd)))
+    # A single device over its total is read again too (#364).
+    assert gpu_held(nvidia(odd)) == f"GPU memory not confirmed free: device 0 {OVER}"
 
 
 @pytest.mark.td("AS23")
@@ -2287,3 +2288,30 @@ def test_gpu_seen_keeps_a_device_that_exactly_fills_its_total_and_drops_one_over
         "GPU-0": (0, 1200 * MIB, 2000 * MIB, 800 * MIB),
         "GPU-2": (2, 500 * MIB, 2000 * MIB, 100 * MIB),
     }
+
+
+@pytest.mark.td("AS23")
+def test_a_single_device_baseline_over_its_total_is_read_again_and_saves_no_target(sdir):
+    """#364: on a one-GPU node a pre-unload reading of 1,800 MiB free plus 800 MiB Ollama's
+    share on 2,000 MiB is impossible. It is read again, so the target comes from the
+    consistent reading after it, a release the later samples can reach, and the light is red."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 1000 * MIB
+
+    def one(free: int, share: int) -> dict:
+        return nvidia(device(share * MIB, free=free * MIB, total=2000 * MIB))
+
+    capacity = FakeCapacity(
+        ollama,
+        one(1800, 800),  # impossible: would set a 2,440 MiB target no reading can reach
+        one(1000, 1000),  # read again: target 1,800 MiB
+        one(1900, 0),  # released
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "red"
+
+    run(main)

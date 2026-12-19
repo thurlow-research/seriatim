@@ -450,8 +450,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   adds 80% of itself to that device's target; on two or more no reading can name its
   device, so the baseline fails (`<n> MiB listed with no process holding it, on no device
   the reading can name`). A reading that can't be judged (`unavailable`, a transition, a
-  device missing its index, `uuid`, free or total memory, or Ollama's share, or one of two
-  or more over its total, #342 F26) is taken again
+  device missing its index, `uuid`, free or total memory, or Ollama's share, or one over its total, whatever
+  the device count, #342 F26, #364) is taken again
   `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) in all; one still failing, or a
   `size_vram` that isn't a count, is a failed baseline.
 - **When a baseline is kept.** The pass's own good baseline always is, since a refused
