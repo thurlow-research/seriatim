@@ -249,6 +249,14 @@ def test_g7_a_thousand_concurrent_callers_one_lease():
 
 
 @pytest.mark.td("G8")
+def test_g8_starting_retry_never_exceeds_drain_s():
+    # At this reading `(t + 600) - t` comes out a hair over 600 (600.0000000000018).
+    clock = Clock(15845.03494819458)
+    gate = Gate(1, 1, 600, 600.0, clock=clock, wall=Clock(0.0))
+    assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=600)
+
+
+@pytest.mark.td("G8")
 def test_g8_startup_quarantine():
     gate, clock, _ = make(slots=2, drain_s=5.0, ready=False)
     assert gate.starting() is True
@@ -264,9 +272,18 @@ def test_g8_startup_quarantine():
 
 
 @pytest.mark.td("G8")
+def test_g8_fractional_drain_is_capped_at_its_ceiling():
+    clock = Clock(15845.03494819458)
+    gate = Gate(1, 1, 1.25, 600.0, clock=clock, wall=Clock(0.0))
+    assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=2)
+
+
+@pytest.mark.td("G8")
 def test_g8_fractional_drain_rounds_up():
-    gate, _, _ = make(drain_s=2.5, ready=False)
+    gate, clock, _ = make(drain_s=2.5, ready=False)
     assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=3)
+    clock.advance(1.5)
+    assert gate.try_acquire("/api/chat", "r") == Starting(retry_after_s=1)
 
 
 OPS = st.lists(

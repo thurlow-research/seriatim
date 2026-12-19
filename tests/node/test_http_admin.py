@@ -495,7 +495,16 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
     for i, body in enumerate((b"{}", b'{"reason":null}', b"x")):
         resp = call(car, "POST", ONLINE, f"as20-online-{i}", keys.admin, body)
         assert resp.status_code == 400 and resp.json()["error_code"] == "BAD_REQUEST_BODY", body
-    resp = call(car, "POST", OFFLINE, "as20-large", keys.admin, b" " * 4097)
+    # A declared length over 4 KiB is refused before its body is read, which a Windows client
+    # can also see as #122's reset (run 50438086106, WinError 10053): `refused` retries only
+    # that, each attempt with its own id.
+    large: list[str] = []
+
+    def send_large() -> httpx.Response:
+        large.append(f"as20-large-{len(large)}")
+        return call(car, "POST", OFFLINE, large[-1], keys.admin, b" " * 4097)
+
+    resp = refused(send_large, "as20-large")
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
     # chunked, with no declared length: refused once more than 4 KiB has arrived. The 413 goes
     # out with the rest of the body unread, so a Windows client can see #122's reset instead;
@@ -520,7 +529,7 @@ def test_the_switch_bodies(fake_ollama, sidecar, keys, capsys, contract_schemas)
     for rid, outcome in (
         ("as20-infer", "forbidden"),
         ("as20-bad-0", "rejected"),
-        ("as20-large", "rejected"),
+        (large[-1], "rejected"),
         (chunked[-1], "rejected"),
     ):
         line = log.line(rid)
@@ -547,9 +556,17 @@ def test_a_lower_configured_body_limit_caps_the_switch(fake_ollama, sidecar, key
     car, _ = started(sidecar, fake_ollama, keys, max_body_bytes=1024)
     log = Log(capsys)
     body = b'{"reason":"too big"}'.ljust(2048)
-    resp = call(car, "POST", OFFLINE, "as20-cfg-declared", keys.admin, body)
+    # The declared-length refusal can reach a Windows client as #122's reset too (run
+    # 50438086106), so it goes through `refused`, each attempt with its own id.
+    declared: list[str] = []
+
+    def send_declared() -> httpx.Response:
+        declared.append(f"as20-cfg-declared-{len(declared)}")
+        return call(car, "POST", OFFLINE, declared[-1], keys.admin, body)
+
+    resp = refused(send_declared, "as20-cfg-declared")
     assert resp.status_code == 413 and resp.json()["error_code"] == "BODY_TOO_LARGE"
-    assert log.line("as20-cfg-declared")["bytes_in"] == 0  # refused from its declared length
+    assert log.line(declared[-1])["bytes_in"] == 0  # refused from its declared length
     # Chunked: the 413 goes out before the chunked terminator is read, so a Windows client
     # can see #122's reset instead; `refused` retries only that, as `test_the_switch_bodies`
     # does. Each attempt has its own id.

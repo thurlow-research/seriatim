@@ -1517,11 +1517,6 @@ def volume_options(name: str) -> dict:
     return opts
 
 
-def volume_device(name: str) -> str:
-    """The bind device of an existing volume (`""` for none)."""
-    return str(volume_options(name).get("device") or "")
-
-
 def volume_driver(name: str) -> str:
     """The driver of an existing volume."""
     return run("docker", "volume", "inspect", "--format", "{{.Driver}}", name, capture=True).strip()
@@ -1571,19 +1566,54 @@ def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
     return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
 
 
+_WINDOWS = os.name == "nt"  # a name, so the tests can read a device as Windows does
+
+
+def _is_bind(driver: str, opts: dict) -> bool:
+    """Whether a stored volume is proof of a bind of a local path: driver `local`, `bind` or
+    `rbind` among the `o` values, no `remount`, and a device that is an absolute path. Docker
+    parses both flags as binds, and Linux ignores the filesystem type for a bind, so the
+    stored `type` is not checked, except for a two-slash device (below): `ext4` with `bind`
+    is still a bind (#285 F3). The test is
+    conservative, because a wrong yes tells the operator the files survive or prints a
+    network share (#353 F1, F2): a device that is not a plain absolute path (the `none`
+    placeholder, which Moby treats as a remount request and which leaves the data in Docker's
+    own directory, a `//host/share` or `host:/path` share, a relative name, a lone backslash
+    on Linux) is no proof, and nor is a `remount` flag. A colon inside an absolute path is
+    ordinary, and three or more leading slashes are the one root."""
+    flags = set(str(opts.get("o", "")).split(","))
+    if driver != "local" or not ({"bind", "rbind"} & flags) or "remount" in flags:
+        return False  # settled by the stored driver and flags, before any path is probed
+    device = str(opts.get("device") or "")
+    # A drive letter is the host's own spelling of an absolute path (the tests on Windows); only
+    # an ASCII one-letter drive counts, and only on Windows. A backslash is a root only after
+    # a drive: on Linux it is a filename character, so `\\x` is relative. Parsed by hand, not
+    # with `splitdrive`, whose reading of three leading slashes differs between Windows and
+    # Linux. Any mix of two leading slashes or backslashes is a UNC share and never counts
+    # (#354 F4).
+    windows = _WINDOWS
+    if windows and device[1:2] == ":" and device[:1].isascii() and device[:1].isalpha():
+        root = device[2:3] in ("/", "\\")
+    else:
+        root = device[:1] == "/" and not (windows and device[:2] == "/\\")
+    if not root or device.startswith("\\\\"):
+        return False
+    # Exactly two leading slashes may name a share. Moby can rewrite a CIFS or NFS device, so
+    # the stored label decides what a successful lookup here proves: only the `none` label (or
+    # none) with a directory that exists here is a local bind, which Linux resolves as `/x`.
+    # Anything else with two slashes stays name-only (#354 F2, F3, F5). Three or more leading
+    # slashes are the one root, and a colon is an ordinary path character (#354 F1).
+    if device.startswith("//") and not device.startswith("///"):
+        return not windows and str(opts.get("type") or "none") == "none" and os.path.isdir(device)
+    return True
+
+
 def _rm_advice(name: str, driver: str, opts: dict) -> str:
     """How to have the volume made again. Removing a bind-backed volume keeps its device's
     files; removing any other (Docker's own storage, another driver's, or unknown) may delete
     what it holds, so that is saved first (#285 F2)."""
     rm = f"`docker volume rm {name}`"
-    bind = (
-        driver == "local"
-        # Docker parses both as binds, and Linux ignores the filesystem type for a bind, so
-        # the stored `type` is not checked: `ext4` with `bind` is still a bind (#285 F3).
-        and {"bind", "rbind"} & set(opts.get("o", "").split(","))
-        and bool(opts.get("device"))
-    )
-    if bind:
+    if _is_bind(driver, opts):
         return (
             f"; after `ppe/ppe down`, remove it with {rm}, which keeps the files at its bind "
             "device, to have it made again from the configuration"
@@ -1595,28 +1625,46 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
     )
 
 
-def kept_devices(config: dict) -> list[str]:
-    """Each existing named volume's bind device outside this checkout's ppe/data/, which
-    `purge` leaves (#250 F21)."""
+def kept_devices(config: dict) -> tuple[list[str], list[str]]:
+    """What `purge` does to each existing named volume: the bind devices it leaves, when they
+    are not inside ppe/data/ (#250 F21), as `name: device`; and every volume that has a device
+    but is no bind, by name alone (no path check, since such a device is no path), because its
+    stored options may hold a mount password or name a host (#353). A volume with no device is
+    not named."""
     found = existing("volume")
-    out = []
+    kept, other = [], []
     for _, name in _named(config, "volumes"):
-        device = volume_device(name) if name in found else ""
-        if device and not _inside(device, DATA_DIR):
-            out.append(f"{name}: {device}")
-    return out
+        if name not in found:
+            continue
+        opts = volume_options(name)
+        device = str(opts.get("device") or "")
+        if _is_bind(volume_driver(name), opts):
+            if not _inside(device, DATA_DIR):
+                kept.append(f"{name}: {device}")
+        elif device:
+            other.append(name)
+    return kept, other
 
 
 def checked_down(*flags: str) -> dict:
     """`compose down`, from the rendered configuration once no network or volume it would
     remove is outside the project's namespace or another project's. Returns the configuration.
-    With `--volumes`, it first names the bind devices whose files it keeps (#250 F21)."""
+    With `--volumes`, it first names the bind devices whose files it keeps (#250 F21) and, by
+    name alone, each volume with a stored device that is not a proven local bind (#353)."""
     config = json.loads(compose("config", "--format", "json", capture=True))
     problems = namespace_refusals(config) + ownership_refusals(config)
     if problems:
         raise GuardError("refusing to remove:\n  - " + "\n  - ".join(problems))
     if "--volumes" in flags:
-        for kept in kept_devices(config):
+        binds, other = kept_devices(config)
+        for name in other:
+            print(
+                f"ppe: removing {name}, which is no bind of a device: its removal may delete "
+                "what it holds",
+                file=sys.stderr,
+                flush=True,
+            )
+        for kept in binds:
             print(
                 f"ppe: keeping {kept}: another checkout's bind device, outside {DATA_DIR}; "
                 "its files survive this purge (purge that checkout to reset them)",

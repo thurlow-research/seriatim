@@ -307,7 +307,11 @@ class Gate:
         now = self._clock()
         self._expire(now)
         if now < self._starting_until:
-            return Starting(retry_after_s=math.ceil(self._starting_until - now))
+            # Clamped: with a coarse clock (Windows) `now` can equal the construction tick, and
+            # float rounding then leaves `until - now` a hair over drain_s, so ceil() gives +1.
+            return Starting(
+                retry_after_s=min(math.ceil(self._starting_until - now), math.ceil(self.drain_s))
+            )
         for s in self._slots:
             if s.state is SlotState.FREE:
                 info = HolderInfo(path, request_id, now, self._wall())

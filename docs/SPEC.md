@@ -3111,7 +3111,20 @@ command output, and never just says "tests pass".
     (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
     Docker's removal of a bind-backed volume leaves the device's files, so a device
     elsewhere would keep the volume's data past a `purge`
-    (`up` makes the device again); the device is a directory of its own there: not
+    (`up` makes the device again; `purge` names each such device it leaves, and names a
+    volume that has a device but is no proven local bind, by name alone. One rule
+    serves purge and recovery: driver `local`, a `bind` or `rbind` among the `o` values
+    and no `remount`, and a device that is a local absolute path (an ASCII drive letter
+    on the Windows test host, which spells a path as it does; a UNC or `host:/path` share
+    is not one). The driver and flags are read first, before any path is probed. The
+    stored filesystem type is ignored, as Linux ignores it for a bind, with one exception:
+    a device with exactly two leading slashes, which Moby may rewrite for a CIFS or NFS
+    label, counts only with the `none` label (or none) and a directory that exists on the
+    host running the guard (a regular file does not). A share device, the `none`
+    placeholder and a remount-only option are no proof. The name-only line prints the
+    volume's name and nothing else: never its device or its options, which may hold a host
+    or a password); the device is a
+    directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
     volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
@@ -3122,7 +3135,7 @@ command output, and never just says "tests pass".
     Docker would follow when it mounts. The guard reports the volume and the names of the
     options that differ, never their values, which may hold a mount password, and removes
     nothing. The operator removes it, after `ppe/ppe down`, to have it made again. Removing
-    a bind-backed volume (driver `local`, a `bind` or `rbind` of a device, whatever filesystem type is stored, which Linux ignores for a bind) keeps the device's files;
+    a bind-backed volume (the same rule: driver `local`, a `bind` or `rbind` without `remount`, of a local absolute device, whatever filesystem type is stored) keeps the device's files;
     removing any other, of Docker's own storage, another driver's or unknown, may delete
     what it holds, so the guard says so and the operator copies out anything to keep
     first, for example from a one-off container that mounts the volume (#285);

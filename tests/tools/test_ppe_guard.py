@@ -1751,6 +1751,120 @@ def test_a_late_first_init_cannot_record_a_replacement_volume(isolated, good, mo
     assert docker.recorded and docker.written
 
 
+def test_purge_names_a_non_bind_volume_without_its_options(isolated, good, monkeypatch):
+    """#353: a CIFS volume's share path is no bind device and is never printed; a real bind
+    outside ppe/data/ is still named as kept (#250 F21)."""
+    config = good
+    stored = {
+        f"{g.PROJECT}_v": (
+            "local",
+            {"type": "cifs", "o": "addr=h.example,password=s3cret", "device": "//h.example/share"},
+        ),
+        f"{g.PROJECT}_w": ("local", {"type": "none", "o": "bind", "device": "/elsewhere/w"}),
+        f"{g.PROJECT}_x": ("local", {}),
+        f"{g.PROJECT}_y": ("local", {"type": "ext4", "o": "rbind", "device": "/elsewhere/y"}),
+        f"{g.PROJECT}_z": ("local", {"type": "none", "o": "bind", "device": str(g.DATA_DIR / "z")}),
+        # #353 F1: share-shaped devices with a bind flag are never printed
+        f"{g.PROJECT}_s1": ("local", {"type": "cifs", "o": "bind", "device": "//h.example/share"}),
+        f"{g.PROJECT}_s2": ("local", {"type": "nfs", "o": "bind", "device": "h.example:/export"}),
+        # #353 F2: the `none` placeholder and a remount-only option are no proof of a bind
+        f"{g.PROJECT}_n": ("local", {"type": "none", "o": "bind", "device": "none"}),
+        f"{g.PROJECT}_r": ("local", {"type": "none", "o": "bind,remount", "device": "/x/r"}),
+        f"{g.PROJECT}_rel": ("local", {"type": "none", "o": "bind", "device": "rel/path"}),
+        # #354 F1-F3: a colon in a POSIX path and three leading slashes are real binds; a lone
+        # leading backslash is a relative name on Linux
+        f"{g.PROJECT}_c": ("local", {"type": "none", "o": "bind", "device": "/archive/ppe:old"}),
+        f"{g.PROJECT}_t": ("local", {"type": "none", "o": "bind", "device": "///archive/ppe-old"}),
+        f"{g.PROJECT}_b": ("local", {"type": "none", "o": "bind", "device": "\\archive\\b"}),
+    }
+    config["volumes"] = {k.removeprefix(f"{g.PROJECT}_"): {"name": k} for k in stored}
+    monkeypatch.setattr(g, "existing", lambda kind: {n: g.PROJECT for n in stored})
+    monkeypatch.setattr(g, "volume_driver", lambda n: stored[n][0])
+    monkeypatch.setattr(g, "volume_options", lambda n: stored[n][1])
+    kept, other = g.kept_devices(config)
+    assert sorted(kept) == [
+        f"{g.PROJECT}_c: /archive/ppe:old",
+        f"{g.PROJECT}_t: ///archive/ppe-old",
+        f"{g.PROJECT}_w: /elsewhere/w",
+        f"{g.PROJECT}_y: /elsewhere/y",
+    ]
+    assert sorted(other) == sorted(
+        f"{g.PROJECT}_{k}" for k in ("v", "s1", "s2", "n", "r", "rel", "b")
+    )
+    assert not any("h.example" in x or "s3cret" in x for x in kept)
+    assert not any("none" in x or "/x/r" in x for x in kept)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux resolves two leading slashes to one")
+def test_a_two_slash_local_bind_is_kept_and_named(tmp_path, monkeypatch):
+    """#354 F2, F3, F5: `//dir` is `/dir` on Linux, so an existing directory with the `none`
+    label is a local bind. A CIFS label, a regular file and a missing path are not, and a
+    known non-bind never probes the filesystem."""
+    device = "//" + str(tmp_path).lstrip("/")
+    opts = {"type": "none", "o": "bind", "device": device}
+    assert g._is_bind("local", opts)
+    assert g._is_bind("local", {"o": "bind", "device": device})
+    assert not g._is_bind("local", {**opts, "type": "cifs"})
+    assert not g._is_bind("local", {**opts, "device": "//absent.example/share"})
+    plain = tmp_path / "file"
+    plain.write_text("x", encoding="utf-8")
+    assert not g._is_bind("local", {**opts, "device": "//" + str(plain).lstrip("/")})
+
+    def boom(_):
+        raise AssertionError("probed the filesystem")
+
+    monkeypatch.setattr(g.os.path, "isdir", boom)
+    assert not g._is_bind("local", {**opts, "o": ""})
+    assert not g._is_bind("local", {**opts, "o": "bind,remount"})
+    assert not g._is_bind("nfs", opts)
+
+
+@pytest.mark.parametrize(
+    ("device", "expect"),
+    [
+        ("C:\\data\\x", True),
+        ("\u00e9:\\data\\x", False),
+        ("/x", True),
+        ("C:/data/x", True),
+        ("\\\\h\\share\\dir", False),
+        ("/\\h/share/dir", False),
+        ("\\/h\\share\\dir", False),
+        ("//h/share/dir", False),
+    ],
+)
+def test_a_windows_unc_device_is_never_a_kept_bind(monkeypatch, device, expect):
+    """#354 F4: only a one-letter drive is local; a UNC share in any mix of slashes is not."""
+    monkeypatch.setattr(g, "_WINDOWS", True)
+    assert g._is_bind("local", {"o": "bind", "device": device}) is expect
+
+
+def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypatch, capsys):
+    """#353: the purge line for a non-bind volume carries no device and no options."""
+    good["volumes"]["v"] = {"name": f"{g.PROJECT}_v"}
+    docker = FakeDocker(good)
+    docker.volumes.add(f"{g.PROJECT}_v")
+    docker.options[f"{g.PROJECT}_v"] = {
+        "type": "cifs",
+        "o": "addr=h.example,password=s3cret",
+        "device": "//h.example/share",
+    }
+    good["volumes"]["m"] = {"name": f"{g.PROJECT}_m"}
+    docker.volumes.add(f"{g.PROJECT}_m")
+    # #353 F1: a share device that also carries a bind flag
+    docker.options[f"{g.PROJECT}_m"] = {
+        "type": "cifs",
+        "o": "bind,password=s3cret",
+        "device": "//h.example/mixed",
+    }
+    monkeypatch.setattr(g, "run", docker)
+    assert g.main(["purge", "--ci"]) == 0
+    err = capsys.readouterr().err
+    assert f"removing {g.PROJECT}_v, which is no bind of a device" in err
+    assert f"removing {g.PROJECT}_m, which is no bind of a device" in err
+    assert "keeping" not in err
+    assert "h.example" not in err and "s3cret" not in err and "//h" not in err
+
+
 @pytest.mark.parametrize("answer", ["", "[]", "not json"])
 def test_unreadable_volume_labels_stop_up(isolated, good, monkeypatch, capsys, answer):
     docker = FakeDocker(good)
@@ -1862,12 +1976,17 @@ def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
 
 
 @pytest.mark.parametrize(
-    ("answer", "device"),
-    [("null", ""), ("{}", ""), ('{"o": "bind"}', ""), ('{"device": "/x"}', "/x")],
+    ("answer", "opts"),
+    [
+        ("null", {}),
+        ("{}", {}),
+        ('{"o": "bind"}', {"o": "bind"}),
+        ('{"device": "/x"}', {"device": "/x"}),
+    ],
 )
-def test_volume_device_reads_the_options(monkeypatch, answer, device):
+def test_volume_options_reads_the_options(monkeypatch, answer, opts):
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer + "\n")
-    assert g.volume_device(g.STATE_NAME) == device
+    assert g.volume_options(g.STATE_NAME) == opts
 
 
 @pytest.mark.parametrize("answer", ["", "[]", "not json", '["password=s3cret"]', "password=s3cret"])
@@ -1875,7 +1994,7 @@ def test_unreadable_volume_options_stop_purge(monkeypatch, answer):
     """#285 F1: the answer, which may hold a mount password, is not repeated."""
     monkeypatch.setattr(g, "run", lambda *cmd, capture=False: answer)
     with pytest.raises(g.GuardError, match="options came back as") as caught:
-        g.volume_device(g.STATE_NAME)
+        g.volume_options(g.STATE_NAME)
     assert "s3cret" not in str(caught.value)
 
 
