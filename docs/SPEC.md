@@ -931,7 +931,11 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       another's has the same size; a reading after the empty list with no share on a device ends that
       device's deduplication (a device the reading omits keeps its own, and one that still
       shows a share keeps its own), so a later allocation there adds its own rise whatever
-      its name and size; and
+      its name and size; a share read with no listing, after a listed runner, is told apart
+      only by its rise from an earlier such share on the same device since that listing: the
+      first adds its whole rise though a listed runner's was the same size, the same share
+      read again adds nothing, a larger one adds its rise less what the earlier one added to the
+      target, and a listing ends the run (#375); and
       a stacked target never falls below the new reading's own (#342 F22, #346, #373); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
       too. Red also needs a release measured in the current offline period since the GPU

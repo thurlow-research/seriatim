@@ -221,6 +221,28 @@ def gpu_held(doc: dict[str, object]) -> Devices | str | None:
     return devices
 
 
+def _unnamed_run(
+    run: dict[str, tuple[int, int]],
+    new: Baseline,
+    devices: Devices | None,
+    applied: dict[str, int],
+) -> dict[str, tuple[int, int]]:
+    """The unnamed run after the reading `new` (#375): a listing ends it; a reading with no
+    listing records, per device it measured, its rise as seen and the part it added to the
+    target. A reading at or above the pending target adds nothing, so a later, larger
+    share isn't masked by it, though the same rise read again still adds nothing (#346)."""
+    if new.last is not None:
+        return {}
+    out = dict(run)
+    for uuid, (_, target) in new.devices.items():
+        got = (devices or {}).get(uuid)
+        rise = max(target - got[1], 0) if got is not None else 0
+        added = applied.get(uuid, 0)
+        seen0, added0 = out.get(uuid, (0, 0))
+        out[uuid] = (max(seen0, rise), added0 + added)
+    return out
+
+
 @dataclass(frozen=True)
 class Baseline:
     """A release pending since an unload (#310): the free memory each device (by uuid) must
@@ -235,6 +257,10 @@ class Baseline:
     # (period, name, size_vram) of the latest listing read; None for a reading with no listing
     last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
+    # uuid -> (largest rise seen, total added to the target) of the readings with no
+    # listing since the last listing: the unnamed run's own history, apart from `counted`, which
+    # listed rises feed too (#375 F1)
+    unnamed: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -250,6 +276,8 @@ class Baseline:
         runners the previous listing (`last`) already showed (same name, same size), so a share
         read again can't push the target out of reach. A runner that left a listing and is back
         in a later one is a new allocation, though its name and size match (#373 F1).
+        A share seen with no listing is told apart by its rise only from an earlier such share on
+        the same device since the last listing; the first is a new allocation (#375).
         A listing with a runner not in it adds its whole rise, though another's has the same
         size. The stacked target never falls below the new reading's own (F3)."""
         if self.error is not None or new.error is not None:
@@ -264,10 +292,14 @@ class Baseline:
             for u, r in self.listed.items():
                 before[u] = max(before.get(u, 0), r)
         # A reading with no listing (a share seen after the empty list) has no names to tell
-        # runners apart, so only its rise tells a reread.
+        # runners apart, so only its rise tells a reread, and only of an earlier such reading:
+        # the first one after a listing is a runner loaded since that read, not a listed
+        # runner again (#375).
         # A runner absent from the previous listing was observed to leave, so its return is
         # new, however many listings carried it before.
-        reread = new.last is None or new.last <= (self.last or frozenset())
+        listed_again = new.last is not None and new.last <= (self.last or frozenset())
+
+        applied: dict[str, int] = {}  # uuid -> what this reading added to the target (#375)
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
@@ -277,8 +309,19 @@ class Baseline:
                     continue
                 rise = max(target - got[1], 0)
                 if got[1] < was:
-                    add = max(rise - before.get(uuid, 0), 0) if reread else rise
+                    if new.last is not None:
+                        add = max(rise - before.get(uuid, 0), 0) if listed_again else rise
+                    elif uuid in self.unnamed:
+                        seen, added = self.unnamed[uuid]
+                        add = max(rise - added, 0) if rise > seen else 0
+                    else:
+                        add = rise
                     out[uuid] = (index, max(min(was + add, top[uuid]), was, target))
+                    applied[uuid] = max(applied.get(uuid, 0), min(add, out[uuid][1] - was))
+                elif uuid not in old:
+                    # The reading sets this device's first target: its whole rise is in it, so
+                    # a later growth of the same share must not count that part twice.
+                    applied[uuid] = max(applied.get(uuid, 0), rise)
                 # Seen either way, so read again it adds nothing (devices and unplaced
                 # memory share one device's rise, so the larger of the two is kept).
                 counted[uuid] = max(counted.get(uuid, 0), rise)
@@ -290,6 +333,7 @@ class Baseline:
             top=top,
             counted=counted,
             last=self.last if new.last is None else new.last,
+            unnamed=_unnamed_run(self.unnamed, new, devices, applied),
             listed={
                 u: max(self.listed.get(u, 0), new.listed.get(u, 0))
                 for u in self.listed | new.listed
@@ -307,6 +351,7 @@ class Baseline:
             self,
             counted={u: r for u, r in self.counted.items() if u not in measured},
             listed={u: r for u, r in self.listed.items() if u not in measured},
+            unnamed={u: r for u, r in self.unnamed.items() if u not in measured},
         )
 
     def discharged(self, devices: Devices) -> bool:
@@ -932,7 +977,13 @@ class AdminSwitch:
             doc = await self._fresh()
             source = doc.get("source")
             if source != "nvidia-smi" and source != "unavailable":
-                return None  # no release to prove: `gpu_held` judges these sources alone
+                # No release to prove: `gpu_held` judges these sources alone. The listing was
+                # read all the same, so it ends the unnamed run (#375 F1) and becomes the
+                # previous listing, so a runner it lacks has been seen to leave (#375 F1b).
+                if pending is not None and pending.error is None:
+                    seen = frozenset((period, *e) for e in self._ps_listing or () if e[1] > 0)
+                    self._pending = replace(pending, unnamed={}, last=seen)
+                return None
             devices = (
                 _read_devices(doc, estimate=True)
                 if source == "nvidia-smi"

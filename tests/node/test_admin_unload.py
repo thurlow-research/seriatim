@@ -1295,6 +1295,202 @@ def test_a_zero_share_reading_ends_the_deduplication_of_an_earlier_rise(sdir):
 
 
 @pytest.mark.td("AS23")
+def test_a_share_first_seen_after_a_listed_runner_is_a_new_allocation(sdir):
+    """#375: b listed (600 MiB), the list empty, and a 600 MiB share on the first reading after
+    it, with no name: a runner loaded since that read, so it adds its own 480 MiB rise, though b's
+    rise is the same size. Red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8400, 600, 12000),  # the empty list, another 600 MiB share: stacked 9,960
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_unnamed_share_read_again_adds_nothing(sdir):
+    """#375: after a listed runner, a 600 MiB share seen twice in a row with no listing between
+    adds its 480 MiB rise once: the second reading has the same rise, so it is a reread."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8400, 600, 12000),  # a new share: stacked 9,960
+        gpu(8400, 600, 12000),  # the same share read again: adds nothing
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+def _dev(free_mib: int, share_mib: int, total_mib: int = 12000, uuid: str = "u") -> dict:
+    return {uuid: (0 if uuid == "u" else 1, free_mib * MIB, total_mib * MIB, share_mib * MIB)}
+
+
+def _listed(devs: dict, name: str, size_mib: int, period: int = 1) -> Baseline:
+    return gpu_baseline(devs, size_mib * MIB, 1, frozenset({(period, name, size_mib * MIB)}))
+
+
+@pytest.mark.td("AS23")
+def test_a_sample_measuring_no_share_is_not_an_earlier_sample(sdir):
+    """#375 F1: a sample that measures nothing (an over-total or unattributed one, no device kept)
+    between a listed runner and a new 600 MiB share doesn't make the share a reread of the
+    listing, and a sample on device 1 doesn't make a first share on device 0 one."""
+    del sdir
+    a = _dev(5000, 5000)
+    pending = _listed(a, "a", 5000).merged(_listed(_dev(8000, 600), "b", 600), _dev(8000, 600))
+    share = _dev(8400, 600)
+    blank = pending.merged(gpu_allocated({}), {})
+    assert blank.merged(gpu_allocated(share), share).devices["u"][1] == 9960 * MIB
+    two = {**_dev(8000, 600), **_dev(8000, 0, uuid="v")}
+    p2 = _listed(two, "b", 600).merged(_listed(two, "b", 600), two)
+    other = _dev(8000, 600, uuid="v")
+    after = p2.merged(gpu_allocated(other), other)
+    assert set(after.unnamed) == {"v"}
+    assert after.devices["v"][1] == (8000 + 480) * MIB  # its own target
+    # F2: u's own sample doesn't make v's first one a reread: v adds its own rise (up to its cap)
+    both = {**_dev(8000, 600), **_dev(7000, 600, uuid="v")}
+    p3 = _listed(both, "b", 600).merged(_listed(both, "b", 600), both)
+    mix = {**_dev(8000, 600), **_dev(6000, 600, uuid="v")}
+    p3 = p3.merged(gpu_allocated({"u": mix["u"]}), {"u": mix["u"]})
+    before = p3.devices["v"][1]
+    p3 = p3.merged(gpu_allocated({"v": mix["v"]}), {"v": mix["v"]})
+    assert p3.devices["v"][1] > before  # a reread would add nothing
+
+
+@pytest.mark.td("AS23")
+def test_a_growing_unnamed_share_adds_its_rise_over_an_earlier_listed_one(sdir):
+    """#375 F1: b listed with a 100 MiB share, a sample at the pending target (no new rise), then
+    600 MiB with no listing: the listed 100 MiB rise doesn't mask the unnamed growth, so the
+    target stacks the whole 480 MiB (a per-device target assertion; red at 9,800 would be early)."""
+    del sdir
+    a = _dev(5000, 5000)
+    p = _listed(a, "a", 5000).merged(_listed(_dev(8000, 100), "b", 100), _dev(8000, 100))
+    first = p.devices["u"][1]
+    same = _dev(first // MIB + 1, 100)
+    p = p.merged(gpu_allocated(same), same)
+    held = p.devices["u"][1]  # the sample's own target: it added no rise
+    assert held == (first // MIB + 1 + 80) * MIB
+    assert p.unnamed["u"] == (80 * MIB, 0)
+    grown = _dev(8000, 600)
+    after = p.merged(gpu_allocated(grown), grown)
+    assert after.devices["u"][1] == held + 480 * MIB
+
+
+@pytest.mark.td("AS23")
+def test_three_growing_unnamed_shares_stack_only_their_total_rise(sdir):
+    """#375 overseer F1: a listed 5,000 MiB then b listed at 100 MiB (9,080), then unnamed shares
+    of 300, 500 and 600 MiB at the same free memory. Each adds only its growth (240, 160, 80), so
+    the target reaches 9,560 MiB, not 9,720: the credit recorded is the total already stacked."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000).merged(
+        _listed(_dev(8000, 100), "b", 100), _dev(8000, 100)
+    )
+    assert p.devices["u"][1] == 9080 * MIB
+    for share, want in ((300, 9320), (500, 9480), (600, 9560)):
+        s = _dev(8800, share)
+        p = p.merged(gpu_allocated(s), s)
+        assert p.devices["u"][1] == want * MIB
+    assert p.unnamed["u"] == (480 * MIB, 480 * MIB)
+
+
+@pytest.mark.td("AS23")
+def test_a_share_that_sets_a_devices_first_target_counts_its_rise_when_it_grows(sdir):
+    """#375 overseer F1: listed a on device u (target 9,000); device v gets its first target from
+    an unnamed 600 MiB share at 7,900 free (8,380), then the share grows to 700 at 7,800 free.
+    The rise grew 480 -> 560, so only 80 more is added (8,460), not the whole 560 (cap 8,500)."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000)
+    first = _dev(7900, 600, uuid="v")
+    p = p.merged(gpu_allocated(first), first)
+    assert p.devices["v"][1] == 8380 * MIB
+    assert p.unnamed["v"] == (480 * MIB, 480 * MIB)
+    grown = _dev(7800, 700, uuid="v")
+    p = p.merged(gpu_allocated(grown), grown)
+    assert p.devices["v"][1] == 8460 * MIB
+
+
+@pytest.mark.td("AS23")
+def test_an_unnamed_sample_that_added_nothing_is_not_recorded_as_added(sdir):
+    """#375 review F1: a smaller share after a larger one adds nothing, so a later, larger one
+    isn't short by what it never added. One device, total 12,000 MiB."""
+    del sdir
+    p = _listed(_dev(5000, 7000), "a", 7000).merged(
+        _listed(_dev(8000, 600), "b", 600), _dev(8000, 600)
+    )
+    for free, share in ((11100, 600), (10000, 300)):
+        s = _dev(free, share)
+        p = p.merged(gpu_allocated(s), s)
+    covered = p.devices["u"][1]
+    s = _dev(10000, 750)
+    p = p.merged(gpu_allocated(s), s)
+    assert p.devices["u"][1] - covered == min(600 * MIB, 12000 * MIB - covered)
+
+
+@pytest.mark.td("AS23")
+def test_a_listing_ends_the_run_of_unnamed_samples(sdir):
+    """#375 F2: b listed, a share read (new, 240 MiB), c listed, then a share of c's size with no
+    listing is new again, not a reread of the earlier share."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000).merged(
+        _listed(_dev(8000, 300), "b", 300), _dev(8000, 300)
+    )
+    s1 = _dev(8200, 300)
+    p = p.merged(gpu_allocated(s1), s1)
+    assert set(p.unnamed) == {"u"}
+    c = _dev(8400, 300)
+    p = p.merged(_listed(c, "c", 300), c)
+    assert not p.unnamed
+    s2 = _dev(8600, 300)
+    assert p.merged(gpu_allocated(s2), s2).devices["u"][1] > p.devices["u"][1]
+
+
+@pytest.mark.td("AS23")
 def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
     """#373 F1: b listed (600 MiB), the list empty with no share read, b listed again with
     the same name and size: the reading with no share shows the first runner gone, so the
@@ -1330,6 +1526,89 @@ def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             assert r.light() == Light("yellow", not_back(360, ON_0), None)
             capacity.docs = [gpu(9960, 0, 12000)]  # exactly the two runners' rises, no more
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_listing_with_no_gpu_source_still_ends_the_unnamed_run(sdir):
+    """#375 overseer F1: a listed (9,000), an empty list with an unnamed 600 MiB share (9,480), b
+    listed while the probe reports no source, an empty list with the same share again: the
+    listing ended the first run, so the second adds its own 480 (9,960) and red at 9,600 MiB
+    free would leave 360 MiB held. 12,000 MiB device."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8400, 600, 12000),  # the empty list, an unnamed share: 9,480
+        {"source": "none", "devices": []},  # b listed, no measurement
+        gpu(8400, 600, 12000),  # the empty list, a share again: 9,960
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 3:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 4:
+            ollama.loaded.clear()
+        elif len(reads) == 2:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            capacity.docs = [gpu(9600, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "yellow"
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_listing_with_no_gpu_source_becomes_the_previous_listing(sdir):
+    """#375 overseer F1 (round 4): a listed (9,000), b listed with a 600 MiB share (9,480), c
+    listed while the probe reports no source, b back with the same name and size: c's listing
+    showed b gone, so b's return adds its own 480 (9,960) and red at 9,600 MiB free would
+    leave 360 MiB held. 12,000 MiB device."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, c=300 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: 9,480
+        {"source": "none", "devices": []},  # c listed, no measurement
+        gpu(8400, 600, 12000),  # b back: 9,960
+        gpu(9600, 0, 12000),  # gone, its memory not back
+    )
+    sequence = {2: ["b"], 3: ["c"], 4: ["b"], 5: []}  # read number -> loaded runners
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) in sequence:
+            ollama.loaded[:] = sequence[len(reads)]
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            capacity.docs = [gpu(9600, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "yellow"
+            capacity.docs = [gpu(9960, 0, 12000)]
             await r.time.advance(60)
             assert r.light().light == "red"
 
