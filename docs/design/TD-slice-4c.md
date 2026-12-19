@@ -486,7 +486,9 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   still becomes the previous one) adds its whole rise, though
   another runner's rise on the device is the same size (#373 F1); a reading with no listing,
   a share seen after the empty list, is told only by its rise, and only of an earlier reading
-  with no listing: the first one after a listing is a runner loaded since that read, so it adds
+  with no listing that measured a share on the same device: the first one there after a listing
+  (a sample that measured nothing, over its total or unattributed, doesn't count) is a runner
+  loaded since that read, so it adds
   its whole rise though a listed runner's was the same size, and the same share read again after
   it adds nothing (#375). A reading after the
   empty list that measures no Ollama share on a device ends this deduplication on that

@@ -235,7 +235,9 @@ class Baseline:
     # (period, name, size_vram) of the latest listing read; None for a reading with no listing
     last: frozenset[tuple[int, str, int]] | None = None
     listed: dict[str, int] = field(default_factory=dict)  # uuid -> rise those listings carry
-    sampled: bool = False  # the latest reading merged was a share seen with no listing (#375)
+    sampled: frozenset[str] = (
+        frozenset()
+    )  # devices a share was seen on since the last listing (#375)
 
     @property
     def total(self) -> int:
@@ -251,6 +253,8 @@ class Baseline:
         runners the previous listing (`last`) already showed (same name, same size), so a share
         read again can't push the target out of reach. A runner that left a listing and is back
         in a later one is a new allocation, though its name and size match (#373 F1).
+        A share seen with no listing is told apart by its rise only from an earlier such share on
+        the same device since the last listing; the first is a new allocation (#375).
         A listing with a runner not in it adds its whole rise, though another's has the same
         size. The stacked target never falls below the new reading's own (F3)."""
         if self.error is not None or new.error is not None:
@@ -270,7 +274,7 @@ class Baseline:
         # runner again (#375).
         # A runner absent from the previous listing was observed to leave, so its return is
         # new, however many listings carried it before.
-        reread = self.sampled if new.last is None else new.last <= (self.last or frozenset())
+        listed_again = new.last is not None and new.last <= (self.last or frozenset())
 
         def stack(targets: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
             out = dict(targets)
@@ -280,6 +284,7 @@ class Baseline:
                     continue
                 rise = max(target - got[1], 0)
                 if got[1] < was:
+                    reread = listed_again if new.last is not None else uuid in self.sampled
                     add = max(rise - before.get(uuid, 0), 0) if reread else rise
                     out[uuid] = (index, max(min(was + add, top[uuid]), was, target))
                 # Seen either way, so read again it adds nothing (devices and unplaced
@@ -293,7 +298,9 @@ class Baseline:
             top=top,
             counted=counted,
             last=self.last if new.last is None else new.last,
-            sampled=new.last is None,
+            sampled=frozenset(self.sampled | new.devices.keys())
+            if new.last is None
+            else frozenset(),
             listed={
                 u: max(self.listed.get(u, 0), new.listed.get(u, 0))
                 for u in self.listed | new.listed

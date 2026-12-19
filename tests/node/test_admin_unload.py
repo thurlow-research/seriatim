@@ -1368,6 +1368,51 @@ def test_an_unnamed_share_read_again_adds_nothing(sdir):
     run(main)
 
 
+def _dev(free_mib: int, share_mib: int, total_mib: int = 12000, uuid: str = "u") -> dict:
+    return {uuid: (0 if uuid == "u" else 1, free_mib * MIB, total_mib * MIB, share_mib * MIB)}
+
+
+def _listed(devs: dict, name: str, size_mib: int, period: int = 1) -> Baseline:
+    return gpu_baseline(devs, size_mib * MIB, 1, frozenset({(period, name, size_mib * MIB)}))
+
+
+@pytest.mark.td("AS23")
+def test_a_sample_measuring_no_share_is_not_an_earlier_sample(sdir):
+    """#375 F1: a sample that measures nothing (an over-total or unattributed one, no device kept)
+    between a listed runner and a new 600 MiB share doesn't make the share a reread of the
+    listing, and a sample on device 1 doesn't make a first share on device 0 one."""
+    del sdir
+    a = _dev(5000, 5000)
+    pending = _listed(a, "a", 5000).merged(_listed(_dev(8000, 600), "b", 600), _dev(8000, 600))
+    share = _dev(8400, 600)
+    blank = pending.merged(gpu_allocated({}), {})
+    assert blank.merged(gpu_allocated(share), share).devices["u"][1] == 9960 * MIB
+    two = {**_dev(8000, 600), **_dev(8000, 0, uuid="v")}
+    p2 = _listed(two, "b", 600).merged(_listed(two, "b", 600), two)
+    other = _dev(8000, 600, uuid="v")
+    after = p2.merged(gpu_allocated(other), other)
+    assert after.sampled == frozenset({"v"})
+    assert "v" in after.devices
+
+
+@pytest.mark.td("AS23")
+def test_a_listing_ends_the_run_of_unnamed_samples(sdir):
+    """#375 F2: b listed, a share read (new, 240 MiB), c listed, then a share of c's size with no
+    listing is new again, not a reread of the earlier share."""
+    del sdir
+    p = _listed(_dev(5000, 5000), "a", 5000).merged(
+        _listed(_dev(8000, 300), "b", 300), _dev(8000, 300)
+    )
+    s1 = _dev(8200, 300)
+    p = p.merged(gpu_allocated(s1), s1)
+    assert p.sampled == frozenset({"u"})
+    c = _dev(8400, 300)
+    p = p.merged(_listed(c, "c", 300), c)
+    assert p.sampled == frozenset()
+    s2 = _dev(8600, 300)
+    assert p.merged(gpu_allocated(s2), s2).devices["u"][1] > p.devices["u"][1]
+
+
 @pytest.mark.td("AS23")
 def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
     """#373 F1: b listed (600 MiB), the list empty with no share read, b listed again with
