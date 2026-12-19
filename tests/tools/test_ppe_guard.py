@@ -12,7 +12,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import ntpath
 import os
 import re
 import shutil
@@ -1819,7 +1818,7 @@ def test_a_two_slash_local_bind_is_kept_and_named(tmp_path):
 )
 def test_a_windows_unc_device_is_never_a_kept_bind(monkeypatch, device, expect):
     """#354 F4: only a one-letter drive is local; a UNC share in any mix of slashes is not."""
-    monkeypatch.setattr(os.path, "splitdrive", ntpath.splitdrive)
+    monkeypatch.setattr(g, "_WINDOWS", True)
     assert g._is_bind("local", {"o": "bind", "device": device}) is expect
 
 

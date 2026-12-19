@@ -1558,6 +1558,9 @@ def _reuse_mismatch(have: tuple[str, dict], want: tuple[str, dict]) -> str:
     return "exists already with " + " and ".join(what) + ", and Compose would reuse it as it is"
 
 
+_WINDOWS = os.name == "nt"  # a name, so the tests can read a device as Windows does
+
+
 def _is_bind(driver: str, opts: dict) -> bool:
     """Whether a stored volume is proof of a bind of a local path: driver `local`, `bind` or
     `rbind` among the `o` values, no `remount`, and a device that is an absolute path. Docker
@@ -1571,15 +1574,18 @@ def _is_bind(driver: str, opts: dict) -> bool:
     ordinary, and three or more leading slashes are the one root."""
     flags = set(str(opts.get("o", "")).split(","))
     device = str(opts.get("device") or "")
-    # A drive letter is the host's own spelling of an absolute path (the tests on Windows);
-    # on Linux `splitdrive` takes nothing off, so the rest is the whole device. A backslash
-    # is a root only after a drive: on Linux it is a filename character, so `\\x` is relative.
-    drive, rest = os.path.splitdrive(device)
-    # Only a one-letter drive is a local drive (`C:`). Any other drive part is a UNC share, in
-    # any mix of slash directions, so it never counts, whatever follows it (#354 F4). On
-    # Windows a one-letter `h:/path` NFS spelling reads as a drive: the host cannot tell.
-    letter = len(drive) == 2 and drive[1] == ":" and drive[0].isalpha()
-    root = (rest[:1] == "/" and (letter or not drive)) or (letter and rest[:1] == "\\")
+    # A drive letter is the host's own spelling of an absolute path (the tests on Windows). A
+    # backslash is a root only after a drive: on Linux it is a filename character, so `\\x`
+    # is relative. Parsed by hand, not with `splitdrive`, whose reading of three leading
+    # slashes differs between Windows and Linux. Only a one-letter drive is a local drive
+    # (`C:`), and only on Windows. Any mix of two leading slashes or backslashes is a UNC
+    # share and never counts (#354 F4). On Windows a one-letter `h:/path` NFS spelling reads
+    # as a drive: the host cannot tell.
+    windows = _WINDOWS
+    if windows and device[1:2] == ":" and device[:1].isalpha():
+        root = device[2:3] in ("/", "\\")
+    else:
+        root = device[:1] == "/" and not (windows and device[:2] == "/\\")
     # Exactly two leading slashes may name a share, but Linux resolves `//x` to `/x`, so on
     # Linux such a device that exists here is a local bind (#354 F3). Three or more are the
     # one root. A colon is an ordinary path character (#354 F1).
