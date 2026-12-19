@@ -1079,6 +1079,8 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         wait_free()
         state = switch("offline", {"reason": "P13"})
         assert state["offline"] is True
+        # The switch's own answer must not claim the GPU is free either.
+        assert state.get("light") != "red", state
         # New gated work is refused first, before anything reaches Ollama.
         refused = httpx.post(
             f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
@@ -1106,7 +1108,9 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         doc = wait_for("the unloads and the yellow light", yellow_with_reason)
         assert isinstance(doc, dict)
         assert listed() == []  # a generation model and an embedding model, both gone
-        assert status(admin())["loaded_models"] == []
+        last = status(admin())
+        assert last["admin_state"]["light"] != "red", last["admin_state"]
+        assert last["loaded_models"] == []
         assert doc["light"] == "yellow" and doc["cleared_at"] is None, doc
         assert doc["light"] != "red", doc
         # A restart keeps the switch offline, in the same epoch; gated work stays refused.
