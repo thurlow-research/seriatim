@@ -493,7 +493,11 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   it adds nothing (#375). Such readings keep their own history, apart from the listed rises: a
   reading whose rise the target already covered adds nothing, so a larger share after it adds its
   whole rise, not the difference (#375 F1). A reading that sets a device's first target counts
-  its whole rise as added, so the same share growing adds only the growth (#375 F1). A nonempty
+  its whole rise as added, so the same share growing adds only the growth (#375 F1). The credit is cumulative over the
+  device's run: a larger reading adds its rise less the total already added during the run, not
+  less the preceding sample's addition alone. With rises of 240, 400 and 480 MiB (samples of 300,
+  500 and 600 MiB at 80%), AS23 checks additions of 240, 160 and 80 MiB; crediting only the
+  preceding 160 MiB would add 320 MiB for the third (#379). A nonempty
   listing ends the run though no GPU source is measured with it (source `none`), so
   the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
   That listing also becomes the previous one, so a runner it lacks has left and its return adds
