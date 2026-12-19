@@ -166,7 +166,10 @@ def _read_devices(doc: dict[str, object], *, estimate: bool = False) -> Devices 
             return f"{GPU_NOT_CONFIRMED}: device {index} not fully measured"
         out[uuid] = (index, free, total, used)  # type: ignore[assignment]  # checked above
     over = [d[0] for d in out.values() if d[1] + d[3] > d[2]]
-    if over and len(out) > 1:  # its negative rest would hide another's (#342 F26)
+    if over:
+        # Its negative rest would hide another's (#342 F26). The readings are
+        # inconsistent, and a larger discrepancy can make a target no reading
+        # reaches (#364).
         return f"{GPU_NOT_CONFIRMED}: device {over[0]} {OVER}"  # read again
     return out
 
@@ -353,10 +356,10 @@ def gpu_seen(doc: dict[str, object]) -> Devices | None:
     seen: Devices = {}
     for d in devices:
         one = _read_devices({"devices": [d]}, estimate=True)
-        # Unattributed, not fully measured, or over its total, which no device can hold: no
-        # target, so an impossible reading saves none (#344). `_read_devices` rejects the
-        # last only across two or more devices, and this reads each one alone.
-        if not isinstance(one, str) and not any(v[1] + v[3] > v[2] for v in one.values()):
+        # Unattributed, not fully measured, or over its total, which no device can hold
+        # (`_read_devices` rejects it alone, #364): no target, so an impossible reading
+        # saves none (#344).
+        if not isinstance(one, str):
             seen.update(one)
     return seen
 
