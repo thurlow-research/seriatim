@@ -2315,3 +2315,28 @@ def test_a_single_device_baseline_over_its_total_is_read_again_and_saves_no_targ
             assert r.light().light == "red"
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_single_device_baseline_that_stays_over_its_total_fails_until_a_restart(sdir):
+    """#364: a one-GPU node reading over its total on every try fails the baseline, as two
+    devices do (#342 F26), and a later valid release proves nothing."""
+    ollama = FakeOllama("m")
+    ollama.vram["m"] = 1000 * MIB
+
+    def one(free: int, share: int) -> dict:
+        return nvidia(device(share * MIB, free=free * MIB, total=2000 * MIB))
+
+    capacity = FakeCapacity(
+        ollama, one(1800, 800), one(1800, 800), one(1800, 800), one(1000, 1000), one(1900, 0)
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            light = r.light()
+            assert light.light == "yellow"
+            assert NO_BASELINE in str(light.reason) and OVER in str(light.reason)
+
+    run(main)
