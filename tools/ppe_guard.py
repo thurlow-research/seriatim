@@ -1612,7 +1612,8 @@ def _rm_advice(name: str, driver: str, opts: dict) -> str:
             "device, to have it made again from the configuration"
         )
     return (
-        f"; it is no bind of a device, so {rm} may delete what it holds: after `ppe/ppe down`, "
+        f"; it is no proven bind of a device, so {rm} may delete what it holds: "
+        "after `ppe/ppe down`, "
         "copy out anything to keep (for example from a one-off container that mounts it), "
         f"then remove it with {rm} to have it made again from the configuration"
     )
@@ -1652,7 +1653,8 @@ def checked_down(*flags: str) -> dict:
         binds, other = kept_devices(config)
         for name in other:
             print(
-                f"ppe: removing {name}, which is no bind of a device: its removal may delete "
+                f"ppe: removing {name}, which is no proven bind of a device: its removal may "
+                "delete "
                 "what it holds",
                 file=sys.stderr,
                 flush=True,

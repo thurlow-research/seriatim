@@ -3119,7 +3119,8 @@ command output, and never just says "tests pass".
     runs on a Linux daemon, which reads the stored options; the guard's own operating
     system does not change that, except that a guard run as a Windows CLI cannot tell the
     daemon or probe its paths, so it proves no bind and names every volume that has a
-    device by name alone (#366). The driver and flags are read first, before any path is probed. The
+    device by name alone (#366). The driver and flags are read first, before any path is
+    probed. The
     stored filesystem type is ignored, as Linux ignores it for a bind, with one exception:
     a device with exactly two leading slashes, which Moby may rewrite for a CIFS or NFS
     label, counts only with the `none` label (or none) and a directory that exists on the

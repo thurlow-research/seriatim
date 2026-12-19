@@ -1880,8 +1880,8 @@ def test_purge_prints_the_non_bind_volume_by_name_only(isolated, good, monkeypat
     monkeypatch.setattr(g, "run", docker)
     assert g.main(["purge", "--ci"]) == 0
     err = capsys.readouterr().err
-    assert f"removing {g.PROJECT}_v, which is no bind of a device" in err
-    assert f"removing {g.PROJECT}_m, which is no bind of a device" in err
+    assert f"removing {g.PROJECT}_v, which is no proven bind of a device" in err
+    assert f"removing {g.PROJECT}_m, which is no proven bind of a device" in err
     assert "keeping" not in err
     assert "h.example" not in err and "s3cret" not in err and "//h" not in err
 
@@ -1958,6 +1958,7 @@ def test_a_volume_without_labels_this_up_did_not_create_is_left(
     assert not any("init-state" in c for c in docker.calls)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_another_checkout_s_purge_keeps_and_names_the_bind_device(
     isolated, good, monkeypatch, capsys, tmp_path
 ):
@@ -2223,6 +2224,7 @@ def test_up_refuses_a_bind_device_of_its_own_before_and_after_a_purge(
         ("link", "v", "local"),
     ],
 )
+@pytest.mark.skipif(os.name == "nt", reason="a Windows tmp path is no POSIX path (#366)")
 def test_a_reused_volume_with_another_driver_or_options_stops_up(
     isolated, good, monkeypatch, capsys, tmp_path, left, declared, driver
 ):
