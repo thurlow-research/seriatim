@@ -35,6 +35,7 @@ from seriatim_node.admin import (
     UNMEASURED,
     UNPLACED,
     AdminSwitch,
+    Baseline,
     Light,
     gpu_allocated,
     gpu_baseline,
@@ -534,13 +535,19 @@ def test_a_new_allocation_after_the_list_empties_is_never_red(sdir):
 
 @pytest.mark.td("AS23")
 @pytest.mark.parametrize(
-    ("reload", "after", "red"), [((1000, 1000), 2000, False), ((2000, 6000), 6800, True)]
+    ("reload", "after", "red", "short"),
+    [
+        ((1000, 1000), 2000, False, 5600),
+        ((2000, 6000), 6800, False, 1200),
+        ((2000, 6000), 8000, True, 0),
+    ],
 )
-def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red):
+def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, after, red, short):
     """#306 F19: the first release (target 6,800 MiB) never came back; a reload after the
     5 s recovery timeout whose reading doesn't show that target leaves it standing, plus the
-    reload's own (#342 F22), and one whose reading does (2,000 free + 6,000 Ollama's) merges
-    in an equal target."""
+    reload's own (#342 F22). A reload whose free memory plus Ollama's share only equals that
+    target adds its rise too (#346): the reading can't tell it from another runner, so the
+    release waits for all the memory back."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 6000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 6000), gpu(2000, 0))
@@ -561,7 +568,7 @@ def test_a_reload_discharges_an_earlier_release_only_with_proof(sdir, reload, af
             else:
                 assert r.light() == Light("yellow", "unloading models", None)
                 await r.time.advance(UNLOAD_CONFIRM_S)
-                assert r.light() == Light("yellow", not_back(5600, ON_0), None)
+                assert r.light() == Light("yellow", not_back(short, ON_0), None)
 
     run(main)
 
@@ -1061,7 +1068,9 @@ def test_a_failed_baseline_stands_once_any_unload_may_have_started(sdir):
 @pytest.mark.td("AS23")
 def test_an_estimated_share_never_discharges_a_pending_release(sdir):
     """#342 F8: a reload's WDDM reading credits 6,000 MiB from `/api/ps` against the
-    8,400 MiB target, but an estimate discharges nothing: 8,000 MiB free stays yellow."""
+    8,400 MiB target, but an estimate discharges nothing: 8,000 MiB free stays yellow. Its
+    free memory (3,000) doesn't show the earlier release back, so the reload's rise adds to
+    the target, up to the 10,000 MiB most seen there (#346)."""
     ollama = FakeOllama("llama3:8b")
     ollama.vram["llama3:8b"] = 8000 * MIB
     capacity = FakeCapacity(ollama, gpu(2000, 8000), gpu(2000, 0))
@@ -1077,7 +1086,7 @@ def test_an_estimated_share_never_discharges_a_pending_release(sdir):
             capacity.docs = [wddm, gpu(8000, 0)]
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
-            assert r.light() == Light("yellow", not_back(400, ON_0), None)
+            assert r.light() == Light("yellow", not_back(2000, ON_0), None)
 
     run(main)
 
@@ -1230,7 +1239,8 @@ def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
 @pytest.mark.td("AS23")
 def test_another_runners_share_never_discharges_a_departed_runners_release(sdir):
     """#342 F14: b's reading would meet a's target only counting b's own share; free memory
-    alone doesn't, so the target stands."""
+    alone doesn't, so the target stands. b was in the listing the 6,800 MiB target came from, so
+    its retry adds nothing (#373 F2)."""
     ollama = FakeOllama("a", "b")
     ollama.vram.update(a=1000 * MIB, b=5000 * MIB)
     ollama.rejecting.add("b")
@@ -1250,6 +1260,191 @@ def test_another_runners_share_never_discharges_a_departed_runners_release(sdir)
             await r.time.advance(UNLOAD_CONFIRM_S + 3)
             assert r.light() == Light("yellow", not_back(800, ON_0), None)
             capacity.docs = [gpu(6800, 0, 8000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_zero_share_reading_ends_the_deduplication_of_an_earlier_rise(sdir):
+    """#373 F2: a share (600 MiB) seen after the empty list adds its 480 MiB rise; a reading
+    with no share then shows that runner gone, so a later allocation of the same size is a
+    new one and adds its own rise. Red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 5000 * MIB
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: target 8,480; stacked 9,480
+        gpu(8000, 0, 12000),  # b's runner gone, its memory not back
+        gpu(8400, 600, 12000),  # c, the same size: stacked 9,960
+        gpu(9600, 0, 12000),  # c's runner gone, its memory not back
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_the_same_model_listed_again_after_an_empty_list_is_a_new_runner(sdir):
+    """#373 F1: b listed (600 MiB), the list empty with no share read, b listed again with
+    the same name and size: the reading with no share shows the first runner gone, so the
+    second adds its own rise, and red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        gpu(8000, 0, 12000),  # the empty list: b's runner gone, its memory not back
+        gpu(8400, 600, 12000),  # b listed again: stacked 9,960
+        gpu(9600, 0, 12000),  # gone again, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+        elif len(reads) == 4:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 5:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]  # exactly the two runners' rises, no more
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_the_same_model_back_after_an_empty_list_and_an_inconclusive_probe_is_new(sdir):
+    """#373 F1: b listed (600 MiB), the list empty and the GPU probe unavailable, b listed again
+    with the same name and size: the empty list was a departure, so the second adds its own
+    rise (9,960), and red at 9,600 MiB free would leave its 400 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b listed: stacked 9,480
+        {"source": "unavailable", "error": "capacity probe timed out"},  # after the empty list
+        gpu(8400, 600, 12000),  # b listed again: stacked 9,960
+        gpu(9600, 0, 12000),  # gone again, its memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 3:
+            ollama.loaded.clear()
+        elif len(reads) == 4:
+            ollama.loaded[:] = ["b"]
+        elif len(reads) == 5:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_zero_share_on_one_device_ends_its_deduplication_while_another_shows_one(sdir):
+    """#373 F1: two devices; on device 0 b's 600 MiB share adds 480 MiB, then device 0 reads no
+    share while device 1 still shows one, and c, the same size, appears on device 0: it adds
+    its own rise (stacked 10,760 MiB), so red at 10,400 MiB would leave c's 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 6000 * MIB
+
+    def two(f0: int, s0: int, f1: int, s1: int) -> dict:
+        return nvidia(
+            device(s0 * MIB, free=f0 * MIB, total=12000 * MIB),
+            device(s1 * MIB, index=1, free=f1 * MIB, total=12000 * MIB),
+        )
+
+    capacity = FakeCapacity(
+        ollama,
+        two(5000, 6000, 11000, 0),  # a's baseline on device 0: 9,800 MiB
+        two(8600, 600, 11000, 0),  # b on device 0: stacked 10,280
+        two(8600, 0, 10400, 600),  # b's runner gone; device 1 shows a share
+        two(9200, 600, 10400, 600),  # c on device 0, the same size: stacked 10,760
+        two(10400, 0, 10900, 0),  # c's runner gone, its memory not back
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "yellow"
+            capacity.docs = [two(10400, 0, 10900, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "yellow"
+            capacity.docs = [two(10760, 0, 10900, 0)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_device_the_reading_omits_keeps_its_deduplication(sdir):
+    """#373 F2: b's 600 MiB share on device 0 stacks to 10,280 MiB; a reading that lists only
+    device 1 measures nothing on device 0, so it ends nothing there, and the same allocation
+    read again adds nothing: red at the established 10,280 MiB."""
+    ollama = FakeOllama("a")
+    ollama.vram["a"] = 6000 * MIB
+
+    def dev0(free: int, share: int) -> dict:
+        return nvidia(
+            device(share * MIB, free=free * MIB, total=12000 * MIB),
+            device(0, index=1, free=11000 * MIB, total=12000 * MIB),
+        )
+
+    only1 = nvidia(device(0, index=1, free=11000 * MIB, total=12000 * MIB))
+    capacity = FakeCapacity(
+        ollama,
+        dev0(5000, 6000),  # a's baseline on device 0: 9,800 MiB
+        dev0(8600, 600),  # b on device 0: stacked 10,280
+        only1,  # device 0 not measured
+        dev0(8600, 600),  # the same allocation read again: adds nothing
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light().light == "yellow"
+            capacity.docs = [dev0(10280, 0)]
             await r.time.advance(60)
             assert r.light().light == "red"
 
@@ -1319,14 +1514,33 @@ def test_the_baseline_rule():
     both = a.merged(gpu_allocated(b), b)
     assert both.devices == {"GPU-0": (0, 10600)}
     assert gpu_recovered(both, devs((0, 10000, 12000, 0))) is not None
-    # B read again, or larger, never needs more than all of A's 11,000 MiB back.
-    assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
-    for b in (devs((0, 2000, 12000, 3000)), devs((0, 4000, 12000, 1000))):
-        assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 11000)}
+    # B read again as the same runner adds no more (#346); a larger one adds only the
+    # difference, and none ever needs more than all of A's 11,000 MiB back.
+    assert both.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10600)}
+    big = devs((0, 2000, 12000, 3000))
+    assert both.merged(gpu_allocated(big), big).devices == {"GPU-0": (0, 11000)}
     b = devs((0, 10000, 12000, 1000))  # A's shown back: B's own target
     assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10800)}
-    b = devs((0, 8800, 12000, 1000))  # just shown: no stacking
-    assert a.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 9800)}
+    # Free plus B reaching A's target doesn't show A back (#346): B's rise adds to it, so
+    # B's exit with its memory still held can't turn the light red.
+    b = devs((0, 8800, 12000, 1000))
+    eq = a.merged(gpu_allocated(b), b)
+    assert eq.devices == {"GPU-0": (0, 10600)}
+    assert gpu_recovered(eq, devs((0, 10000, 12000, 0))) is not None
+    assert eq.merged(gpu_allocated(b), b).devices == {"GPU-0": (0, 10600)}
+    # A single device's unplaced target takes the device's rise once, not twice (#346).
+    pend = gpu_baseline(devs((0, 8000, 30000, 100)), 100)
+    seen = devs((0, 7000, 30000, 3000))
+    one = pend.merged(gpu_baseline(seen, 8000), seen)
+    assert one.unplaced == {"GPU-0": (0, 14480)}
+    assert gpu_recovered(one, devs((0, 12100, 30000, 0))) is not None
+    # A share first read with free memory already at the old target is counted too: read
+    # again once free memory falls short, it isn't added a second time (#346).
+    top8 = Baseline({"GPU-0": (0, 8000)}, top={"GPU-0": 8000})
+    r = devs((0, 8000, 20000, 1000))
+    first = top8.merged(gpu_allocated(r), r)
+    assert first.devices == {"GPU-0": (0, 8800)}
+    assert first.merged(gpu_allocated(r), r).devices == {"GPU-0": (0, 8800)}
     # A device reading more than its total, one of two, is read again (#342 F26).
     odd = device(800, free=1300, total=2000)
     assert gpu_held(nvidia(odd, device(0, index=1, free=1900, total=2000))) == (
@@ -2338,5 +2552,120 @@ def test_a_single_device_baseline_that_stays_over_its_total_fails_until_a_restar
             light = r.light()
             assert light.light == "yellow"
             assert NO_BASELINE in str(light.reason) and OVER in str(light.reason)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_stacked_target_tells_runners_by_listing_and_keeps_the_fresh_floor():
+    """#373: F1 an equal-sized runner with another name adds its own rise; F2 a retry of the
+    first listing adds nothing; F3 the merged target never falls below the fresh one."""
+
+    def devs(free: int, held: int) -> dict:
+        return {"GPU-0": (0, free, 12000, held)}
+
+    def base(free: int, held: int, name: str, period: int = 0) -> Baseline:
+        return gpu_baseline(devs(free, held), held, 1, frozenset({(period, name, held)}))
+
+    # F1: A, then B (600), then C (600): C's rise adds though it matches B's.
+    pend = base(3000, 8000, "A")
+    assert pend.devices == {"GPU-0": (0, 9400)}
+    b = devs(8800, 600)
+    pend = pend.merged(base(8800, 600, "B"), b)
+    assert pend.devices == {"GPU-0": (0, 9880)}
+    c = devs(9800, 600)
+    pend = pend.merged(base(9800, 600, "C"), c)
+    assert pend.devices == {"GPU-0": (0, 10360)}
+    assert gpu_recovered(pend, devs(10100, 0)) is not None
+
+    # F2: the same listing read again in the same period adds nothing.
+    first = base(5000, 6000, "A")
+    assert first.devices == {"GPU-0": (0, 9800)}
+    again = first.merged(base(5000, 6000, "A"), devs(5000, 6000))
+    assert again.devices == {"GPU-0": (0, 9800)}
+    # ...but the same name and size loaded in a later period is a new runner.
+    later = first.merged(base(5000, 6000, "A", period=1), devs(5000, 6000))
+    assert later.devices["GPU-0"][1] > 9800
+
+    # F3: a retry of a listing keeps the fresh reading's own target as a floor, so the
+    # other program exiting can't turn the light red with 4,200 MiB still held.
+    low = gpu_baseline({"GPU-0": (0, 3000, 12000, 6000)}, 6000, 1, frozenset({(0, "A", 6000)}))
+    assert low.devices == {"GPU-0": (0, 7800)}
+    retry = low.merged(base(6000, 6000, "A"), devs(6000, 6000))
+    assert retry.devices == {"GPU-0": (0, 10800)}
+    assert gpu_recovered(retry, devs(7800, 0)) is not None
+    # B grows to 1,300 MiB: a different size, so a new runner, stacked and capped.
+    pend = base(3000, 8000, "A").merged(base(8000, 1000, "B"), devs(8000, 1000))
+    assert pend.devices == {"GPU-0": (0, 10200)}
+    grown = pend.merged(base(9700, 1300, "B"), devs(9700, 1300))
+    assert grown.devices["GPU-0"][1] >= 10740
+    assert gpu_recovered(grown, devs(10500, 0)) is not None
+
+
+@pytest.mark.td("AS23")
+def test_a_runner_back_in_a_later_listing_is_a_new_allocation():
+    """#373 F1: B leaves a nonempty listing (a CPU-only model stays) and comes back at the
+    same size. Its return adds its own rise, so 9,600 MiB free leaves it yellow; an
+    uninterrupted reread of the same listing still adds nothing."""
+
+    def devs(free: int, held: int) -> dict:
+        return {"GPU-0": (0, free, 12000, held)}
+
+    def base(free: int, held: int, listing: frozenset) -> Baseline:
+        return gpu_baseline(devs(free, held), held, 1, listing)
+
+    b = frozenset({(0, "B", 600)})
+    pend = base(5000, 5000, frozenset({(0, "A", 5000)}))
+    assert pend.devices == {"GPU-0": (0, 9000)}
+    pend = pend.merged(base(8000, 600, b), devs(8000, 600))
+    assert pend.devices == {"GPU-0": (0, 9480)}
+    # An uninterrupted reread adds nothing.
+    reread = pend.merged(base(8000, 600, b), devs(8000, 600))
+    assert reread.devices == {"GPU-0": (0, 9480)}
+    # B leaves, only a CPU-only model stays listed (no VRAM), then B is back.
+    pend = pend.merged(base(9000, 0, frozenset()), devs(9000, 0))
+    pend = pend.merged(base(8400, 600, b), devs(8400, 600))
+    assert pend.devices == {"GPU-0": (0, 9960)}
+    assert gpu_recovered(pend, devs(9600, 0)) is not None
+    assert gpu_recovered(pend, devs(9960, 0)) is None
+
+
+@pytest.mark.td("AS23")
+def test_a_runner_leaving_and_returning_inside_the_window_is_a_new_allocation(sdir):
+    """#373 F1: [b, c] -> [c] -> [b, c] -> []: c, with no VRAM, stays listed, so the shrunken
+    listing is read but not measured; b's return adds its own rise all the same (stacked
+    9,960 MiB), and red at 9,600 MiB free would leave its 600 MiB held."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, c=0)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b and c listed: stacked 9,480
+        gpu(8400, 600, 12000),  # b back with c: stacked 9,960
+        gpu(9600, 0, 12000),  # the empty list, b's memory not back
+    )
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if len(reads) == 2:
+            ollama.loaded[:] = ["b", "c"]
+        elif len(reads) == 3:
+            ollama.loaded[:] = ["c"]
+        elif len(reads) == 4:
+            ollama.loaded[:] = ["b", "c"]
+        elif len(reads) == 5:
+            ollama.loaded.clear()
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
 
     run(main)
