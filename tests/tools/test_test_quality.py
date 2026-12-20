@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -972,3 +973,29 @@ def test_the_first_baseline_grandfathers_findings_the_base_tree_had(tmp_path, mo
     head = git(tmp_path, "rev-parse", "HEAD")
     assert tq.main(["--base", base, "--head", head]) == 0
     assert tq.tree_counts_at(base)
+
+
+def _job(workflow: str, name: str) -> str:
+    """The text of one top-level job of a workflow file."""
+    start = workflow.index(f"\n  {name}:\n")
+    nxt = workflow.find("\n\n  ", start + 1)
+    return workflow[start : nxt if nxt != -1 else len(workflow)]
+
+
+def test_the_ci_job_runs_the_screen_on_pull_requests_and_the_roll_up_requires_it():
+    """#431: a job named test-quality runs the scanner for pull requests only, and `ci`
+    lists it (a skipped run is allowed only on a push)."""
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    job = _job(workflow, "test-quality")
+    assert re.search(r"event_name\s*==\s*'pull_request'", job)
+    assert re.search(r"test_quality\.py\s+--base", job)
+    roll_up = _job(workflow, "ci")
+    assert "test-quality" in roll_up.split("steps:")[0]
+    assert re.search(r"job in \(\"pr-size\",\s*\"test-quality\"\)", roll_up)
+
+
+def test_the_committed_baseline_is_current_json_with_positive_counts():
+    data = json.loads(tq.BASELINE.read_text())
+    assert data
+    assert all(isinstance(n, int) and n > 0 for n in data.values())
+    assert tq.tree_drift(data) == []
