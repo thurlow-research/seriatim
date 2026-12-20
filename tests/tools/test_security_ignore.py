@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
@@ -231,6 +233,119 @@ def test_bandit_report(tmp_path, capsys):
     assert si.bandit_report(bandit_json(tmp_path, errors=[error])) == [
         "Bandit could not scan b.py: syntax error"
     ]
+
+
+def test_bandit_report_rejects_a_report_with_no_scan_evidence(tmp_path):
+    for metrics in (
+        {},
+        {"_totals": {}},
+        {"_totals": {"loc": 0}},
+        {"_totals": {"loc": True}},
+        [],
+        5,
+    ):
+        f = tmp_path / "bandit.json"
+        f.write_text(json.dumps({"results": [], "errors": [], "metrics": metrics}))
+        assert len(si.bandit_report(f)) == 1
+    f.write_text(json.dumps({"results": [], "errors": []}))
+    assert len(si.bandit_report(f)) == 1
+
+
+def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
+    clean = bandit_json(tmp_path)
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps({"results": [], "errors": [], "metrics": {"_totals": {"loc": 1}}}))
+    assert si.bandit_report(one) == []
+    assert si.bandit_report(clean, 0) == [] and si.bandit_report(clean, None) == []
+    assert len(si.bandit_report(clean, 1)) == 1
+
+
+def test_parse_exit_code_separates_statuses_from_malformed_arguments():
+    assert si.parse_exit_code("0") == 0
+    assert si.parse_exit_code("1") == 1
+    assert si.parse_exit_code("12") == 12
+    for bad in ("", "x", "-1", " 1", "1.0", "\u00b2", "\u0661", "9" * 5000):
+        assert si.parse_exit_code(bad) is None
+
+
+def test_main_bandit_report_takes_the_exit_code(tmp_path):
+    clean = str(bandit_json(tmp_path))
+    assert si.main(["bandit-report", clean]) == 0
+    assert si.main(["bandit-report", clean, "0"]) == 0
+    assert si.main(["bandit-report", clean, "1"]) == 1
+    for bad in ("", "x", "\u00b2", "\u0661", "9" * 5000):
+        assert si.main(["bandit-report", clean, bad]) == 1
+
+
+def test_main_a_malformed_exit_code_is_rejected_before_the_report_is_read(tmp_path, capsys):
+    # A parsed status goes on to read the report, so a missing file is what it complains about;
+    # a malformed one never reaches it. The two print different numbers of lines either way,
+    # but what matters is that the missing report is not mentioned for the malformed one.
+    missing = str(tmp_path / "absent.json")
+    si.main(["bandit-report", missing, "1"])
+    parsed = capsys.readouterr()
+    si.main(["bandit-report", missing, "x"])
+    malformed = capsys.readouterr()
+    assert missing in parsed.out + parsed.err
+    assert missing not in malformed.out + malformed.err
+
+
+FAKE_UV = """#!/bin/sh
+# stands in for `uv run --frozen bandit ... -o FILE`: writes REPORT to FILE, exits FAKE_RC
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then printf '%s' "$FAKE_REPORT" > "$2"; fi
+  shift
+done
+exit "$FAKE_RC"
+"""
+SCANNED = {"results": [], "errors": [], "metrics": {"_totals": {"loc": 10}}}
+
+
+def run_bandit_step(tmp_path, rc, report):
+    """Run the workflow's Bandit step with a controlled scanner; returns its exit status."""
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "security.yml").read_text("utf-8"))
+    (step,) = [s for s in wf["jobs"]["bandit"]["steps"] if "bandit-report" in s.get("run", "")]
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    uv = bindir / "uv"
+    uv.write_text(FAKE_UV)
+    uv.chmod(0o755)
+    env = {
+        "PATH": os.pathsep.join(
+            [str(bindir), str(Path(sys.executable).parent), "/usr/bin", "/bin"]
+        ),  # python3 from this interpreter: macOS /usr/bin/python3 is a shim
+        "RUNNER_TEMP": str(tmp_path),
+        "FAKE_RC": str(rc),
+        "FAKE_REPORT": json.dumps(report),
+    }
+    done = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],  # -e: the shell GitHub Actions gives a step by default
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+    return done.returncode, done.stdout + done.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step is a bash script")
+@pytest.mark.parametrize(
+    ("rc", "report", "passes", "said"),
+    [
+        (0, SCANNED, True, "no medium or high findings"),
+        # The next three reach the report validator, which is what says why they fail.
+        (1, SCANNED, False, "exited 1 but its report lists no result"),
+        (1, {**SCANNED, "results": [{"issue_text": "urlopen"}]}, False, "urlopen"),
+        (0, {"results": [], "errors": []}, False, "no scan metrics"),
+        (2, SCANNED, False, "bandit exited 2"),  # the step's own error, before the report
+    ],
+)
+def test_bandit_step_exit_status_follows_the_scanner_and_report(tmp_path, rc, report, passes, said):
+    status, output = run_bandit_step(tmp_path, rc, report)
+    assert (status == 0) is passes
+    assert said in output
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])

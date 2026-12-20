@@ -3585,7 +3585,8 @@ command output, and never just says "tests pass".
       - **Bandit** (Python SAST, over `node/`, `tools/`, `deploy/` and `tests/`): fails on
         medium or high severity (`-ll`). Its JSON output is checked: any result fails, any
         file Bandit couldn't scan fails, and so does missing or unreadable output or an exit
-        code above 1.
+        code above 1. The report must also carry a positive scanned-line count in its metrics,
+        and an exit code of 1 with no result and no error in the report fails as contradictory.
       - **pip-audit**, on the locked third-party dependencies (`uv export --frozen
         --no-emit-workspace --format requirements-txt`, then `pip-audit --strict --no-deps
         --disable-pip -r` on that file): `--strict`, so a

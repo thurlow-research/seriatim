@@ -47,13 +47,15 @@ jobs:
       - name: Bandit, medium and high severity (-ll)
         run: |
           set -uo pipefail
+          # The default shell runs with -e: `|| rc=$?` keeps a nonzero status (1 = findings)
+          # from ending the step before the report is read.
+          rc=0
           python3 -I tools/ci/security_ignore.py exec bandit -- \
             uv run --frozen bandit -r node tools deploy tests -ll \
-            -f json -o "$RUNNER_TEMP/bandit.json"
-          rc=$?
+            -f json -o "$RUNNER_TEMP/bandit.json" || rc=$?
           # 0: nothing found; 1: findings, listed below. Anything else is an error.
           if [ "$rc" -gt 1 ]; then echo "::error::bandit exited $rc"; exit 1; fi
-          python3 -I tools/ci/security_ignore.py bandit-report "$RUNNER_TEMP/bandit.json"
+          python3 -I tools/ci/security_ignore.py bandit-report "$RUNNER_TEMP/bandit.json" "$rc"
 
   # On each OS (TD-slice-4b Q21): pip-audit skips a requirement whose marker is false on its
   # runner, so each leg audits what that platform installs (PyObjC on macos, colorama on
