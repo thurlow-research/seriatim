@@ -1027,8 +1027,13 @@ def test_the_roll_up_outcome_for_the_test_quality_job(event, result, passes):
     assert (_roll_up_exit(event, result) == 0) is passes
 
 
-def test_the_committed_baseline_is_current_json_with_positive_counts():
+def test_the_committed_baseline_is_json_with_positive_counts_the_tests_still_produce():
     data = json.loads(tq.BASELINE.read_text())
     assert isinstance(data, dict)  # an empty baseline is valid once every finding is cleaned up
     assert all(isinstance(n, int) and n > 0 for n in data.values())
-    assert tq.tree_drift(data) == []
+    # Only the tests decide this: `tree_drift` also reads production code (it excuses findings the
+    # code satisfies), so a production-only change could fail it with every test untouched.
+    bad: list[str] = []
+    fresh = tq.scan_tree(errors=bad)
+    assert bad == []
+    assert [k for k, n in data.items() if fresh.get(k, 0) < n] == []  # no stale or orphaned entry
