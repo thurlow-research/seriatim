@@ -29,10 +29,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "tools/ci/test_quality_types_baseline.json"
 RUNS = 3
+RUN_TIMEOUT = 240
+RUN_TIMEOUT = 240
 ERROR_RE = re.compile(r"^(?P<path>[^:\n]+):\d+: error: (?P<message>.*)$")
 
 
-def run(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run(
+    args: list[str], env: dict[str, str] | None = None, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
         capture_output=True,
@@ -41,6 +45,7 @@ def run(args: list[str], env: dict[str, str] | None = None) -> subprocess.Comple
         check=False,
         cwd=ROOT,
         env=env,
+        timeout=timeout,
     )
 
 
@@ -82,6 +87,8 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
             "--no-error-summary",
             "--no-pretty",
             "--hide-error-context",
+            "--hide-column-numbers",
+            "--hide-error-end",
             "--no-incremental",
             *paths,
         ]
@@ -90,10 +97,15 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
         raise SystemExit(f"::error::mypy failed to run: {r.stdout}{r.stderr}")
     wanted = set(paths)
     counts: Counter[tuple[str, str]] = Counter()
+    parsed = 0
     for line in r.stdout.splitlines():
         m = ERROR_RE.match(line)
-        if m and m["path"].replace("\\", "/") in wanted:
-            counts[(m["path"].replace("\\", "/"), m["message"])] += 1
+        if m:
+            parsed += 1
+            if m["path"].replace("\\", "/") in wanted:
+                counts[(m["path"].replace("\\", "/"), m["message"])] += 1
+    if r.returncode == 1 and not parsed:
+        raise SystemExit(f"::error::mypy reported errors this check could not read: {r.stdout}")
     return counts
 
 
@@ -115,29 +127,42 @@ def baseline_at(rev: str) -> dict[str, int] | None:
     return json.loads(r.stdout) if r.returncode == 0 else None
 
 
+def per_file(counts: Counter[tuple[str, str]]) -> Counter[str]:
+    total: Counter[str] = Counter()
+    for (path, _), n in counts.items():
+        total[path] += n
+    return total
+
+
 def type_failures(
     changed: dict[str, str | None], found: Counter[tuple[str, str]], base: dict[str, int]
 ) -> list[str]:
-    """Errors in the changed files the base baseline does not allow, judged under the old path
-    of a renamed file."""
-    allowed = decode(base)
+    """A changed file may have no more errors than the base baseline holds for it (under the
+    old path of a renamed file; none for an added file). The total, not each message, so a mypy
+    or source change that rewords an inherited error doesn't turn it into a new one."""
+    allowed = per_file(decode(base))
     failures: list[str] = []
-    for (path, message), n in sorted(found.items()):
-        old = changed[path] or path
-        over = n - allowed.get((old, message), 0)
+    for path, n in sorted(per_file(found).items()):
+        old = changed[path]
+        over = n - (allowed.get(old, 0) if old else 0)
         if over > 0:
-            failures.append(f"::error file={path}::mypy: {message} ({over} new)")
+            first = next(m for (p, m) in sorted(found) if p == path)
+            failures.append(
+                f"::error file={path}::mypy: {over} more error(s) than the baseline; first: {first}"
+            )
     return failures
 
 
 def baseline_growth(head: dict[str, int], base: dict[str, int] | None) -> list[str]:
-    """Entries a head baseline adds or raises over the base's; none when the base has none."""
+    """Files whose total in a head baseline exceeds the base's total for that file; none when
+    the base has none (the rollout). Entries may be re-worded or moved, never grow in total."""
     if base is None:
         return []
+    allowed = per_file(decode(base))
     return [
-        f"::error::baseline entry grew: {k.replace(chr(9), ': ')} ({base.get(k, 0)} -> {n})"
-        for k, n in sorted(head.items())
-        if n > base.get(k, 0)
+        f"::error::baseline entry grew: {path} ({allowed.get(path, 0)} -> {n})"
+        for path, n in sorted(per_file(decode(head)).items())
+        if n > allowed.get(path, 0)
     ]
 
 
@@ -148,7 +173,8 @@ def test_sources(source: str) -> dict[str, str]:
     def walk(body: list[ast.stmt], prefix: str) -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                walk(node.body, f"{prefix}{node.name}::")
+                if node.name.startswith("Test"):
+                    walk(node.body, f"{prefix}{node.name}::")
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
                 "test"
             ):
@@ -162,8 +188,13 @@ def changed_tests(changed: dict[str, str | None], base: str, head: str) -> list[
     """pytest node ids of the tests the change adds or whose code it changes."""
     ids: list[str] = []
     for path, old in sorted(changed.items()):
-        new_tests = test_sources(git("show", f"{head}:{path}"))
-        old_tests = test_sources(git("show", f"{base}:{old}")) if old else {}
+        if path.startswith("tests/behaviour/"):
+            continue  # black-box PPE tests: the ppe job runs them, not this guard
+        try:
+            new_tests = test_sources(git("show", f"{head}:{path}"))
+            old_tests = test_sources(git("show", f"{base}:{old}")) if old else {}
+        except SyntaxError:
+            continue  # mypy reports the syntax error
         for name, dump in new_tests.items():
             if old_tests.get(name) != dump:
                 ids.append(f"{path}::{name}")
@@ -175,20 +206,24 @@ def flake_failures(ids: list[str]) -> list[str]:
         return []
     env = {**os.environ, "CI": "true"}
     for n in range(1, RUNS + 1):
-        r = run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-m",
-                "not behaviour",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                *ids,
-            ],
-            env=env,
-        )
+        try:
+            r = run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-m",
+                    "not behaviour",
+                    "-p",
+                    "no:cacheprovider",
+                    "-q",
+                    *ids,
+                ],
+                env=env,
+                timeout=RUN_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return [f"::error::flake guard: run {n} of {RUNS} hung for {RUN_TIMEOUT} s"]
         if r.returncode:
             return [
                 f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n"

@@ -103,28 +103,26 @@ def test_changed_tests_compares_a_renamed_file_with_its_old_path(repo: Path) -> 
     assert tq.changed_tests(changed, base, head) == ["tests/test_new.py::test_c"]
 
 
-def test_type_failures_allow_up_to_the_base_count() -> None:
+def test_type_failures_allow_a_files_total_even_if_messages_are_reworded() -> None:
     changed: dict[str, str | None] = {"tests/test_n.py": "tests/test_o.py", "tests/test_a.py": None}
     found: Counter[tuple[str, str]] = Counter(
-        {
-            ("tests/test_n.py", "Missing return"): 2,
-            ("tests/test_n.py", "Other"): 1,
-            ("tests/test_a.py", "Missing return"): 1,
-        }
+        {("tests/test_n.py", "Reworded"): 2, ("tests/test_a.py", "Missing return"): 1}
     )
     base = {"tests/test_o.py\tMissing return": 2, "tests/test_a.py\tMissing return": 5}
     failures = tq.type_failures(changed, found, base)
     assert len(failures) == 1
-    assert "Other" in failures[0] and failures[0].endswith("(1 new)")
-    found[("tests/test_n.py", "Missing return")] = 3
+    assert "tests/test_a.py" in failures[0] and "1 more" in failures[0]
+    found[("tests/test_n.py", "Reworded")] = 3
     assert len(tq.type_failures(changed, found, base)) == 2
 
 
-def test_baseline_growth_flags_a_new_or_raised_entry_and_not_a_rollout() -> None:
+def test_baseline_growth_judges_a_files_total_and_not_a_rollout() -> None:
     base = {"a\tm": 2}
     assert tq.baseline_growth({"a\tm": 2}, base) == []
     assert tq.baseline_growth({"a\tm": 1}, base) == []
-    assert len(tq.baseline_growth({"a\tm": 3, "b\tm": 1}, base)) == 2
+    assert tq.baseline_growth({"a\tother": 2}, base) == []
+    assert len(tq.baseline_growth({"a\tm": 3}, base)) == 1
+    assert len(tq.baseline_growth({"b\tm": 1}, base)) == 1
     assert tq.baseline_growth({"a\tm": 3}, None) == []
 
 
@@ -185,3 +183,67 @@ def test_write_baseline_refuses_to_overwrite(repo: Path) -> None:
     written = json.loads(target.read_text(encoding="utf-8"))
     assert written and all(k.startswith("tests/test_x.py\t") for k in written)
     assert tq.main(["--write-baseline"]) == 1
+
+
+def test_changed_tests_skips_behaviour_files_and_classes_pytest_does_not_collect(
+    repo: Path,
+) -> None:
+    helper = "class Harness:\n    def test_x(self) -> None:\n        assert 1\n"
+    base = commit(repo, {"tests/test_x.py": BODY}, "base")
+    head = commit(
+        repo,
+        {
+            "tests/behaviour/test_p.py": BODY,
+            "tests/test_h.py": helper
+            + "\n\nclass TestOk:\n    def test_y(self) -> None:\n        assert 1\n",
+        },
+        "head",
+    )
+    changed = tq.changed_files(base, head)
+    assert tq.changed_tests(changed, base, head) == ["tests/test_h.py::TestOk::test_y"]
+
+
+def test_changed_tests_ignores_a_file_with_a_syntax_error(repo: Path) -> None:
+    base = commit(repo, {"tests/test_x.py": BODY}, "base")
+    head = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "head")
+    assert tq.changed_tests(tq.changed_files(base, head), base, head) == []
+
+
+def test_main_uses_the_base_baseline_and_rejects_a_head_baseline_that_grows(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    typed = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
+    entry = json.dumps({"tests/test_x.py\tdummy": 1})
+    base = commit(repo, {"tests/test_x.py": typed, tq.BASELINE_REL: entry}, "base")
+    same = commit(
+        repo, {"tests/test_x.py": typed + "\n\ndef test_b() -> None:\n    assert 1\n"}, "same"
+    )
+    assert tq.main(["--base", base, "--head", same]) == 0
+    worse = typed + "\n\ndef test_c() -> None:\n    f(2)\n"
+    own = commit(
+        repo,
+        {"tests/test_x.py": worse, tq.BASELINE_REL: json.dumps({"tests/test_x.py\tdummy": 5})},
+        "own allowance",
+    )
+    assert tq.main(["--base", base, "--head", own]) == 1
+    out = capsys.readouterr().out
+    assert "more" in out and "grew" in out
+
+
+def test_mypy_output_with_column_numbers_configured_is_still_read(repo: Path) -> None:
+    (repo / "pyproject.toml").write_text(
+        "[tool.mypy]\nshow_column_numbers = true\n", encoding="utf-8"
+    )
+    (repo / "tests").mkdir()
+    bad = "def f(x: str) -> str:\n    return x\n\n\nf(1)\n"
+    (repo / "tests" / "test_c.py").write_text(bad, encoding="utf-8")
+    assert sum(tq.mypy_counts(["tests/test_c.py"]).values()) == 1
+
+
+def test_flake_guard_reports_a_hung_run(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (repo / "tests").mkdir()
+    hang = "import time\n\n\ndef test_hang() -> None:\n    time.sleep(30)\n"
+    (repo / "tests" / "test_hang.py").write_text(hang, encoding="utf-8")
+    monkeypatch.setattr(tq, "RUN_TIMEOUT", 1)
+    failures = tq.flake_failures(["tests/test_hang.py::test_hang"])
+    assert len(failures) == 1 and "run 1 of 3" in failures[0]
