@@ -1000,7 +1000,8 @@ def _roll_up_exit(event: str, test_quality_result: str) -> int:
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
     run = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
-    heredoc = re.search(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2(?:\n|$)", run, re.DOTALL)
+    # any delimiter the shell accepts, quoted or not: not only word characters (`ROLL-UP`)
+    heredoc = re.search(r"<<-?\s*(['\"]?)([^\s'\"]+)\1[^\n]*\n(.*?)\n\s*\2(?:\n|$)", run, re.DOTALL)
     assert heredoc, "the roll-up no longer carries its script as a heredoc"
     script = heredoc.group(3)
     needs = {job: {"result": "success"} for job in jobs["ci"]["needs"]}
@@ -1043,3 +1044,8 @@ def test_the_committed_baseline_is_json_with_positive_counts_the_tests_still_pro
     # REQ-63: the counts are exact, so a recorded count that is too high (a cleaned-up finding) or
     # too low (one that would later be charged to an unrelated edit) both fail here.
     assert {k: fresh.get(k, 0) for k in data if fresh.get(k, 0) != data[k]} == {}
+    # ...and a live finding the baseline omits must be one the code in the tree excuses (a `match=`
+    # a PR changed): otherwise it would be charged to a later unrelated edit of its file. This
+    # half reads production code, but only to excuse a finding, never to add one.
+    excused = tq.scan_tree(tq.code_texts())
+    assert {k: n for k, n in excused.items() if n > data.get(k, 0)} == {}
