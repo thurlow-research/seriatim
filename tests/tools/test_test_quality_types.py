@@ -769,5 +769,5 @@ def test_a_collection_that_exits_nonzero_is_not_a_reference_set(
     monkeypatch.setattr(tq, "run", lambda *a, **k: printed)
     failures = tq.flake_failures(["tests/test_a.py::test_a"])
     assert len(failures) == 1
-    assert "collecting the tests failed" in failures[0]  # quality-ok: the diagnostic's own words #392
+    assert "collecting the tests failed" in failures[0]  # quality-ok: diagnostic text #392
     assert "exit 3" in failures[0]
