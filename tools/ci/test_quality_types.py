@@ -12,8 +12,8 @@ Over the Python test files a pull request adds, edits or renames:
    validated.
 2. Each test function the change adds or whose code it changes (also under `if`, `try`, `with` or
    `match`, in a `Test*` class or a `TestCase`, and counting the parametrize data it names)
-   passes three runs in a row with `CI=true`, on the unmutated code: every selected case must report PASSED in every run, so a skip proves nothing. `--behaviour` runs
-   the same guard over the changed `tests/behaviour/` tests, for the `ppe` job.
+   passes three runs in a row with `CI=true`, on the unmutated code: every selected case
+   must report PASSED in every run, so a skip proves nothing. `--behaviour` runs the same guard over the changed `tests/behaviour/` tests, for the `ppe` job.
 
     python3 tools/ci/test_quality_types.py --base <sha> --head <sha> [--behaviour]
     python3 tools/ci/test_quality_types.py --write-baseline     # the rollout; refuses to overwrite
