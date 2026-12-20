@@ -636,6 +636,11 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     return 0
 
 
+def counts_digest(counts: object) -> str:
+    """Binds a survivor report to the exact counts of the attempt that it read."""
+    return hashlib.sha256(json.dumps(counts, sort_keys=True).encode()).hexdigest()
+
+
 def run_report(
     index: int,
     plan_file: Path,
@@ -650,6 +655,7 @@ def run_report(
     helper processes and the classification), and writes them to out. Always returns 0."""
     deadline = time.monotonic() + budget
     try:
+        out.unlink(missing_ok=True)  # a file of an earlier attempt is not this run's report
         plan = load_plan(plan_file)
         shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
         fragment = json.loads(counts_file.read_text(encoding="utf-8"))
@@ -669,6 +675,7 @@ def run_report(
         if records:
             doc = {
                 "schema": SURVIVORS_SCHEMA,
+                "counts": counts_digest(fragment["counts"]),
                 "plan": fragment["plan"],
                 "run": fragment["run"],
                 "shard": index,
@@ -730,13 +737,72 @@ def survivor_classifier() -> object:
     return module
 
 
+def _excluded_marks(expression: str) -> set[str]:
+    """The markers a `-m` expression leaves out: those after `not` (`not process`, `not(x)`)."""
+    return set(re.findall(r"\bnot\s*\(?\s*(\w+)", expression))
+
+
+def _marks(node: ast.AST) -> set[str]:
+    """The pytest markers a decorator list or a `pytestmark` value names: `pytest.mark.x`,
+    `mark.x`, with or without a call."""
+    found: set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute):
+            if n.value.attr == "mark":
+                found.add(n.attr)
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            if n.value.id == "mark":
+                found.add(n.attr)
+    return found
+
+
+def _names(node: ast.AST) -> set[str]:
+    """The string constants under node: `request.node.add_marker("process")`."""
+    return {
+        n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
+
+
+def _selected_text(text: str, excluded: set[str]) -> str | None:
+    """text without the tests an excluded marker removes from the run: a function or class so
+    decorated, or all of it for a module whose `pytestmark` names one. None when a marker is
+    applied some other way (`add_marker`, `pytest.param(marks=...)`) or the text isn't Python:
+    which tests run can't then be read from the source."""
+    if not excluded:
+        return text
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        applied = [k.value for k in call.keywords if k.arg == "marks"]
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "add_marker":
+            applied += call.args
+        if any(_marks(v) & excluded or _names(v) & excluded for v in applied):
+            return None
+    drop: list[tuple[int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
+        ):
+            if _marks(node.value) & excluded:
+                return ""
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            if any(_marks(d) & excluded for d in node.decorator_list):
+                first = min(d.lineno for d in node.decorator_list)
+                drop.append((first, node.end_lineno or node.lineno))
+    lines = text.split("\n")
+    for first, last in sorted(drop, reverse=True):
+        del lines[first - 1 : last]
+    return "\n".join(lines)
+
+
 def selected_tests(pdir: Path) -> list[str] | None:
-    """The text of the tests the package's mutation run selects (#324, F5): the files under
+    """The text of the tests the package's mutation run selects (#324, F5, F3): the files under
     its `pytest_add_cli_args_test_selection` paths, and the conftest.py files they load
-    (those of tests/ and of each selected directory's parents). None, which keeps the
-    classifier's conservative fallback, if the package doesn't say, or if its `-m`
-    expression excludes a marker (`not process`) that a selected file uses: the text can't
-    say which tests the shard really runs then (F3), so the report abstains."""
+    (those of tests/ and of each selected directory's parents), less the tests its `-m`
+    expression excludes. None, which keeps the classifier's conservative fallback, if the
+    package doesn't say, or if an excluded marker is applied in a way the text can't show."""
     try:
         cfg = tomllib.loads((pdir / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["mutmut"]
         chosen = cfg["pytest_add_cli_args_test_selection"]
@@ -750,16 +816,20 @@ def selected_tests(pdir: Path) -> list[str] | None:
                 return None
             files.update(root.rglob("*.py") if root.is_dir() else [root])
             files.update(p / "conftest.py" for p in [root, *root.parents] if p.parts)
-        texts = [f.read_text(encoding="utf-8") for f in sorted(files) if f.is_file()]
         expression = " ".join(
-            args[i + 1]
-            for i, a in enumerate(args[:-1])
-            if a == "-m" and isinstance(args[i + 1], str)
+            a2
+            for a1, a2 in zip(args, args[1:], strict=False)
+            if a1 in ("-m", "--markexpr") and isinstance(a2, str)
         )
-        for marker in re.findall(r"\bnot\s+(\w+)", expression):
-            if any(re.search(rf"\bmark\.{re.escape(marker)}\b", t) for t in texts):
-                return None
-        return texts
+        excluded = _excluded_marks(expression)
+        texts = [
+            _selected_text(f.read_text(encoding="utf-8"), excluded)
+            for f in sorted(files)
+            if f.is_file()
+        ]
+        if any(t is None for t in texts):
+            return None
+        return [t for t in texts if t]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -890,9 +960,10 @@ def merge(
             for key in EXPECTED_KEYS:
                 totals[pkg][key] += c[key]
     if survivors is not None:
+        digests = {k: counts_digest(f["counts"]) for k, f in seen.items()}
         bad = [0]
         for path in reports:
-            survivors.extend(report_survivors(path, expected, plan["run"], len(shards), bad))
+            survivors.extend(report_survivors(path, expected, plan["run"], digests, bad))
         if info is not None:
             info["malformed"] = int(info.get("malformed", 0)) + bad[0]  # type: ignore[call-overload]
     if info is not None:
@@ -909,10 +980,10 @@ SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
 
 
 def report_survivors(
-    path: Path, plan: str, run: object, shards: int, bad: list[int]
+    path: Path, plan: str, run: object, digests: dict[int, str], bad: list[int]
 ) -> list[dict[str, str]]:
     """The well-formed records of one shard's survivor report file (#324). Report only: a file
-    that is unreadable or of another plan or run is counted in bad[0] and
+    that is unreadable, of another plan, run or attempt (its counts differ) is counted in bad[0] and
     left out, never a failure."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -922,7 +993,7 @@ def report_survivors(
             or doc.get("plan") != plan
             or doc.get("run") != run
             or type(k) is not int
-            or not 0 <= k < shards
+            or digests.get(k) != doc.get("counts")
         ):
             raise ValueError("foreign report")
         return fragment_survivors(doc.get("survivors"), bad)

@@ -1925,7 +1925,7 @@ A log line, one per request:
         - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
           counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
           step of the same job (`--shard-report <k>`, `continue-on-error`, its own
-          `timeout-minutes: 8`; the score step has `timeout-minutes: 55` and the job 75) lists
+          `timeout-minutes: 8`; the score step has `timeout-minutes: 60`, the job's old limit, and the job 80) lists
           and classifies the survivors, so the report can never hold up or fail the score or its
           upload (F1). It has one deadline, `SURVIVORS_BUDGET` (120 s) from its own start, for
           every package, the `mutmut_shard.py survivors` process and the classification: the
@@ -1934,10 +1934,11 @@ A log line, one per request:
           counts show survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
           each surviving mutant, what `mutmut show` prints), classifies each one against the
           file's source and the tests the package's mutation run selects (its
-          `pytest_add_cli_args_test_selection` paths and the conftest.py files they load; with
-          no usable selection, or when the `-m` expression excludes a marker (`not process`)
-          that a selected file uses, since the text can't then say which tests run, the
-          classifier keeps its conservative fallback and a `::warning::` says so), and writes
+          `pytest_add_cli_args_test_selection` paths and the conftest.py files they load, less the
+          tests the `-m` expression excludes (`not process`: a test or class marked so, or a
+          module whose `pytestmark` names it; a marker applied any other way makes the report
+          abstain, F3); with
+          no usable selection, the classifier keeps its conservative fallback and a `::warning::` says so), and writes
           `survivors-<k>.json` (`seriatim-mutation-survivors-shard/1`, bound to the plan hash,
           run and shard), uploaded as `mutation-survivors-<k>`. Its failure leaves no file and
           never a failed job. The merge reads those files if they came

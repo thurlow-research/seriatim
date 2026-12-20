@@ -31,10 +31,11 @@ def rec(name: str, kind: str, diff: str = LOGIC, pkg: str = "node") -> dict[str,
     return {"pkg": pkg, "file": "seriatim_node/a.py", "name": name, "class": kind, "diff": diff}
 
 
-def survivors_file(p: dict, k: int, records: list, **over) -> dict:
+def survivors_file(p: dict, k: int, records: list, of=None, **over) -> dict:
     """The report step's file for shard k (#400 F1)."""
     doc = {
         "schema": mutation.SURVIVORS_SCHEMA,
+        "counts": mutation.counts_digest((of or fragment(p, k))["counts"]),
         "plan": mutation.plan_hash(p),
         "run": RUN,
         "shard": k,
@@ -106,21 +107,26 @@ def test_the_merge_never_fails_on_a_bad_or_foreign_survivor_file(tmp_path):
     plan = plan_of({"node": names("n.x_f", 2)}, 1)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frags = tmp_path / "shards"
-    write(
-        frags / "s" / "shard-0.json",
-        fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)}),
-    )
+    frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
+    write(frags / "s" / "shard-0.json", frag)
     (frags / "x").mkdir()
     (frags / "x" / "survivors-0.json").write_text("{")
     write(
         frags / "y" / "survivors-1.json",
-        survivors_file(plan, 0, [rec("n", "behavioural")], plan="other"),
+        survivors_file(plan, 0, [rec("n", "behavioural")], frag, plan="other"),
     )
-    write(frags / "z" / "survivors-2.json", survivors_file(plan, 7, [rec("n", "behavioural")]))
+    write(
+        frags / "z" / "survivors-2.json", survivors_file(plan, 7, [rec("n", "behavioural")], frag)
+    )
+    stale = {"node": counts(killed=2, total=2)}  # an earlier attempt's counts: another digest
+    write(
+        frags / "w" / "survivors-3.json",
+        survivors_file(plan, 0, [rec("n", "behavioural")], {"counts": stale}),
+    )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
     results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
-    assert results["node"][1] == 2 and found == [] and info["malformed"] == 3
+    assert results["node"][1] == 2 and found == [] and info["malformed"] == 4
 
 
 def test_write_report_to_the_summary_and_the_json(tmp_path):
@@ -446,7 +452,9 @@ def test_merge_reports_expected_and_malformed(tmp_path):
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
     write(tmp_path / "shards" / "s" / "shard-0.json", frag)
-    write(tmp_path / "shards" / "s" / "survivors-0.json", survivors_file(plan, 0, [{"junk": 1}]))
+    write(
+        tmp_path / "shards" / "s" / "survivors-0.json", survivors_file(plan, 0, [{"junk": 1}], frag)
+    )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
     mutation.merge(tmp_path / "shards", pf, RUN, OK_NEEDS, "files", found, info)
@@ -569,22 +577,55 @@ def _selection(tmp_path, monkeypatch, args, test_text):
     return pdir
 
 
-def test_selected_tests_abstain_when_the_marker_expression_excludes_a_used_marker(
-    tmp_path, monkeypatch
-):
-    """#400 F3: a platform fake in a `process`-marked test is not run by the shard."""
-    marked = "import pytest\n@pytest.mark.process\ndef test_p(monkeypatch):\n    pass\n"
-    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process and not behaviour"], marked)
-    assert mutation.selected_tests(pdir) is None
-    plain = "def test_p(monkeypatch):\n    pass\n"
-    (tmp_path / "tests" / "node" / "test_a.py").write_text(plain)
-    assert mutation.selected_tests(pdir) == [
-        plain
-    ]  # no excluded marker used: the text is the evidence
-    (tmp_path / "tests" / "node" / "test_a.py").write_text(marked)
+def test_selected_tests_leave_out_the_tests_an_excluded_marker_removes(tmp_path, monkeypatch):
+    """#400 F3: a platform fake in a `process`-marked test is not run by the shard, and the
+    rest of the file still is."""
+    text = (
+        "import pytest\n"
+        "@pytest.mark.process\n"
+        "def test_p(monkeypatch):\n    fake_platform()\n\n"
+        "@pytest.mark.behaviour\nclass TestB:\n    def test_b(self):\n        other()\n\n"
+        "def test_kept():\n    kept()\n"
+    )
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process and not behaviour"], text)
+    got = "".join(mutation.selected_tests(pdir) or [])
+    assert "kept()" in got and "fake_platform" not in got and "other()" not in got
+    (tmp_path / "tests" / "node" / "test_a.py").write_text("pytestmark = pytest.mark.process\n")
+    assert mutation.selected_tests(pdir) == []  # the whole module is excluded
     (pdir / "pyproject.toml").write_text(
         (pdir / "pyproject.toml")
         .read_text()
         .replace('["-m", "not process and not behaviour"]', "[]")
     )
-    assert mutation.selected_tests(pdir) == [marked]  # no expression: nothing is excluded
+    assert mutation.selected_tests(pdir) == ["pytestmark = pytest.mark.process\n"]  # none excluded
+
+
+@pytest.mark.parametrize(
+    "applied",
+    [
+        "def test_a(request):\n    request.node.add_marker('process')\n",
+        "@pytest.mark.parametrize('x', [pytest.param(1, marks=pytest.mark.process)])\n"
+        "def test_a(x):\n    pass\n",
+    ],
+)
+def test_selected_tests_abstain_when_an_excluded_marker_is_applied_another_way(
+    tmp_path, monkeypatch, applied
+):
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], applied)
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_the_real_node_selection_is_readable_and_drops_the_process_tests(monkeypatch):
+    """#400 review: against the repository's own config, platform evidence must stay on."""
+    monkeypatch.chdir(mutation.HELPER.parents[2])
+    got = mutation.selected_tests(Path("node"))
+    assert got and not any("pytest.mark.process" in t for t in got)
+
+
+def test_a_report_of_an_earlier_attempt_is_not_this_runs(tmp_path, monkeypatch):
+    """#400 review: a re-run whose report finds nothing leaves no file of the first attempt."""
+    pf, cf, out = _report(tmp_path, monkeypatch, report=lambda *a: [])
+    out.parent.mkdir(parents=True)
+    out.write_text("{}")
+    assert mutation.run_report(0, pf, cf, out) == 0
+    assert not out.exists()

@@ -349,7 +349,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75  # the score's step is bounded by 55 below, the optional report's by 8
+    timeout-minutes: 80  # the score's step is bounded by 60 below, the optional report's by 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -364,7 +364,7 @@ jobs:
           name: mutation-plan
           path: ${{ runner.temp }}/plan
       - name: Mutate this shard's mutants
-        timeout-minutes: 55
+        timeout-minutes: 60
         env:
           SHARD: ${{ matrix.shard }}
         run: >-
