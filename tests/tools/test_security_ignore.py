@@ -267,6 +267,9 @@ def test_main_bandit_report_takes_the_exit_code(tmp_path):
     assert si.main(["bandit-report", clean, "1"]) == 1
     assert si.main(["bandit-report", clean, ""]) == 1
     assert si.main(["bandit-report", clean, "x"]) == 1
+    # str.isdigit() accepts these but int() raises: they take the same diagnostic path
+    assert si.main(["bandit-report", clean, "\u00b2"]) == 1
+    assert si.main(["bandit-report", clean, "\u0661"]) == 1
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])

@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         if args == ["lint"]:
             problems = lint()
         elif len(args) in (2, 3) and args[0] == "bandit-report":
-            if len(args) == 3 and not args[2].isdigit():
+            if len(args) == 3 and not (args[2].isascii() and args[2].isdigit()):
                 problems = [f"bandit-report: the exit code must be an integer, got {args[2]!r}"]
             else:
                 problems = bandit_report(Path(args[1]), int(args[2]) if len(args) == 3 else None)
