@@ -3005,8 +3005,8 @@ command output, and never just says "tests pass".
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
     program's behaviour, and the test run noticed.
-  - **A whole-run timeout fails the job** (the job's `timeout-minutes`). It never counts as a
-    pass.
+  - **A whole-run timeout fails the job** (the shard job's `timeout-minutes`, 60 per shard).
+    It never counts as a pass.
   - **The score must be ≥ 75 %.** The parser reads mutmut's CI statistics export. A missing,
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
@@ -3741,6 +3741,29 @@ command output, and never just says "tests pass".
   `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
   no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
   its notice.
+
+  **The survivor report** (#324, report only). Each shard's score step writes its counts and
+  they are uploaded first, under the job's own 60 minutes as before. The shard then reads the
+  clock: it keeps 5 minutes back for the upload and the job's closing steps and gives the
+  report step what is left, at most 4 minutes, as its timeout; with less than a minute left
+  the report and its upload are skipped. The report step lists and classifies the shard's
+  surviving mutants, may fail, and uploads them as a separate artifact. The `mutation` job
+  scores from the counts alone, as it did before the report. A separate job, `mutation-report`,
+  that the `ci` rollup does not need and that may fail, validates the counts again, reads the
+  reports from a directory of their own, and adds to the job summary a table of survivors by
+  class and the diffs of the first behavioural ones, and writes all of them as the
+  `mutation-survivors` JSON artifact. So nothing in the report can fail the score or take the
+  job past its 60 minutes; the shard report can hold the `mutation` job back by at most its
+  4 minutes and the upload's 2.
+  A report is accepted only for the execution whose counts it read. The report's time budget
+  decides whether it is published; the step's own timeout is what ends its work. The data can
+  be incomplete: a shard whose report step failed, was skipped or ran out of time, or a
+  survivor mutmut produced no diff for. A package whose records number fewer than its
+  validated survivors is named incomplete in the summary and the JSON; a survivor without a
+  diff is counted in `diff_unavailable`, for all packages together. Where a package's selected
+  tests give no usable platform evidence, the classifier keeps its conservative `behavioural`
+  class and the shard's log carries a warning; the summary does not name that package.
+  Scores use the validated shard counts only, never the report.
 
   CI runs on every pull request (`opened`, `synchronize`, `reopened`) and on every push to
   `main`, with one run per head: a newer push to the same pull request cancels its run in

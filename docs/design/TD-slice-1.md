@@ -1920,10 +1920,94 @@ A log line, one per request:
           capture) or sets `.platform`/`os.name`; and a `message-only` edit that also changes
           the indentation. `self` counts as a capture receiver because `capture.py` holds
           the only `problem` method.
-          It changes no score and no threshold. #324 is delivered in two PRs: this one, the
-          classifier, and a second that puts the classes in the job summary and the JSON
-          next to the shard fragments; nothing uses the classes until then. Tests:
-          `tests/tools/test_survivors.py`.
+          It changes no score and no threshold. #324 was delivered in two PRs: the classifier
+          (tests: `tests/tools/test_survivors.py`), and the report.
+        - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
+          counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
+          step of the same job (`--shard-report <k>`, `continue-on-error`) lists
+          and classifies the survivors, so the report can never fail the score or its
+          upload (F1). The shard job keeps its 60-minute limit and the score step has none of
+          its own, as before: the required deadline is unchanged. The report fits the time the
+          job leaves: a first step notes the job's end (now + 60 min), a budget step after the
+          counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and
+          outputs the rest, at most 4, which is the report step's `timeout-minutes` and, as an
+          epoch time, its `--job-end`; with under a minute the report and its upload are
+          skipped. The upload's limit is 2 minutes, so the optional steps end about 3
+          minutes before the job's limit (the job's own clock starts a little before the first
+          step's). They can hold the `mutation` job back by at most 6 minutes, never past the 60. The `mutation` job is as before the report (10
+          minutes, `--merge` with no report arguments). A separate job, `mutation-report`
+          (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
+          merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,
+          like a malformed report, can't change the verdict (F1, F2). The
+          report has one deadline: `SURVIVORS_BUDGET` (120 s) from its own start, or
+          `--job-end` (epoch seconds) if sooner. The deadline covers every package, the
+          `mutmut_shard.py survivors` process and the whole classification, the last item
+          included (F4), and the writing of the report: one finished after it is dropped
+          before it is published (F5). The budget decides publication; a long classification
+          or scan is ended by the step's timeout, not by the budget (F6). The
+          process is started in its own session and its whole group is killed at the deadline
+          (`uv run` leaves a child that would outlive the wrapper). For each package whose
+          counts show survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
+          each surviving mutant, what `mutmut show` prints), classifies each one against the
+          file's source and the tests the package's mutation run selects (its
+          `pytest_add_cli_args_test_selection` paths and the conftest.py files they load, less the
+          test functions the `-m` expression excludes. The expression is read only as terms
+          `not <marker>` joined by `and` (any other form, or more than one `-m`, makes the
+          report abstain, F7; so does any other option that can change the selection (`-k`,
+          `--deselect`, `--ignore`, the last-failed and stepwise modes: F5). A function named `test*` is left out when it, its class or
+          its module marks it so (a decorator, or `pytestmark` in the class or module body,
+          each local to its scope: F6); helpers, fixtures and import-time code stay, marked or
+          not, since the tests that run call them (F3); a dropped test leaves a `pass`, so a
+          class that held only such tests stays valid source (F4); a deselected test whose
+          name a kept test mentions (it calls or imports it) makes the report abstain, since
+          it still runs; a body that assigns `pytestmark` more than once, or somewhere the
+          walk doesn't read, and a deselected test whose default values or decorator arguments
+          call something (its definition has effects that survive deselection) make it abstain
+          (F3); a marker applied any other way, or a marker option other than a
+          single standalone `-m <expr>` or `--markexpr <expr>` (`-mexpr`, `--markexpr=expr`),
+          makes the report abstain (F9); with
+          no usable selection, the classifier keeps its conservative fallback and a `::warning::` says so), and writes
+          `survivors-<k>.json` (`seriatim-mutation-survivors-shard/1`, bound to the plan hash,
+          run and shard, and to the digest of the counts and the random `execution` token the
+          counts fragment of that execution carries: a rerun writes a new token, so an earlier
+          attempt's report left in its artifact is refused, F2; a fragment with no token, or a
+          report naming a shard with none, is refused too, F10), written whole under a
+          `.part` name and then renamed (F8), uploaded as `mutation-survivors-<k>` (that
+          file only). Its failure leaves no file and never a failed job. The helper's input file is
+          removed even if writing it fails (F7). The merge reads the
+          counts only from the shard artifacts, strictly as before, and the optional reports
+          from a directory of their own (`--survivors-in`, the download of
+          `mutation-survivors-*`), so a file in one can't change the other's validation (F2).
+          It reads those files if they came
+          (an unreadable or foreign one is counted as malformed, never a failure). A record
+          that is not one of its own shard's planned mutants, or repeats one, is counted as
+          malformed and dropped, and a package with more records than its shard's validated
+          `survived` count is dropped whole (F6). It then collects the
+          well-formed records and compares, per package, the records with the validated
+          `survived` count: a package whose number differs is named **Incomplete** in the
+          summary and in the JSON (`incomplete`), never reported as zero; malformed records
+          are counted and named (`malformed`); a record with an unknown class is counted as
+          `unclassified`; an empty diff is counted (`diff_unavailable`) and classes as
+          behavioural. When given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`) it
+          appends a table of counts per class and the diffs of the first behavioural
+          survivors, at most 40 and at most 256 KiB of UTF-8 (less if the summary already
+          holds much). Only the examples shrink to fit their budget: the counts table is kept when
+          they alone do not fit. GitHub rejects a summary over 1 MiB, so when the summary is
+          nearly full the whole append, the table and a newline for an unterminated last line
+          included, is left out with a warning, and the JSON is then the source of the counts
+          (F9). The text says when diffs are left out. When given `--survivors-out <file>` it writes all
+          of them as JSON (`seriatim-mutation-survivors/1`: counts, then survivors with
+          behavioural first, written whole under `.part` and renamed: the upload names the
+          final file only, F8), which the `mutation-report` job uploads as the `mutation-survivors`
+          artifact. The two outputs are written independently: one failing leaves the other.
+          Nothing here can change the score or the exit code: a helper failure, an unreadable
+          source, a malformed record, an unwritable file or a helper that runs out of budget
+          prints a `::warning::` and the gate goes on; the artifact upload is
+          `continue-on-error`. A diff-less survivor is counted in `diff_unavailable` (all packages
+          together); `incomplete` compares record counts only, and missing platform evidence is
+          a warning in the shard's log (F4). The JSON is written outside the fragments directory, so the next
+          merge never reads it as a shard report. Tests:
+          `tests/tools/test_survivor_report.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's

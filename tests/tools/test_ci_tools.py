@@ -131,6 +131,12 @@ def test_set_only_mutate():
         mutation.set_only_mutate(text + text, ["a.py"])
 
 
+def test_set_only_mutate_keeps_crlf():
+    text = '[tool.mutmut]\r\nonly_mutate = ["seriatim_node/*"]\r\nx = 1\r\n'
+    out = mutation.set_only_mutate(text, ["a.py"])
+    assert out == '[tool.mutmut]\r\nonly_mutate = ["a.py"]\r\nx = 1\r\n'
+
+
 def test_by_package():
     files = ["node/seriatim_node/a.py", "gateway/g/b.py", "node/seriatim_node/c.py"]
     assert mutation.by_package(files) == {

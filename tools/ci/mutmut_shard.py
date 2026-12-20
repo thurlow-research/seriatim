@@ -10,6 +10,10 @@ directory (node/), under the package's environment, by tools/ci/mutation.py only
                                         (in the changed-function scope, #240, the shard
                                         runs only its in-scope mutants; the rest stay
                                         unchecked and uncounted)
+    mutmut_shard.py survivors <shard.json>
+                                        print, as JSON, the shard's surviving mutants as
+                                        {name, file, diff}, the diff from mutmut's own
+                                        `show` (#324, report only)
 
 This is the only gate code that imports mutmut (pinned in uv.lock): `names` uses mutmut's own
 generator and naming, `stats` its own exit-code table, so a shard counts exactly as the
@@ -78,6 +82,27 @@ def stats(files: list[str], generated: list[str], wanted: list[str]) -> dict[str
     return out
 
 
+def survivors(files: list[str], wanted: list[str]) -> list[dict[str, str]]:
+    """The wanted mutants that survived, with mutmut's own diff of each (the text `mutmut show`
+    prints). A diff mutmut can't produce is empty: the classifier reads that as behavioural."""
+    from mutmut.mutation.diff_apply import get_diff_for_mutant
+    from mutmut.stats import status_by_exit_code
+
+    found: list[dict[str, str]] = []
+    keep = set(wanted)
+    for f in files:
+        meta = json.loads(Path("mutants", f"{f}.meta").read_text(encoding="utf-8"))
+        for n, code in sorted(meta["exit_code_by_key"].items()):
+            if n not in keep or status_by_exit_code[code] != "survived":
+                continue
+            try:
+                diff = get_diff_for_mutant(n, path=Path(f))
+            except Exception:  # noqa: BLE001 - report only: one bad diff must not hide the rest
+                diff = ""
+            found.append({"name": n, "file": f, "diff": diff})
+    return found
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[0] == "names":
         print(json.dumps(names(argv[1:])))
@@ -85,6 +110,10 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "stats":
         doc = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
         print(json.dumps(stats(doc["files"], doc["generated"], doc["wanted"])))
+        return 0
+    if len(argv) == 2 and argv[0] == "survivors":
+        doc = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        print(json.dumps(survivors(doc["files"], doc["wanted"])))
         return 0
     print(__doc__, file=sys.stderr)
     return 2
