@@ -847,7 +847,7 @@ As TD-slice-1 §8.7:
 - **S1 still passes.** Every TD-slice-1 ID still has a passing test (TD-slice-1 is
   `Enforced: yes`), including those whose tests Appendix B changes.
 - **Size.** Each PR in §9 passes the PR-size check on its own.
-- **Review.** An independent review of each PR's diff; findings are handled by severity (ADR-001 §10.1) and each is listed.
+- **Review.** An independent review of each PR's diff; findings are handled by severity ([ADR-001 §10.1](../adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start)) and each is listed.
 
 ### 8.2 The #96 scenarios
 

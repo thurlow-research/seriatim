@@ -29,4 +29,4 @@ TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>
 
 ## Review
 
-<!-- Every high or critical finding fixed and listed; each medium or low one filed as a follow-up and linked; every rejected one given with its reason (ADR-001 §10.1). -->
+<!-- Every verified finding this PR introduces fixed and listed, as ADR-001 §10.1 scopes it (https://github.com/thurlow-research/seriatim/blob/main/docs/adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start); each non-blocking finding linked to the follow-up the overseer filed; every rejected one given with its reason. -->

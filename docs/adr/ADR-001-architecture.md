@@ -794,9 +794,9 @@ The evidence is in [EVALUATION.md](../EVALUATION.md). In short:
 - **Gates.** CI is green, which includes coverage, mutation and the PPE. The PR quotes the
   coverage and mutation numbers.
 - **Review and approval.** An independent reviewer reviews the slice, and the maintainer
-  approves. Findings are handled by severity, as §10.1 says.
+  approves. Findings are handled as [§10.1](#101-finding-severity-follow-ups-and-the-slice-start) says.
 - **Slice start.** Before a slice's first issue (usually its TD PR), run the start-of-slice
-  steps in §10.1.
+  steps in [§10.1](#101-finding-severity-follow-ups-and-the-slice-start).
 - **Order.** Each slice leaves `main` releasable. A sidecar is useful on its own (S1 to S6)
   before the gateway exists (S7 to S10).
 
@@ -836,12 +836,14 @@ This is the one place the rule is written. Other documents link here and do not 
 The maintainer decided it on 2026-12-19 (#381).
 
 **Severity.** The reviewer gives every finding a severity, applying the floor below.
+Severity says how urgent a finding is. Whether it blocks the PR under review is a separate
+question, answered by the disposition rules after the table.
 
-| Severity | Handling |
+| Severity | Urgency |
 |---|---|
-| **High or critical** | Fixed as soon as possible, and never parked. In a PR under review, it is fixed in that PR. A follow-up at this severity is active (`needs-ai`, with `priority:high` or `priority:critical`) and goes ahead of other work. |
-| **Medium** | Bucketed: filed as a follow-up with `parked` and `priority:medium`, for the fix pass at the start of the next slice. The PR goes on to merge. |
-| **Low** | Backlog: filed as a follow-up with `parked` and `priority:low`. The PR goes on to merge. |
+| **High or critical** | Fixed as soon as possible, and never parked. A follow-up at this severity is active (`needs-ai`, with `priority:high` or `priority:critical`) and goes ahead of other work. |
+| **Medium** | Bucketed: a follow-up with `parked` and `priority:medium`, for the fix pass at the start of the next slice. |
+| **Low** | Backlog: a follow-up with `parked` and `priority:low`. |
 
 **Severity floor.** A finding that can fail in the unsafe direction is never low. Rate it
 at least medium, and high when the unsafe outcome is likely or serious. Judge the
@@ -851,23 +853,35 @@ is not (in S4c a false `red` is the unsafe direction, because `red` means the GP
 handed over); losing or destroying data; exposing a secret or an endpoint; silently
 dropping work.
 
-**Only high and critical findings block a PR.** A review that has only medium or low
-findings does not request changes and does not hold the merge. The author files each one
-as a follow-up, replies on the review thread with its link, and does not push another
-round for it. Each follow-up is filed with its severity label and a one-line reason for
-the severity.
+**Disposition: what blocks the PR under review.** The overseer's review policy (rules 5 and
+6) decides this, not the severity alone:
+- **A defect the PR introduces**, verified, goes back to the author at any severity in
+  review rounds 1 to 5. From round 6 on, the reviewer's confirmation rules apply, and an
+  unsafe-direction defect rated medium can still be deferred as a follow-up.
+- **A defect already in `main`** is never fixed in this PR. It becomes a follow-up at its
+  own severity, and a high or critical one is picked up at once as its own work.
+- **Any finding that does not block** is filed as a follow-up at its severity and does not
+  cause another push.
 
-**At the start of each slice**, before its first issue, in this order:
-1. **Fix pass over the bucketed mediums.** It is time-boxed to at most one working day.
-   Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
-   same PR where time allows. Anything left over waits for the next slice's pass.
-   Findings from the pass's own reviews follow the table above: a new medium or low waits,
-   and only a high or critical one is fixed at once.
+**Who files follow-ups.** The overseer does, before it approves. It files the issue, or
+reuses an open one, with `needs-ai`, `follow-up`, the `priority:` label and, for medium and
+low, `parked`, and a one-line reason for the severity. It then links the issue on the
+review thread and resolves the thread. The author does not file the same finding again, so
+an auto-merging PR cannot approve without its follow-ups recorded, and none is duplicated.
+
+**At the end of a slice and the start of the next**, in this order:
+1. **The outgoing slice's closing issue**, which comes before bucketed and backlog work.
 2. **Pattern check over the lows.** Look for lows that share a module or a root cause. A
    pattern of related lows becomes one medium (`parked`, `priority:medium`), which links
-   the lows and closes them as duplicates, and it joins the next pass.
-
-**A slice's closing issue** comes before bucketed and backlog work.
+   the lows and closes them as duplicates. It is made before the batch list below is
+   frozen, so it is in this pass.
+3. **Fix pass over the bucketed mediums,** including any new pattern medium. Freeze the
+   batch list, then work it. The pass is time-boxed to at most one working day.
+   Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
+   same PR where time allows. Anything left over waits for the next slice's pass.
+   Findings from the pass's own reviews follow the disposition rules above: a new medium
+   or low is filed and waits, and the batch list does not change.
+4. **The incoming slice's first issue** (usually its TD PR), only after the pass.
 
 **At release** (the end of each deliverable, D1 to D4), close every low that is still open
 as not planned, with a one-line reason.
