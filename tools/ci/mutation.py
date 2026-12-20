@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -588,10 +589,11 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     if not 0 <= index < len(shards):
         raise GateError(f"the plan has no shard {index}")
     counts: dict[str, dict[str, int]] = {}
+    survivors: list[dict[str, str]] = []
     for pkg, names in sorted(shards[index].items()):
         files: list[str] = plan["packages"][pkg]["files"]  # type: ignore[index]
         generated: list[str] = plan["packages"][pkg]["generated"]  # type: ignore[index]
-        counts[pkg] = shard_package(pkg, files, names, generated)
+        counts[pkg] = shard_package(pkg, files, names, generated, survivors)
     out.parent.mkdir(parents=True, exist_ok=True)
     fragment = {
         "schema": FRAGMENT_SCHEMA,
@@ -599,6 +601,7 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
         "run": plan["run"],
         "shard": index,
         "counts": counts,
+        "survivors": survivors,
     }
     out.write_text(json.dumps(fragment, sort_keys=True), encoding="utf-8")
     for pkg, c in counts.items():
@@ -608,11 +611,16 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
 
 
 def shard_package(
-    pkg: str, files: list[str], names: list[str], generated: list[str]
+    pkg: str,
+    files: list[str],
+    names: list[str],
+    generated: list[str],
+    found: list[dict[str, str]] | None = None,
 ) -> dict[str, int]:
     """Run mutmut on names (this shard's mutants of pkg) and count them. generated is every
     mutant the plan saw mutmut generate for files, in scope or not: mutmut's records must
-    hold exactly those."""
+    hold exactly those. found, when given, gets this shard's classified survivors (#324, report
+    only: a failure to list them warns and changes nothing else)."""
     pdir = Path(pkg)
     pyproject = pdir / "pyproject.toml"
     original = pyproject.read_bytes()
@@ -629,6 +637,8 @@ def shard_package(
                 json.dump({"files": files, "generated": generated, "wanted": names}, f)
             try:
                 counts = _helper(pdir, ["stats", f.name])
+                if found is not None and counts.get("survived"):  # type: ignore[union-attr]
+                    found.extend(shard_survivors(pdir, pkg, f.name))
             finally:
                 os.unlink(f.name)
     finally:
@@ -637,6 +647,42 @@ def shard_package(
     if counts["total"] != len(names):  # type: ignore[index]
         raise GateError(f"{pkg}/: counts cover {counts['total']} of {len(names)} mutants")  # type: ignore[index]
     return counts  # type: ignore[return-value]
+
+
+def survivor_classifier() -> object:
+    """tools/ci/survivors.py, loaded by path: the gate runs isolated (`python -I`), so its own
+    directory is not on sys.path."""
+    spec = importlib.util.spec_from_file_location("ci_survivors", HELPER.with_name("survivors.py"))
+    if spec is None or spec.loader is None:
+        raise GateError("tools/ci/survivors.py can't be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclass-free, but a module must be registered to import
+    spec.loader.exec_module(module)
+    return module
+
+
+def shard_survivors(pdir: Path, pkg: str, shard_file: str) -> list[dict[str, str]]:
+    """The surviving mutants of this shard, each with its class (#324). Report only: any
+    failure prints a warning and returns what was read, so the score never depends on it."""
+    try:
+        listed = _helper(pdir, ["survivors", shard_file])
+        if not isinstance(listed, list):
+            raise GateError("mutmut_shard.py survivors printed no list")
+        classifier = survivor_classifier()
+        tests = [p.read_text(encoding="utf-8") for p in sorted(Path("tests").rglob("*.py"))]
+        out: list[dict[str, str]] = []
+        for item in listed:
+            path = pdir / item["file"]
+            source = path.read_text(encoding="utf-8")
+            kind = classifier.classify(item["diff"], source, test_sources=tests)  # type: ignore[attr-defined]
+            out.append(
+                {"pkg": pkg, "file": item["file"], "name": item["name"], "class": kind,
+                 "diff": item["diff"]}
+            )  # fmt: skip
+        return out
+    except Exception as e:  # noqa: BLE001 - report only
+        print(f"::warning::survivor report for {pkg}/ unavailable ({type(e).__name__}: {e})")
+        return []
 
 
 def check_needs(needs: object, shards: int) -> None:
@@ -667,7 +713,12 @@ def same_run(planned: object, current: str) -> bool:
 
 
 def merge(
-    fragments: Path, plan_file: Path, run: str, needs: object, scope: str
+    fragments: Path,
+    plan_file: Path,
+    run: str,
+    needs: object,
+    scope: str,
+    survivors: list[dict[str, str]] | None = None,
 ) -> dict[str, tuple[float, int]]:
     plan = load_plan(plan_file)
     if plan["scope"] != scope:
@@ -709,12 +760,79 @@ def merge(
                 )
             for key in EXPECTED_KEYS:
                 totals[pkg][key] += c[key]
+        if survivors is not None:
+            survivors.extend(fragment_survivors(frag.get("survivors")))
     results = {}
     for pkg, t in totals.items():
         if t["total"] != plan["packages"][pkg]["mutants"]:  # type: ignore[index]
             raise GateError(f"{pkg}: the shards' counts don't add up to the plan")
         results[pkg] = score(t)
     return results
+
+
+SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
+SUMMARY_DIFFS = 40  # behavioural survivors shown in the job summary; the JSON holds them all
+
+
+def fragment_survivors(raw: object) -> list[dict[str, str]]:
+    """The well-formed survivor records of one fragment (#324). A fragment from before the
+    report, or a malformed record, adds none: the report never blocks the gate."""
+    if not isinstance(raw, list):
+        return []
+    return [
+        {k: r[k] for k in SURVIVOR_KEYS}
+        for r in raw
+        if isinstance(r, dict) and all(isinstance(r.get(k), str) for k in SURVIVOR_KEYS)
+    ]
+
+
+def survivor_report(survivors: list[dict[str, str]]) -> tuple[str, dict[str, object]]:
+    """(markdown for the job summary, the JSON document): counts per class, then the
+    behavioural survivors, which are the candidates for a new test (#324). Report only."""
+    classifier = survivor_classifier()
+    classes: tuple[str, ...] = classifier.CLASSES  # type: ignore[attr-defined]
+    order = {c: i for i, c in enumerate(classes)}
+    ranked = sorted(
+        survivors, key=lambda r: (order.get(r["class"], len(order)), r["pkg"], r["name"])
+    )
+    counts = {c: sum(1 for r in ranked if r["class"] == c) for c in classes}
+    lines = ["### Mutation survivors by class (report only; the score is unchanged)", ""]
+    lines += ["| class | survivors |", "| --- | ---: |"]
+    lines += [f"| {c} | {n} |" for c, n in counts.items()]
+    shown = [r for r in ranked if r["class"] == classes[0]]
+    if shown:
+        lines += [
+            "",
+            f"#### {classes[0]} survivors "
+            f"(showing {min(len(shown), SUMMARY_DIFFS)} of {len(shown)})",
+        ]
+        for r in shown[:SUMMARY_DIFFS]:
+            fence = "~~~~"  # a diff holding a code fence can't close this one early
+            lines += ["", f"`{r['name']}`", "", f"{fence}diff", r["diff"], fence]
+    doc: dict[str, object] = {
+        "schema": "seriatim-mutation-survivors/1",
+        "counts": counts,
+        "survivors": ranked,
+    }
+    return "\n".join(lines) + "\n", doc
+
+
+def write_survivor_report(
+    survivors: list[dict[str, str]], summary: Path | None, json_out: Path | None
+) -> None:
+    """Write the report where asked. Report only: no failure here changes the gate's result."""
+    if summary is None and json_out is None:
+        return
+    try:
+        text, doc = survivor_report(survivors)
+        if summary is not None:
+            with summary.open("a", encoding="utf-8") as f:
+                f.write(text)
+        if json_out is not None:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            json_out.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 - report only
+        print(f"::warning::survivor report not written ({type(e).__name__}: {e})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -730,6 +848,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--github-output", type=Path)
     ap.add_argument("--scope", choices=SCOPES, help="functions (pull requests) or files")
+    ap.add_argument("--summary", type=Path, help="append the survivor report here (--merge)")
+    ap.add_argument("--survivors-out", type=Path, help="write the survivor JSON here (--merge)")
     a = ap.parse_args(argv)
     try:
         if a.plan:
@@ -747,7 +867,9 @@ def main(argv: list[str] | None = None) -> int:
                 needs = json.loads(os.environ.get("NEEDS", ""))
             except ValueError:
                 raise GateError("NEEDS is not the jobs' results as JSON") from None
-            results = merge(a.merge, a.plan_file, a.run, needs, a.scope)
+            found: list[dict[str, str]] = []
+            results = merge(a.merge, a.plan_file, a.run, needs, a.scope, found)
+            write_survivor_report(found, a.summary, a.survivors_out)
             if not results:
                 print(NOTHING_CHANGED)
                 return 0

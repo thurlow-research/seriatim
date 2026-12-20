@@ -67,6 +67,7 @@ def fragment(plan: dict, k: int, per_pkg=None, run: str = RUN) -> dict:
         "run": run,
         "shard": k,
         "counts": c,
+        "survivors": [],
     }
 
 
@@ -333,7 +334,7 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     pf = write(tmp_path / "plan.json", plan)
     seen = []
 
-    def fake_package(pkg, files, ns, generated):
+    def fake_package(pkg, files, ns, generated, found=None):
         assert generated == sorted(names("n.x_f", 6))
         seen.append((pkg, files, ns))
         return counts(killed=len(ns), total=len(ns))

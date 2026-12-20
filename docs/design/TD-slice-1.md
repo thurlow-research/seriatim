@@ -1920,10 +1920,23 @@ A log line, one per request:
           capture) or sets `.platform`/`os.name`; and a `message-only` edit that also changes
           the indentation. `self` counts as a capture receiver because `capture.py` holds
           the only `problem` method.
-          It changes no score and no threshold. #324 is delivered in two PRs: this one, the
-          classifier, and a second that puts the classes in the job summary and the JSON
-          next to the shard fragments; nothing uses the classes until then. Tests:
-          `tests/tools/test_survivors.py`.
+          It changes no score and no threshold. #324 was delivered in two PRs: the classifier
+          (tests: `tests/tools/test_survivors.py`), and the report.
+        - **Survivor report (#324 part 2, report only).** In a shard that has survivors,
+          `mutmut_shard.py survivors` prints each surviving mutant of the shard with mutmut's
+          own diff (what `mutmut show` prints), and `mutation.py` classifies each one against
+          the file's source and the text of every file under `tests/`, then stores the list in
+          that shard's fragment (`survivors`; no schema change, since the merge reads only the
+          keys it knows). The merge collects the well-formed records of every fragment and,
+          when given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`), appends a table
+          of counts per class and the diffs of the first 40 behavioural survivors, and, when
+          given `--survivors-out <file>`, writes all of them as JSON
+          (`seriatim-mutation-survivors/1`: counts, then survivors with behavioural first),
+          which the `mutation` job uploads as the `mutation-survivors` artifact. Nothing here
+          can change the score or the exit code: a helper failure, an unreadable source, a
+          malformed record or an unwritable file prints a `::warning::` and the gate goes on.
+          The JSON is written outside the fragments directory, so the next merge never
+          reads it as a shard report. Tests: `tests/tools/test_survivor_report.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
