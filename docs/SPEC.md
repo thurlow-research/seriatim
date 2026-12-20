@@ -3739,9 +3739,18 @@ command output, and never just says "tests pass".
     old path's entries, and the change's own baseline must carry them to the new path
     (`--write-baseline`): they may move, never grow. A rewrite Git shows as a delete and an
     add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
-    `match=` is excused only by a plain, non-empty literal (anchors and escaped punctuation
-    allowed; a class or escape such as `\d` is not a literal) that appears in a non-comment
-    line the change adds to a file the test names. A bare `quality-ok` marker is an error wherever it
+    `match=` is excused only by a plain, non-empty literal (optional `^`/`$` anchors and
+    backslash-escaped punctuation; a dot, class, group, quantifier or an escape such as `\d`
+    makes it a regex, not a literal) that one non-comment line the change adds contains, in a
+    file the test refers to: one it imports, or names in a dotted string passed to a call such
+    as a patch target. A mention of a file's name in a comment or an unrelated import does not
+    refer to it. A finding that spans lines (a wording assert written over several lines) is
+    keyed on all its lines. An alias of `pytest.raises`, `warns` or `unittest.mock.patch`
+    counts as the original, as a bare name, in the scope that imports it. An `is None` check
+    joined by `and` still guards a raise. The command reads each test file from the `--head`
+    commit, not from the checkout. The always-run baseline test requires every baseline
+    entry to match the tree exactly, and lets a finding stand outside the baseline only when
+    the code excuses it. A bare `quality-ok` marker is an error wherever it
     stands, and only a real comment counts. The type check of test files and the 3-run flake
     guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
