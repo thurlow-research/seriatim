@@ -123,14 +123,21 @@ def test_the_baseline_allows_existing_findings_and_fails_new_ones(tmp_path, monk
 
 
 def test_the_committed_baseline_is_exactly_todays_findings():
-    total: tq.Counter[str] = tq.Counter()
-    for path in tq.test_files():
-        counts, errors = tq.findings(path, tq.read(path))
-        assert errors == []
-        total.update(counts)
+    total = tq.scan_tree()
+    assert json.loads(tq.BASELINE.read_text()) == dict(total)
     baseline = json.loads(tq.BASELINE.read_text())
-    assert baseline == dict(total)
+    assert tq.snapshot_drift(baseline, total, tq.scan_tree(tq.code_text())) == []
     assert tq.check(tq.test_files(), {}, baseline) == []
+
+
+def test_the_snapshot_allows_a_match_the_code_excuses_but_not_a_stale_entry():
+    base = {"t.py::W1::a": 1}
+    one, none = tq.Counter({"t.py::W1::a": 1}), tq.Counter()
+    extra = tq.Counter({"t.py::W1::a": 1, "t.py::W1::match='x y'": 1})
+    assert tq.snapshot_drift(base, extra, one) == []  # the extra finding is excused by code
+    assert tq.snapshot_drift(base, extra, extra) != []  # not excused: a new finding
+    assert tq.snapshot_drift(base, none, none) != []  # stale entry
+    assert tq.snapshot_drift(base, tq.Counter({"t.py::W1::a": 2}), one) != []  # count drift
 
 
 def git(cwd, *args):
@@ -270,11 +277,20 @@ def test_wording_matches_only_the_code_the_test_names(tmp_path, monkeypatch):
     added = {"pkg/other.py": "raise E('bad value')", "pkg/mod.py": "raise E('else')"}
     want = "raise E('else')"  # quality-ok: source text, not a message #325
     assert tq.added_for("import pkg.mod\n", added) == want
-    assert tq.added_for("nothing here\n", added) == ""
+    assert tq.added_for("x = 1\n", added) == ""
     want = "raise E('bad value')"  # quality-ok: source text, not a message #325
     assert tq.added_for("from pkg import other\n", added) == want
+    assert tq.added_for("from pkg.other import f\n", added) == want
+    assert tq.added_for("def test_a():\n    patch('pkg.other.f')\n", added) == want
     init = {"pkg/sub/__init__.py": "x = 'init'"}
     assert tq.added_for("import sub\n", init) == "x = 'init'"
+
+
+def test_a_mention_of_a_files_name_does_not_name_the_file():
+    added = {"second/mod.py": "raise E('x')"}
+    assert tq.added_for("import first.mod\n", added) == ""
+    assert tq.added_for("# the mod module\nx = 'mod'\nmod = 1\n", added) == ""
+    assert tq.added_for("from first import mod\n", added) == ""
 
 
 def test_added_code_keeps_plus_lines_skips_comments_and_headers(tmp_path, monkeypatch):
@@ -445,3 +461,88 @@ def test_main_reads_the_baseline_at_the_merge_base_and_the_head_baseline(tmp_pat
     )
     git(tmp_path, "commit", "-qam", "move the baseline")
     assert tq.main(["--base", base, "--head", git(tmp_path, "rev-parse", "HEAD")]) == 0
+
+
+def test_a_regex_is_not_a_literal_even_when_its_text_is_in_the_code():
+    assert rules(raises_with("a.b"), "x = 'a.b'") == ["W1"]
+    assert rules(raises_with(r"a\.b"), "x = 'a.b'") == []
+    assert rules(raises_with(r"cost \$5"), "x = 'cost $5'") == []
+    assert rules(raises_with(r"\$"), "x = 5") == ["W1"]
+    assert rules(raises_with("a(b)"), "x = 'a(b)'") == ["W1"]
+
+
+def test_a_literal_split_over_two_added_lines_is_not_excused():
+    assert rules(raises_with("first\nsecond"), "first\nsecond") == ["W1"]
+    assert rules(raises_with("first"), "x = 'first'\ny = 2") == []
+
+
+MULTILINE = "def test_a():\n    assert (\n        result ==\n        {!r}\n    )\n"
+
+
+def test_a_changed_continuation_line_changes_the_key():
+    old, _ = tq.findings("t.py", MULTILINE.format("the old wording here"))
+    new, _ = tq.findings("t.py", MULTILINE.format("the new wording here"))
+    assert set(old) != set(new)
+    assert len(old) == 1 and "result ==" in next(iter(old))
+
+
+def test_an_imported_alias_of_patch_is_a_patch():
+    head = "from unittest.mock import patch as mock_patch\n"
+    assert rules(head + "def test_a():\n    mock_patch('pkg._hidden')\n") == ["P1"]
+    assert rules(head + "def test_a():\n    mock_patch.object(o, '_hidden')\n") == ["P1"]
+    assert rules(head + "def test_a():\n    mock_patch('pkg.shown')\n") == []
+    assert rules("def test_a():\n    mock_patch('pkg._hidden')\n") == []  # not imported
+
+
+def test_a_conjunction_with_an_is_none_check_still_guards_the_raise():
+    both = "def helper(x, y):\n    if x is None and y:\n        raise RuntimeError()\n"
+    nested = "def helper(x, y):\n    if y and (x is None and y):\n        raise RuntimeError()\n"
+    either = "def helper(x, y):\n    if x is None or y:\n        raise RuntimeError()\n"
+    assert rules(both) == ["S1"]
+    assert rules(nested) == ["S1"]
+    assert rules(either) == []  # an `or` does not need the None check
+
+
+def test_an_alias_binds_in_its_scope_and_only_as_a_bare_name():
+    src = (
+        "def test_a():\n    from pytest import raises as check\n"
+        "    with check(E, match='expected detail'):\n        f()\n"
+        "def test_b():\n    client.check('record', match='preferred category')\n"
+        "    check('record', match='other category')\n"
+    )
+    assert [(ln, r) for ln, r in tq.scan(src)] == [(3, "W1")]
+    top = "from pytest import raises as check\ndef test_b():\n    check(E, match='some detail')\n"
+    assert rules(top) == ["W1"]
+
+
+def test_a_starred_argument_shifts_the_private_name_lookup():
+    star = "def test_a():\n    setattr(*args, '_hidden')\n"
+    assert rules(star) == []
+    assert rules("def test_a():\n    setattr(obj, '_hidden', *rest)\n") == ["P1"]
+    assert rules("def test_a():\n    setattr(*args, name='_hidden')\n") == ["P1"]
+
+
+def test_the_command_reads_the_head_commit_not_the_checkout(tmp_path, monkeypatch, capsys):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/old.py").write_text("x = 1\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "tests/new.py").write_text(WORDING_EQ)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "change")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "checkout", "-q", base)  # a different tree: the new file is not there
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "none.json")
+    assert tq.main(["--base", base, "--head", head]) == 1
+    assert "tests/new.py" in capsys.readouterr().out
+    git(tmp_path, "checkout", "-q", head)
+    (tmp_path / "tests/new.py").write_text("x = 1\n")  # the checkout differs from the head
+    assert tq.main(["--base", base, "--head", head]) == 1
+
+
+def test_the_baseline_path_is_resolved_like_the_root():
+    assert tq.BASELINE == tq.BASELINE.resolve()
+    assert tq.BASELINE.relative_to(tq.ROOT).as_posix() == "tools/ci/test_quality_baseline.json"
