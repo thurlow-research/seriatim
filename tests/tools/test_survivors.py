@@ -400,9 +400,27 @@ def test_other_shapes_are_unreadable_or_behavioural():  # coverage of the guards
         ("    c.problem()", "    c.problem(1)"),
     ):
         assert not survivors.message_only(old, new), old
-    assert survivors.message_only('    c.problem("a")', '    c.problem("b")')
+    assert survivors.message_only('    c.problem("w", "a")', '    c.problem("w", "b")')
     assert not survivors._whole_statement("def (:", "x")
     assert not survivors._whole_statement("x = 1\n", "y")
     assert survivors.platform_is_faked(["sys.platform = 'win32'"])
     assert survivors.platform_is_faked(['monkeypatch.setattr("a.sys.platform", "x")'])
     assert not survivors.platform_is_faked(["x.y = 1", 'setattr(a, "b", c)'])
+
+
+def test_module_replacement_and_unpacked_fakes_abstain():  # self-review
+    for text in (
+        'monkeypatch.setattr(host_module, "sys", SimpleNamespace(platform="win32"))',
+        'sys.platform, os.name = "win32", "nt"',
+        'with patch("app.sys") as fake_sys:\n    fake_sys.platform = "win32"',
+        'sys.platform: str = "win32"',
+        'patch.dict(sys.__dict__, {"platform": "win32"})',
+        'monkeypatch.setitem(os.__dict__, "name", "nt")',
+    ):
+        assert survivors.platform_is_faked([text]), text
+    assert not survivors.platform_is_faked(["x.name = 1\nprint(sys.platform)\n"])
+
+
+def test_a_bare_precision_conversion_is_a_conversion():  # self-review
+    d = diff('    log.info("n=%.d", x)', '    log.info("N=%.D", x)')
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL

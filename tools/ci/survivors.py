@@ -31,8 +31,7 @@ HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 _PLATFORM_NAMES = {("sys", "platform"), ("os", "name")}
 
 
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-HUNK_RE = _HUNK_RE
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FILE_HEADERS = ("--- ", "+++ ", "diff ", "index ")
 
 
@@ -54,7 +53,7 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
     seen_hunk = False
     while i < len(lines):
         raw = lines[i]
-        m = _HUNK_RE.match(raw)
+        m = HUNK_RE.match(raw)
         if m is None:
             if not seen_hunk and raw.startswith(_FILE_HEADERS):
                 i += 1
@@ -182,7 +181,7 @@ def _read(line: str) -> tuple[str, ast.expr | None, bool] | None:
             if blanked is not None:
                 message = keyed[0].value
                 keyed[0].value = blanked
-        elif args:
+        elif len(args) > 1 or (args and any(k.arg == "where" for k in call.keywords)):
             at = 1 if len(args) > 1 else 0
             blanked = _blank(args[at])
             if blanked is not None:
@@ -198,7 +197,7 @@ def _read(line: str) -> tuple[str, ast.expr | None, bool] | None:
     return ast.dump(tree), message, formats
 
 
-_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[a-zA-Z%]")
+_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*)?)?[hlL]?[a-zA-Z%]")
 
 
 def _conversions(message: ast.expr | None) -> list[str]:
@@ -276,18 +275,41 @@ def _lines(source: str) -> list[str]:
     return re.split(r"\r\n|\r|\n", source)
 
 
-_FAKE_CALLS = {"setattr", "patch", "object", "setitem", "setenv"}
-_FAKE_PAIRS = {("sys", "platform"), ("os", "name")}
+_FAKE_CALLS = {"setattr", "patch", "object", "dict", "setitem"}
+_FAKE_PAIRS = _PLATFORM_NAMES
+
+
+def _targets(node: ast.stmt) -> list[ast.expr]:
+    """Every assignment target of the statement, tuples and lists unpacked."""
+    if isinstance(node, ast.Assign):
+        found = list(node.targets)
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        found = [node.target]
+    else:
+        return []
+    out: list[ast.expr] = []
+    while found:
+        t = found.pop()
+        if isinstance(t, (ast.Tuple, ast.List)):
+            found.extend(t.elts)
+        else:
+            out.append(t)
+    return out
 
 
 def _faked_in(tree: ast.AST) -> bool:
+    """Does the parsed test replace ``sys.platform``, ``os.name`` or the module holding one?
+
+    Conservative: an assignment to any ``.platform``, a ``setattr``/``patch``/``object``/
+    ``dict``/``setitem`` call that names the pair, the module (``"sys"``, ``"a.sys"``) or its
+    ``__dict__``.
+    """
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if (
-                    isinstance(t, ast.Attribute)
-                    and isinstance(t.value, ast.Name)
-                    and (t.value.id, t.attr) in _FAKE_PAIRS
+        if isinstance(node, ast.stmt):
+            for t in _targets(node):
+                if isinstance(t, ast.Attribute) and (
+                    t.attr == "platform"
+                    or (t.attr == "name" and isinstance(t.value, ast.Name) and t.value.id == "os")
                 ):
                     return True
         if not isinstance(node, ast.Call) or _last(node.func) not in _FAKE_CALLS:
@@ -298,7 +320,16 @@ def _faked_in(tree: ast.AST) -> bool:
             v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str)
         }
         for text in texts:
+            if text.rsplit(".", 1)[-1] in {"sys", "os"}:
+                return True
             if any(text == f"{a}.{b}" or text.endswith(f".{a}.{b}") for a, b in _FAKE_PAIRS):
+                return True
+        for v in values:
+            if (
+                isinstance(v, ast.Attribute)
+                and v.attr == "__dict__"
+                and _last(v.value) in {"sys", "os"}
+            ):
                 return True
         if any(a in names | texts and b in texts for a, b in _FAKE_PAIRS):
             return True

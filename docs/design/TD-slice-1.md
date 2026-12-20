@@ -1891,11 +1891,13 @@ A log line, one per request:
           shares its line with the test, and counting a decorator on the branch's first
           statement; found by text on the parser's own line numbering, because mutmut's
           hunk numbers count from the function's start; and only when the tests' text was
-          supplied and none of it fakes the platform: a `setattr`, `patch` or `patch.object`
-          call that names `sys.platform` or `os.name`, as one string or as the module and
-          the attribute, positionally or by keyword, across lines, or an assignment, found in
-          the parsed test, so a type annotation or a read is not a fake; a test text that does
-          not parse counts as a fake. A faked branch can hold a real test gap; with no test
+          supplied and none of it fakes the platform: a `setattr`, `patch`, `patch.object`,
+          `patch.dict` or `setitem` call that names `sys.platform` or `os.name` (one string,
+          or the module and the attribute, positionally or by keyword, across lines), the
+          module itself (`"sys"`, `"app.sys"`) or its `__dict__`, or an assignment to any
+          `.platform` (or `os.name`), unpacked or annotated, found in the parsed test, so a
+          type annotation or a read is not a fake; a test text that does not parse counts as
+          a fake. A faked branch can hold a real test gap; with no test
           text the class abstains)
           or `behavioural` (everything else, including any diff it can't read: more than one
           line, a hunk that does not match its header's counts or has lines outside a hunk
