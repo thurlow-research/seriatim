@@ -741,3 +741,131 @@ def test_decorators_and_defaults_run_outside_the_function_that_shadows_an_alias(
     assert rules(head + '@mp("pkg._x")\ndef test_a(mp):\n    pass\n') == ["P1"]
     cls = head + 'def test_a():\n    class C:\n        mp = 1\n    mp("pkg._x")\n'
     assert rules(cls) == ["P1"]  # a nested class's name does not hide the alias
+
+
+def test_a_class_import_and_a_rebinding_do_not_make_a_raiser_and_attributes_are_not_raisers():
+    """#391 F7: an alias imported in a class does not reach module-level calls or methods; a
+    name the function rebinds is not the alias; `client.warns(match=...)` is not pytest."""
+    leak = "class C:\n    from pytest import raises as check\n\ncheck(match='some detail')\n"
+    assert rules(leak) == []
+    method = (
+        "class C:\n    from pytest import raises as check\n\n"
+        "    def test_a(self):\n        check(match='x y')\n"
+    )
+    assert rules(method) == []
+    body = (
+        "class C:\n    from pytest import raises as check\n"
+        "    with check(E, match='x y'):\n        pass\n"
+    )
+    assert rules(body) == ["W1"]
+    rebound = (
+        "def test_a():\n    from pytest import raises as check\n    check = other\n"
+        "    check(match='detail')\n"
+    )
+    assert rules(rebound) == []
+    assert rules("def test_a():\n    client.warns(match='preferred category')\n") == []
+    assert rules("import pytest as pt\n\ndef test_a():\n    pt.raises(E, match='x y')\n") == ["W1"]
+    assert rules("from pytest import raises\n\ndef test_a():\n    raises(E, match='x y')\n") == [
+        "W1"
+    ]
+
+
+def test_a_module_alias_of_mock_patches_like_mock():
+    """#391 F8."""
+    for imp in ("import unittest.mock as mm\n", "from unittest import mock as mm\n"):
+        assert rules(imp + "def test_a():\n    mm.patch.object(obj, '_detail')\n") == ["P1"]
+        assert rules(imp + "def test_a():\n    mm.patch('pkg._detail')\n") == ["P1"]
+    other = "def test_a():\n    mm.patch.object(obj, '_detail')\n"
+    assert rules(other) == []  # `mm` is not imported as the mock module
+
+
+def test_a_marker_on_the_match_keyword_covers_a_value_on_the_next_line():
+    """#391 F9: the finding starts at the keyword."""
+    src = (
+        "def test_a():\n    with pytest.raises(E,\n"
+        "        match=  # quality-ok: deliberate wording #325\n"
+        "        'some detail'):\n        pass\n"
+    )
+    counts, errors = tq.findings("t.py", src)
+    assert not counts and not errors
+
+
+def test_a_changed_source_path_with_a_space_is_read(tmp_path, monkeypatch):
+    """#391 F3: Git ends a `+++` header of such a path with a tab."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/odd name.py").write_text("x = 1\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "a")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "pkg/odd name.py").write_text("x = 1\ny = 'detail here'\n")
+    git(tmp_path, "commit", "-qam", "b")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.added_code(base, head) == {"pkg/odd name.py": "y = 'detail here'"}
+
+
+def test_package_paths_come_from_the_head_tree_not_the_checkout(tmp_path, monkeypatch):
+    """#391 F4: with `inits` the markers are the head's, whatever is checked out."""
+    monkeypatch.setattr(tq, "ROOT", tmp_path)  # no __init__.py on disk
+    added = {"project/pkg/mod.py": "x = 'tested wording'"}
+    src = "import pkg.mod\n"
+    assert tq.added_for(src, added, {"project/pkg"}) != ""
+    assert tq.added_for(src, added, set()) == ""
+    assert tq.head_inits  # exercised by the CLI test below
+
+
+def test_head_inits_lists_the_head_packages(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "a/b").mkdir(parents=True)
+    (tmp_path / "a/__init__.py").write_text("")
+    (tmp_path / "a/b/__init__.py").write_text("")
+    (tmp_path / "a/c.py").write_text("")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "x")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.head_inits("HEAD") == {"a", "a/b"}
+
+
+def test_refresh_refuses_a_checkout_that_is_not_the_head(tmp_path, monkeypatch, capsys):
+    """#391 F5: the scan reads the working tree, so it must be the head."""
+    base = make_repo(tmp_path)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
+    (tmp_path / "tools/ci").mkdir(parents=True, exist_ok=True)
+    tq.BASELINE.write_text("{}\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "baseline")
+    mid = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "x.txt").write_text("1")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "later")
+    assert tq.main(["--refresh-baseline", "--base", mid, "--head", mid]) == 1
+    assert "check out --head" in capsys.readouterr().out
+    assert base
+
+
+def test_the_snapshot_keeps_the_per_test_module_filter(tmp_path, monkeypatch):
+    """#391 F6: wording found only in a file the test never refers to excuses nothing."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    (tmp_path / "pkg/m.py").write_text('raise ValueError("bad value")\n')
+    (tmp_path / "tests/t.py").write_text("import other\n" + MATCH)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "x")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.tree_drift({}) != []
+    (tmp_path / "tests/t.py").write_text("from pkg import m\n" + MATCH)
+    assert tq.tree_drift({}) == []
+
+
+def test_a_methods_decorator_and_default_see_the_class_aliases():
+    """Self-review: a method's header runs in the class body; its body does not."""
+    src = (
+        "class TestX:\n    from unittest.mock import patch as p\n"
+        "    from pytest import raises as r\n"
+        "    @p('pkg._a')\n    def test_a(self, x=r(E, match='a b')):\n        p('pkg._c')\n"
+    )
+    assert rules(src) == ["P1", "W1"]

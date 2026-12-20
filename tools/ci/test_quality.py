@@ -82,7 +82,8 @@ def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = f
     """True when a patch call names a private attribute, bound by each API's own signature:
     patch(target, ...), patch.object(target, attribute, ...), setattr(obj, name, value) and
     monkeypatch.setattr(target, name, value) (whose target may be a dotted string).
-    `patch_aliases` are the names `unittest.mock.patch` is imported under in scope."""
+    `patch_aliases` are the names `unittest.mock.patch` is imported under in scope, and
+    `@name` for each name the `unittest.mock` module is imported under."""
     func = call.func
     fn = _name(func)
 
@@ -94,7 +95,10 @@ def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = f
         return (
             isinstance(node, ast.Attribute)
             and node.attr == "patch"
-            and _dotted(node.value) in ("mock", "unittest.mock")
+            and (
+                _dotted(node.value) in ("mock", "unittest.mock")
+                or (isinstance(node.value, ast.Name) and f"@{node.value.id}" in patch_aliases)
+            )
         )
 
     if is_patch(func):
@@ -219,25 +223,44 @@ def normalize(source: str) -> str:
     return source.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _scope_aliases(scope: ast.AST) -> tuple[set[str], set[str]]:
-    """The names `pytest.raises`/`warns` and `unittest.mock.patch` are imported under
-    (`from pytest import raises as r`) in a scope's own body, not in a function nested in it."""
+def _scope_aliases(scope: ast.AST) -> tuple[frozenset[str], frozenset[str]]:
+    """The names `pytest.raises`/`warns` and `unittest.mock.patch` are bound to by imports in
+    a scope's own body (a module, function or class), not by a function or class nested in it.
+    `@name` stands for a name a whole module is imported under (`import pytest as pt`,
+    `import unittest.mock as mm`, `from unittest import mock as mm`)."""
     raisers: set[str] = set()
     patchers: set[str] = set()
-    for n in _own_nodes(scope):
-        if isinstance(n, ast.ImportFrom):
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        n = stack.pop()
+        if isinstance(n, ast.Import):
             for a in n.names:
-                if a.asname and n.module == "pytest" and a.name in ("raises", "warns"):
-                    raisers.add(a.asname)
-                if a.asname and n.module == "unittest.mock" and a.name == "patch":
-                    patchers.add(a.asname)
-    return raisers, patchers
+                if a.asname and a.name == "pytest":
+                    raisers.add(f"@{a.asname}")
+                if a.asname and a.name == "unittest.mock":
+                    patchers.add(f"@{a.asname}")
+        elif isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                if n.module == "pytest" and a.name in ("raises", "warns"):
+                    raisers.add(a.asname or a.name)
+                if n.module == "unittest.mock" and a.name == "patch":
+                    patchers.add(a.asname or a.name)
+                if n.module == "unittest" and a.name == "mock" and a.asname:
+                    patchers.add(f"@{a.asname}")
+        if not isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
+            stack.extend(ast.iter_child_nodes(n))
+    return frozenset(raisers), frozenset(patchers)
 
 
-def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+def _without(aliases: frozenset[str] | set[str], names: set[str]) -> frozenset[str]:
+    """The aliases whose bound name is not in `names` (an `@name` module alias binds `name`)."""
+    return frozenset(a for a in aliases if a.removeprefix("@") not in names)
+
+
+def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef, imports: bool = True) -> set[str]:
     """The names a function binds itself: its parameters, and what its own body assigns,
-    imports or defines (not what a nested class, comprehension or function binds). They
-    shadow an outer alias of the same name."""
+    defines and (with `imports`) imports (not what a nested class, comprehension or function
+    binds). They shadow an outer alias of the same name."""
     a = fn.args
     names = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x}
     scopes = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -251,7 +274,7 @@ def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
             continue
         elif isinstance(n, (ast.Lambda, *scopes)):
             continue
-        elif isinstance(n, ast.Import | ast.ImportFrom):
+        elif imports and isinstance(n, ast.Import | ast.ImportFrom):
             names.update((x.asname or x.name).split(".")[0] for x in n.names)
         stack.extend(ast.iter_child_nodes(n))
     return names
@@ -264,39 +287,57 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
     name: `client.check(...)` is not `check`."""
     tree = ast.parse(normalize(source))
     found: list[tuple[int, str, int, str]] = []
-    stack: list[tuple[ast.AST, frozenset[str], frozenset[str], str]] = [
-        (tree, frozenset(), frozenset(), "")
+    Scope = tuple[frozenset[str], frozenset[str]]
+    stack: list[tuple[ast.AST, frozenset[str], frozenset[str], str, Scope | None]] = [
+        (tree, frozenset(), frozenset(), "", None)
     ]
     while stack:
-        node, raisers, patchers, owner = stack.pop()
-        outer = (raisers, patchers)  # decorators, defaults and annotations run out here
+        node, raisers, patchers, owner, header_scope = stack.pop()
+        # decorators, defaults and annotations run outside the function: in the enclosing scope
+        # (a method's, the class body's)
+        outer = header_scope or (raisers, patchers)
         if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef):
             r, p = _scope_aliases(node)
-            if not isinstance(node, ast.Module):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 hidden = _bound(node)
-                raisers, patchers = raisers - hidden, patchers - hidden
+                raisers, patchers = _without(raisers, hidden), _without(patchers, hidden)
+                # an import the function also rebinds is not the alias at the call
+                rebound = _bound(node, imports=False)
+                r, p = _without(r, rebound), _without(p, rebound)
             raisers, patchers = raisers | r, patchers | p
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             owner = f"{owner}.{node.name}" if owner else node.name
         header: list[ast.AST] = []
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             header = [*node.decorator_list, node.args, *([node.returns] if node.returns else [])]
+        class_r, class_p = (
+            _scope_aliases(node) if isinstance(node, ast.ClassDef) else (frozenset(), frozenset())
+        )
         for child in ast.iter_child_nodes(node):
             inner = not any(child is h for h in header)
-            stack.append((child, *((raisers, patchers) if inner else outer), owner))
+            scope = (raisers, patchers) if inner else outer
+            class_scope = (scope[0] | class_r, scope[1] | class_p)
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                # a class body sees its own imports, and so do a method's header and a nested
+                # class's header; the method's body does not
+                stack.append((child, *scope, owner, class_scope))
+            else:
+                stack.append((child, *class_scope, owner, None))
         if isinstance(node, ast.Call):
             if _private_target(node, patchers):
                 found.append((node.lineno, "P1", node.end_lineno or node.lineno, owner))
             if _name(node.func) == "__new__":
                 found.append((node.lineno, "N1", node.lineno, owner))
-            is_raiser = _name(node.func) in ("raises", "warns") or (
-                isinstance(node.func, ast.Name) and node.func.id in raisers
+            f = node.func
+            is_raiser = (isinstance(f, ast.Name) and f.id in raisers) or (
+                isinstance(f, ast.Attribute)
+                and f.attr in ("raises", "warns")
+                and isinstance(f.value, ast.Name)
+                and (f.value.id == "pytest" or f"@{f.value.id}" in raisers)
             )
             for kw in node.keywords:
                 if kw.arg == "match" and is_raiser and not _match_ok(kw, added):
-                    found.append(
-                        (kw.value.lineno, "W1", kw.value.end_lineno or kw.value.lineno, owner)
-                    )
+                    found.append((kw.lineno, "W1", kw.end_lineno or kw.lineno, owner))
         elif isinstance(node, ast.Assert):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare) and _wording(sub):
@@ -435,9 +476,9 @@ def added_code(
             in_hunk, current = False, None
         elif not in_hunk and ln.startswith("+++ "):
             # a deleted file adds nothing (and has no head version to read)
-            current = (
-                None if ln[4:] == "/dev/null" else files.setdefault(ln[4:].removeprefix("b/"), {})
-            )
+            # Git ends the header of a path with a space in it with a tab
+            name = ln[4:].removesuffix("\t")
+            current = None if name == "/dev/null" else files.setdefault(name.removeprefix("b/"), {})
         elif ln.startswith("@@"):
             in_hunk = True
             m = HUNK_NEW_RE.match(ln)
@@ -471,18 +512,22 @@ def _references(source: str) -> set[tuple[str, ...]]:
     return refs
 
 
-def _module_paths(path: str) -> list[tuple[str, ...]]:
+def _module_paths(path: str, inits: set[str] | None = None) -> list[tuple[str, ...]]:
     """The dotted module paths a file can be imported by: through its package directories
     (each holding an `__init__.py`, so `node/seriatim_node/a.py` is `seriatim_node.a`), and
     from the repository root (a namespace package, `pkg/mod.py` is `pkg.mod`). A package's
-    `__init__.py` is the package itself. Never a bare suffix: `second/first.py` is not `first`."""
+    `__init__.py` is the package itself. Never a bare suffix: `second/first.py` is not `first`.
+    `inits` is the set of directories that hold an `__init__.py` in the tree being judged (the
+    head's, not the checkout's); None reads the checkout."""
     p = Path(path)
     own = [] if p.stem == "__init__" else [p.stem]
     rooted = (*p.parent.parts, *own)
     chain = list(own)
     d = p.parent
     packaged = False
-    while d.parts and (ROOT / d / "__init__.py").is_file():
+    while d.parts and (
+        d.as_posix() in inits if inits is not None else (ROOT / d / "__init__.py").is_file()
+    ):
         chain.insert(0, d.name)
         d = d.parent
         packaged = True
@@ -492,7 +537,7 @@ def _module_paths(path: str) -> list[tuple[str, ...]]:
     return [m for m in dict.fromkeys(found) if m]
 
 
-def added_for(source: str, added: dict[str, str]) -> str:
+def added_for(source: str, added: dict[str, str], inits: set[str] | None = None) -> str:
     """The added code of the files a test module names: what it imports and patches says
     which code it tests, so an added line elsewhere, or a mention of a file's name in a
     comment or an unrelated import, does not excuse its wording. A reference names a file
@@ -501,7 +546,7 @@ def added_for(source: str, added: dict[str, str]) -> str:
     refs = _references(source)
     texts = []
     for path, text in added.items():
-        if any(ref[: len(m)] == m for m in _module_paths(path) for ref in refs):
+        if any(ref[: len(m)] == m for m in _module_paths(path, inits) for ref in refs):
             texts.append(text)
     return "\n".join(texts)
 
@@ -562,6 +607,7 @@ def check(
     head_baseline: dict[str, int] | None = None,
     reader: Callable[[str], str] = read,
     unchanged: tuple[Callable[[str], str], Callable[[], dict[str, str]]] | None = None,
+    inits: set[str] | None = None,
 ) -> list[str]:
     """Findings not allowed by the baseline. A renamed file is read under its old path's
     keys, and the head's baseline must carry those entries to the new path (else the file's
@@ -570,12 +616,12 @@ def check(
     for path in paths:
         old = paths[path] if isinstance(paths, dict) else path
         source = reader(path)
-        counts, bad = findings(path, source, added_for(source, added))
+        counts, bad = findings(path, source, added_for(source, added, inits))
         errors.extend(bad)
         for k, n in sorted(counts.items()):
             _, rule, text = k.split("::", 2)
             if n > baseline.get(k.replace(path, old, 1), 0):
-                if _carried(k, n, path, old, source, unchanged):
+                if _carried(k, n, path, old, source, unchanged, inits):
                     continue
                 errors.append(f"{path}: {rule} not in the baseline: {text}")
             elif (
@@ -597,6 +643,7 @@ def _carried(
     old: str,
     source: str,
     unchanged: tuple[Callable[[str], str], Callable[[], dict[str, str]]] | None,
+    inits: set[str] | None = None,
 ) -> bool:
     """A finding the change did not write: the base's file has it too, and the head's code
     excuses it (a `match=` a PR before this one made valid). Editing another test in the
@@ -611,7 +658,7 @@ def _carried(
         return False
     if before.get(k.replace(path, old, 1), 0) < n:
         return False
-    now, _ = findings(path, source, added_for(source, head_code_of()))
+    now, _ = findings(path, source, added_for(source, head_code_of(), inits))
     return now.get(k, 0) < n
 
 
@@ -627,6 +674,12 @@ def head_code(head: str) -> dict[str, str]:
     return out
 
 
+def head_inits(head: str) -> set[str]:
+    """The directories that hold an `__init__.py` at the head."""
+    names = git("ls-tree", "-r", "--name-only", "-z", head).split("\0")
+    return {n.rpartition("/")[0] for n in names if n.rsplit("/", 1)[-1] == "__init__.py"}
+
+
 def head_baseline_of(head: str) -> dict[str, int]:
     r = subprocess.run(
         ["git", "show", f"{head}:{BASELINE.relative_to(ROOT).as_posix()}"],
@@ -635,20 +688,25 @@ def head_baseline_of(head: str) -> dict[str, int]:
     return json.loads(r.stdout) if r.returncode == 0 else {}
 
 
-def code_text() -> str:
-    """Every tracked Python file outside tests/, as one text: the code a test may assert on."""
+def code_texts() -> dict[str, str]:
+    """Every tracked Python file outside tests/ -> its text without comments: the code a test
+    may assert on, kept per file so each test sees only the files it refers to."""
     names = git("ls-files", "-z", "--", "*.py", ":(exclude)tests").split("\0")
-    texts = [read(n) for n in names if n and (ROOT / n).is_file()]
-    return "\n".join(
-        "\n".join(_code_only(t, dict(enumerate(normalize(t).split("\n"), 1)))) for t in texts
-    )
+    return {
+        n: "\n".join(_code_only(t, dict(enumerate(normalize(t).split("\n"), 1))))
+        for n in names
+        if n and (ROOT / n).is_file()
+        for t in [read(n)]
+    }
 
 
-def scan_tree(added: str = "") -> Counter[str]:
-    """The baseline keys of every finding in tests/. `added` is the code a `match=` may cite."""
+def scan_tree(added: dict[str, str] | None = None) -> Counter[str]:
+    """The baseline keys of every finding in tests/. `added` is the code a `match=` may cite,
+    by file: each test module is judged against the files it refers to, as the PR check does."""
     total: Counter[str] = Counter()
     for path in test_files():
-        counts, _ = findings(path, read(path), added)
+        source = read(path)
+        counts, _ = findings(path, source, added_for(source, added) if added else "")
         total.update(counts)
     return total
 
@@ -712,7 +770,7 @@ def refreshed(
 def tree_drift(baseline: dict[str, int]) -> list[str]:
     """How `baseline` differs from the tests as they are: the scan without added code must
     match it exactly, except for findings the code in the tree excuses."""
-    return snapshot_drift(baseline, scan_tree(), scan_tree(code_text()))
+    return snapshot_drift(baseline, scan_tree(), scan_tree(code_texts()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -747,6 +805,12 @@ def main(argv: list[str] | None = None) -> int:
         if existing is None:
             print("::error::the base has no baseline: that is the rollout (--write-baseline)")
             return 1
+        if (
+            git("rev-parse", "HEAD").strip() != git("rev-parse", f"{a.head}^{{commit}}").strip()
+            or git("status", "--porcelain", "--", "tests").strip()
+        ):
+            print("::error::--refresh-baseline scans the checkout: check out --head first")
+            return 1
         new = refreshed(existing, scan_tree(), renamed)
         BASELINE.write_text(json.dumps(new, indent=1) + "\n")
         print(f"refreshed the baseline: {len(existing)} entries, {len(new)} kept")
@@ -763,6 +827,7 @@ def main(argv: list[str] | None = None) -> int:
         head_baseline,
         lambda p: read_at(a.head, p),
         (lambda p: read_at(merge_base, p), lambda: head_code(a.head)),
+        head_inits(a.head),
     )
     errors += baseline_growth(base_or_none, head_baseline, renamed)
     print(f"test-quality: {len(paths)} changed test files, {len(errors)} findings")

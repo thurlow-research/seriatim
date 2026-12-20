@@ -2878,7 +2878,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 
 | setting | value | from |
 |---|---|---|
-| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b, and the PR-only `test-quality` screen, #325; the ruleset names `ci` alone), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
+| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
 | Default branch | `main`, and it stays `main`: `pull_request_target` workflows run from it, so changing it would change which `promotion-source` runs. `promotion-source` fails if the event reports another default branch | now |
 | Ruleset `deploy-branches` (targets `ppe`, `prod`; already active) | changes by pull request only, with the code owner's approval after the last push (CODEOWNERS has a catch-all `*` entry for the maintainer, so every promotion needs that approval); stale approvals dismissed; threads resolved; merge commits only; no force push, no deletion; an empty bypass list, so no App, `seriatim-worker` included, can bypass it | interim deploy |
 | Rulesets `deploy-checks-ppe` and `deploy-checks-prod` | require the check `promotion-source`, bound to the **GitHub Actions** app, so no other integration can report it. **"Require branches to be up to date before merging" is on for `ppe` only** (`deploy-checks-ppe`, strict), so a promotion built on an older `ppe` tip can't merge and is rebuilt instead. `deploy-checks-prod` is not strict: every merge adds a merge commit to `prod` that `main` never has, so a strict rule would leave every later `main` → `prod` pull request behind. Where the organisation supports it, also an organisation-required workflow pinned to `promotion-source.yml` on `main`, which no branch workflow can stand in for | interim deploy |
@@ -3724,8 +3724,9 @@ command output, and never just says "tests pass".
     ≤ 150 KB (150,000 bytes: the text diff, plus the full size of every changed binary
     file, because git's binary patches are compressed), so
     that one reviewer can read the whole change.
-  - a test-quality screen (`test-quality`, #325), on pull requests: over the Python test
-    files the change adds or edits, `tools/ci/test_quality.py` fails on a wording assert
+  - a test-quality screen (#325). This change ships the scanner only; the `test-quality` CI job,
+    the committed baseline and their settings rows follow in the wiring change, and until then
+    `ci` does not include it. Over the Python test files a pull request adds or edits, `tools/ci/test_quality.py` fails on a wording assert
     (a `match=` keyword unless its literal pattern appears in a line the change adds to the
     code under test, or an `assert` against a string literal of 12 or more characters with a
     space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
@@ -3742,7 +3743,7 @@ command output, and never just says "tests pass".
     change made valid. A file Git shows as renamed is judged under its
     old path's entries, and the change's own baseline must carry them to the new path
     (`--refresh-baseline --base <sha> --head <sha>` writes exactly that: each entry at its
-    count or lower, moved to the renamed path, nothing added; `--write-baseline` is the
+    count or lower, moved to the renamed path, nothing added, and only with `--head` checked out and `tests/` clean; `--write-baseline` is the
     rollout that creates the file and refuses to run once it exists, and the check fails a
     head baseline that gains an entry the base's does not allow): they may move, never grow. A rewrite Git shows as a delete and an
     add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
@@ -3772,9 +3773,9 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals`, `pr-size` and `test-quality`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals` and `pr-size`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` and `test-quality` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
   **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
