@@ -4,6 +4,7 @@ Report only: nothing here may change the gate's score or its pass/fail."""
 
 from __future__ import annotations
 
+import ast
 import json
 import time
 from pathlib import Path
@@ -90,54 +91,58 @@ def test_fragment_survivors_keeps_only_well_formed_records():
 def test_merge_collects_the_survivors_of_every_shard(tmp_path):
     plan = plan_of({"node": names("n.x_f", 4)}, 2)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
-    frags = tmp_path / "shards"
+    frags, reps = tmp_path / "shards", tmp_path / "reports"
+    want = []
     for k in (0, 1):
-        write(frags / f"mutation-shard-{k}" / f"shard-{k}.json", fragment(plan, k))
-        records = [rec(f"n.x_f__mutmut_{k}", "behavioural"), {"junk": 1}]
+        mine = plan["shards"][k]["node"]
+        frag = fragment(
+            plan, k, {"node": counts(killed=len(mine) - 1, survived=1, total=len(mine))}
+        )
+        write(frags / f"mutation-shard-{k}" / f"shard-{k}.json", frag)
+        want.append(mine[0])
+        records = [rec(mine[0], "behavioural"), {"junk": 1}]
         write(
-            frags / f"mutation-survivors-{k}" / f"survivors-{k}.json",
-            survivors_file(plan, k, records),
+            reps / f"mutation-survivors-{k}" / f"survivors-{k}.json",
+            survivors_file(plan, k, records, frag),
         )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
-    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
-    assert sorted(r["name"] for r in found) == ["n.x_f__mutmut_0", "n.x_f__mutmut_1"]
+    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
+    assert sorted(r["name"] for r in found) == sorted(want)
     assert info["malformed"] == 2  # the junk record of each file
 
 
 def test_the_merge_never_fails_on_a_bad_or_foreign_survivor_file(tmp_path):
     plan = plan_of({"node": names("n.x_f", 2)}, 1)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
-    frags = tmp_path / "shards"
+    frags, reps = tmp_path / "shards", tmp_path / "reports"
     frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
     write(frags / "s" / "shard-0.json", frag)
-    (frags / "x").mkdir()
-    (frags / "x" / "survivors-0.json").write_text("{")
+    (reps / "x").mkdir(parents=True)
+    (reps / "x" / "survivors-0.json").write_text("{")
     write(
-        frags / "y" / "survivors-1.json",
+        reps / "y" / "survivors-1.json",
         survivors_file(plan, 0, [rec("n", "behavioural")], frag, plan="other"),
     )
-    write(
-        frags / "z" / "survivors-2.json", survivors_file(plan, 7, [rec("n", "behavioural")], frag)
-    )
+    write(reps / "z" / "survivors-2.json", survivors_file(plan, 7, [rec("n", "behavioural")], frag))
     stale = {"node": counts(killed=2, total=2)}  # an earlier attempt's counts: another digest
     write(
-        frags / "w" / "survivors-3.json",
+        reps / "w" / "survivors-3.json",
         survivors_file(
             plan, 0, [rec("n", "behavioural")], {"counts": stale, "execution": "exec-0"}
         ),
     )
     write(  # #400 F2: the same counts from another execution (a rerun)
-        frags / "v" / "survivors-4.json",
+        reps / "v" / "survivors-4.json",
         survivors_file(plan, 0, [rec("n", "behavioural")], frag, execution="exec-old"),
     )
     write(  # #400 F10: no execution token at all
-        frags / "u" / "survivors-5.json",
+        reps / "u" / "survivors-5.json",
         survivors_file(plan, 0, [rec("n", "behavioural")], frag, execution=None),
     )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
-    results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
+    results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
     assert results["node"][1] == 2 and found == [] and info["malformed"] == 6
 
 
@@ -165,19 +170,30 @@ def test_a_failed_report_warns_and_never_raises(tmp_path, capsys):
 def test_main_merge_writes_the_report_without_changing_the_result(tmp_path, monkeypatch, capsys):
     plan = plan_of({"node": names("n.x_f", 4)}, 1)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
-    frags = tmp_path / "shards"
-    frag = fragment(plan, 0, {"node": counts(killed=4, total=4)})
+    frags, reps = tmp_path / "shards", tmp_path / "reports"
+    frag = fragment(plan, 0, {"node": counts(killed=3, survived=1, total=4)})
     write(frags / "mutation-shard-0" / "shard-0.json", frag)
     write(
-        frags / "mutation-survivors-0" / "survivors-0.json",
-        survivors_file(plan, 0, [rec("n.x_f__mutmut_1", "behavioural")]),
+        reps / "mutation-survivors-0" / "survivors-0.json",
+        survivors_file(plan, 0, [rec(plan["shards"][0]["node"][0], "behavioural")], frag),
     )
     summary, out = tmp_path / "s.md", tmp_path / "o.json"
     monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
-    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
+    argv = [
+        "--merge",
+        str(frags),
+        "--plan-file",
+        str(pf),
+        "--run",
+        RUN,
+        "--scope",
+        "files",
+        "--survivors-in",
+        str(reps),
+    ]
     assert mutation.main(argv) == 0
     assert mutation.main([*argv, "--summary", str(summary), "--survivors-out", str(out)]) == 0
-    assert "mutation score 100.0%" in capsys.readouterr().out
+    assert "mutation score 75.0%" in capsys.readouterr().out
     assert json.loads(out.read_text())["counts"]["behavioural"] == 1
     assert "Mutation survivors by class" in summary.read_text()
 
@@ -465,11 +481,14 @@ def test_merge_reports_expected_and_malformed(tmp_path):
     frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
     write(tmp_path / "shards" / "s" / "shard-0.json", frag)
     write(
-        tmp_path / "shards" / "s" / "survivors-0.json", survivors_file(plan, 0, [{"junk": 1}], frag)
+        tmp_path / "reports" / "s" / "survivors-0.json",
+        survivors_file(plan, 0, [{"junk": 1}], frag),
     )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
-    mutation.merge(tmp_path / "shards", pf, RUN, OK_NEEDS, "files", found, info)
+    mutation.merge(
+        tmp_path / "shards", pf, RUN, OK_NEEDS, "files", found, info, tmp_path / "reports"
+    )
     assert (found, info["expected"], info["malformed"]) == ([], {"node": 1}, 1)
 
 
@@ -506,16 +525,27 @@ def test_the_summary_leaves_room_for_what_the_step_already_wrote(tmp_path):
 def test_main_merge_below_threshold_still_fails_with_the_report(tmp_path, monkeypatch):
     plan = plan_of({"node": names("n.x_f", 4)}, 1)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
-    frags = tmp_path / "shards"
+    frags, reps = tmp_path / "shards", tmp_path / "reports"
     frag = fragment(plan, 0, {"node": counts(survived=4, total=4)})
     write(frags / "mutation-shard-0" / "shard-0.json", frag)
     write(
-        frags / "mutation-survivors-0" / "survivors-0.json",
-        survivors_file(plan, 0, [rec("n.x_f__mutmut_1", "behavioural")]),
+        reps / "mutation-survivors-0" / "survivors-0.json",
+        survivors_file(plan, 0, [rec(plan["shards"][0]["node"][0], "behavioural")], frag),
     )
     out = tmp_path / "o.json"
     monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
-    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
+    argv = [
+        "--merge",
+        str(frags),
+        "--plan-file",
+        str(pf),
+        "--run",
+        RUN,
+        "--scope",
+        "files",
+        "--survivors-in",
+        str(reps),
+    ]
     assert mutation.main([*argv, "--survivors-out", str(out)]) == 1
     assert out.exists()
     blocked = tmp_path / "file"
@@ -754,3 +784,145 @@ def test_a_failed_shard_report_write_leaves_no_part_file(tmp_path, monkeypatch):
     monkeypatch.setattr(mutation.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("x")))
     assert mutation.run_report(0, pf, cf, out) == 0
     assert not out.exists() and not out.with_name(out.name + ".part").exists()
+
+
+def _shard_setup(tmp_path, survived: int = 2):
+    plan = plan_of({"node": names("n.x_f", 4)}, 1)
+    pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
+    frag = fragment(plan, 0, {"node": counts(killed=4 - survived, survived=survived, total=4)})
+    write(tmp_path / "shards" / "s" / "shard-0.json", frag)
+    return plan, pf, frag, tmp_path / "shards", tmp_path / "reports"
+
+
+def test_an_extra_file_in_either_artifact_cannot_change_the_other(tmp_path):
+    """#400 F2: the counts directory is strict, the reports directory never fails the gate."""
+    plan, pf, frag, frags, reps = _shard_setup(tmp_path)
+    write(reps / "mutation-survivors" / "unexpected.json", {"x": 1})
+    info: dict[str, object] = {}
+    assert mutation.merge(frags, pf, RUN, OK_NEEDS, "files", [], info, reps)["node"][1] == 4
+    assert info["malformed"] == 1
+    write(frags / "s" / "survivors-unexpected.json", survivors_file(plan, 0, [], frag))
+    with pytest.raises(mutation.GateError, match="unknown format"):
+        mutation.merge(frags, pf, RUN, OK_NEEDS, "files", [], None, reps)
+
+
+def test_a_report_must_hold_its_own_distinct_survivors_within_the_count(tmp_path):
+    """#400 F6: a duplicate, a stranger and a surplus are dropped, never hide a missing one."""
+    plan, pf, frag, frags, reps = _shard_setup(tmp_path, survived=2)
+    a, b, c = plan["shards"][0]["node"][:3]
+    write(
+        reps / "r" / "survivors-0.json",
+        survivors_file(
+            plan,
+            0,
+            [rec(a, "behavioural"), rec(a, "behavioural"), rec("other", "behavioural")],
+            frag,
+        ),
+    )
+    found: list[dict[str, str]] = []
+    info: dict[str, object] = {}
+    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
+    assert [r["name"] for r in found] == [a] and info["malformed"] == 2
+    assert info["expected"] == {"node": 2}  # one of two is missing: named Incomplete downstream
+    write(
+        reps / "r" / "survivors-0.json",
+        survivors_file(plan, 0, [rec(n, "behavioural") for n in (a, b, c)], frag),
+    )
+    found, info = [], {}
+    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
+    assert found == [] and info["malformed"] == 3  # more records than survivors: dropped whole
+
+
+def test_a_report_finished_after_the_deadline_is_not_published(tmp_path, monkeypatch, capsys):
+    """#400 F5: the clock passes the deadline while the file is written."""
+    plan = plan_of({"node": names("n.x_f", 2)}, 1)
+    pf = write(tmp_path / "plan.json", plan)
+    frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
+    cf = write(tmp_path / "counts.json", frag)
+    monkeypatch.setattr(
+        mutation,
+        "shard_survivors",
+        lambda *a, **k: [rec(plan["shards"][0]["node"][0], "behavioural")],
+    )
+    ticks = iter([0.0, 5.0, 999.0])  # start, the check after classifying, the check after writing
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: next(ticks))
+    out = tmp_path / "r" / "survivors-0.json"
+    assert mutation.run_report(0, pf, cf, out, budget=100) == 0
+    assert not out.exists() and not out.with_name(out.name + ".part").exists()
+    assert "time budget is used up" in capsys.readouterr().out
+
+
+def test_a_deselected_test_that_a_kept_test_calls_makes_the_report_abstain(tmp_path, monkeypatch):
+    """#400 F3: `test_win` is deselected but `test_calls_it` runs it, so its evidence stays."""
+    text = _fake_text(
+        "@pytest.mark.process\ndef test_win(monkeypatch):\n"
+        "    monkeypatch.setattr('sys.platform', 'win32')\n"
+        "def test_calls_it():\n    test_win(None)\n"
+    )
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], text)
+    assert mutation.selected_tests(pdir) is None
+    other = tmp_path / "tests" / "node" / "test_b.py"  # another file's import counts too
+    other.write_text("from test_a import test_win\n")
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(
+        _fake_text("@pytest.mark.process\ndef test_win():\n    fake()\n")
+    )
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_a_class_left_with_no_test_is_still_valid_source(tmp_path, monkeypatch):
+    """#400 F4: removing the only method must not leave an empty suite."""
+    text = _fake_text(
+        "@pytest.mark.process\nclass TestP:\n    def test_p(self):\n        p_fake()\n"
+        "def test_next():\n    next_fake()\n"
+    )
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], text)
+    got = mutation.selected_tests(pdir)
+    assert got is not None
+    ast.parse("".join(got))
+    assert "next_fake()" in "".join(got) and "p_fake()" not in "".join(got)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-m", "not process", "-mprocess"],
+        ["-mnot process"],
+        ["--markexpr=not process"],
+        ["--mark", "not process"],
+        ["-qm", "not process"],
+    ],
+)
+def test_an_attached_marker_option_abstains(tmp_path, monkeypatch, args):
+    """#400 F9: only a standalone -m or --markexpr is read; any other spelling abstains."""
+    pdir = _selection(tmp_path, monkeypatch, args, _fake_text("def test_a():\n    f()\n"))
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_a_deselected_class_that_another_file_imports_makes_the_report_abstain(
+    tmp_path, monkeypatch
+):
+    """Self-review: the class runs again where it is imported, without its module's mark."""
+    text = (
+        "import pytest\npytestmark = pytest.mark.process\n"
+        "class TestWin:\n    def test_w(self):\n        f()\n"
+    )
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], text)
+    (tmp_path / "tests" / "node" / "test_b.py").write_text("from test_a import TestWin\n")
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_a_string_for_the_cli_args_abstains(tmp_path, monkeypatch):
+    pdir = _selection(tmp_path, monkeypatch, "-m not process", "def test_a():\n    f()\n")
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_a_second_report_for_one_shard_is_left_out(tmp_path):
+    """Self-review of F6: two files for one shard would double its records."""
+    plan, pf, frag, frags, reps = _shard_setup(tmp_path, survived=2)
+    a, b = plan["shards"][0]["node"][:2]
+    for d in ("one", "two"):
+        write(reps / d / "survivors-0.json", survivors_file(plan, 0, [rec(a, "behavioural")], frag))
+    found: list[dict[str, str]] = []
+    info: dict[str, object] = {}
+    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
+    assert [r["name"] for r in found] == [a] and info["malformed"] == 1

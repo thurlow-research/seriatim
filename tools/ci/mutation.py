@@ -22,7 +22,7 @@ CI runs the same gate sharded (#239), in three modes:
         a step of its own after the counts are uploaded (#324): list and classify the shard's
         survivors, within one time budget, for the report; it never fails and holds up no score
     mutation.py --merge <dir> --plan-file <plan> --run <id>.<attempt> --scope functions|files
-                [--summary <file>] [--survivors-out <file>]
+                [--summary <file>] [--survivors-in <dir>] [--survivors-out <file>]
         check that the plan has the scope the event needs, the jobs' results (NEEDS),
         that every shard reported exactly once for this plan and run, and that the counts
         add up to the plan; then score each package as below. A missing, failed,
@@ -81,7 +81,6 @@ PACKAGES = ("node", "gateway")
 EXPORT = Path("mutants") / "mutmut-cicd-stats.json"
 SURVIVORS_BUDGET = 120.0  # seconds the report step may spend in all, from its own start (#324)
 SURVIVORS_SCHEMA = "seriatim-mutation-survivors-shard/1"
-SURVIVORS_PREFIX = "survivors-"  # the report step's file; the shard's counts are shard-<k>.json
 SUMMARY_DIFFS = 40  # behavioural survivors shown in the job summary; the JSON holds them all
 SUMMARY_BYTES = 256 * 1024  # UTF-8 bytes of examples the report adds to the job summary
 SUMMARY_LIMIT = 1024 * 1024  # GitHub rejects a step summary over this many bytes
@@ -695,6 +694,8 @@ def run_report(
             part = out.with_name(out.name + ".part")  # not *.json: the merge never reads it
             try:
                 part.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+                if time.monotonic() > deadline:  # F5: and the writing, before publishing
+                    raise GateError("the report's time budget is used up")
                 os.replace(part, out)
             finally:
                 part.unlink(missing_ok=True)
@@ -797,13 +798,15 @@ def _pytestmark(body: list[ast.stmt]) -> set[str]:
     return found
 
 
-def _selected_text(text: str, excluded: set[str]) -> str | None:
+def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = None) -> str | None:
     """text without the test functions an excluded marker removes from the run: a test
     function (or one of a class) so decorated, or in a class or module whose `pytestmark`
     names one. Helpers, fixtures and import-time code stay even when marked, since the tests
     that run still call them (F3, F6): only a function named `test*` is dropped. None when a
     marker is applied some other way (`add_marker`, `pytest.param(marks=...)`) or the text
-    isn't Python: which tests run can't then be read from the source."""
+    isn't Python: which tests run can't then be read from the source. Each dropped function
+    leaves a `pass`, so a class left with no test is still valid source (F4), and its name is
+    added to dropped, so the caller can tell whether a kept test calls it (F3)."""
     if not excluded:
         return text
     try:
@@ -818,27 +821,32 @@ def _selected_text(text: str, excluded: set[str]) -> str | None:
             return None
     drop: list[tuple[int, int]] = []
 
-    def visit(body: list[ast.stmt], inherited: set[str]) -> None:
+    def visit(body: list[ast.stmt], inherited: set[str], classes: tuple[str, ...] = ()) -> None:
         here = inherited | _pytestmark(body)
         for node in body:
             if isinstance(node, ast.ClassDef):
                 own = {m for d in node.decorator_list for m in _marks(d)}
-                visit(node.body, here | own)
+                visit(node.body, here | own, (*classes, node.name))
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 own = {m for d in node.decorator_list for m in _marks(d)}
                 if node.name.startswith("test") and (here | own) & excluded:
                     first = min([d.lineno for d in node.decorator_list] + [node.lineno])
                     drop.append((first, node.end_lineno or node.lineno))
+                    if dropped is not None:
+                        dropped.update([node.name, *classes])
 
     visit(tree.body, set())
     lines = text.split("\n")
     last_end = 0
     for first, last in sorted(drop):  # a union: nothing is deleted twice, so no range shifts
-        first = max(first, last_end + 1)
-        if first > last:
+        start = max(first, last_end + 1)
+        if start > last:
             continue
-        for i in range(first - 1, last):
+        indent = lines[first - 1][: len(lines[first - 1]) - len(lines[first - 1].lstrip())]
+        for i in range(start - 1, last):
             lines[i] = ""
+        if start == first:
+            lines[first - 1] = f"{indent}pass"
         last_end = last
     return "\n".join(lines)
 
@@ -862,6 +870,20 @@ def selected_tests(pdir: Path) -> list[str] | None:
                 return None
             files.update(root.rglob("*.py") if root.is_dir() else [root])
             files.update(p / "conftest.py" for p in [root, *root.parents] if p.parts)
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            return None
+        # F9: only a standalone -m or --markexpr is read. An attached value (-mexpr,
+        # --markexpr=expr), a prefix of the long option or a cluster holding m abstains.
+        if any(
+            a.startswith("--mark")
+            and a != "--markexpr"
+            or a.startswith("-")
+            and not a.startswith("--")
+            and "m" in a[1:]
+            and a != "-m"
+            for a in args
+        ):
+            return None
         expression = " ".join(
             a2
             for a1, a2 in zip(args, args[1:], strict=False)
@@ -870,14 +892,22 @@ def selected_tests(pdir: Path) -> list[str] | None:
         excluded = _excluded_marks(expression)
         if excluded is None or sum(1 for a1 in args if a1 in ("-m", "--markexpr")) > 1:
             return None
+        dropped: set[str] = set()
         texts = [
-            _selected_text(f.read_text(encoding="utf-8"), excluded)
+            _selected_text(f.read_text(encoding="utf-8"), excluded, dropped)
             for f in sorted(files)
             if f.is_file()
         ]
         if any(t is None for t in texts):
             return None
-        return [t for t in texts if t]
+        kept = [t for t in texts if t]
+        # F3: a deselected test that a kept one calls (or imports) still runs: its evidence
+        # can't be told apart from the caller's, so the report abstains.
+        if dropped and any(
+            re.search(rf"(?<!class )\b{re.escape(n)}\b", t) for n in sorted(dropped) for t in kept
+        ):
+            return None
+        return kept
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -964,7 +994,11 @@ def merge(
     scope: str,
     survivors: list[dict[str, str]] | None = None,
     info: dict[str, object] | None = None,
+    reports: Path | None = None,
 ) -> dict[str, tuple[float, int]]:
+    """The score of each package from the shards' counts under fragments, which hold only
+    those (strictly validated). The optional survivor reports are read from reports, a
+    directory of their own, and never change the verdict (#400 F2)."""
     plan = load_plan(plan_file)
     if plan["scope"] != scope:
         raise GateError(f"the plan's scope is {plan['scope']}, not {scope}")
@@ -974,11 +1008,7 @@ def merge(
         raise GateError(f"the plan is from run {plan['run']}, not this run ({run})")
     expected = plan_hash(plan)
     seen: dict[int, dict[str, object]] = {}
-    reports: list[Path] = []
     for path in sorted(fragments.rglob("*.json")) if fragments.is_dir() else []:
-        if path.name.startswith(SURVIVORS_PREFIX):  # the optional report: read below
-            reports.append(path)
-            continue
         try:
             frag = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
@@ -1016,8 +1046,22 @@ def merge(
             if isinstance(f.get("execution"), str) and f["execution"]
         }
         bad = [0]
-        for path in reports:
-            survivors.extend(report_survivors(path, expected, plan["run"], digests, bad))
+        allowed = {
+            k: {
+                pkg: (frozenset(shards[k][pkg]), int(f["counts"][pkg]["survived"]))  # type: ignore[index]
+                for pkg in shards[k]
+            }
+            for k, f in seen.items()
+        }
+        try:
+            paths = sorted(reports.rglob("*.json")) if reports and reports.is_dir() else []
+        except OSError:
+            paths = []
+            bad[0] += 1
+        read: set[int] = set()
+        for path in paths:
+            got = report_survivors(path, expected, plan["run"], digests, bad, allowed, read)
+            survivors.extend(got)
         if info is not None:
             info["malformed"] = int(info.get("malformed", 0)) + bad[0]  # type: ignore[call-overload]
     if info is not None:
@@ -1034,12 +1078,22 @@ SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
 
 
 def report_survivors(
-    path: Path, plan: str, run: object, digests: dict[int, tuple[str, str]], bad: list[int]
+    path: Path,
+    plan: str,
+    run: object,
+    digests: dict[int, tuple[str, str]],
+    bad: list[int],
+    allowed: dict[int, dict[str, tuple[frozenset[str], int]]] | None = None,
+    read: set[int] | None = None,
 ) -> list[dict[str, str]]:
     """The well-formed records of one shard's survivor report file (#324). Report only: a file
     that is unreadable, of another plan or run, of a shard the merge has no execution for, or of
     another execution (its counts or execution token differ) is counted in bad[0] and
-    left out, never a failure."""
+    left out, never a failure. With allowed (per shard and package: its planned mutant names
+    and its validated survivor count), a record that isn't one of the shard's own mutants, or
+    repeats one, is counted and dropped, a second report of one shard is counted and
+    left out, and a package with more records than the counts say
+    survived is dropped whole (F6), so one shard's surplus can't hide another's shortfall."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         k = doc.get("shard")
@@ -1052,8 +1106,30 @@ def report_survivors(
             or digests[k] != (doc.get("counts"), doc.get("execution"))
         ):
             raise ValueError("foreign report")
-        return fragment_survivors(doc.get("survivors"), bad)
-    except (OSError, ValueError, AttributeError):
+        if read is not None:  # one report per shard: a second one would double the records
+            if k in read:
+                raise ValueError("a second report for one shard")
+            read.add(k)
+        good = fragment_survivors(doc.get("survivors"), bad)
+        if allowed is None:
+            return good
+        names = allowed[k]
+        kept: dict[str, dict[str, dict[str, str]]] = {}
+        for r in good:
+            if r["pkg"] not in names or r["name"] not in names[r["pkg"]][0]:
+                bad[0] += 1
+            elif r["name"] in kept.setdefault(r["pkg"], {}):
+                bad[0] += 1
+            else:
+                kept[r["pkg"]][r["name"]] = r
+        out: list[dict[str, str]] = []
+        for pkg, recs in sorted(kept.items()):
+            if len(recs) > names[pkg][1]:
+                bad[0] += len(recs)
+            else:
+                out += [recs[n] for n in sorted(recs)]
+        return out
+    except (OSError, ValueError, AttributeError, KeyError):
         bad[0] += 1
         return []
 
@@ -1241,6 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--github-output", type=Path)
     ap.add_argument("--scope", choices=SCOPES, help="functions (pull requests) or files")
     ap.add_argument("--summary", type=Path, help="append the survivor report here (--merge)")
+    ap.add_argument("--survivors-in", type=Path, help="the optional survivor reports (--merge)")
     ap.add_argument("--survivors-out", type=Path, help="write the survivor JSON here (--merge)")
     a = ap.parse_args(argv)
     try:
@@ -1265,7 +1342,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise GateError("NEEDS is not the jobs' results as JSON") from None
             found: list[dict[str, str]] = []
             info: dict[str, object] = {}
-            results = merge(a.merge, a.plan_file, a.run, needs, a.scope, found, info)
+            results = merge(
+                a.merge, a.plan_file, a.run, needs, a.scope, found, info, a.survivors_in
+            )
             if results:
                 write_survivor_report(
                     found,

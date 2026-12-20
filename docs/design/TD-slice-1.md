@@ -1925,15 +1925,20 @@ A log line, one per request:
         - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
           counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
           step of the same job (`--shard-report <k>`, `continue-on-error`, its own
-          `timeout-minutes: 8`; the job keeps its old 60-minute limit) lists
+          `timeout-minutes: 8`) lists
           and classifies the survivors, so the report can never hold up or fail the score or its
-          upload (F1). It has one deadline: `SURVIVORS_BUDGET` (120 s) from its own start or
-          `--job-end`, if sooner: the job's start plus 60 minutes less 3 for the uploads, noted
-          by the job's first step, so setup and scoring time come off the report's budget and a
-          report can't run the job past its limit (a shard whose counts are uploaded is
-          never cancelled by the report). The deadline covers every package, the
+          upload (F1). Every step of the two jobs has its own `timeout-minutes` and each job's
+          limit is their sum, so the job's never fires and an optional step that stalls fails
+          only itself. The shard job: checkout 5, setup-uv 5, sync 10, plan download 5, the
+          score step 60 (the whole-run timeout of REQ-61), the counts upload 5, the report
+          8 and its upload 2 (100 in all). The `mutation` job: checkout 2, plan download 2,
+          counts download 3, the gate 10, the optional download 2 and upload 2 (22 in all). The
+          report has one deadline: `SURVIVORS_BUDGET` (120 s) from its own start, or
+          `--job-end` (epoch seconds) if sooner (the workflow doesn't pass it: the step's own limit
+          bounds the report). The deadline covers every package, the
           `mutmut_shard.py survivors` process and the whole classification, the last item
-          included (F4); a report finished after it is dropped. The
+          included (F4), and the writing of the report: one finished after it is dropped
+          before it is published (F5). The
           process is started in its own session and its whole group is killed at the deadline
           (`uv run` leaves a child that would outlive the wrapper). For each package whose
           counts show survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
@@ -1945,8 +1950,12 @@ A log line, one per request:
           report abstain, F7). A function named `test*` is left out when it, its class or
           its module marks it so (a decorator, or `pytestmark` in the class or module body,
           each local to its scope: F6); helpers, fixtures and import-time code stay, marked or
-          not, since the tests that run call them (F3); a marker applied any other way makes the
-          report abstain; with
+          not, since the tests that run call them (F3); a dropped test leaves a `pass`, so a
+          class that held only such tests stays valid source (F4); a deselected test whose
+          name a kept test mentions (it calls or imports it) makes the report abstain, since
+          it still runs; a marker applied any other way, or a marker option other than a
+          single standalone `-m <expr>` or `--markexpr <expr>` (`-mexpr`, `--markexpr=expr`),
+          makes the report abstain (F9); with
           no usable selection, the classifier keeps its conservative fallback and a `::warning::` says so), and writes
           `survivors-<k>.json` (`seriatim-mutation-survivors-shard/1`, bound to the plan hash,
           run and shard, and to the digest of the counts and the random `execution` token the
@@ -1954,8 +1963,15 @@ A log line, one per request:
           attempt's report left in its artifact is refused, F2; a fragment with no token, or a
           report naming a shard with none, is refused too, F10), written whole under a
           `.part` name and then renamed (F8), uploaded as `mutation-survivors-<k>` (that
-          file only). Its failure leaves no file and never a failed job. The merge reads those files if they came
-          (an unreadable or foreign one is counted as malformed, never a failure), collects the
+          file only). Its failure leaves no file and never a failed job. The merge reads the
+          counts only from the shard artifacts, strictly as before, and the optional reports
+          from a directory of their own (`--survivors-in`, the download of
+          `mutation-survivors-*`), so a file in one can't change the other's validation (F2).
+          It reads those files if they came
+          (an unreadable or foreign one is counted as malformed, never a failure). A record
+          that is not one of its own shard's planned mutants, or repeats one, is counted as
+          malformed and dropped, and a package with more records than its shard's validated
+          `survived` count is dropped whole (F6). It then collects the
           well-formed records and compares, per package, the records with the validated
           `survived` count: a package whose number differs is named **Incomplete** in the
           summary and in the JSON (`incomplete`), never reported as zero; malformed records
