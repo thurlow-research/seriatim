@@ -1922,22 +1922,36 @@ A log line, one per request:
           the only `problem` method.
           It changes no score and no threshold. #324 was delivered in two PRs: the classifier
           (tests: `tests/tools/test_survivors.py`), and the report.
-        - **Survivor report (#324 part 2, report only).** In a shard that has survivors,
-          `mutmut_shard.py survivors` prints each surviving mutant of the shard with mutmut's
-          own diff (what `mutmut show` prints), and `mutation.py` classifies each one against
-          the file's source and the text of every file under `tests/`, then stores the list in
-          that shard's fragment (`survivors`; no schema change, since the merge reads only the
-          keys it knows). The merge collects the well-formed records of every fragment and,
-          when given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`), appends a table
-          of counts per class and the diffs of the first 40 behavioural survivors, and, when
-          given `--survivors-out <file>`, writes all of them as JSON
-          (`seriatim-mutation-survivors/1`: counts, then survivors with behavioural first),
-          which the `mutation` job uploads as the `mutation-survivors` artifact. Nothing here
-          can change the score or the exit code: a helper failure, an unreadable source, a
-          malformed record, an unwritable file or a helper that takes over 300 s prints a
-          `::warning::` and the gate goes on; the artifact upload is `continue-on-error`.
-          The JSON is written outside the fragments directory, so the next merge never
-          reads it as a shard report. Tests: `tests/tools/test_survivor_report.py`.
+        - **Survivor report (#324 part 2, report only).** The shard writes its fragment with
+          the counts first. Then, within a budget of 120 s in all (`SURVIVORS_BUDGET`), for each
+          package that has survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
+          each surviving mutant, what `mutmut show` prints), classifies each one against the
+          file's source and the tests the package's mutation run selects (its
+          `pytest_add_cli_args_test_selection` paths and the conftest.py files they load; with
+          no usable selection the classifier keeps its conservative fallback and a
+          `::warning::` says so), and replaces the fragment, atomically, by one that also holds
+          the list (`survivors`; no schema change, since the merge reads only the keys it
+          knows). A kill or failure of that work leaves the counts-only fragment, so the score
+          and its upload never wait on the report. The merge collects the well-formed records
+          of every fragment and compares, per package, the records with the validated
+          `survived` count: a package whose number differs is named **Incomplete** in the
+          summary and in the JSON (`incomplete`), never reported as zero; malformed records
+          are counted and named (`malformed`); a record with an unknown class is counted as
+          `unclassified`; an empty diff is counted (`diff_unavailable`) and classes as
+          behavioural. When given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`) it
+          appends a table of counts per class and the diffs of the first behavioural
+          survivors, at most 40 and at most 256 KiB of UTF-8 (less if the summary already
+          holds much: GitHub rejects a summary over 1 MiB); the counts are always kept and the
+          text says when diffs are left out. When given `--survivors-out <file>` it writes all
+          of them as JSON (`seriatim-mutation-survivors/1`: counts, then survivors with
+          behavioural first), which the `mutation` job uploads as the `mutation-survivors`
+          artifact. The two outputs are written independently: one failing leaves the other.
+          Nothing here can change the score or the exit code: a helper failure, an unreadable
+          source, a malformed record, an unwritable file or a helper that runs out of budget
+          prints a `::warning::` and the gate goes on; the artifact upload is
+          `continue-on-error`. The JSON is written outside the fragments directory, so the next
+          merge never reads it as a shard report. Tests:
+          `tests/tools/test_survivor_report.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
