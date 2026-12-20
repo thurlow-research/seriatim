@@ -238,12 +238,12 @@ def test_platform_evidence_ignores_tests_outside_the_selection(tmp_path, monkeyp
     pdir = _pkg(tmp_path, monkeypatch)
     (tmp_path / "tests" / "tools").mkdir()
     (tmp_path / "tests" / "tools" / "test_other.py").write_text(
-        'def test_p(monkeypatch):\n    monkeypatch.setattr("sys.platform", "win32")\n'
+        'def test_p(monkeypatch):\n    monkeypatch.setattr("sys.platform", "plan9")\n'
     )
     diff = "--- a.py\n+++ a.py\n@@ -1,1 +1,1 @@\n-    return a + b\n+    return a - b"
     (pdir / "seriatim_node" / "a.py").write_text(
         "import sys\ndef f(a, b):\n"
-        '    if sys.platform == "win32":\n        return a + b\n    return 0\n'
+        '    if sys.platform == "plan9":\n        return a + b\n    return 0\n'
     )
     monkeypatch.setattr(
         mutation,
