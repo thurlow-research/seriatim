@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -986,8 +988,41 @@ def test_the_ci_job_runs_the_screen_on_pull_requests_and_the_roll_up_requires_it
     assert job["if"].replace(" ", "") == "github.event_name=='pull_request'"
     assert any(re.search(r"test_quality\.py\s+--base", s.get("run", "")) for s in job["steps"])
     assert "test-quality" in jobs["ci"]["needs"]
-    roll_up = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
-    assert re.search(r"job in \(\"pr-size\",\s*\"test-quality\"\)", roll_up)
+
+
+def _roll_up_exit(event: str, test_quality_result: str) -> int:
+    """Run the `ci` roll-up's own script as the workflow does, with every other job green."""
+    import yaml
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    run = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
+    script = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    needs = {job: {"result": "success"} for job in jobs["ci"]["needs"]}
+    needs["test-quality"]["result"] = test_quality_result
+    env = {**os.environ, "NEEDS": json.dumps(needs), "EVENT": event}
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", textwrap.dedent(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode
+
+
+@pytest.mark.parametrize(
+    ("event", "result", "passes"),
+    [
+        ("pull_request", "success", True),
+        ("pull_request", "failure", False),
+        ("pull_request", "cancelled", False),
+        ("pull_request", "skipped", False),
+        ("push", "skipped", True),
+        ("push", "failure", False),
+    ],
+)
+def test_the_roll_up_outcome_for_the_test_quality_job(event, result, passes):
+    """#431: a skipped screen passes the roll-up on a push to main only, never on a pull request."""
+    assert (_roll_up_exit(event, result) == 0) is passes
 
 
 def test_the_committed_baseline_is_current_json_with_positive_counts():
