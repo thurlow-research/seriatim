@@ -1084,6 +1084,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         assert state["offline"] is True
         # The switch's own answer must not claim the GPU is free either.
         assert state.get("light") == "yellow", state
+        assert state.get("cleared_at") is None, state
         # New gated work is refused first, before anything reaches Ollama.
         refused = httpx.post(
             f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
@@ -1142,9 +1143,11 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         online = wait_for("node-a to take `online`", _try_online, timeout=DRAIN_S + WAIT_S)
         assert isinstance(online, dict)
         assert online["offline"] is False and online["light"] == "green", online
+        assert online.get("cleared_at") is None, online
     wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
     wait_free()
-    assert status(admin())["admin_state"]["light"] == "green"
+    final = status(admin())["admin_state"]
+    assert final["light"] == "green" and final["cleared_at"] is None, final
     summary(f"P13: offline refused NODE_OFFLINE, unloaded to empty, light {doc['light']}")
 
 
