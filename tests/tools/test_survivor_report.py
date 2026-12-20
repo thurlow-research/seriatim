@@ -5,6 +5,7 @@ Report only: nothing here may change the gate's score or its pass/fail."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ def survivors_file(p: dict, k: int, records: list, of=None, **over) -> dict:
     doc = {
         "schema": mutation.SURVIVORS_SCHEMA,
         "counts": mutation.counts_digest((of or fragment(p, k))["counts"]),
+        "execution": (of or fragment(p, k))["execution"],
         "plan": mutation.plan_hash(p),
         "run": RUN,
         "shard": k,
@@ -121,12 +123,22 @@ def test_the_merge_never_fails_on_a_bad_or_foreign_survivor_file(tmp_path):
     stale = {"node": counts(killed=2, total=2)}  # an earlier attempt's counts: another digest
     write(
         frags / "w" / "survivors-3.json",
-        survivors_file(plan, 0, [rec("n", "behavioural")], {"counts": stale}),
+        survivors_file(
+            plan, 0, [rec("n", "behavioural")], {"counts": stale, "execution": "exec-0"}
+        ),
+    )
+    write(  # #400 F2: the same counts from another execution (a rerun)
+        frags / "v" / "survivors-4.json",
+        survivors_file(plan, 0, [rec("n", "behavioural")], frag, execution="exec-old"),
+    )
+    write(  # #400 F10: no execution token at all
+        frags / "u" / "survivors-5.json",
+        survivors_file(plan, 0, [rec("n", "behavioural")], frag, execution=None),
     )
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
     results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
-    assert results["node"][1] == 2 and found == [] and info["malformed"] == 4
+    assert results["node"][1] == 2 and found == [] and info["malformed"] == 6
 
 
 def test_write_report_to_the_summary_and_the_json(tmp_path):
@@ -590,14 +602,16 @@ def test_selected_tests_leave_out_the_tests_an_excluded_marker_removes(tmp_path,
     pdir = _selection(tmp_path, monkeypatch, ["-m", "not process and not behaviour"], text)
     got = "".join(mutation.selected_tests(pdir) or [])
     assert "kept()" in got and "fake_platform" not in got and "other()" not in got
-    (tmp_path / "tests" / "node" / "test_a.py").write_text("pytestmark = pytest.mark.process\n")
-    assert mutation.selected_tests(pdir) == []  # the whole module is excluded
+    mod = "pytestmark = pytest.mark.process\ndef test_m():\n    gone()\ndef helper():\n    kept()\n"
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(mod)
+    got = "".join(mutation.selected_tests(pdir) or [])
+    assert "gone()" not in got and "kept()" in got  # the module's tests go; its helper stays
     (pdir / "pyproject.toml").write_text(
         (pdir / "pyproject.toml")
         .read_text()
         .replace('["-m", "not process and not behaviour"]', "[]")
     )
-    assert mutation.selected_tests(pdir) == ["pytestmark = pytest.mark.process\n"]  # none excluded
+    assert mutation.selected_tests(pdir) == [mod]  # none excluded
 
 
 @pytest.mark.parametrize(
@@ -629,3 +643,114 @@ def test_a_report_of_an_earlier_attempt_is_not_this_runs(tmp_path, monkeypatch):
     out.write_text("{}")
     assert mutation.run_report(0, pf, cf, out) == 0
     assert not out.exists()
+
+
+def _fake_text(body: str) -> str:
+    return "import pytest\n" + body
+
+
+@pytest.mark.parametrize(
+    ("body", "kept", "gone"),
+    [
+        (  # F3: a marked helper a selected test calls keeps its evidence
+            "@pytest.mark.process\ndef set_win(monkeypatch):\n    win_fake()\n"
+            "def test_a(monkeypatch):\n    set_win(monkeypatch)\n",
+            "win_fake()",
+            None,
+        ),
+        (  # F6: a marked class drops its tests only; a following test and its helper stay
+            "@pytest.mark.process\nclass TestP:\n    def helper(self):\n        aid_fake()\n"
+            "    def test_p(self):\n        p_fake()\n"
+            "def test_next():\n    next_fake()\n",
+            "next_fake()",
+            "p_fake()",
+        ),
+        (  # F6: class pytestmark covers the class's tests, not the module's
+            "class TestP:\n    pytestmark = pytest.mark.process\n    def test_p(self):\n"
+            "        p_fake()\ndef test_next():\n    next_fake()\n",
+            "next_fake()",
+            "p_fake()",
+        ),
+        (  # F6: a marked method of a marked class: the inner removal doesn't shift the outer
+            "@pytest.mark.process\nclass TestP:\n    @pytest.mark.process\n"
+            "    def test_p(self):\n        p_fake()\n"
+            "def test_next():\n    next_fake()\n",
+            "next_fake()",
+            "p_fake()",
+        ),
+    ],
+)
+def test_selected_tests_keep_helpers_and_scope_class_marks_locally(
+    tmp_path, monkeypatch, body, kept, gone
+):
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], _fake_text(body))
+    got = "".join(mutation.selected_tests(pdir) or [])
+    assert kept in got and (gone is None or gone not in got)
+
+
+@pytest.mark.parametrize("expression", ["not process or smoke", "not (process and smoke)", "smoke"])
+def test_an_unsupported_marker_expression_abstains(tmp_path, monkeypatch, expression):
+    """#400 F7: only `not a and not b` is read; any other form is pytest's to evaluate."""
+    text = _fake_text("@pytest.mark.process\n@pytest.mark.smoke\ndef test_a():\n    f()\n")
+    pdir = _selection(tmp_path, monkeypatch, ["-m", expression], text)
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_two_marker_expressions_abstain(tmp_path, monkeypatch):
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not a", "-m", "not b"], "x = 1\n")
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_the_report_gets_no_time_when_the_job_has_none_left(tmp_path, monkeypatch, capsys):
+    """#400 F1: time the job used before the process started comes off the budget."""
+    pf, cf, out = _report(
+        tmp_path, monkeypatch, report=lambda *a: pytest.fail("no time: no listing")
+    )
+    assert mutation.run_report(0, pf, cf, out, job_end=time.time() - 1) == 0
+    assert not out.exists() and "no time left" in capsys.readouterr().out
+
+
+def test_the_job_end_shortens_the_budget(tmp_path, monkeypatch):
+    seen: list[float] = []
+    pf, cf, out = _report(tmp_path, monkeypatch, report=lambda *a: seen.append(a[4]) or [])
+    start = time.monotonic()
+    mutation.run_report(0, pf, cf, out, job_end=time.time() + 30)
+    assert seen and seen[0] - start <= 31
+
+
+def test_a_classification_finishing_after_the_deadline_is_dropped(tmp_path, monkeypatch, capsys):
+    """#400 F4: the last item is checked too."""
+    clock = iter([0.0, 0.0, 0.0, 130.0, 130.0, 130.0, 130.0])
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: next(clock, 130.0))
+    monkeypatch.setattr(
+        mutation,
+        "_helper",
+        lambda d, args, **kw: [{"name": "m", "file": "seriatim_node/a.py", "diff": LOGIC}],
+    )
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "node" / "seriatim_node").mkdir(parents=True)
+    (tmp_path / "node" / "seriatim_node" / "a.py").write_text("x = 1\n")
+    (tmp_path / "node" / "pyproject.toml").write_text('[tool.mutmut]\nonly_mutate = ["x"]\n')
+    got = mutation.shard_survivors(Path("node"), "node", ["seriatim_node/a.py"], ["m"], 120.0)
+    assert got == [] and "time budget" in capsys.readouterr().out
+
+
+def test_the_final_json_is_whole_or_absent(tmp_path, monkeypatch):
+    """#400 F8: a write that fails part way leaves no file under the upload name."""
+    out = tmp_path / "r" / "mutation-survivors.json"
+    real = Path.write_text
+
+    def partial(self, data, *a, **kw):
+        real(self, data[:12], *a, **kw)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", partial)
+    mutation.write_survivor_report([rec("n", "behavioural")], None, out)
+    assert not out.exists() and not out.with_name(out.name + ".part").exists()
+
+
+def test_a_failed_shard_report_write_leaves_no_part_file(tmp_path, monkeypatch):
+    pf, cf, out = _report(tmp_path, monkeypatch, report=lambda *a: [rec("n", "behavioural")])
+    monkeypatch.setattr(mutation.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("x")))
+    assert mutation.run_report(0, pf, cf, out) == 0
+    assert not out.exists() and not out.with_name(out.name + ".part").exists()

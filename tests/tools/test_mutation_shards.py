@@ -67,6 +67,7 @@ def fragment(plan: dict, k: int, per_pkg=None, run: str = RUN) -> dict:
         "plan": mutation.plan_hash(plan),
         "run": run,
         "shard": k,
+        "execution": f"exec-{k}",
         "counts": c,
     }
 
@@ -382,7 +383,9 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     out = tmp_path / "o" / "shard-1.json"
     assert mutation.main(["--shard", "1", "--plan-file", str(pf), "--out", str(out)]) == 0
     assert seen == [("node", ["seriatim_node/x.py"], plan["shards"][1]["node"])]
-    assert json.loads(out.read_text()) == fragment(plan, 1)
+    got = json.loads(out.read_text())
+    assert got.pop("execution") not in ("", None)  # #400 F2: a token of this execution
+    assert got == {k: v for k, v in fragment(plan, 1).items() if k != "execution"}
     assert mutation.main(["--shard", "2", "--plan-file", str(pf), "--out", str(out)]) == 1
     assert mutation.main(["--shard", "0", "--plan-file", str(pf)]) == 1
 

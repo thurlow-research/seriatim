@@ -62,6 +62,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -627,6 +628,7 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
         "plan": plan_hash(plan),
         "run": plan["run"],
         "shard": index,
+        "execution": uuid.uuid4().hex,  # this execution's: a rerun's report can't pass for it
         "counts": counts,
     }
     out.write_text(json.dumps(fragment, sort_keys=True), encoding="utf-8")
@@ -647,14 +649,19 @@ def run_report(
     counts_file: Path,
     out: Path,
     budget: float = SURVIVORS_BUDGET,
+    job_end: float | None = None,
 ) -> int:
     """The survivor report of one shard (#324), a step of its own after the shard's counts are
     written and uploaded (F1): the workflow gives it its own timeout and lets it fail, so
     nothing here can hold up the score. It lists and classifies the survivors of the packages
     whose counts say some survived, within budget seconds from now (one deadline for the
     helper processes and the classification), and writes them to out. Always returns 0."""
+    if job_end is not None:  # F1: the job's own limit, less time for its uploads (epoch seconds)
+        budget = min(budget, job_end - time.time())
     deadline = time.monotonic() + budget
     try:
+        if budget <= 0:
+            raise GateError("the job has no time left for the report")
         out.unlink(missing_ok=True)  # a file of an earlier attempt is not this run's report
         plan = load_plan(plan_file)
         shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
@@ -672,10 +679,13 @@ def run_report(
                 continue
             files: list[str] = plan["packages"][pkg]["files"]  # type: ignore[index]
             records += shard_survivors(Path(pkg), pkg, files, names, deadline)
+        if time.monotonic() > deadline:  # F4: the last classification counts too
+            raise GateError("the report's time budget is used up")
         if records:
             doc = {
                 "schema": SURVIVORS_SCHEMA,
                 "counts": counts_digest(fragment["counts"]),
+                "execution": fragment.get("execution"),
                 "plan": fragment["plan"],
                 "run": fragment["run"],
                 "shard": index,
@@ -683,8 +693,11 @@ def run_report(
             }
             out.parent.mkdir(parents=True, exist_ok=True)
             part = out.with_name(out.name + ".part")  # not *.json: the merge never reads it
-            part.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
-            os.replace(part, out)
+            try:
+                part.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+                os.replace(part, out)
+            finally:
+                part.unlink(missing_ok=True)
     except Exception as e:  # noqa: BLE001 - report only
         print(f"::warning::survivor report not stored ({type(e).__name__}: {e})")
     return 0
@@ -737,9 +750,19 @@ def survivor_classifier() -> object:
     return module
 
 
-def _excluded_marks(expression: str) -> set[str]:
-    """The markers a `-m` expression leaves out: those after `not` (`not process`, `not(x)`)."""
-    return set(re.findall(r"\bnot\s*\(?\s*(\w+)", expression))
+def _excluded_marks(expression: str) -> set[str] | None:
+    """The markers a `-m` expression leaves out. Only the form the nodes use is read: terms
+    `not <marker>` joined by `and`. Any other expression gives None (F7): which tests run
+    can't then be read from the text, and the report abstains."""
+    if not expression.strip():
+        return set()
+    marks: set[str] = set()
+    for term in re.split(r"\s+and\s+", expression.strip()):
+        m = re.fullmatch(r"not\s+(\w+)", term.strip())
+        if not m:
+            return None
+        marks.add(m.group(1))
+    return marks
 
 
 def _marks(node: ast.AST) -> set[str]:
@@ -763,11 +786,24 @@ def _names(node: ast.AST) -> set[str]:
     }
 
 
+def _pytestmark(body: list[ast.stmt]) -> set[str]:
+    """The markers a module or class body applies to all its tests with `pytestmark = ...`."""
+    found: set[str] = set()
+    for node in body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
+        ):
+            found |= _marks(node.value)
+    return found
+
+
 def _selected_text(text: str, excluded: set[str]) -> str | None:
-    """text without the tests an excluded marker removes from the run: a function or class so
-    decorated, or all of it for a module whose `pytestmark` names one. None when a marker is
-    applied some other way (`add_marker`, `pytest.param(marks=...)`) or the text isn't Python:
-    which tests run can't then be read from the source."""
+    """text without the test functions an excluded marker removes from the run: a test
+    function (or one of a class) so decorated, or in a class or module whose `pytestmark`
+    names one. Helpers, fixtures and import-time code stay even when marked, since the tests
+    that run still call them (F3, F6): only a function named `test*` is dropped. None when a
+    marker is applied some other way (`add_marker`, `pytest.param(marks=...)`) or the text
+    isn't Python: which tests run can't then be read from the source."""
     if not excluded:
         return text
     try:
@@ -781,19 +817,29 @@ def _selected_text(text: str, excluded: set[str]) -> str | None:
         if any(_marks(v) & excluded or _names(v) & excluded for v in applied):
             return None
     drop: list[tuple[int, int]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
-        ):
-            if _marks(node.value) & excluded:
-                return ""
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            if any(_marks(d) & excluded for d in node.decorator_list):
-                first = min(d.lineno for d in node.decorator_list)
-                drop.append((first, node.end_lineno or node.lineno))
+
+    def visit(body: list[ast.stmt], inherited: set[str]) -> None:
+        here = inherited | _pytestmark(body)
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                own = {m for d in node.decorator_list for m in _marks(d)}
+                visit(node.body, here | own)
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                own = {m for d in node.decorator_list for m in _marks(d)}
+                if node.name.startswith("test") and (here | own) & excluded:
+                    first = min([d.lineno for d in node.decorator_list] + [node.lineno])
+                    drop.append((first, node.end_lineno or node.lineno))
+
+    visit(tree.body, set())
     lines = text.split("\n")
-    for first, last in sorted(drop, reverse=True):
-        del lines[first - 1 : last]
+    last_end = 0
+    for first, last in sorted(drop):  # a union: nothing is deleted twice, so no range shifts
+        first = max(first, last_end + 1)
+        if first > last:
+            continue
+        for i in range(first - 1, last):
+            lines[i] = ""
+        last_end = last
     return "\n".join(lines)
 
 
@@ -822,6 +868,8 @@ def selected_tests(pdir: Path) -> list[str] | None:
             if a1 in ("-m", "--markexpr") and isinstance(a2, str)
         )
         excluded = _excluded_marks(expression)
+        if excluded is None or sum(1 for a1 in args if a1 in ("-m", "--markexpr")) > 1:
+            return None
         texts = [
             _selected_text(f.read_text(encoding="utf-8"), excluded)
             for f in sorted(files)
@@ -871,6 +919,8 @@ def shard_survivors(
                 {"pkg": pkg, "file": item["file"], "name": item["name"], "class": kind,
                  "diff": item["diff"]}
             )  # fmt: skip
+        if time.monotonic() > deadline:  # F4
+            raise GateError("the report's time budget is used up")
         return out
     except Exception as e:  # noqa: BLE001 - report only
         print(f"::warning::survivor report for {pkg}/ unavailable ({type(e).__name__}: {e})")
@@ -960,7 +1010,11 @@ def merge(
             for key in EXPECTED_KEYS:
                 totals[pkg][key] += c[key]
     if survivors is not None:
-        digests = {k: counts_digest(f["counts"]) for k, f in seen.items()}
+        digests = {
+            k: (counts_digest(f["counts"]), str(f["execution"]))
+            for k, f in seen.items()
+            if isinstance(f.get("execution"), str) and f["execution"]
+        }
         bad = [0]
         for path in reports:
             survivors.extend(report_survivors(path, expected, plan["run"], digests, bad))
@@ -980,10 +1034,11 @@ SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
 
 
 def report_survivors(
-    path: Path, plan: str, run: object, digests: dict[int, str], bad: list[int]
+    path: Path, plan: str, run: object, digests: dict[int, tuple[str, str]], bad: list[int]
 ) -> list[dict[str, str]]:
     """The well-formed records of one shard's survivor report file (#324). Report only: a file
-    that is unreadable, of another plan, run or attempt (its counts differ) is counted in bad[0] and
+    that is unreadable, of another plan or run, of a shard the merge has no execution for, or of
+    another execution (its counts or execution token differ) is counted in bad[0] and
     left out, never a failure."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -993,7 +1048,8 @@ def report_survivors(
             or doc.get("plan") != plan
             or doc.get("run") != run
             or type(k) is not int
-            or digests.get(k) != doc.get("counts")
+            or k not in digests  # F10: only a shard whose fragment names its execution
+            or digests[k] != (doc.get("counts"), doc.get("execution"))
         ):
             raise ValueError("foreign report")
         return fragment_survivors(doc.get("survivors"), bad)
@@ -1126,7 +1182,12 @@ def write_survivor_report(
     if json_out is not None:
         try:
             json_out.parent.mkdir(parents=True, exist_ok=True)
-            json_out.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+            part = json_out.with_name(json_out.name + ".part")  # F8: the final name is whole
+            try:
+                part.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+                os.replace(part, json_out)
+            finally:
+                part.unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001 - report only
             print(f"::warning::survivor report JSON not written ({type(e).__name__}: {e})")
 
@@ -1173,6 +1234,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run", help="this workflow run, as <run id>.<attempt>")
     ap.add_argument("--plan-file", type=Path)
     ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--job-end", type=float, help="epoch seconds the report must end by (--shard-report)"
+    )
     ap.add_argument("--counts-file", type=Path, help="the shard's counts (--shard-report)")
     ap.add_argument("--github-output", type=Path)
     ap.add_argument("--scope", choices=SCOPES, help="functions (pull requests) or files")
@@ -1191,7 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.shard_report is not None:
             if not a.plan_file or not a.out or not a.counts_file:
                 raise GateError("--shard-report needs --plan-file, --counts-file and --out")
-            return run_report(a.shard_report, a.plan_file, a.counts_file, a.out)
+            return run_report(a.shard_report, a.plan_file, a.counts_file, a.out, job_end=a.job_end)
         if a.merge:
             if not a.plan_file or not a.run or not a.scope:
                 raise GateError("--merge needs --plan-file, --run and --scope")

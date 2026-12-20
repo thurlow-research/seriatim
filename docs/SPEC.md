@@ -3745,7 +3745,9 @@ command output, and never just says "tests pass".
   **The survivor report** (#324, report only). Each shard's score step writes its counts and
   they are uploaded first. A later step of the same job, with its own timeout and allowed to
   fail, lists and classifies the shard's surviving mutants, and uploads them as a separate
-  artifact, so that nothing in it can delay or fail the score or its upload. `mutation` adds
+  artifact, so that nothing in it can delay or fail the score or its upload: the shard job
+  keeps its 60-minute limit, and the report ends before that limit less time for its uploads.
+  A report is accepted only for the execution whose counts it read. `mutation` adds
   to the job summary a table of survivors by class and the diffs of the first behavioural
   ones, and writes all of them as the `mutation-survivors` JSON artifact. The data can be
   incomplete: a shard whose report step failed or ran out of time, a survivor mutmut
