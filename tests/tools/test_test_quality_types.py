@@ -442,7 +442,8 @@ def test_a_colon_in_a_file_name_is_read_and_an_unreadable_error_fails(repo: Path
     (repo / "tests" / "test_c.py").write_text(bad, encoding="utf-8")
     counts = tq.mypy_counts(["tests/test_a:b.py", "tests/test_c.py"])
     assert sorted(p for (p, _) in counts) == ["tests/test_a:b.py", "tests/test_c.py"]
-    assert tq.ERROR_RE.match("a:b.py:3: error: m [x]")["path"] == "a:b.py"  # type: ignore[index]
+    match = tq.ERROR_RE.match("a:b.py:3: error: m [x]")
+    assert match is not None and match["path"] == "a:b.py"
 
 
 def test_mypy_counts_stops_on_an_error_line_it_cannot_attribute(

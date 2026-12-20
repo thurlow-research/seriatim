@@ -527,6 +527,5 @@
 "[\"tests/tools/test_test_quality.py\", \"Function is missing a type annotation  [no-untyped-def]\"]": 40,
 "[\"tests/tools/test_test_quality.py\", \"Item \\\"None\\\" of \\\"Loader | Any | None\\\" has no attribute \\\"exec_module\\\"  [union-attr]\"]": 1,
 "[\"tests/tools/test_test_quality.py\", \"Item \\\"None\\\" of \\\"ModuleSpec | None\\\" has no attribute \\\"loader\\\"  [union-attr]\"]": 1,
-"[\"tests/tools/test_test_quality.py\", \"Library stubs not installed for \\\"yaml\\\"  [import-untyped]\"]": 1,
-"[\"tests/tools/test_test_quality_types.py\", \"Unused \\\"type: ignore\\\" comment  [unused-ignore]\"]": 1
+"[\"tests/tools/test_test_quality.py\", \"Library stubs not installed for \\\"yaml\\\"  [import-untyped]\"]": 1
 }
