@@ -3730,11 +3730,12 @@ command output, and never just says "tests pass".
     code under test, or an `assert` against a string literal of 12 or more characters with a
     space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
     `patch.object` on a name starting with `_`, dunders excepted), an object built with
-    `__new__`, and a helper stub that raises under an `is None` check outside a `test_`
-    function. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
+    `__new__`, and a helper stub that raises under an `is None` check in a function not
+    itself named `test_*`. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
     marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
     which holds today's findings, keyed by file, rule and source line, so the existing
-    tests aren't red; a new finding fails. The type check of test files and the 3-run flake
+    tests aren't red; a new finding fails. The baseline is read from the base commit, so a
+    change can't add to its own allowance, and a renamed file keeps its old path's entries. The type check of test files and the 3-run flake
     guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`

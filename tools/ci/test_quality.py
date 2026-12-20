@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import re
 import subprocess
 import sys
+import tokenize
 from collections import Counter
 from pathlib import Path
 
@@ -66,10 +68,18 @@ def _private_target(call: ast.Call) -> bool:
     ):
         return False
     strings = [s for s in (_str(a) for a in call.args[:2]) if s is not None]
+    if any(
+        kw.arg == "name" and (v := _str(kw.value)) is not None and _private(v)
+        for kw in call.keywords
+    ):
+        return True
     if fn == "patch":
         return bool(strings) and _private(strings[0].rsplit(".", 1)[-1])
     # setattr(obj, "name", v) / patch.object(obj, "name"): the name is the second argument;
     # monkeypatch.setattr("pkg.mod._name", v): the dotted target is the first.
+    first = _str(call.args[0]) if call.args else None
+    if first is not None and "." in first:
+        return _private(first.rsplit(".", 1)[-1])
     if len(call.args) >= 2 and (name := _str(call.args[1])) is not None:
         return _private(name)
     return (
@@ -77,19 +87,31 @@ def _private_target(call: ast.Call) -> bool:
     )
 
 
-def _wording(node: ast.Compare) -> bool:
-    for side in [node.left, *node.comparators]:
-        s = _str(side)
+def _wordy(node: ast.AST) -> bool:
+    """A string literal of MIN_WORDING or more characters with a space, also inside a
+    list, tuple or set, or in the constant parts of an f-string."""
+    parts = [node, *ast.walk(node)] if isinstance(node, ast.List | ast.Tuple | ast.Set) else [node]
+    for part in parts:
+        s = _str(part)
         if s is not None and len(s) >= MIN_WORDING and " " in s:
             return True
+        if isinstance(part, ast.JoinedStr) and _wordy(
+            ast.Constant("".join(v.value for v in part.values if isinstance(v, ast.Constant)))
+        ):
+            return True
     return False
+
+
+def _wording(node: ast.Compare) -> bool:
+    return any(_wordy(side) for side in [node.left, *node.comparators])
 
 
 def _match_ok(call_kw: ast.keyword, added: str) -> bool:
     pattern = _str(call_kw.value)
     if pattern is None:
         return False
-    return pattern in added or re.sub(r"\\(.)", r"\1", pattern) in added
+    bare = re.sub(r"\\(.)", r"\1", pattern).removeprefix("^").removesuffix("$")
+    return pattern in added or bare in added
 
 
 def scan(source: str, added: str = "") -> list[tuple[int, str]]:
@@ -103,14 +125,18 @@ def scan(source: str, added: str = "") -> list[tuple[int, str]]:
             if _name(node.func) == "__new__":
                 found.append((node.lineno, "N1"))
             for kw in node.keywords:
-                if kw.arg == "match" and not _match_ok(kw, added):
+                if (
+                    kw.arg == "match"
+                    and _name(node.func) in ("raises", "warns")
+                    and not _match_ok(kw, added)
+                ):
                     found.append((kw.value.lineno, "W1"))
         elif isinstance(node, ast.Assert):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare) and _wording(sub):
                     found.append((sub.lineno, "W1"))
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            if node.name.startswith("test"):
+            if node.name.startswith("test_"):
                 continue
             for sub in ast.walk(node):
                 if (
@@ -126,9 +152,21 @@ def scan(source: str, added: str = "") -> list[tuple[int, str]]:
     return sorted(set(found))
 
 
+def comment_of(line: str) -> str:
+    """The comment on a source line, or '' (a '#' inside a string literal isn't one)."""
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(line.strip() + "\n").readline):
+            if tok.type == tokenize.COMMENT:
+                return tok.string
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        # a line of a multi-line statement may not tokenize alone: use the text after the last '#'
+        return "#" + line.rpartition("#")[2] if "#" in line else ""
+    return ""
+
+
 def annotated(line: str) -> str:
     """'' (no marker), 'ok' (valid marker) or 'bare' (marker without a reason and an issue)."""
-    m = MARKER_RE.search(line)
+    m = MARKER_RE.search(comment_of(line))
     if not m:
         return ""
     return "ok" if VALID_MARKER_RE.match(m.group(1)) else "bare"
@@ -162,6 +200,15 @@ def git(*args: str) -> str:
     return r.stdout
 
 
+def base_baseline(base: str) -> dict[str, int]:
+    """The baseline as the base commit has it: a change can't add to its own allowance."""
+    r = subprocess.run(
+        ["git", "show", f"{base}:{BASELINE.relative_to(ROOT).as_posix()}"],
+        capture_output=True, text=True, check=False, cwd=ROOT,
+    )  # fmt: skip
+    return json.loads(r.stdout) if r.returncode == 0 else {}
+
+
 def test_files() -> list[str]:
     return sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("*.py"))
 
@@ -174,22 +221,32 @@ def added_code(base: str, head: str) -> str:
     )
 
 
-def changed_tests(base: str, head: str) -> list[str]:
-    out = git("diff", "--name-only", "--diff-filter=AM", f"{base}...{head}", "--", "tests/*.py")
-    return sorted(p for p in out.splitlines() if p)
+def changed_tests(base: str, head: str) -> dict[str, str]:
+    """New path -> the path it had in the base (itself, unless the file was renamed)."""
+    out = git("diff", "--name-status", "--diff-filter=AMR", f"{base}...{head}", "--", "tests/*.py")
+    paths: dict[str, str] = {}
+    for row in out.splitlines():
+        cols = row.split("\t")
+        if cols[0].startswith("R"):
+            paths[cols[2]] = cols[1]
+        elif len(cols) == 2:
+            paths[cols[1]] = cols[1]
+    return paths
 
 
 def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def check(paths: list[str], added: str, baseline: dict[str, int]) -> list[str]:
+def check(paths: list[str] | dict[str, str], added: str, baseline: dict[str, int]) -> list[str]:
+    """Findings not allowed by the baseline; a renamed file is read under its old path's keys."""
     errors: list[str] = []
     for path in paths:
+        old = paths[path] if isinstance(paths, dict) else path
         counts, bad = findings(path, read(path), added)
         errors.extend(bad)
         for k, n in sorted(counts.items()):
-            if n > baseline.get(k, 0):
+            if n > baseline.get(k.replace(path, old, 1), 0):
                 _, rule, text = k.split("::", 2)
                 errors.append(f"{path}: {rule} not in the baseline: {text}")
     return errors
@@ -217,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (a.base and a.head and SHA_RE.fullmatch(a.base) and SHA_RE.fullmatch(a.head)):
         print("::error::--base and --head must be 40-character commit SHAs")
         return 1
-    baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
+    baseline = base_baseline(a.base)
     paths = changed_tests(a.base, a.head)
     errors = check(paths, added_code(a.base, a.head), baseline)
     print(f"test-quality: {len(paths)} changed test files, {len(errors)} findings")

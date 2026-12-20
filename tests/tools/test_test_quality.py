@@ -41,6 +41,9 @@ STUB_OTHER = (
 )
 
 
+PAD = "# padding so that git sees a rename\n" * 20
+
+
 def rules(src: str, added: str = "") -> list[str]:
     return [r for _, r in tq.scan(src, added)]
 
@@ -153,3 +156,87 @@ def test_main_checks_only_the_files_the_change_touches(tmp_path, monkeypatch, ca
 def test_main_rejects_a_missing_or_malformed_sha(capsys):
     assert tq.main([]) == 1
     assert tq.main(["--base", "main", "--head", "x"]) == 1
+
+
+def test_a_dotted_target_is_judged_by_its_target_not_by_a_string_value():
+    base = "def test_a(monkeypatch):\n    monkeypatch.setattr("
+    assert rules(base + '"pkg.mod._hidden", "x")\n') == ["P1"]
+    assert rules(base + '"pkg.mod.shown", "_x")\n') == []
+    assert rules('def test_a():\n    setattr(mod, name="_x", value=1)\n') == ["P1"]
+
+
+def test_wording_inside_a_list_or_an_f_string_is_found():
+    assert rules('def test_a():\n    assert out == ["the thing went wrong"]\n') == ["W1"]
+    assert rules('def test_a():\n    assert out == f"the thing went {x}"\n') == ["W1"]
+    assert rules('def test_a():\n    assert out == [1, "ok"]\n') == []
+
+
+def test_match_is_judged_only_on_raises_and_warns_and_ignores_anchors():
+    assert rules('def test_a():\n    other(match="the thing went wrong")\n') == []
+    anchored = 'def test_a():\n    with pytest.raises(E, match="^bad value$"):\n        f()\n'
+    assert rules(anchored, 'raise E("bad value")') == []
+    assert rules(anchored) == ["W1"]
+    warns = 'def test_a():\n    with pytest.warns(W, match="bad value"):\n        f()\n'
+    assert rules(warns) == ["W1"]
+
+
+def test_a_marker_inside_a_string_is_not_a_marker():
+    assert tq.annotated('x = "long # quality-ok: a #1"') == ""
+    assert tq.annotated("x = (  # quality-ok: spec text #2") == "ok"
+    assert tq.annotated("    ) == y  # quality-ok") == "bare"
+
+
+def test_a_nested_helper_in_a_test_and_a_testing_helper_are_both_judged_as_helpers():
+    nested = "def test_a():\n    def h(x):\n        if x is None:\n            raise E()\n"
+    assert rules(nested) == ["S1"]
+    assert rules(STUB.replace("helper", "testing_helper")) == ["S1"]
+
+
+def make_repo(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tools/ci").mkdir(parents=True)
+    (tmp_path / "tests/old_test.py").write_text(PAD + WORDING_EQ)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    return git(tmp_path, "rev-parse", "HEAD")
+
+
+def test_a_renamed_and_edited_file_is_checked_under_its_old_baseline(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    git(tmp_path, "mv", "tests/old_test.py", "tests/new_test.py")
+    (tmp_path / "tests/new_test.py").write_text(PAD + WORDING_EQ + "\n" + MATCH)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "rename")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.changed_tests(base, head) == {"tests/new_test.py": "tests/old_test.py"}
+    key = 'tests/old_test.py::W1::assert msg == "the thing went wrong"'
+    errors = tq.check(tq.changed_tests(base, head), "", {key: 1})
+    assert len(errors) == 1 and "bad value" in errors[0]
+
+
+def test_a_change_cannot_add_to_its_own_baseline(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
+    assert tq.base_baseline(base) == {}
+    (tmp_path / "tools/ci/test_quality_baseline.json").write_text('{"a": 1}')
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "baseline")
+    later = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "tools/ci/test_quality_baseline.json").write_text('{"a": 2}')
+    assert tq.base_baseline(later) == {"a": 1}
+
+
+def test_all_lists_and_write_baseline_writes_the_findings(tmp_path, monkeypatch, capsys):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/t.py").write_text(WORDING_EQ)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "b.json")
+    assert tq.main(["--all"]) == 0
+    assert capsys.readouterr().out.startswith("1 tests/t.py::W1::")
+    assert tq.main(["--write-baseline"]) == 0
+    assert list(json.loads((tmp_path / "b.json").read_text())) == [
+        'tests/t.py::W1::assert msg == "the thing went wrong"'
+    ]
