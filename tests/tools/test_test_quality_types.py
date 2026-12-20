@@ -699,21 +699,67 @@ def test_a_line_separator_in_a_file_name_does_not_hide_its_error(repo: Path) -> 
     assert sum(counts.values()) == 1 and next(iter(counts))[0] == name
 
 
-def test_the_typed_test_helpers_are_resolved_for_a_test_that_imports_them() -> None:
+def test_the_typed_test_helpers_are_resolved_for_a_test_that_imports_them(repo: Path) -> None:
     """Round 3 F6: `from harness import exchange_body` is checked against the real signature."""
-    root = TOOL.parents[2]
-    scratch = root / "tests" / "node" / f"test_scratch_f6_{os.getpid()}.py"
-    scratch.write_text(
+    helpers = repo / "tests" / "node"
+    helpers.mkdir(parents=True)
+    (helpers / "harness.py").write_text(
+        "def exchange_body(text: str) -> str:\n    return text\n", encoding="utf-8"
+    )
+    (helpers / "test_h.py").write_text(
         "from harness import exchange_body\n\n\ndef test_a() -> None:\n    exchange_body((1, 2))\n",
         encoding="utf-8",
     )
-    try:
-        counts = tq.mypy_counts([scratch.relative_to(root).as_posix()])
-    finally:
-        scratch.unlink()
-    messages = [m for (_, m) in counts]
+    messages = [m for (_, m) in tq.mypy_counts(["tests/node/test_h.py"])]
     assert any("[arg-type]" in m for m in messages), messages
     assert not any("import-not-found" in m for m in messages), messages
+
+
+def test_guards_in_with_match_and_try_and_other_in_place_updates_select_the_test(
+    repo: Path,
+) -> None:
+    """Self-review: every guard form and in-place table update the SPEC names, one by one."""
+
+    def selected(before: str, after: str) -> list[str]:
+        base = commit(repo, {"tests/test_g.py": before}, "b")
+        head = commit(repo, {"tests/test_g.py": after}, "h")
+        ids: list[str] = tq.changed_tests(tq.changed_files(base, head), base, head)[0]
+        return ids
+
+    test = "    def test_new() -> None:\n        assert 1\n"
+    one = ["tests/test_g.py::test_new"]
+    assert (
+        selected("import os\n\nwith os.devnull:\n" + test, "import os\n\nwith os.name:\n" + test)
+        == one
+    )
+    deep = "        def test_new() -> None:\n            assert 1\n"
+    match = "X = {}\n\nmatch X:\n    case 1:\n" + deep
+    assert selected(match.format(1), match.format(2)) == one
+    handler = "try:\n    import {}\nexcept ImportError:\n" + test
+    assert selected(handler.format("json"), handler.format("nope_x")) == one
+    table = (
+        "import pytest\n\nCASES = [1]\n{}\n\n\n@pytest.mark.parametrize('n', CASES)\n"
+        "def test_new(n: int) -> None:\n    assert n\n"
+    )
+    assert selected(table.format("del CASES[0]"), table.format("del CASES[1]")) == one
+    keyed = "T = {{'k': [1]}}\nCASES = T['k']\nT['k'].append({})"
+    assert selected(table.format(keyed.format(2)), table.format(keyed.format(3))) == one
+    loop = "EXTRA = [{}]\nfor c in EXTRA:\n    CASES.append(c)"
+    assert selected(table.format(loop.format(2)), table.format(loop.format(0))) == one
+    # A skip call inside another test's body is not data: the untouched test stays unselected.
+    two = (
+        "import pytest\n\n\n@pytest.mark.parametrize('n', [1])\ndef test_a(n: int) -> None:\n"
+        "    assert n\n\n\ndef test_b() -> None:\n    pytest.skip('{}')\n"
+    )
+    assert selected(two.format("x"), two.format("y")) == ["tests/test_g.py::test_b"]
+
+
+def test_a_test_file_name_with_a_line_break_fails_the_check(repo: Path) -> None:
+    base = commit(repo, {"README": "x"}, "b")
+    head = commit(repo, {"tests/test_a\rb.py": "x: int = 'a'\n"}, "h")
+    with pytest.raises(SystemExit) as exc:
+        tq.changed_files(base, head)
+    assert "line break" in str(exc.value.code)
 
 
 def test_a_collection_that_exits_nonzero_is_not_a_reference_set(

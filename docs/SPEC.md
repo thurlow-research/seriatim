@@ -3796,14 +3796,17 @@ command output, and never just says "tests pass".
     to run once it exists. Changed files are read from NUL-delimited git output, so a name with
     a quote, a tab or non-ASCII characters is checked like any other. A mypy error line the
     parser can't attribute to a file fails the check, and a line is attributed by the changed
-    file's own name, so a colon or a line-separator character in a file name can't hide it. The check then runs each
+    file's own name, so a colon or a line-separator character in a file name can't hide it; a changed test file
+    whose name holds a CR or LF fails the check, because mypy's report can't be split safely. The check then runs each
     test function the change adds, or whose code it changes (a line-number-free comparison with
     the base's function, read as Python source with its BOM and coding declaration; a function in a
     `Test*` class without an `__init__`, a `unittest.TestCase` subclass or at module level,
     including under an `if`, `try`, `with` or `match` in any; the module-level data a test's
     decorators name, such as a parametrize table (including an in-place update such as
-    `CASES.append(2)`), and the conditions the test sits under (an `if` test, a `with` item, a
-    `match` subject) count as part of the test, so flipping a guard that adds a test selects it; only files
+    `CASES.append(2)`, `del CASES[0]` or a loop that appends), and the conditions the test sits
+    under (an `if` test, a `with` item, a `match` subject, a `try` body or the exception a handler
+    catches) count as part of the test, so flipping a guard that adds a test selects it (a
+    module-level `pytest.skip(..., allow_module_level=True)` under an `if` is a stated limit); only files
     pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path pytest did not
     collect has all its tests new). A test pytest collects from a changed file that this
     discovery does not know fails the check, naming it, so an unsupported form is reported and

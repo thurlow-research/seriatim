@@ -11,7 +11,8 @@ Over the Python test files a pull request adds, edits or renames:
    file (a fixed error leaves the baseline, a renamed file's entries move with it), and is
    validated.
 2. Each test function the change adds or whose code it changes (also under `if`, `try`, `with` or
-   `match`, in a `Test*` class or a `TestCase`, and counting the parametrize data it names)
+   `match`, in a `Test*` class or a `TestCase`; counting the module-level data its decorators
+   name, in-place updates of it included, and the conditions it sits under)
    passes three runs in a row with `CI=true`, on the unmutated code: every selected case
    must report PASSED in every run, so a skip proves nothing. `--behaviour` runs the same guard
    over the changed `tests/behaviour/` tests, for the `ppe` job.
@@ -89,6 +90,13 @@ def git_blob(rev: str, path: str) -> bytes | None:
     return r.stdout if r.returncode == 0 else None
 
 
+def _refuse_line_break(path: str) -> None:
+    """A CR or LF in a name can't be told from the end of a mypy diagnostic line (and the
+    captured output's newline translation would split it), so such a test file fails the check."""
+    if "\r" in path or "\n" in path:
+        raise SystemExit(f"::error::a test file name with a line break can't be checked: {path!r}")
+
+
 def changed_files(base: str, head: str) -> dict[str, str | None]:
     """New path -> old path (None for an added file), for each test file added, edited or
     renamed between base and head. NUL-delimited, so a name with a quote, a tab or non-ASCII
@@ -102,11 +110,13 @@ def changed_files(base: str, head: str) -> dict[str, str | None]:
             old, new = fields[i + 1], fields[i + 2]
             i += 3
             if is_test_file(new):
+                _refuse_line_break(new)
                 out[new] = old
             continue
         path = fields[i + 1]
         i += 2
         if status in "AM" and is_test_file(path):
+            _refuse_line_break(path)
             out[path] = path if status == "M" else None
     return out
 
@@ -283,31 +293,56 @@ def test_sources(source: bytes) -> dict[str, str]:
     """Qualified name -> a line-number-free dump, for each test function in a module, as pytest
     collects them: also inside an `if`, `try`, `with` or `match`, in a `Test*` class without an
     `__init__` or in any `TestCase` subclass. A name defined in several branches joins their
-    dumps. The dump also holds the module-level data a decorator names (a parametrize table), so
-    a change to a case's input selects the test. `source` is bytes, so Python's own rules for a
-    BOM and a coding declaration apply."""
+    dumps. The dump also holds the module-level data a decorator names (a parametrize table, with
+    its in-place updates) and the conditions the test sits under, so a change to a case's input
+    or to a guard that adds the test selects it. Limit: a module-level `pytest.skip(...,
+    allow_module_level=True)` under an `if` is not followed. `source` is bytes, so Python's own
+    rules for a BOM and a coding declaration apply."""
     out: dict[str, str] = {}
     data: dict[str, list[ast.AST]] = {}  # name -> the values assigned to it
     tree = ast.parse(source)
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Attribute)
-            and isinstance(node.value.func.value, ast.Name)
-        ):  # `CASES.append(2)`, `CASES.extend(...)`: an in-place update of the name's value
-            data.setdefault(node.value.func.value.id, []).append(node.value)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                for name in ast.walk(target):
-                    if isinstance(name, ast.Name):
-                        data.setdefault(name.id, []).append(node.value)
-        elif (
-            isinstance(node, ast.AnnAssign | ast.AugAssign)
-            and node.value
-            and isinstance(node.target, ast.Name)
-        ):
-            data.setdefault(node.target.id, []).append(node.value)
+
+    def root(node: ast.AST) -> str | None:
+        """The name at the base of `NAME`, `NAME.attr` or `NAME[key]`."""
+        while isinstance(node, ast.Attribute | ast.Subscript):
+            node = node.value
+        return node.id if isinstance(node, ast.Name) else None
+
+    def record(name: str | None, value: ast.AST) -> None:
+        if name:
+            data.setdefault(name, []).append(value)
+
+    def collect(body: list[ast.stmt], loop: ast.stmt | None = None) -> None:
+        """Module-level statements only (not a function's or class's own): what each name holds.
+        Inside a `for` or `while`, the whole loop is the value, so what it iterates counts."""
+        for node in body:
+            whole = loop or node
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    for name in ast.walk(target):
+                        if isinstance(name, ast.Name):
+                            record(name.id, loop or node.value)
+            elif isinstance(node, ast.AnnAssign | ast.AugAssign) and node.value:
+                record(root(node.target), whole if loop else node.value)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    record(root(target), whole)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                # `CASES.append(2)`, `T['k'].extend(...)`: an in-place update
+                if isinstance(node.value.func, ast.Attribute):
+                    record(root(node.value.func.value), whole if loop else node.value)
+            elif isinstance(node, ast.For | ast.AsyncFor | ast.While):
+                collect(node.body + node.orelse, loop or node)
+            elif isinstance(node, ast.If):
+                collect(node.body + node.orelse, loop)
+            elif isinstance(node, ast.Try | ast.TryStar):
+                collect(node.body + node.orelse + node.finalbody, loop)
+                for handler in node.handlers:
+                    collect(handler.body, loop)
+            elif isinstance(node, ast.With | ast.AsyncWith):
+                collect(node.body, loop)
+
+    collect(tree.body)
 
     def inputs(decos: list[ast.AST]) -> str:
         """The data the decorators (the test's, its classes'), the conditions it sits under and
@@ -348,9 +383,11 @@ def test_sources(source: bytes) -> dict[str, str]:
                 walk(node.orelse, prefix, [*outer, node.test])
             elif isinstance(node, ast.Try | ast.TryStar):
                 walk(node.body, prefix, outer)
+                # What a handler catches, and the body it guards, decide whether it runs.
+                guard = [*outer, *node.body]
                 for handler in node.handlers:
-                    walk(handler.body, prefix, outer)
-                walk(node.orelse, prefix, outer)
+                    walk(handler.body, prefix, [*guard, *([handler.type] if handler.type else [])])
+                walk(node.orelse, prefix, guard)
                 walk(node.finalbody, prefix, outer)
             elif isinstance(node, ast.With | ast.AsyncWith):
                 walk(node.body, prefix, [*outer, *node.items])
