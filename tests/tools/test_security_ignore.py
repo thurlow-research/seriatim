@@ -319,25 +319,33 @@ def run_bandit_step(tmp_path, rc, report):
         "FAKE_REPORT": json.dumps(report),
     }
     done = subprocess.run(
-        ["bash", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, check=False,
-        text=True, timeout=60,
-    )  # fmt: skip
-    return done.returncode
+        ["bash", "-e", "-c", step["run"]],  # -e: the shell GitHub Actions gives a step by default
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=60,
+    )
+    return done.returncode, done.stdout + done.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step is a bash script")
 @pytest.mark.parametrize(
-    ("rc", "report", "passes"),
+    ("rc", "report", "passes", "said"),
     [
-        (0, SCANNED, True),
-        (1, SCANNED, False),  # exit 1 with nothing in the report: contradictory
-        (1, {**SCANNED, "results": [{"x": 1}]}, False),  # findings
-        (0, {"results": [], "errors": []}, False),  # no scan evidence
-        (2, SCANNED, False),  # scanner error
+        (0, SCANNED, True, "no medium or high findings"),
+        # The next three reach the report validator, which is what says why they fail.
+        (1, SCANNED, False, "exited 1 but its report lists no result"),
+        (1, {**SCANNED, "results": [{"issue_text": "urlopen"}]}, False, "urlopen"),
+        (0, {"results": [], "errors": []}, False, "no scan metrics"),
+        (2, SCANNED, False, "bandit exited 2"),  # the step's own error, before the report
     ],
 )
-def test_bandit_step_exit_status_follows_the_scanner_and_report(tmp_path, rc, report, passes):
-    assert (run_bandit_step(tmp_path, rc, report) == 0) is passes
+def test_bandit_step_exit_status_follows_the_scanner_and_report(tmp_path, rc, report, passes, said):
+    status, output = run_bandit_step(tmp_path, rc, report)
+    assert (status == 0) is passes
+    assert said in output
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])
