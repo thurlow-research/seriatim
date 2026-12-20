@@ -995,7 +995,7 @@ def test_a_deselected_test_whose_definition_runs_code_makes_the_report_abstain(
     [
         ["-k", "not test_fake"],
         ["-knot_x"],
-        ["--deselect=a::b"],
+        ["--deselect=tests/t.py::test_x"],
         ["--ignore", "x"],
         ["--lf"],
         ["--last"],
