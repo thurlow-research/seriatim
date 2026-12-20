@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -310,7 +311,9 @@ def run_bandit_step(tmp_path, rc, report):
     uv.write_text(FAKE_UV)
     uv.chmod(0o755)
     env = {
-        "PATH": f"{bindir}:/usr/bin:/bin",
+        "PATH": os.pathsep.join(
+            [str(bindir), str(Path(sys.executable).parent), "/usr/bin", "/bin"]
+        ),  # python3 from this interpreter: macOS /usr/bin/python3 is a shim
         "RUNNER_TEMP": str(tmp_path),
         "FAKE_RC": str(rc),
         "FAKE_REPORT": json.dumps(report),
