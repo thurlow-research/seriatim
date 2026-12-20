@@ -3773,82 +3773,66 @@ command output, and never just says "tests pass".
     stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
     counts.
   - a type check and a flake guard over changed tests (#325 part 2, #392). The
-    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only,
-    and the `ci` roll-up requires it (skipped on a push to `main`). Over the Python test
-    files a pull request adds, edits or renames, it runs mypy (the pinned version and the
-    `[tool.mypy]` config of `pyproject.toml`, which is strict, with the sidecar package and the
-    typed test helpers (`tests/node`: `harness`, `fakefs`) and the changed file's own directory on
-    `MYPYPATH`, the file's own directory first (as pytest puts it first on `sys.path`, so a helper
-    of the same name in another directory does not shadow the sibling), one mypy run per directory, so a call into any of them is checked against its
-    real signature, as pytest imports it) and fails when a file has more
-    errors than the committed baseline `tools/ci/test_quality_types_baseline.json` holds for it. The baseline holds
-    today's errors, keyed by file and message (not line) with a count, and each diagnostic is
-    judged on its own: a changed file passes only if the baseline holds that same message for
-    it (under its old path, for a rename; an added file has none) at that count or higher, so an
-    edit that fixes one error and adds a different one fails. A mypy upgrade that rewords an
-    inherited error therefore needs the baseline re-keyed by hand under a maintainer ruling,
-    because the growth rule fails that change (a stated limit). The baseline is read at the merge
-    base, so a change can't add to its own allowance. A head baseline is read from the head
-    commit, validated (a JSON object of paths, each an object of messages with positive integer counts; a
-    malformed one fails with a clear message) and must satisfy these rules: it may not be deleted; no entry exceeds the
-    base's for the same diagnostic (a renamed file's entries are measured against its old
-    path); for each changed file it holds exactly what mypy reports now, so a fixed error
-    leaves the baseline and can't pass again if it comes back; and a renamed file's entries
-    move to the new path. `--write-baseline` is the rollout that creates the file and refuses
-    to run once it exists. Changed files are read from NUL-delimited git output, so a name with
-    a quote, a tab or non-ASCII characters is checked like any other. A mypy error line the
-    parser can't attribute to a file fails the check, and a line is attributed by the changed
-    file's own name, so a colon or a line-separator character in a file name can't hide it; a changed test file
-    whose name holds a CR or LF fails the check, because mypy's report can't be split safely, and so
-    does one whose name holds `[` or `::`, because pytest reads those in a file named on its command
-    line as a node-id selector and exits before any test runs (a stated filename restriction). A git type change (a symlink replaced by a regular file at one path)
-    is judged as an addition. Pytest's node ids are split on newlines only, so a U+2028 in a path stays in its id. The check then runs each
-    test function the change adds, or whose code it changes (a line-number-free comparison with
-    the base's function, read as Python source with its BOM and coding declaration; a function in a
-    `Test*` class without an `__init__`, a `unittest.TestCase` subclass or at module level,
-    including under an `if`, `try`, `with` or `match` in any; the module-level data a test's
-    decorators name, such as a parametrize table (including an in-place update such as
-    `CASES.append(2)`, `del CASES[0]` or a loop that appends; a table in a class body; a table a
-    module-level call such as `fill(CASES)` is given, with that call and the helper's body), and the conditions the test sits
-    under (an `if` test, a `with` item, a `match` subject, a `try` body or the exception a handler
-    catches) count as part of the test, so flipping a guard that adds a test selects it (a
-    module-level `pytest.skip(..., allow_module_level=True)` under an `if` is a stated limit); only files
-    pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path the suite did not collect (a name it doesn't match, or outside
-    `tests/`) has all its tests new). A test pytest collects from a changed file that this
-    discovery does not know fails the check, naming it, so an unsupported form is reported and
-    not left out of the three runs. The selection also follows what pytest collects: a test with a
-    case that pytest collects at the head and did not collect from the same file at the base
-    (a flag, a branch move, a table in a class or any update that adds a case, whatever its
-    source form) is selected, and a test inside a class that the source scan names but pytest
-    does not collect at all (a class it skips) is left out; a test pytest deselects by the marker
-    expression, in a class or not, fails the check, and so does a collection of the unfiltered set
-    that hangs or fails (no answer is not "pytest skips it"); the cases the first collection
-    held must all still be collected by the selected collection the repeats use, or the check fails. The base side is collected in a worktree of the
-    merge base with the head's installed package, a stated limit: a case that only a production
-    table the change extends adds is not seen.
-    The check, with every subprocess in it, answers to one `--budget` (900 s in the
-    `test-quality-types` job, 1500 s in the `ppe` step), so it ends with its own message before
-    Actions cancels the job; the blob reads obey it too, and the worktree cleanup, which must run
-    after a spent budget, is outside it with each command capped at 60 s, one timing out not
-    skipping the rest; an operation reaching its own cap with no budget spent says so, not that
-    the budget ended. `--head` must name the checked-out commit with no tracked changes,
-    since discovery reads its blobs while mypy and pytest read the working tree. The selected tests run
-    three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A run
-    fails if the process fails, if any collected case of a selected test (each parameter set
-    included) has no PASSED result in it, or if it reports a case the first collection did not
-    hold (a repeat with new or missing cases is not the same test passing again; results are
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
+    `ci` roll-up requires it (skipped on a push to `main`). Over the Python test files a pull
+    request adds, edits or renames, it runs mypy (the pinned version and the strict
+    `[tool.mypy]` config) with the sidecar package, the typed test helpers (`tests/node`) and the
+    file's own directory on `MYPYPATH`, that directory first as pytest puts it first on
+    `sys.path`, one run per directory, so a call into any of them is checked against its real
+    signature. A file fails when it has more errors than the committed baseline
+    `tools/ci/test_quality_types_baseline.json` holds. The baseline records today's errors by file
+    and message (not line) with a count, and each diagnostic is judged on its own: it passes only
+    if the baseline holds that message for the file (under the old path for a rename; an added
+    file has none) at that count or higher. A mypy upgrade that rewords an inherited error needs
+    the baseline re-keyed under a maintainer ruling (a stated limit). The baseline is read at the
+    merge base, so a change can't add to its own allowance. The head baseline is validated (an
+    object of paths, each an object of messages with positive integer counts), may not be
+    deleted, may not exceed the base's entry for any diagnostic (a rename is measured against the
+    old path), and for each changed file holds exactly what mypy reports now, so a fixed error
+    leaves it and a renamed file's entries move. `--write-baseline` is the rollout; it refuses to
+    run once the file exists. Changed files come from NUL-delimited git output, so quotes, tabs
+    and non-ASCII names work; a git type change (symlink to file) counts as an addition. A mypy
+    error line that can't be attributed fails the check, and lines are attributed by the file's
+    own name, so a colon or U+2028 in a name can't hide one. A test file name with a CR or LF, or
+    with `[` or `::` (pytest reads those as a node-id selector and exits before any test runs),
+    fails the check: a stated filename restriction. A file that doesn't parse fails before mypy.
+    The check then runs each test function the change adds or whose code it changes. The
+    comparison is a line-number-free AST dump against the base's function, read as Python source
+    (BOM and coding declaration honoured); only `test_*.py` and `*_test.py` under `tests/`; a
+    function in a `Test*` class without an `__init__`, in a `unittest.TestCase` subclass or at
+    module level, also under an `if`, `try`, `with` or `match`. Part of a test are the data its
+    decorators name (a parametrize table, with in-place updates such as `CASES.append(2)`, a
+    table in a class body, a call such as `fill(CASES)` and that helper's body) and the conditions
+    it sits under (an `if` test, a `with` item, a `match` subject, the exception a handler
+    catches). A renamed file from a path the suite did not collect has all its tests new. Limits:
+    a module-level `pytest.skip(..., allow_module_level=True)` under an `if` is not followed; a
+    change to a fixture, helper or conftest selects no test.
+    Selection also follows what pytest collects: a test with a case pytest collects at the head
+    and did not at the base (same file, old path for a rename; a flag, a branch move, a class table,
+    whatever the source form) is selected, and a class test the scan names but pytest skips is
+    left out. A test pytest collects that discovery does not know fails the check, naming it. A
+    test the marker expression deselects fails it, and so does an unfiltered collection that hangs
+    or fails (no answer is not "pytest skips it"). The base side is collected in a worktree of the
+    merge base with the head's installed package: a case that only a production table the change
+    extends adds is not seen (a stated limit).
+    Every subprocess answers to one `--budget` (900 s in the job, 1500 s in the `ppe` step), so the
+    check ends with its own message before Actions cancels it; blob reads obey it, and the
+    worktree cleanup, which must run after a spent budget, is outside it with each command capped
+    at 60 s and one timing out not skipping the rest. An operation reaching its own cap with no
+    budget spent says so. `--head` must name the checked-out commit with no tracked changes:
+    discovery reads its blobs while mypy and pytest read the working tree. The selected tests
+    run three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A
+    run fails if the process fails, if any collected case (each parameter set) has no PASSED
+    result, if it reports a case the first collection did not hold, if the collection the repeats
+    use lacks a case the first collection held, or if that collection exits nonzero. Results are
     read from pytest's verbose lines by the last outcome word, so a parameter id holding `PASSED`
-    is not a result), or if the collection of the selected tests exits nonzero (it can print
-    the ids and still be no reference set): a skip, a deselected case or a case that isn't
-    collected proves nothing, so a test that is skipped on the CI platform can't pass the guard
-    (a stated limit). A changed test file that doesn't parse fails before mypy runs. The tests in `tests/behaviour/` get the same three runs in the `ppe`
-    job (`--behaviour`, after the behaviour tests, on pull requests), where the PPE is
-    available, each run limited to 600 s; so a behaviour test must pass when run alone and
-    again after the full suite (idempotent and order-independent): run 1 is the whole
-    selection together, and runs 2 and 3 run each selected test alone, so a test that needs
-    another to run first fails. The `ppe` job runs the pull
-    request's merge checkout, so the guard selects the tests from that tree (`--head HEAD`, against
-    the base commit) and runs them in it: a file main renamed is found at its new path. A change to a fixture, a helper or a conftest does not select a test.
+    is no result. A skip, a deselected case or an uncollected case proves nothing, so a test
+    skipped on the CI platform can't pass (a stated limit). The `tests/behaviour/` tests get the
+    same three runs in the `ppe` job (`--behaviour`, after the behaviour tests, each run limited
+    to 600 s) and must pass alone and after the full suite: run 1 is the whole selection
+    together, runs 2 and 3 run each selected test alone. That job runs the pull request's merge
+    checkout, so the guard selects from and runs in that tree (`--head HEAD`): a file main renamed
+    is found at its new path.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one

@@ -650,7 +650,6 @@ def test_a_collection_that_crashes_is_reported(repo: Path) -> None:
 
 
 def test_flipping_a_condition_that_adds_a_test_selects_it(repo: Path) -> None:
-    """Round 3 F1: the test's own code is unchanged, the `if` above it is not."""
 
     def selected(before: str, after: str) -> list[str]:
         tail = "    def test_new() -> None:\n        assert 1\n"
@@ -668,7 +667,6 @@ def test_flipping_a_condition_that_adds_a_test_selects_it(repo: Path) -> None:
 
 
 def test_an_in_place_update_of_a_parametrize_table_selects_the_test(repo: Path) -> None:
-    """Round 3 F2: `CASES.append(2)` is part of the table."""
     src = (
         "import pytest\n\nCASES = [1]\nCASES.append({})\n\n\n"
         "@pytest.mark.parametrize('n', CASES)\ndef test_m(n: int) -> None:\n    assert n\n"
@@ -680,7 +678,6 @@ def test_an_in_place_update_of_a_parametrize_table_selects_the_test(repo: Path) 
 
 
 def test_a_result_word_inside_a_parameter_id_is_part_of_the_id() -> None:
-    """Round 3 F3."""
     case = "tests/a.py::test_report[label PASSED extra]"
     out = f"{case} PASSED [100%]\n"
     assert tq.unpassed([case], out) == []
@@ -693,7 +690,6 @@ def test_a_result_word_inside_a_parameter_id_is_part_of_the_id() -> None:
     sys.platform == "win32", reason="a line separator is not allowed in a Windows name"
 )
 def test_a_line_separator_in_a_file_name_does_not_hide_its_error(repo: Path) -> None:
-    """Round 3 F4: `splitlines` breaks at U+2028; mypy's report must stay whole."""
     (repo / "tests").mkdir()
     name = "tests/test_a\u2028b.py"
     (repo / name).write_text("x: int = 'a'\n", encoding="utf-8")
@@ -702,7 +698,6 @@ def test_a_line_separator_in_a_file_name_does_not_hide_its_error(repo: Path) -> 
 
 
 def test_the_typed_test_helpers_are_resolved_for_a_test_that_imports_them(repo: Path) -> None:
-    """Round 3 F6: `from harness import exchange_body` is checked against the real signature."""
     helpers = repo / "tests" / "node"
     helpers.mkdir(parents=True)
     (helpers / "harness.py").write_text(
@@ -720,7 +715,6 @@ def test_the_typed_test_helpers_are_resolved_for_a_test_that_imports_them(repo: 
 def test_guards_in_with_match_and_try_and_other_in_place_updates_select_the_test(
     repo: Path,
 ) -> None:
-    """Self-review: every guard form and in-place table update the SPEC names, one by one."""
 
     def selected(before: str, after: str) -> list[str]:
         base = commit(repo, {"tests/test_g.py": before}, "b")
@@ -769,7 +763,6 @@ def test_a_test_file_name_with_a_line_break_fails_the_check(
 def test_a_collection_that_exits_nonzero_is_not_a_reference_set(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Round 3 F7: the node id is printed, but pytest exited 3."""
     printed = subprocess.CompletedProcess([], 3, "tests/test_a.py::test_a\n", "internal error")
     monkeypatch.setattr(tq, "run", lambda *a, **k: printed)
     failures = tq.flake_failures(["tests/test_a.py::test_a"])
@@ -785,7 +778,6 @@ def _run_main(repo: Path, base: str, head: str, *extra: str) -> int:
 def test_moving_a_test_between_the_arms_of_an_if_selects_it(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 4 F1: the body and the condition are unchanged; only the arm that collects it is."""
     arms = "FLAG = False\n\nif FLAG:\n{}else:\n{}"
     test = "    def test_new() -> None:\n        assert 1\n"
     base = commit(repo, {"tests/test_g.py": arms.format(test, "    pass\n")}, "b")
@@ -797,7 +789,6 @@ def test_moving_a_test_between_the_arms_of_an_if_selects_it(
 def test_a_guarded_or_class_scope_table_update_that_adds_a_case_selects_the_test(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 4 F2: the added cases come from a flag, or from a table in a class."""
     guarded = (
         "import pytest\n\nFLAG = {}\nCASES = [1]\nif FLAG:\n    CASES.append(2)\n\n\n"
         "@pytest.mark.parametrize('n', CASES)\ndef test_m(n: int) -> None:\n    assert n\n"
@@ -818,7 +809,6 @@ def test_a_guarded_or_class_scope_table_update_that_adds_a_case_selects_the_test
 
 
 def test_a_node_id_with_a_line_separator_in_its_path_stays_whole() -> None:
-    """Round 4 F3: U+2028 is part of a checkout path, not the end of a line."""
     line = "tests/test_a\u2028b.py::test_ok"
     assert tq.case_lines(f"{line}\n\n1 test collected in 0.01s\n") == [line]
 
@@ -833,7 +823,6 @@ def test_the_flake_guard_runs_a_test_in_a_file_named_with_a_line_separator(repo:
 def test_a_class_with_an_inherited_constructor_is_left_to_pytest(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 4 F4: pytest skips the class, so its method is no node to run."""
     src = (
         "class Base:\n    def __init__(self) -> None:\n        pass\n\n\n"
         "class TestSupport(Base):\n    def test_helper(self) -> None:\n        assert 1\n\n\n"
@@ -848,7 +837,6 @@ def test_a_class_with_an_inherited_constructor_is_left_to_pytest(
 def test_a_spent_budget_fails_the_check_with_its_own_message(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 4 F5: the check as a whole answers to one deadline, not only each run."""
     base = commit(repo, {"tests/test_x.py": BODY}, "b")
     head = commit(
         repo, {"tests/test_x.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "h"
@@ -859,7 +847,6 @@ def test_a_spent_budget_fails_the_check_with_its_own_message(
 
 
 def test_a_typed_helper_next_to_the_test_is_resolved(repo: Path) -> None:
-    """Round 4 F8: pytest imports a sibling helper by name, so mypy checks the call against it."""
     folder = repo / "tests" / "tools"
     folder.mkdir(parents=True)
     (folder / "shards.py").write_text(
@@ -874,7 +861,6 @@ def test_a_typed_helper_next_to_the_test_is_resolved(repo: Path) -> None:
 
 
 def test_behaviour_tests_that_need_each_other_fail_the_run_alone(repo: Path) -> None:
-    """Round 4 F9: the whole selection together passes; the second test alone does not."""
     (repo / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\nmarkers = ["behaviour: x"]\n', encoding="utf-8"
     )
@@ -892,7 +878,6 @@ def test_behaviour_tests_that_need_each_other_fail_the_run_alone(repo: Path) -> 
 
 
 def test_a_class_test_the_marker_expression_deselects_fails_the_check(repo: Path) -> None:
-    """Self-review: a marked class in the normal run is collected nowhere, so it can't pass."""
     (repo / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\nmarkers = ["behaviour: x"]\n', encoding="utf-8"
     )
@@ -910,7 +895,6 @@ def test_a_node_id_keeps_a_bracket_in_its_path() -> None:
 
 
 def test_a_class_local_or_helper_filled_table_change_under_a_stable_id_selects_the_test() -> None:
-    """Round 5 F1: the explicit id stays, the value behind it changes."""
     klass = (
         "import pytest\n\n\nclass TestK:\n    CASES = [pytest.param({}, id='stable')]\n\n"
         "    @pytest.mark.parametrize('n', CASES)\n    def test_m(self, n: int) -> None:\n"
@@ -990,7 +974,6 @@ def test_blob_reads_and_cleanup_answer_to_the_budget_and_name_their_own_cap(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a symlink needs privileges on Windows")
 def test_a_symlink_replaced_by_a_test_file_is_judged_as_an_addition(repo: Path) -> None:
-    """Round 5 F4: git reports `T` for a type change at one path."""
     (repo / "tests").mkdir()
     (repo / "tests" / "test_replaced.py").symlink_to("elsewhere")
     git(repo, "add", "-A")
@@ -1004,7 +987,6 @@ def test_a_symlink_replaced_by_a_test_file_is_judged_as_an_addition(repo: Path) 
 def test_a_test_moved_into_the_suite_from_outside_it_has_all_its_tests_new(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 5 F5: its old path was never in the suite, so nothing in it was old."""
     base = commit(repo, {"tools/test_moved.py": BODY, "tests/test_x.py": BODY}, "b")
     git(repo, "mv", "tools/test_moved.py", "tests/test_moved.py")
     git(repo, "commit", "-q", "-m", "move")
@@ -1013,7 +995,6 @@ def test_a_test_moved_into_the_suite_from_outside_it_has_all_its_tests_new(
 
 
 def test_a_same_named_helper_is_taken_from_the_tests_own_directory(repo: Path) -> None:
-    """Round 5 F6: pytest imports `harness` from the test's directory first."""
     files = {
         "tests/node/harness.py": "def f(x: int) -> int:\n    return x\n",
         "tests/tools/harness.py": "def f(x: str) -> str:\n    return x\n",
@@ -1027,7 +1008,6 @@ def test_a_same_named_helper_is_taken_from_the_tests_own_directory(repo: Path) -
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows file names can't hold these")
 @pytest.mark.parametrize("name", ["tests/test_bracket[a.py", "tests/test_double::colon.py"])
 def test_a_file_name_pytest_would_read_as_a_selector_is_refused(repo: Path, name: str) -> None:
-    """Round 5 F7: `[` and `::` in a name make pytest exit 4 before any test runs."""
     base = commit(repo, {"tests/test_x.py": BODY}, "b")
     head = commit(repo, {name: BODY}, "h")
     with pytest.raises(SystemExit) as exc:
@@ -1036,7 +1016,6 @@ def test_a_file_name_pytest_would_read_as_a_selector_is_refused(repo: Path, name
 
 
 def test_a_case_the_selected_collection_lost_fails_the_guard(repo: Path) -> None:
-    """Round 5 F8: the first collection held `[2]`; the one the repeats use does not."""
     commit(repo, {"tests/test_a.py": BODY}, "b")
     failures = tq.flake_failures(
         ["tests/test_a.py::test_a"], expected=["tests/test_a.py::test_a[2]"]
@@ -1045,7 +1024,6 @@ def test_a_case_the_selected_collection_lost_fails_the_guard(repo: Path) -> None
 
 
 def test_head_must_be_the_checked_out_unmodified_tree(repo: Path) -> None:
-    """Round 5 F9: discovery reads --head's blobs; mypy and pytest read the working tree."""
     base = commit(repo, {"tests/test_x.py": BODY}, "b")
     older = commit(
         repo, {"tests/test_x.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "h"
