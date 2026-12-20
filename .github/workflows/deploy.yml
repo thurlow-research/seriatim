@@ -70,7 +70,9 @@ jobs:
           # An approved run for an older promotion, re-run or approved late, still passes every
           # check on its own commit. Only the branch's current tip says it is obsolete, and the
           # wipe would then remove the project the newer promotion deployed (#251).
-          tip="$(git rev-parse --verify --quiet "refs/remotes/origin/$REF_NAME")" \
+          # show-ref --verify takes only that exact ref, with no revision-name search, so no
+          # other ref can stand in for a missing one. The tip is the one fetched at checkout.
+          tip="$(git show-ref --verify --hash "refs/remotes/origin/$REF_NAME" 2>/dev/null)" \
             || { echo "::error::cannot read the current $REF_NAME tip"; exit 1; }
           [ "$tip" = "$SHA" ] \
             || { echo "::error::obsolete deployment: $REF_NAME has moved on from this commit"; exit 1; }

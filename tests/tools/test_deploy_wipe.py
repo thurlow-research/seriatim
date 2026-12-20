@@ -109,7 +109,11 @@ def wipe_script() -> str:
 
 
 def run_wipe(
-    tmp_path: Path, state: dict, docker_executable: bool = True
+    tmp_path: Path,
+    state: dict,
+    docker_executable: bool = True,
+    before: str = "",
+    extra_env: dict | None = None,
 ) -> tuple[subprocess.CompletedProcess, dict]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -126,6 +130,10 @@ def run_wipe(
     docker.chmod(0o755 if docker_executable else 0o644)
     # The step's only other command; a link runs from its own mount, not tmp_path's.
     (bindir / "sort").symlink_to(sort)
+    if before:  # the earlier steps need git
+        git_bin = shutil.which("git")
+        assert git_bin is not None
+        (bindir / "git").symlink_to(git_bin)
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps(state))
     # Nothing inherited: an exported shell function (BASH_FUNC_docker%%) outranks PATH, and
@@ -136,10 +144,11 @@ def run_wipe(
         "PATH": str(bindir),
         "FAKE_DOCKER_STATE": str(state_file),
         "SERIATIM_PPE_COMPOSE_PROJECT": PROJECT,
+        **(extra_env or {}),
     }
     # GitHub runs a Linux `run:` step as `bash --noprofile --norc -eo pipefail {0}`.
     proc = subprocess.run(  # nosec B603 # bash runs this repo's own workflow step
-        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", wipe_script()],
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", before + wipe_script()],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -259,7 +268,9 @@ def obsolete_script() -> str:
 def git(repo: Path, *args: str) -> str:
     git_bin = shutil.which("git")
     assert git_bin is not None
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    # Every inherited GIT_* variable goes (GIT_CONFIG_COUNT and its entries set command-scope
+    # configuration, such as commit signing, that the config-file overrides do not reach).
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     done = subprocess.run(  # nosec B603 # git on a throwaway repository
         [git_bin, "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env
@@ -325,12 +336,64 @@ def test_a_missing_branch_tip_fails_closed(promoted):
     assert "cannot read the current prod tip" in proc.stdout  # quality-ok: fail-closed #251
 
 
-def test_the_obsolete_check_runs_before_the_wipe():
+def test_the_obsolete_check_runs_before_the_wipe_in_the_job_that_owns_it():
+    """Checkout, then the guard, then the wipe, in one job's steps (a wipe in another job would
+    run independently of the guard)."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
-    names = [s.get("name", "") for job in workflow["jobs"].values() for s in job["steps"]]
-    assert names.index("Refuse an obsolete deployment") < next(
-        i for i, n in enumerate(names) if n.startswith("Wipe the PPE project")
+    owners = [
+        name
+        for name, job in workflow["jobs"].items()
+        if any(s.get("name", "").startswith("Wipe the PPE project") for s in job["steps"])
+    ]
+    assert len(owners) == 1
+    job = workflow["jobs"][owners[0]]
+    assert "needs" not in job  # nothing orders it behind a different job's guard
+    names = [s.get("name", "") for s in job["steps"]]
+    wipe = next(i for i, n in enumerate(names) if n.startswith("Wipe the PPE project"))
+    assert names.index("Check out the pushed commit") < names.index("Refuse an obsolete deployment")
+    assert names.index("Refuse an obsolete deployment") < wipe
+    guards = [n for n in names if n == "Refuse an obsolete deployment"]
+    assert len(guards) == 1
+
+
+def test_a_run_for_an_older_promotion_reaches_no_wipe_call(promoted, tmp_path):
+    """The two real step scripts back to back, as the runner runs them (a failed step stops the
+    job), against the fake docker's state: a stale push leaves every resource and logs no call
+    that changes the state (#251)."""
+    repo, first, second = promoted
+    state = {
+        "containers": [item("a" * 64, volumes=[VOLUME])],
+        "networks": [item("net")],
+        "volumes": [item(VOLUME)],
+    }
+    before = f"( cd {shlex.quote(str(repo))}\n{obsolete_script()}\n)\n"
+    proc, after = run_wipe(
+        tmp_path, state, before=before, extra_env={"REF_NAME": "ppe", "SHA": first}
     )
+    assert proc.returncode != 0
+    assert "obsolete deployment" in proc.stdout  # quality-ok: stale run stops pre-wipe #251
+    assert "wiped PPE project" not in proc.stdout  # quality-ok: wipe never ran #251
+    assert after == state
+    # The same chain with the current tip does wipe, so the refusal above is the guard's.
+    (tmp_path / "ok").mkdir()
+    proc, after = run_wipe(
+        tmp_path / "ok", state, before=before, extra_env={"REF_NAME": "ppe", "SHA": second}
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert after == {"containers": [], "networks": [], "volumes": []}
+
+
+def test_a_different_ref_cannot_stand_in_for_the_missing_tracking_ref(promoted):
+    """With refs/remotes/origin/ppe absent, a tag or branch named like it must not satisfy the
+    check: only the exact tracking ref counts (#251)."""
+    repo, first, second = promoted
+    git(repo, "update-ref", "-d", "refs/remotes/origin/ppe")
+    # A revision-name search of the full name also tries it under refs/heads/ and refs/tags/.
+    git(repo, "update-ref", "refs/heads/refs/remotes/origin/ppe", first)
+    git(repo, "update-ref", "refs/tags/refs/remotes/origin/ppe", first)
+    proc = run_obsolete(repo, "ppe", first)
+    assert proc.returncode != 0
+    assert "cannot read the current ppe tip" in proc.stdout  # quality-ok: exact ref #251
 
 
 def test_the_checkout_keeps_every_branch_the_tip_check_reads():
