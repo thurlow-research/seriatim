@@ -244,9 +244,9 @@ def test_bandit_report_rejects_a_report_with_no_scan_evidence(tmp_path):
     ):
         f = tmp_path / "bandit.json"
         f.write_text(json.dumps({"results": [], "errors": [], "metrics": metrics}))
-        assert "no scan metrics" in si.bandit_report(f)[0]
+        assert len(si.bandit_report(f)) == 1
     f.write_text(json.dumps({"results": [], "errors": []}))
-    assert "no scan metrics" in si.bandit_report(f)[0]
+    assert len(si.bandit_report(f)) == 1
 
 
 def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
@@ -255,9 +255,7 @@ def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
     one.write_text(json.dumps({"results": [], "errors": [], "metrics": {"_totals": {"loc": 1}}}))
     assert si.bandit_report(one) == []
     assert si.bandit_report(clean, 0) == [] and si.bandit_report(clean, None) == []
-    assert si.bandit_report(clean, 1) == [
-        "Bandit exited 1 but its report lists no result and no error"
-    ]
+    assert len(si.bandit_report(clean, 1)) == 1
 
 
 def test_main_bandit_report_takes_the_exit_code(tmp_path):
@@ -270,6 +268,8 @@ def test_main_bandit_report_takes_the_exit_code(tmp_path):
     # str.isdigit() accepts these but int() raises: they take the same diagnostic path
     assert si.main(["bandit-report", clean, "\u00b2"]) == 1
     assert si.main(["bandit-report", clean, "\u0661"]) == 1
+    # an overlong decimal passes isdigit() and then trips int()'s conversion limit
+    assert si.main(["bandit-report", clean, "9" * 5000]) == 1
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])

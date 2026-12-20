@@ -231,10 +231,16 @@ def main(argv: list[str] | None = None) -> int:
         if args == ["lint"]:
             problems = lint()
         elif len(args) in (2, 3) and args[0] == "bandit-report":
-            if len(args) == 3 and not (args[2].isascii() and args[2].isdigit()):
-                problems = [f"bandit-report: the exit code must be an integer, got {args[2]!r}"]
+            try:
+                ok = len(args) == 3 and args[2].isascii() and args[2].isdigit()
+                code = int(args[2]) if ok else None
+                if len(args) == 3 and code is None:
+                    raise ValueError(args[2])
+            except ValueError:
+                bad = args[2][:40]
+                problems = [f"bandit-report: the exit code must be an integer, got {bad!r}"]
             else:
-                problems = bandit_report(Path(args[1]), int(args[2]) if len(args) == 3 else None)
+                problems = bandit_report(Path(args[1]), code)
         elif len(args) >= 4 and args[0] == "exec" and args[1] in TOOLS and args[2] == "--":
             entries = load()
             with tempfile.TemporaryDirectory() as tmp:
