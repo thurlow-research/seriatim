@@ -1067,6 +1067,9 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         timeout=GENERATION_TIMEOUT,
     )
     assert gen.status_code == 200, gen.text
+    # The chat's full reply reaches the client before the sidecar closes upstream and frees the
+    # sole slot (TD-slice-1 §8.6), so the embed could meet 429 GPU_BUSY: wait for the release.
+    wait_free()
     emb = httpx.post(
         f"{BASE_URL}/api/embed",
         json={"model": EMBED_MODEL, "input": ["x"], "keep_alive": "10m"},
@@ -1103,6 +1106,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
             doc = status(admin())["admin_state"]
             # Green or red offline would tell the operator the GPU can be handed over: fail at once.
             assert doc["light"] == "yellow", doc
+            assert doc["cleared_at"] is None, doc  # a clearance is confirmed only when red
             return doc if doc["light_reason"] == NO_PROBE_REASON and not listed() else None
 
         doc = wait_for("the unloads and the yellow light", yellow_with_reason)
@@ -1110,6 +1114,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
         assert listed() == []  # a generation model and an embedding model, both gone
         last = status(admin())
         assert last["admin_state"]["light"] == "yellow", last["admin_state"]
+        assert last["admin_state"]["cleared_at"] is None, last["admin_state"]
         assert last["loaded_models"] == []
         assert doc["light"] == "yellow" and doc["cleared_at"] is None, doc
         # A restart keeps the switch offline, in the same epoch; gated work stays refused.
@@ -1122,6 +1127,7 @@ def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_prob
             except (httpx.TransportError, AssertionError):
                 return None
             assert doc["light"] == "yellow", doc
+            assert doc["cleared_at"] is None, doc
             return doc
 
         after = wait_for("node-a's status after the restart", offline_again)
