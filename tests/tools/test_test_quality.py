@@ -87,12 +87,16 @@ def test_a_none_stub_raising_in_a_helper_is_flagged_but_not_in_a_test():
     assert rules(STUB_OTHER) == []
 
 
+def mark(src: str) -> list[str]:
+    return [tq.mark_of(c) for _, c in sorted(tq.comments(src).items())]
+
+
 def test_marker_needs_a_reason_and_an_issue():
-    assert tq.annotated("x  # quality-ok: needed for the race #325") == "ok"
-    assert tq.annotated("x  # quality-ok") == "bare"
-    assert tq.annotated("x  # quality-ok: no issue") == "bare"
-    assert tq.annotated("x  # quality-ok: #12") == "bare"
-    assert tq.annotated("x") == ""
+    assert mark("x  # quality-ok: needed for the race #325\n") == ["ok"]
+    assert mark("x  # quality-ok\n") == ["bare"]
+    assert mark("x  # quality-ok: no issue\n") == ["bare"]
+    assert mark("x  # quality-ok: #12\n") == ["bare"]
+    assert mark("x\n") == []
 
 
 def test_findings_skip_marked_lines_and_report_bare_ones():
@@ -113,14 +117,14 @@ def test_the_baseline_allows_existing_findings_and_fails_new_ones(tmp_path, monk
     (tmp_path / "t.py").write_text(WORDING_EQ + "\n" + WORDING_EQ.replace("test_a", "test_b"))
     k = 'assert msg == "the thing went wrong"'
     base = {f"t.py::W1::{k}": 2}
-    assert tq.check(["t.py"], "", base) == []
-    assert len(tq.check(["t.py"], "", {f"t.py::W1::{k}": 1})) == 1
-    assert len(tq.check(["t.py"], "", {})) == 1
+    assert tq.check(["t.py"], {}, base) == []
+    assert len(tq.check(["t.py"], {}, {f"t.py::W1::{k}": 1})) == 1
+    assert len(tq.check(["t.py"], {}, {})) == 1
 
 
 def test_the_committed_baseline_covers_every_current_test_file():
     baseline = json.loads(tq.BASELINE.read_text())
-    assert tq.check(tq.test_files(), "", baseline) == []
+    assert tq.check(tq.test_files(), {}, baseline) == []
 
 
 def git(cwd, *args):
@@ -139,7 +143,7 @@ def test_main_checks_only_the_files_the_change_touches(tmp_path, monkeypatch, ca
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "base")
     base = git(tmp_path, "rev-parse", "HEAD")
-    (tmp_path / "tests/new.py").write_text(MATCH)
+    (tmp_path / "tests/new.py").write_text("from pkg import m\n" + MATCH)
     (tmp_path / "pkg/m.py").write_text('raise ValueError("bad value")\n')
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "change")
@@ -182,9 +186,11 @@ def test_match_is_judged_only_on_raises_and_warns_and_ignores_anchors():
 
 
 def test_a_marker_inside_a_string_is_not_a_marker():
-    assert tq.annotated('x = "long # quality-ok: a #1"') == ""
-    assert tq.annotated("x = (  # quality-ok: spec text #2") == "ok"
-    assert tq.annotated("    ) == y  # quality-ok") == "bare"
+    assert mark('x = "long # quality-ok: a #1"\n') == []
+    assert mark("x = (  # quality-ok: spec text #2\n)\n") == ["ok"]
+    assert mark("x = (\n    1\n) == y  # quality-ok\n") == ["bare"]
+    triple = 'x = """\nassert a == "the thing went wrong"  # quality-ok\n"""\n'
+    assert mark(triple) == []
 
 
 def test_a_nested_helper_in_a_test_and_a_testing_helper_are_both_judged_as_helpers():
@@ -213,7 +219,7 @@ def test_a_renamed_and_edited_file_is_checked_under_its_old_baseline(tmp_path, m
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     assert tq.changed_tests(base, head) == {"tests/new_test.py": "tests/old_test.py"}
     key = 'tests/old_test.py::W1::assert msg == "the thing went wrong"'
-    errors = tq.check(tq.changed_tests(base, head), "", {key: 1})
+    errors = tq.check(tq.changed_tests(base, head), {}, {key: 1})
     assert len(errors) == 1 and "bad value" in errors[0]
 
 
@@ -241,3 +247,150 @@ def test_all_lists_and_write_baseline_writes_the_findings(tmp_path, monkeypatch,
     written = list(json.loads((tmp_path / "b.json").read_text()))
     expected = ['tests/t.py::W1::assert msg == "the thing went wrong"']
     assert written == expected
+
+
+def raises_with(pattern: str) -> str:
+    return f"def test_a():\n    with pytest.raises(E, match={pattern!r}):\n        f()\n"
+
+
+def test_a_regex_or_empty_match_is_not_a_literal_change():
+    assert rules(raises_with("^$"), "anything") == ["W1"]
+    assert rules(raises_with(""), "anything") == ["W1"]
+    assert rules(raises_with(r"bad \d"), "bad d") == ["W1"]
+    assert rules(raises_with("bad value"), "raise E('bad value')") == []
+
+
+def test_wording_matches_only_the_code_the_test_names(tmp_path, monkeypatch):
+    added = {"pkg/other.py": "raise E('bad value')", "pkg/mod.py": "raise E('else')"}
+    assert tq.added_for("import pkg.mod\n", added) == "raise E('else')"
+    assert tq.added_for("nothing here\n", added) == ""
+    assert tq.added_for("from pkg import other\n", added) == "raise E('bad value')"
+
+
+def test_added_code_keeps_plus_lines_skips_comments_and_headers(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/m.py").write_text("# a comment: bad value\n++x = 'real line'\nraise E('v')\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "code")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    added = tq.added_code(base, git(tmp_path, "rev-parse", "HEAD"))
+    assert added == {"pkg/m.py": "++x = 'real line'\nraise E('v')"}
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'def test_a():\n    with patch(target="pkg.mod._hidden"):\n        pass\n',
+        'def test_a():\n    with patch.object(target=mod, attribute="_hidden"):\n        pass\n',
+        'def test_a(monkeypatch):\n    monkeypatch.setattr(target="pkg.mod._hidden", value=1)\n',
+    ],
+)
+def test_keyword_patch_targets_are_flagged(src):
+    assert rules(src) == ["P1"]
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        'def test_a():\n    with patch("pkg.mod.public", name="_mock"):\n        pass\n',
+        "def test_a():\n    with patch(target_var, _value):\n        pass\n",
+        'def test_a():\n    with patch.object(target=mod, attribute="shown"):\n        pass\n',
+    ],
+)
+def test_a_mock_name_or_replacement_value_is_not_the_target(src):
+    assert rules(src) == []
+
+
+def test_a_helper_nested_in_a_test_is_a_helper_and_a_test_in_a_helper_is_not():
+    nested_test = (
+        "def make():\n    def test_generated(x):\n        if x is None:\n            raise E()\n"
+        "    return test_generated\n"
+    )
+    assert rules(nested_test) == []
+
+
+def test_s1_sees_reversed_checks_and_raises_in_inner_blocks():
+    reversed_check = "def helper(x):\n    if None is x:\n        raise E()\n"
+    inner = "def helper(x):\n    if x is None:\n        if y:\n            raise E()\n"
+    assert rules(reversed_check) == ["S1"]
+    assert rules(inner) == ["S1"]
+    nested_def = "def helper(x):\n    if x is None:\n        def g():\n            raise E()\n"
+    assert rules(nested_def) == []
+
+
+def test_a_bare_marker_is_an_error_even_with_no_finding_on_its_line():
+    counts, errors = tq.findings("t.py", "def test_a():\n    assert result == 0  # quality-ok\n")
+    assert not counts and len(errors) == 1
+
+
+def test_a_marker_in_a_multi_line_string_is_not_a_marker_or_an_exemption():
+    src = 'text = """\n# quality-ok\n"""\ndef test_a():\n    assert a == "the thing went wrong"\n'
+    counts, errors = tq.findings("t.py", src)
+    assert errors == [] and len(counts) == 1
+
+
+def test_a_changed_path_git_would_quote_is_read_as_it_is(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    (tmp_path / "tests/test_caf\u00e9.py").write_text(WORDING_EQ)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "accented")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
+    assert paths == {"tests/test_caf\u00e9.py": "tests/test_caf\u00e9.py"}
+    assert len(tq.check(paths, {}, {})) == 1
+
+
+def test_a_rename_must_carry_its_baseline_entries_with_it(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    git(tmp_path, "mv", "tests/old_test.py", "tests/new_test.py")
+    git(tmp_path, "commit", "-qam", "rename")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
+    line = 'assert msg == "the thing went wrong"'
+    old_base = {f"tests/old_test.py::W1::{line}": 1}
+    assert tq.check(paths, {}, old_base, {}) != []
+    moved = {f"tests/new_test.py::W1::{line}": 1}
+    assert tq.check(paths, {}, old_base, moved) == []
+    # not a rename, so no allowance at all: the findings are new
+    assert len(tq.check(["tests/new_test.py"], {}, old_base, moved)) == 1
+
+
+def test_a_rewritten_file_git_shows_as_delete_and_add_has_no_allowance(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    git(tmp_path, "rm", "-q", "tests/old_test.py")
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests/other_test.py").write_text(WORDING_EQ.replace("test_a", "test_b"))
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "rewrite")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
+    assert paths == {"tests/other_test.py": "tests/other_test.py"}
+    assert len(tq.check(paths, {}, {})) == 1
+
+
+def test_a_mapping_is_compared_for_wording_but_a_call_argument_is_not():
+    assert rules('def test_a():\n    assert r == {"error": "the thing went wrong"}\n') == ["W1"]
+    assert rules('def test_a():\n    assert r == [len("the thing went wrong")]\n') == []
+
+
+def test_a_line_separator_in_a_string_does_not_shift_finding_lines():
+    src = 'x = "a\u2028b"\ndef test_a():\n    assert a == "the thing went wrong"\n'
+    counts, _ = tq.findings("t.py", src)
+    assert list(counts) == ['t.py::W1::assert a == "the thing went wrong"']
+
+
+def test_a_byte_order_mark_is_not_a_syntax_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    (tmp_path / "t.py").write_bytes(b"\xef\xbb\xbf" + WORDING_SHORT.encode())
+    assert tq.check(["t.py"], {}, {}) == []
+
+
+def test_an_imported_alias_of_raises_is_judged_like_raises():
+    aliased = (
+        "from pytest import raises as expect_error\n"
+        "def test_a():\n    with expect_error(E, match='the thing went wrong'):\n        f()\n"
+    )
+    assert rules(aliased) == ["W1"]
+    other = "def test_a():\n    with expect_error(E, match='the thing went wrong'):\n        f()\n"
+    assert rules(other) == []

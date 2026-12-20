@@ -2878,7 +2878,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 
 | setting | value | from |
 |---|---|---|
-| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
+| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b, and the PR-only `test-quality` screen, #325; the ruleset names `ci` alone), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
 | Default branch | `main`, and it stays `main`: `pull_request_target` workflows run from it, so changing it would change which `promotion-source` runs. `promotion-source` fails if the event reports another default branch | now |
 | Ruleset `deploy-branches` (targets `ppe`, `prod`; already active) | changes by pull request only, with the code owner's approval after the last push (CODEOWNERS has a catch-all `*` entry for the maintainer, so every promotion needs that approval); stale approvals dismissed; threads resolved; merge commits only; no force push, no deletion; an empty bypass list, so no App, `seriatim-worker` included, can bypass it | interim deploy |
 | Rulesets `deploy-checks-ppe` and `deploy-checks-prod` | require the check `promotion-source`, bound to the **GitHub Actions** app, so no other integration can report it. **"Require branches to be up to date before merging" is on for `ppe` only** (`deploy-checks-ppe`, strict), so a promotion built on an older `ppe` tip can't merge and is rebuilt instead. `deploy-checks-prod` is not strict: every merge adds a merge commit to `prod` that `main` never has, so a strict rule would leave every later `main` → `prod` pull request behind. Where the organisation supports it, also an organisation-required workflow pinned to `promotion-source.yml` on `main`, which no branch workflow can stand in for | interim deploy |
@@ -3735,7 +3735,14 @@ command output, and never just says "tests pass".
     marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
     which holds today's findings, keyed by file, rule and source line, so the existing
     tests aren't red; a new finding fails. The baseline is read from the base commit, so a
-    change can't add to its own allowance, and a renamed file keeps its old path's entries. The type check of test files and the 3-run flake
+    change can't add to its own allowance. A file Git shows as renamed is judged under its
+    old path's entries, and the change's own baseline must carry them to the new path
+    (`--write-baseline`): they may move, never grow. A rewrite Git shows as a delete and an
+    add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
+    `match=` is excused only by a plain, non-empty literal (anchors and escaped punctuation
+    allowed; a class or escape such as `\d` is not a literal) that appears in a non-comment
+    line the change adds to a file the test names. A bare `quality-ok` marker is an error wherever it
+    stands, and only a real comment counts. The type check of test files and the 3-run flake
     guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
