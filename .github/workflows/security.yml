@@ -53,7 +53,7 @@ jobs:
           rc=$?
           # 0: nothing found; 1: findings, listed below. Anything else is an error.
           if [ "$rc" -gt 1 ]; then echo "::error::bandit exited $rc"; exit 1; fi
-          python3 -I tools/ci/security_ignore.py bandit-report "$RUNNER_TEMP/bandit.json"
+          python3 -I tools/ci/security_ignore.py bandit-report "$RUNNER_TEMP/bandit.json" "$rc"
 
   # On each OS (TD-slice-4b Q21): pip-audit skips a requirement whose marker is false on its
   # runner, so each leg audits what that platform installs (PyObjC on macos, colorama on

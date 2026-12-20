@@ -233,6 +233,37 @@ def test_bandit_report(tmp_path, capsys):
     ]
 
 
+def test_bandit_report_rejects_a_report_with_no_scan_evidence(tmp_path):
+    for metrics in (
+        {},
+        {"_totals": {}},
+        {"_totals": {"loc": 0}},
+        {"_totals": {"loc": True}},
+        [],
+        5,
+    ):
+        f = tmp_path / "bandit.json"
+        f.write_text(json.dumps({"results": [], "errors": [], "metrics": metrics}))
+        assert "no scan metrics" in si.bandit_report(f)[0]
+    f.write_text(json.dumps({"results": [], "errors": []}))
+    assert "no scan metrics" in si.bandit_report(f)[0]
+
+
+def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
+    clean = bandit_json(tmp_path)
+    assert si.bandit_report(clean, 0) == [] and si.bandit_report(clean, None) == []
+    assert si.bandit_report(clean, 1) == [
+        "Bandit exited 1 but its report lists no result and no error"
+    ]
+
+
+def test_main_bandit_report_takes_the_exit_code(tmp_path):
+    clean = str(bandit_json(tmp_path))
+    assert si.main(["bandit-report", clean]) == 0
+    assert si.main(["bandit-report", clean, "0"]) == 0
+    assert si.main(["bandit-report", clean, "1"]) == 1
+
+
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])
 def test_unusable_bandit_output_fails(tmp_path, content):
     f = tmp_path / "bandit.json"
