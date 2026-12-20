@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -972,3 +975,77 @@ def test_the_first_baseline_grandfathers_findings_the_base_tree_had(tmp_path, mo
     head = git(tmp_path, "rev-parse", "HEAD")
     assert tq.main(["--base", base, "--head", head]) == 0
     assert tq.tree_counts_at(base)
+
+
+def test_the_ci_job_runs_the_screen_on_pull_requests_and_the_roll_up_requires_it():
+    """#431: a job named test-quality runs the scanner for pull requests only, and `ci`
+    lists it (a skipped run is allowed only on a push)."""
+    import yaml
+
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(text)["jobs"]
+    job = jobs["test-quality"]
+    # `${{ ... }}` around an `if` is optional in GitHub Actions: both forms mean the same.
+    condition = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", job["if"].replace(" ", ""))
+    assert condition == "github.event_name=='pull_request'"
+    # the scanner needs both ends of the PR: without --head it exits 1 and checks nothing
+    scan = r'test_quality\.py\s+--base\s+"\$BASE_SHA"\s+--head\s+"\$HEAD_SHA"'
+    assert any(re.search(scan, s.get("run", "")) for s in job["steps"])
+    assert "test-quality" in jobs["ci"]["needs"]
+
+
+def _roll_up_exit(event: str, test_quality_result: str) -> int:
+    """Run the `ci` roll-up's own script as the workflow does, with every other job green."""
+    import yaml
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    run = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
+    # any delimiter the shell accepts, quoted or not: not only word characters (`ROLL-UP`)
+    heredoc = re.search(r"<<-?\s*(['\"]?)([^\s'\"]+)\1[^\n]*\n(.*?)\n\s*\2(?:\n|$)", run, re.DOTALL)
+    assert heredoc, "the roll-up no longer carries its script as a heredoc"
+    script = heredoc.group(3)
+    needs = {job: {"result": "success"} for job in jobs["ci"]["needs"]}
+    needs["test-quality"]["result"] = test_quality_result
+    env = {**os.environ, "NEEDS": json.dumps(needs), "EVENT": event}
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", textwrap.dedent(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode
+
+
+@pytest.mark.parametrize(
+    ("event", "result", "passes"),
+    [
+        ("pull_request", "success", True),
+        ("pull_request", "failure", False),
+        ("pull_request", "cancelled", False),
+        ("pull_request", "skipped", False),
+        ("push", "skipped", True),
+        ("push", "failure", False),
+    ],
+)
+def test_the_roll_up_outcome_for_the_test_quality_job(event, result, passes):
+    """#431: a skipped screen passes the roll-up on a push to main only, never on a pull request."""
+    assert (_roll_up_exit(event, result) == 0) is passes
+
+
+def test_the_committed_baseline_is_json_with_positive_counts_the_tests_still_produce():
+    data = json.loads(tq.BASELINE.read_text())
+    assert isinstance(data, dict)  # an empty baseline is valid once every finding is cleaned up
+    assert all(isinstance(n, int) and n > 0 for n in data.values())
+    # Only the tests decide this: `tree_drift` also reads production code (it excuses findings the
+    # code satisfies), so a production-only change could fail it with every test untouched.
+    bad: list[str] = []
+    fresh = tq.scan_tree(errors=bad)
+    assert bad == []
+    # REQ-63: the counts are exact, so a recorded count that is too high (a cleaned-up finding) or
+    # too low (one that would later be charged to an unrelated edit) both fail here.
+    assert {k: fresh.get(k, 0) for k in data if fresh.get(k, 0) != data[k]} == {}
+    # ...and a live finding the baseline omits must be one the code in the tree excuses (a `match=`
+    # a PR changed): otherwise it would be charged to a later unrelated edit of its file. This
+    # half reads production code, but only to excuse a finding, never to add one.
+    excused = tq.scan_tree(tq.code_texts())
+    assert {k: n for k, n in excused.items() if n > data.get(k, 0)} == {}
