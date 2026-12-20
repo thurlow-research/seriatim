@@ -413,6 +413,7 @@ jobs:
           --survivors-out "$RUNNER_TEMP/report/mutation-survivors.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
+        continue-on-error: true  # report only: a failed upload must not fail the gate
         with:
           name: mutation-survivors
           path: ${{ runner.temp }}/report

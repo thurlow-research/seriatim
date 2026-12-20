@@ -1934,7 +1934,8 @@ A log line, one per request:
           (`seriatim-mutation-survivors/1`: counts, then survivors with behavioural first),
           which the `mutation` job uploads as the `mutation-survivors` artifact. Nothing here
           can change the score or the exit code: a helper failure, an unreadable source, a
-          malformed record or an unwritable file prints a `::warning::` and the gate goes on.
+          malformed record, an unwritable file or a helper that takes over 300 s prints a
+          `::warning::` and the gate goes on; the artifact upload is `continue-on-error`.
           The JSON is written outside the fragments directory, so the next merge never
           reads it as a shard report. Tests: `tests/tools/test_survivor_report.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a

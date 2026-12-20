@@ -19,6 +19,7 @@ CI runs the same gate sharded (#239), in three modes:
     mutation.py --shard <k> --plan-file <plan> --out <fragment>
         run mutmut on shard k's mutants only and write their counts, bound to the plan
     mutation.py --merge <dir> --plan-file <plan> --run <id>.<attempt> --scope functions|files
+                [--summary <file>] [--survivors-out <file>]
         check that the plan has the scope the event needs, the jobs' results (NEEDS),
         that every shard reported exactly once for this plan and run, and that the counts
         add up to the plan; then score each package as below. A missing, failed,
@@ -400,13 +401,14 @@ def _mutate(pkg: str, pdir: Path, files: list[str]) -> tuple[float, int]:
 # --- sharded (#239) -------------------------------------------------------------------------
 
 
-def _helper(pdir: Path, args: list[str]) -> object:
+def _helper(pdir: Path, args: list[str], timeout: float | None = None) -> object:
     """Run mutmut_shard.py in pdir's environment; return its JSON output."""
     r = subprocess.run(
         ["uv", "run", "--frozen", "python", "-I", str(HELPER), *args],
         cwd=pdir,
         capture_output=True,
         check=False,
+        timeout=timeout,
     )
     if r.returncode:
         tail = r.stderr.decode(errors="replace").strip().splitlines()[-1:]
@@ -637,7 +639,7 @@ def shard_package(
                 json.dump({"files": files, "generated": generated, "wanted": names}, f)
             try:
                 counts = _helper(pdir, ["stats", f.name])
-                if found is not None and counts.get("survived"):  # type: ignore[union-attr]
+                if found is not None and isinstance(counts, dict) and counts.get("survived"):  # type: ignore[union-attr]
                     found.extend(shard_survivors(pdir, pkg, f.name))
             finally:
                 os.unlink(f.name)
@@ -656,16 +658,17 @@ def survivor_classifier() -> object:
     if spec is None or spec.loader is None:
         raise GateError("tools/ci/survivors.py can't be loaded")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclass-free, but a module must be registered to import
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
 def shard_survivors(pdir: Path, pkg: str, shard_file: str) -> list[dict[str, str]]:
     """The surviving mutants of this shard, each with its class (#324). Report only: any
-    failure prints a warning and returns what was read, so the score never depends on it."""
+    failure (or a timeout) prints a warning and returns nothing for this package, so the
+    score never depends on it."""
     try:
-        listed = _helper(pdir, ["survivors", shard_file])
+        listed = _helper(pdir, ["survivors", shard_file], timeout=SURVIVORS_TIMEOUT)
         if not isinstance(listed, list):
             raise GateError("mutmut_shard.py survivors printed no list")
         classifier = survivor_classifier()
@@ -771,6 +774,7 @@ def merge(
 
 
 SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
+SURVIVORS_TIMEOUT = 300  # seconds the report may take per package; then it warns and is dropped
 SUMMARY_DIFFS = 40  # behavioural survivors shown in the job summary; the JSON holds them all
 
 
@@ -807,7 +811,8 @@ def survivor_report(survivors: list[dict[str, str]]) -> tuple[str, dict[str, obj
             f"(showing {min(len(shown), SUMMARY_DIFFS)} of {len(shown)})",
         ]
         for r in shown[:SUMMARY_DIFFS]:
-            fence = "~~~~"  # a diff holding a code fence can't close this one early
+            run = max((len(m) for m in re.findall(r"~+", r["diff"])), default=0)
+            fence = "~" * max(4, run + 1)  # longer than any run in the diff: it can't close early
             lines += ["", f"`{r['name']}`", "", f"{fence}diff", r["diff"], fence]
     doc: dict[str, object] = {
         "schema": "seriatim-mutation-survivors/1",

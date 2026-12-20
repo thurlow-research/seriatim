@@ -137,7 +137,7 @@ def test_helper_survivors_lists_only_the_wanted_survivors(tmp_path, monkeypatch)
     def fake_diff(name, source=None, path=None):
         if name == "bad":
             raise RuntimeError("no diff")
-        return f"diff of {name} in {path}"
+        return f"diff of {name} in {Path(path).as_posix()}"
 
     monkeypatch.setattr(diff_apply, "get_diff_for_mutant", fake_diff)
     got = helper.survivors(["seriatim_node/a.py"], ["live", "dead", "bad"])  # "other" is elsewhere
@@ -171,7 +171,7 @@ def test_shard_survivors_classifies_each_survivor(tmp_path, monkeypatch):
         {"name": "m1", "file": "seriatim_node/a.py", "diff": MSG},
         {"name": "m2", "file": "seriatim_node/a.py", "diff": LOGIC},
     ]
-    monkeypatch.setattr(mutation, "_helper", lambda d, args: listed)
+    monkeypatch.setattr(mutation, "_helper", lambda d, args, **kw: listed)
     got = mutation.shard_survivors(Path("node"), "node", "shard.json")
     assert [(r["name"], r["class"]) for r in got] == [("m1", "message-only"), ("m2", "behavioural")]
     assert all(r["pkg"] == "node" for r in got)
@@ -183,7 +183,7 @@ def test_shard_survivors_warns_and_returns_nothing_when_it_cannot_report(
 ):
     monkeypatch.chdir(tmp_path)
 
-    def fake_helper(d, args):
+    def fake_helper(d, args, **kw):
         if why == "helper fails":
             raise mutation.GateError("boom")
         if why == "not a list":
@@ -221,3 +221,26 @@ def test_shard_package_lists_survivors_only_when_some_survived(
     found: list[dict[str, str]] = []
     mutation.shard_package("node", ["seriatim_node/a.py"], ns, ns, found)
     assert (len(found), len(asked)) == (listed, listed)
+
+
+def test_main_merge_below_threshold_still_fails_with_the_report(tmp_path, monkeypatch):
+    plan = plan_of({"node": names("n.x_f", 4)}, 1)
+    pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
+    frags = tmp_path / "shards"
+    frag = fragment(plan, 0, {"node": counts(survived=4, total=4)})
+    frag["survivors"] = [rec("n.x_f__mutmut_1", "behavioural")]
+    write(frags / "mutation-shard-0" / "shard-0.json", frag)
+    out = tmp_path / "o.json"
+    monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
+    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
+    assert mutation.main([*argv, "--survivors-out", str(out)]) == 1
+    assert out.exists()
+    blocked = tmp_path / "file"
+    blocked.write_text("x")
+    assert mutation.main([*argv, "--survivors-out", str(blocked / "x.json")]) == 1
+
+
+def test_summary_fence_is_longer_than_any_run_in_the_diff():
+    diff = LOGIC + "\n~~~~~~\n"
+    text, _ = mutation.survivor_report([rec("n", "behavioural", diff)])
+    assert "~~~~~~~diff" in text
