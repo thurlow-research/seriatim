@@ -29,4 +29,4 @@ TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>
 
 ## Review
 
-<!-- Every real finding fixed and listed; every rejected one given with its reason (TD §8.7). -->
+<!-- Every high or critical finding fixed and listed; each medium or low one filed as a follow-up and linked; every rejected one given with its reason (TD §8.7, ADR-001 §10.1). -->

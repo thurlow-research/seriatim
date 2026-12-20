@@ -793,13 +793,63 @@ The evidence is in [EVALUATION.md](../EVALUATION.md). In short:
   changes never sit in the implementation PR.
 - **Gates.** CI is green, which includes coverage, mutation and the PPE. The PR quotes the
   coverage and mutation numbers.
-- **Review and approval.** An independent reviewer reviews the slice, every real finding is
-  fixed, and the maintainer approves.
+- **Review and approval.** An independent reviewer reviews the slice, and the maintainer
+  approves. Findings are handled by severity (§10.1): a high or critical finding is fixed in
+  the PR; a medium or low one is filed as a follow-up issue, and the PR goes on to merge.
+- **Slice start.** Before a slice's first issue (usually its TD PR), run the start-of-slice
+  steps in §10.1: the fix pass over the bucketed mediums, then the pattern check over the
+  lows.
 - **Order.** Each slice leaves `main` releasable. A sidecar is useful on its own (S1 to S6)
   before the gateway exists (S7 to S10).
 
 **Already done:** `main` holds the licence, README, CONTRIBUTING, `.gitignore`,
 `.env.example`, CODEOWNERS, the gitleaks pre-commit hook and the `secret-scan` workflow.
+
+### 10.1 Finding severity, follow-ups and the slice start
+
+This is the one place the rule is written. Other documents link here and do not copy it.
+The maintainer decided it on 2026-12-19 (#381).
+
+**Severity.** The reviewer gives every finding a severity. A finding that can fail in the
+*unsafe* direction is never low (the floor below).
+
+| Severity | Handling |
+|---|---|
+| **High or critical** | Fixed as soon as possible, and never parked. In a PR under review, it is fixed in that PR. A follow-up at this severity is active (`needs-ai`, with `priority:high` or `priority:critical`) and goes ahead of other work. |
+| **Medium** | Bucketed: filed as a follow-up with `parked` and `priority:medium`, for the fix pass at the start of the next slice. The PR goes on to merge. |
+| **Low** | Backlog: filed as a follow-up with `parked` and `priority:low`. The PR goes on to merge. |
+
+**Severity floor.** A finding that can fail in the unsafe direction is never low. Rate it
+at least medium, and high when the unsafe outcome is likely or serious. Judge the
+direction by what the wrong signal lets someone do, not by its colour or name. Examples: a
+gate or check that passes when it should fail; reporting a GPU as free or released when it
+is not (in S4c a false `red` is the unsafe direction, because `red` means the GPU may be
+handed over); losing or destroying data; exposing a secret or an endpoint; silently
+dropping work.
+
+**Only high and critical findings block a PR.** A review that has only medium or low
+findings does not request changes and does not hold the merge. The author files each one
+as a follow-up, replies on the review thread with its link, and does not push another
+round for it. Each follow-up is filed with its severity label and a one-line reason for
+the severity.
+
+**At the start of each slice**, before its first issue, in this order:
+1. **Fix pass over the bucketed mediums.** It is time-boxed to at most one working day.
+   Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
+   same PR where time allows. Anything left over waits for the next slice's pass.
+   Findings from the pass's own reviews follow the table above: a new medium or low waits,
+   and only a high or critical one is fixed at once.
+2. **Pattern check over the lows.** Look for lows that share a module or a root cause. A
+   pattern of related lows becomes one medium (`parked`, `priority:medium`), which links
+   the lows and closes them as duplicates, and it joins the next pass.
+
+**A slice's closing issue** comes before bucketed and backlog work.
+
+**At release** (the end of each deliverable, D1 to D4), close every low that is still open
+as not planned, with a one-line reason.
+
+**Log** each disposition with its reason, so the pattern check can see that no unsafe
+finding was parked as low.
 
 <!-- slice-plan -->
 
