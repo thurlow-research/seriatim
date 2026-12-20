@@ -1659,7 +1659,7 @@ tests and `Enforced: yes`.
   touch the 13 files of §1.
 - **Per PR.** Each PR in §9 runs these gates on the files it changes: coverage, mutation on
   the modules it adds or changes, and the PPE once S1-14 adds the sidecar container.
-- **Review.** An independent review of the PR diff. Every real finding is fixed and listed,
+- **Review.** An independent review of the PR diff. Findings are handled by severity (ADR-001 §10.1), and each is listed,
   and every rejected one is given with its reason.
 
 ## 9. Delivery: the S1 PR series
