@@ -1871,25 +1871,36 @@ A log line, one per request:
           None in scope (a constant-only change): no shards, and the "no mutants to score"
           notice.
         - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
-          survivor from its diff as `message-only` (one line, a `raise` (not `SystemExit`),
-          `.problem(` or `log.<level>(` call that parses; its AST is identical once a string
-          or `None` given as the message argument, and the literal pieces of an f-string
-          given as it, are blanked (the first positional argument, or the second of a
-          capture `.problem(where, what)` call, whose first is a location that stays), so a string inside any expression (a key, a
-          comparison, a nested call), a keyword value, a later positional argument (a
-          `%` value, an `errno`, a `filename`), or any change to a `%` conversion
-          (`%s` to `%S`) or in their order is behaviour; a `raise` with more than one argument
-          abstains, whether the constructor is qualified or not),
+          survivor from its diff as `message-only` (one line that is a whole `raise`, `return`
+          or bare statement, in the source too when it was supplied (not one element of a
+          multi-line statement), whose call is a `raise` of an exception named `*Error`,
+          `*Exception` or `*Warning` with exactly one argument (so `SystemExit`,
+          `StopIteration` and any structured exception abstain, qualified or not), a
+          `.problem(` call, or a `log.<level>(` call on a logger, found in the parsed
+          statement and not by text, so a string holding `.problem(` is not one; its AST is
+          identical once a string or `None` given as the message, and the literal pieces of
+          an f-string given as it, are blanked. The message is a log call's first positional
+          argument, or a capture `.problem(where, what)` call's `what` (the keyword, or the
+          second positional), whose location stays. A string inside any expression (a key,
+          a comparison, a nested call), a keyword value, a later positional argument (a `%`
+          value, an `errno`, a `filename`) is behaviour. A change to a `%` conversion
+          (`%s` to `%S`, `%hd` to `%hx`, their order) is behaviour too, but only for a log
+          call that passes arguments to format; with none, `%` is literal text),
           `platform-unreachable` (every source line with that text is in the branch of a
           `sys.platform` or `os.name` test that this platform never takes, not a branch that
-          shares its line with the test; found by text on the parser's own line numbering,
-          because mutmut's hunk numbers count from the function's start; and only when
-          the tests' text was supplied and none of it fakes the platform (`setattr`,
-          `patch`, `patch.object` or `patch.dict` on `sys.platform` or `os.name`, in any
-          form and across lines, or an assignment), since a faked branch can hold a real test gap; with no
-          test text the class abstains)
+          shares its line with the test, and counting a decorator on the branch's first
+          statement; found by text on the parser's own line numbering, because mutmut's
+          hunk numbers count from the function's start; and only when the tests' text was
+          supplied and none of it fakes the platform: a `setattr`, `patch` or `patch.object`
+          call that names `sys.platform` or `os.name`, as one string or as the module and
+          the attribute, positionally or by keyword, across lines, or an assignment, found in
+          the parsed test, so a type annotation or a read is not a fake; a test text that does
+          not parse counts as a fake. A faked branch can hold a real test gap; with no test
+          text the class abstains)
           or `behavioural` (everything else, including any diff it can't read: more than one
-          line, a statement spanning lines, source that doesn't parse).
+          line, a hunk that does not match its header's counts or has lines outside a hunk
+          (changed lines that look like `---` or `+++` are read by the counts, so they stay
+          content), a statement spanning lines, source that doesn't parse).
           It changes no score and no threshold. #324 is delivered in two PRs: this one, the
           classifier, and a second that puts the classes in the job summary and the JSON
           next to the shard fragments; nothing uses the classes until then. Tests:

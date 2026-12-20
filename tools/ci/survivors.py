@@ -31,124 +31,223 @@ HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 _PLATFORM_NAMES = {("sys", "platform"), ("os", "name")}
 
 
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = _HUNK_RE
+_FILE_HEADERS = ("--- ", "+++ ", "diff ", "index ")
+
+
 def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
-    """The removed lines, the added lines and the old line number of the first removal."""
+    """The removed lines, the added lines and the old line number of the first removal.
+
+    The hunks are checked against their headers' line counts: a diff that does not add up
+    (no header, short or long hunk, stray lines) is unreadable and gives no changed lines,
+    so the caller falls back to behavioural.  Content lines are read by the counts, so a
+    changed line that looks like a file header (``---1``) stays content.
+    """
     old: list[str] = []
     new: list[str] = []
     lineno: int | None = None
-    cursor: int | None = None
-    for raw in _lines(diff):
-        m = HUNK_RE.match(raw)
-        if m:
-            cursor = int(m.group(1))
-        elif raw.startswith(("---", "+++")):
-            continue
-        elif raw.startswith("-"):
-            if lineno is None and cursor is not None:
-                lineno = cursor
-            old.append(raw[1:])
-            cursor = None if cursor is None else cursor + 1
-        elif raw.startswith("+"):
-            new.append(raw[1:])
-        elif cursor is not None and raw.startswith(" "):
-            cursor += 1
+    lines = _lines(diff)
+    if lines and lines[-1] == "":
+        lines.pop()
+    i = 0
+    seen_hunk = False
+    while i < len(lines):
+        raw = lines[i]
+        m = _HUNK_RE.match(raw)
+        if m is None:
+            if not seen_hunk and raw.startswith(_FILE_HEADERS):
+                i += 1
+                continue
+            return [], [], None
+        seen_hunk = True
+        cursor = int(m.group(1))
+        want_old = 1 if m.group(2) is None else int(m.group(2))
+        want_new = 1 if m.group(4) is None else int(m.group(4))
+        i += 1
+        got_old = got_new = 0
+        while got_old < want_old or got_new < want_new:
+            if i >= len(lines):
+                return [], [], None
+            raw = lines[i]
+            i += 1
+            tag, text = raw[:1], raw[1:]
+            if tag == "-":
+                if lineno is None:
+                    lineno = cursor + got_old
+                old.append(text)
+                got_old += 1
+            elif tag == "+":
+                new.append(text)
+                got_new += 1
+            elif tag in (" ", ""):
+                got_old += 1
+                got_new += 1
+            elif tag == "\\":
+                continue  # "\ No newline at end of file"
+            else:
+                return [], [], None
+        if got_old != want_old or got_new != want_new:
+            return [], [], None
+        while i < len(lines) and lines[i].startswith("\\"):
+            i += 1
     return old, new, lineno
 
 
-_CALL_RE = re.compile(
-    r"^(?:raise\s+(?!SystemExit\b)[A-Za-z_][\w.]*\("
-    r"|(?:self\.)?_?(?:log|logger)\.(?:debug|info|warning|error|exception|critical)\("
-    r"|.*\.problem\()"
-)
-_LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "problem"}
+_LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical"}
+_LOGGERS = {"log", "logger", "_log", "_logger"}
+_EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
 
 
-def _is_call_line(first: str) -> bool:
-    return _CALL_RE.match(first) is not None
-
-
-def _message_call(tree: ast.AST) -> tuple[ast.Call, bool] | None:
-    """The outermost raise, ``.problem`` or log call of a one-line statement, and is-raise."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-            return node.exc, True
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in _LOG_METHODS
-        ):
-            return node, False
+def _last(node: ast.expr) -> str | None:
+    """The last name of ``a.b.c`` (``c``) or of a bare name; None for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
     return None
 
 
-def _is_problem(call: ast.Call) -> bool:
-    return isinstance(call.func, ast.Attribute) and call.func.attr == "problem"
+def _message_call(stmt: ast.stmt) -> tuple[ast.Call, str] | None:
+    """The call of a one-line ``raise``, ``return`` or bare statement, and its kind.
+
+    The kind is ``raise`` (an exception whose one argument is message text), ``problem``
+    (a capture ``.problem(where, what)`` call) or ``log``.  Anything else, a call that
+    merely carries those names in a string, a tuple of calls, is not an eligible call.
+    """
+    if isinstance(stmt, ast.Raise):
+        call = stmt.exc
+        if isinstance(call, ast.Call):
+            name = _last(call.func)
+            if name is not None and name.endswith(_EXCEPTION_SUFFIXES):
+                return call, "raise"
+        return None
+    if isinstance(stmt, (ast.Expr, ast.Return)) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        func = call.func
+        if not isinstance(func, ast.Attribute):
+            return None
+        if func.attr == "problem":
+            return call, "problem"
+        recv = _last(func.value)
+        if func.attr in _LOG_METHODS and recv in _LOGGERS:
+            return call, "log"
+    return None
 
 
-def _shape(line: str) -> str | None:
-    """The line's AST with message text blanked, or None when it cannot be read.
+def _blank(node: ast.expr) -> ast.expr | None:
+    """The message with its text blanked, or None if it is not message text."""
+    if isinstance(node, ast.Constant) and (isinstance(node.value, str) or node.value is None):
+        return ast.Constant(value="<message>")
+    if isinstance(node, ast.JoinedStr):
+        parts = [
+            ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
+            for v in node.values
+        ]
+        return ast.JoinedStr(values=parts)
+    return None
 
-    Only a string or ``None`` given directly as a positional argument, or the literal
-    pieces of an f-string given directly as one, count as message text.  A string inside
-    an expression (a subscript key, a call argument, a comparison) stays in the dump, so
-    changing it changes the shape.
+
+def _read(line: str) -> tuple[str, ast.expr | None, bool] | None:
+    """For an eligible one-line call: (the AST dump with message text blanked, the message
+    expression as written, whether the call formats it with ``%`` arguments); else None.
+
+    Only a string or ``None`` given directly as the message, or the literal pieces of an
+    f-string given directly as one, count as message text.  A string inside an expression (a
+    subscript key, a call argument, a comparison) stays in the dump, so changing it changes
+    the shape.
     """
     try:
         tree = ast.parse(line.strip())
     except (SyntaxError, ValueError):
         return None
-    found = _message_call(tree)
+    if len(tree.body) != 1:
+        return None
+    found = _message_call(tree.body[0])
     if found is None:
         return None
-    call, is_raise = found
+    call, kind = found
     # One positional argument is message text, and only for a call whose signature says so:
-    # a log call's first, a capture ``.problem(where, what)`` call's second (its first is a
-    # location, which stays), or a raise with that one argument, qualified or not.  Further
+    # a log call's first, a capture ``.problem(where, what)`` call's ``what`` (a keyword, or
+    # the second positional; the location stays), or a raise with that one argument.  Further
     # arguments are values (``%`` substitutions, ``errno``, ``filename``, a structured code).
-    if not call.args or (is_raise and len(call.args) > 1):
+    if kind == "raise" and (len(call.args) != 1 or call.keywords):
         return None
-    args: list[ast.expr] = list(call.args)
-    at = 1 if _is_problem(call) and len(args) > 1 else 0
-    first = args[at]
-    if isinstance(first, ast.Constant) and (isinstance(first.value, str) or first.value is None):
-        args[at] = ast.Constant(value="<message>")
-    elif isinstance(first, ast.JoinedStr):
-        parts = [
-            ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
-            for v in first.values
-        ]
-        args[at] = ast.JoinedStr(values=parts)
+    args = list(call.args)
+    message: ast.expr | None = None
+    if kind == "problem":
+        keyed = [k for k in call.keywords if k.arg == "what"]
+        if keyed:
+            blanked = _blank(keyed[0].value)
+            if blanked is not None:
+                message = keyed[0].value
+                keyed[0].value = blanked
+        elif args:
+            at = 1 if len(args) > 1 else 0
+            blanked = _blank(args[at])
+            if blanked is not None:
+                message = args[at]
+                args[at] = blanked
+    elif args:
+        blanked = _blank(args[0])
+        if blanked is not None:
+            message = args[0]
+            args[0] = blanked
     call.args = args
-    return ast.dump(tree)
+    formats = kind == "log" and len(args) > 1
+    return ast.dump(tree), message, formats
 
 
-_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[a-zA-Z%]")
+_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[a-zA-Z%]")
 
 
-def _placeholders(line: str) -> list[str] | None:
-    """The ``%`` conversions in the line's string literals, in order, or None if unreadable."""
+def _conversions(message: ast.expr | None) -> list[str]:
+    """The ``%`` conversions in the message's literal text, in order."""
+    if isinstance(message, ast.Constant) and isinstance(message.value, str):
+        return _PLACEHOLDER_RE.findall(message.value)
+    if isinstance(message, ast.JoinedStr):
+        found: list[str] = []
+        for v in message.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                found += _PLACEHOLDER_RE.findall(v.value)
+        return found
+    return []
+
+
+def _whole_statement(source: str, line: str) -> bool:
+    """Is every line of the source that reads ``line`` a statement of its own?
+
+    A line that is only part of a multi-line statement (one element of a parenthesised tuple)
+    is not a call statement even when it parses alone.
+    """
     try:
-        tree = ast.parse(line.strip())
+        tree = ast.parse(source)
     except (SyntaxError, ValueError):
-        return None
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            found += _PLACEHOLDER_RE.findall(node.value)
-    return found
-
-
-def message_only(old: str, new: str) -> bool:
-    """Only message text differs between two lines of a raise, problem or log call."""
-    if not _is_call_line(old.strip()) or not _is_call_line(new.strip()):
         return False
+    want = line.strip()
+    hits = [i for i, t in enumerate(_lines(source), 1) if t.strip() == want]
+    if not hits:
+        return False
+    whole = {
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.Raise, ast.Expr, ast.Return)) and n.end_lineno == n.lineno
+    }
+    return all(h in whole for h in hits)
+
+
+def message_only(old: str, new: str, source: str | None = None) -> bool:
+    """Only message text differs between two lines of a raise, problem or log call."""
     if old.strip() == new.strip():
         return False
-    a, b = _shape(old), _shape(new)
-    if a is None or a != b:
+    a, b = _read(old), _read(new)
+    if a is None or b is None or a[0] != b[0]:
         return False
-    # A changed ``%`` conversion changes how the message formats: that is behaviour.
-    return _placeholders(old) == _placeholders(new)
+    # A changed ``%`` conversion changes how the message formats: that is behaviour.  It only
+    # matters when the call passes arguments to format; with none, ``%`` is literal text.
+    if a[2] and _conversions(a[1]) != _conversions(b[1]):
+        return False
+    return source is None or _whole_statement(source, old)
 
 
 def _platform_test(test: ast.expr) -> tuple[tuple[str, str], str, bool] | None:
@@ -177,16 +276,48 @@ def _lines(source: str) -> list[str]:
     return re.split(r"\r\n|\r|\n", source)
 
 
-_FAKE_RE = re.compile(
-    r"""(?:setattr|patch|object|dict)\b[\s\S]{0,300}?"""
-    r"""(?:sys\.platform|os\.name|\bsys\b\s*,\s*["']platform["']|\bos\b\s*,\s*["']name["'])"""
-    r"|(?:sys\.platform|os\.name)\s*=(?!=)"
-)
+_FAKE_CALLS = {"setattr", "patch", "object", "setitem", "setenv"}
+_FAKE_PAIRS = {("sys", "platform"), ("os", "name")}
+
+
+def _faked_in(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if (
+                    isinstance(t, ast.Attribute)
+                    and isinstance(t.value, ast.Name)
+                    and (t.value.id, t.attr) in _FAKE_PAIRS
+                ):
+                    return True
+        if not isinstance(node, ast.Call) or _last(node.func) not in _FAKE_CALLS:
+            continue
+        values = list(node.args) + [k.value for k in node.keywords]
+        names = {n for v in values for n in [_last(v)] if n}
+        texts = {
+            v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+        }
+        for text in texts:
+            if any(text == f"{a}.{b}" or text.endswith(f".{a}.{b}") for a, b in _FAKE_PAIRS):
+                return True
+        if any(a in names | texts and b in texts for a, b in _FAKE_PAIRS):
+            return True
+    return False
 
 
 def platform_is_faked(test_sources: list[str]) -> bool:
-    """Do the tests set ``sys.platform`` or ``os.name``?  Then a branch can run on any host."""
-    return any(_FAKE_RE.search(t) for t in test_sources)
+    """Do the tests set ``sys.platform`` or ``os.name``?  Then a branch can run on any host.
+
+    A test text that does not parse could hide a fake, so it counts as one.
+    """
+    for text in test_sources:
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return True
+        if _faked_in(tree):
+            return True
+    return False
 
 
 def platform_unreachable(source: str, line: str, platform: str = sys.platform) -> bool:
@@ -217,8 +348,12 @@ def platform_unreachable(source: str, line: str, platform: str = sys.platform) -
         key, constant, negated = t
         takes_body = (values[key] == constant) != negated
         dead = node.orelse if takes_body else node.body
-        if dead and dead[0].lineno > node.test.end_lineno:  # not an inline ``if c: stmt``
-            dead_spans.append((dead[0].lineno, dead[-1].end_lineno or dead[-1].lineno))
+        if dead:
+            first = min(
+                [dead[0].lineno] + [d.lineno for d in getattr(dead[0], "decorator_list", [])]
+            )
+            if first > node.test.end_lineno:  # not an inline ``if c: stmt``
+                dead_spans.append((first, dead[-1].end_lineno or dead[-1].lineno))
     return all(any(lo <= h <= hi for lo, hi in dead_spans) for h in hits)
 
 
@@ -248,7 +383,7 @@ def classify(
         and platform_unreachable(source, old[0], platform)
     ):
         return PLATFORM_UNREACHABLE
-    if message_only(old[0], new[0]):
+    if message_only(old[0], new[0], source):
         return MESSAGE_ONLY
     return BEHAVIOURAL
 

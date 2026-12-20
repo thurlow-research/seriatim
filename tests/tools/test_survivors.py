@@ -191,7 +191,9 @@ def test_a_lookup_inside_an_fstring_message_is_behavioural():  # F1
 def test_an_inline_guard_and_its_body_are_not_unreachable():  # F2
     src = 'import sys\n\ndef f():\n    if sys.platform == "win32": return 1\n    return 0\n'
     d = diff('    if sys.platform == "win32": return 1', '    if sys.platform != "win32": return 1')
-    assert survivors.classify(d, src, "linux") == survivors.BEHAVIOURAL
+    # Verified empty test sources enable the platform matcher: only the inline exclusion keeps
+    # this behavioural (round 4 F7).
+    assert survivors.classify(d, src, "linux", []) == survivors.BEHAVIOURAL
 
 
 def test_unparsable_source_is_behavioural_even_for_a_message_diff():  # F3
@@ -306,3 +308,101 @@ def test_qualified_structured_raise_is_behavioural():  # round 3 F4
 def test_reordered_percent_conversions_are_behavioural():  # round 3 F5
     d = diff('    log.info("%s %d", name, count)', '    log.info("%d %s", name, count)')
     assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_keyword_platform_fake_abstains_and_a_dict_annotation_is_not_one():  # round 4 F1
+    kw = 'def test_x():\n    patch.object(target=sys, attribute="platform", new="win32")\n'
+    assert survivors.platform_is_faked([kw])
+    read = "def test_p(d: dict):\n    assert sys.platform\n"
+    assert not survivors.platform_is_faked([read])
+    d = diff("    y = 1", "    y = None", line=1)
+    assert survivors.classify(d, PLAT, "linux", [kw]) == survivors.BEHAVIOURAL
+    assert survivors.classify(d, PLAT, "linux", [read]) == survivors.PLATFORM_UNREACHABLE
+    assert survivors.platform_is_faked(["def (:"])  # unreadable test text hides nothing
+
+
+def test_conversion_length_modifier_and_literal_percent():  # round 4 F2
+    d = diff('    log.info("%hd", n)', '    log.info("%hx", n)')
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+    lit = diff('    log.info("100%")', '    log.info("XX100%XX")')
+    assert survivors.classify(lit, None, "linux") == survivors.MESSAGE_ONLY
+
+
+def test_qualified_exit_and_stop_iteration_payloads_are_behavioural():  # round 4 F3
+    for exc in ("builtins.SystemExit", "StopIteration"):
+        d = diff(f'    raise {exc}("done")', f'    raise {exc}("XXdoneXX")')
+        assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL, exc
+
+
+def test_malformed_hunks_are_unreadable():  # round 4 F4
+    bare = "-    raise ValueError('a')\n+    raise ValueError('XXaXX')\n"
+    assert survivors.classify(bare, None, "linux") == survivors.BEHAVIOURAL
+    short = (
+        "--- a/m.py\n+++ b/m.py\n@@ -1,2 +1,2 @@\n"
+        "-    raise ValueError('a')\n+    raise ValueError('XXaXX')\n"
+    )
+    assert survivors.classify(short, None, "linux") == survivors.BEHAVIOURAL
+    header_like = (
+        "--- a/m.py\n+++ b/m.py\n@@ -1,2 +1,2 @@\n"
+        "-    raise ValueError('a')\n+    raise ValueError('XXaXX')\n---1\n+++2\n"
+    )
+    # Valid two-line hunk: the ``---1`` line is a changed line, not a file header.
+    assert survivors.changed_lines(header_like)[0] == ["    raise ValueError('a')", "--1"]
+    assert survivors.classify(header_like, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_capture_what_keyword_keeps_the_location():  # round 4 F6
+    d = diff('    c.problem("path", what="reason")', '    c.problem("XXpathXX", what="reason")')
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+    w = diff('    c.problem("path", what="reason")', '    c.problem("path", what="XXreasonXX")')
+    assert survivors.classify(w, None, "linux") == survivors.MESSAGE_ONLY
+
+
+def test_a_decorator_of_a_dead_branch_is_unreachable():  # round 4 F8
+    src = (
+        "import sys\n\ndef f():\n    if sys.platform == 'win32':\n"
+        "        @dec('x')\n        def g():\n            pass\n    return 0\n"
+    )
+    d = diff("        @dec('x')", "        @dec('y')")
+    assert survivors.classify(d, src, "linux", []) == survivors.PLATFORM_UNREACHABLE
+
+
+def test_a_string_holding_a_call_name_is_not_a_message_call():  # round 4 F9
+    d = diff('    return catalog.info(".problem(")', '    return catalog.info("XX.problem(XX")')
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_part_of_a_multiline_statement_is_behavioural():  # round 4 F10
+    src = 'def f():\n    return (\n        1,\n        log.info("m"),\n    )\n'
+    d = diff('        log.info("m"),', '        log.info("XXmXX"),')
+    assert survivors.classify(d, src, "linux") == survivors.BEHAVIOURAL
+    one = 'def f():\n    log.info("m")\n'
+    d2 = diff('    log.info("m")', '    log.info("XXmXX")')
+    assert survivors.classify(d2, one, "linux") == survivors.MESSAGE_ONLY
+    inner = 'def f():\n    return (\n        1,\n        log.info("m")\n    )\n'
+    d3 = diff('        log.info("m")', '        log.info("XXmXX")')
+    assert survivors.classify(d3, inner, "linux") == survivors.BEHAVIOURAL
+
+
+def test_other_shapes_are_unreadable_or_behavioural():  # coverage of the guards
+    ok = "--- a/m.py\n+++ b/m.py\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n\n\\ No newline at end of file\n"
+    assert survivors.changed_lines(ok) == (["b"], ["c"], 2)
+    assert survivors.changed_lines("@@ -1,1 +1,1 @@\n?x\n") == ([], [], None)
+    assert survivors.changed_lines("junk\n") == ([], [], None)
+    for old, new in (
+        ("    raise ValueError", "    raise TypeError"),  # not a call
+        ('    raise ValueError("a", x=1)', '    raise ValueError("b", x=1)'),
+        ('    raise Foo("a")', '    raise Foo("b")'),  # not an exception name
+        ("    foo()", "    bar()"),
+        ('    log.info("a")', "    x = 1; y = 2"),
+        ("    c.problem(x, what=y)", "    c.problem(x, what=z)"),
+        ("    c.problem(x)", "    c.problem(y)"),
+        ("    c.problem()", "    c.problem(1)"),
+    ):
+        assert not survivors.message_only(old, new), old
+    assert survivors.message_only('    c.problem("a")', '    c.problem("b")')
+    assert not survivors._whole_statement("def (:", "x")
+    assert not survivors._whole_statement("x = 1\n", "y")
+    assert survivors.platform_is_faked(["sys.platform = 'win32'"])
+    assert survivors.platform_is_faked(['monkeypatch.setattr("a.sys.platform", "x")'])
+    assert not survivors.platform_is_faked(["x.y = 1", 'setattr(a, "b", c)'])
