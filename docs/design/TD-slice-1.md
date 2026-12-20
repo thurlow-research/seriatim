@@ -1870,6 +1870,60 @@ A log line, one per request:
         - The plan job prints, per package, how many of the generated mutants are in scope.
           None in scope (a constant-only change): no shards, and the "no mutants to score"
           notice.
+        - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
+          survivor from its diff as `message-only` (one line that is a whole `raise`, `return`
+          or bare statement, in the source too when it was supplied (not one element of a
+          multi-line statement), whose call is a `raise` of an exception named `*Error`,
+          `*Exception` or `*Warning` with exactly one argument (so `SystemExit`,
+          `StopIteration` and any structured exception abstain, qualified or not), a
+          `.problem(` call, or a `log.<level>(` call on a logger, found in the parsed
+          statement and not by text, so a string holding `.problem(` is not one; its AST is
+          identical once a string or `None` given as the message, and the literal pieces of
+          an f-string given as it, are blanked. The message is a log call's first positional
+          argument, or a capture `.problem(where, what)` call's `what` (the keyword, or the
+          second positional), whose location stays. A string inside any expression (a key,
+          a comparison, a nested call), a keyword value, a later positional argument (a `%`
+          value, an `errno`, a `filename`) is behaviour. A change to a `%` conversion
+          (`%s` to `%S`, `%hd` to `%hx`, their order) is behaviour too, but only for a log
+          call that passes arguments to format; with none, `%` is literal text),
+          `platform-unreachable` (every source line with that text is in the branch of a
+          `sys.platform` or `os.name` test that this platform never takes, not a branch that
+          shares its line with the test, and counting a decorator on the branch's first
+          statement; found by text on the parser's own line numbering, because mutmut's
+          hunk numbers count from the function's start; and only when the tests' text was
+          supplied and none of it fakes the platform: a `setattr`, `patch`, `patch.object`,
+          `patch.dict` or `setitem` call that names `sys.platform` or `os.name` (one string,
+          or the module and the attribute, positionally or by keyword, across lines), the
+          module itself (`"sys"`, `"app.sys"`) or its `__dict__`, or an assignment to any
+          `.platform` (or `os.name`), unpacked or annotated, found in the parsed test, so a
+          type annotation or a read is not a fake; a test text that does not parse counts as
+          a fake. A faked branch can hold a real test gap; with no test
+          text the class abstains)
+          or `behavioural` (everything else, including any diff it can't read: more than one
+          line, a hunk that does not match its header's counts or has lines outside a hunk
+          (changed lines that look like `---` or `+++` are read by the counts, so they stay
+          content), a statement spanning lines, source that doesn't parse). A hunk marker
+          other than the exact `\ No newline at end of file`, a non-empty range starting at
+          line 0 and a range of more than nine digits are unreadable too. Further abstentions
+          (round 5): a `KeyError`, `StopIteration` or `SystemExit` (their argument is a
+          value) and a `.problem(` on a receiver other than the capture's (`c`, `cap`,
+          `capture`, `self`, `err`) are behaviour; a `%` template with a conversion the
+          reader can't parse (a nested mapping key) abstains; a change that leaves the
+          message equal (a comment) is not `message-only`; the platform class abstains when
+          the source rebinds `sys` or `os`, when the edit changes the line's indentation (it
+          can move the line out of the branch), and when a test sets any `.name` or
+          `.platform` attribute, passes `vars(...)` or `globals()` to a replacing call or
+          names the key `"platform"` or `"name"` (an alias of the module).
+          It also abstains on a replacing call whose target is built at run time (an
+          f-string, a concatenation, a variable given to `patch`) or that is handed `sys` or
+          `os`; when the source itself rebinds `sys`/`os` (an `except ... as`, a `match`
+          capture) or sets `.platform`/`os.name`; and a `message-only` edit that also changes
+          the indentation. `self` counts as a capture receiver because `capture.py` holds
+          the only `problem` method.
+          It changes no score and no threshold. #324 is delivered in two PRs: this one, the
+          classifier, and a second that puts the classes in the job summary and the JSON
+          next to the shard fragments; nothing uses the classes until then. Tests:
+          `tests/tools/test_survivors.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
