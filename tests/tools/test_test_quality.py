@@ -996,7 +996,9 @@ def _roll_up_exit(event: str, test_quality_result: str) -> int:
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
     run = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
-    script = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    heredoc = re.search(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2(?:\n|$)", run, re.DOTALL)
+    assert heredoc, "the roll-up no longer carries its script as a heredoc"
+    script = heredoc.group(3)
     needs = {job: {"result": "success"} for job in jobs["ci"]["needs"]}
     needs["test-quality"]["result"] = test_quality_result
     env = {**os.environ, "NEEDS": json.dumps(needs), "EVENT": event}
@@ -1027,6 +1029,6 @@ def test_the_roll_up_outcome_for_the_test_quality_job(event, result, passes):
 
 def test_the_committed_baseline_is_current_json_with_positive_counts():
     data = json.loads(tq.BASELINE.read_text())
-    assert data
+    assert isinstance(data, dict)  # an empty baseline is valid once every finding is cleaned up
     assert all(isinstance(n, int) and n > 0 for n in data.values())
     assert tq.tree_drift(data) == []
