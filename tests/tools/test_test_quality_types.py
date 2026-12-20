@@ -753,11 +753,13 @@ def test_guards_in_with_match_and_try_and_other_in_place_updates_select_the_test
     assert selected(two.format("x"), two.format("y")) == ["tests/test_g.py::test_b"]
 
 
-def test_a_test_file_name_with_a_line_break_fails_the_check(repo: Path) -> None:
-    base = commit(repo, {"README": "x"}, "b")
-    head = commit(repo, {"tests/test_a\rb.py": "x: int = 'a'\n"}, "h")
+def test_a_test_file_name_with_a_line_break_fails_the_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """git's NUL-delimited diff is stubbed: Windows can't create a file name with a CR."""
+    monkeypatch.setattr(tq, "git", lambda *a, **k: "A\0tests/test_a\rb.py\0")
     with pytest.raises(SystemExit) as exc:
-        tq.changed_files(base, head)
+        tq.changed_files("b", "h")
     assert "line break" in str(exc.value.code)
 
 
