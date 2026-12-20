@@ -385,7 +385,7 @@ def test_a_refused_guard_stops_the_job_before_the_wipe():
     condition = str(wipe.get("if", ""))
     for status in ("always()", "failure()", "cancelled()", "success()"):
         assert status not in condition  # a wipe that ignored the guard's failure
-    assert condition == "github.ref_name == 'ppe'"
+    assert condition == "github.ref_name == 'ppe'"  # quality-ok: exact expression #251
 
 
 def test_a_run_for_an_older_promotion_reaches_no_wipe_call(promoted, tmp_path):
