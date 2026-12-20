@@ -225,20 +225,27 @@ def bandit_report(path: Path, exit_code: int | None = None) -> list[str]:
     return problems
 
 
+def parse_exit_code(text: str) -> int | None:
+    """A shell exit status as an int, or None when `text` is not a plain ASCII decimal."""
+    if not (text.isascii() and text.isdigit()):
+        return None
+    try:
+        return int(text)
+    except ValueError:  # beyond int()'s conversion limit
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     try:
         if args == ["lint"]:
             problems = lint()
         elif len(args) in (2, 3) and args[0] == "bandit-report":
-            try:
-                ok = len(args) == 3 and args[2].isascii() and args[2].isdigit()
-                code = int(args[2]) if ok else None
-                if len(args) == 3 and code is None:
-                    raise ValueError(args[2])
-            except ValueError:
-                bad = args[2][:40]
-                problems = [f"bandit-report: the exit code must be an integer, got {bad!r}"]
+            code = parse_exit_code(args[2]) if len(args) == 3 else None
+            if len(args) == 3 and code is None:
+                problems = [
+                    f"bandit-report: the exit code must be an integer, got {args[2][:40]!r}"
+                ]
             else:
                 problems = bandit_report(Path(args[1]), code)
         elif len(args) >= 4 and args[0] == "exec" and args[1] in TOOLS and args[2] == "--":

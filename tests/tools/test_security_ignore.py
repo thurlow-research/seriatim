@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
@@ -258,18 +259,48 @@ def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
     assert len(si.bandit_report(clean, 1)) == 1
 
 
+def test_parse_exit_code_separates_statuses_from_malformed_arguments():
+    assert si.parse_exit_code("0") == 0
+    assert si.parse_exit_code("1") == 1
+    assert si.parse_exit_code("12") == 12
+    for bad in ("", "x", "-1", " 1", "1.0", "\u00b2", "\u0661", "9" * 5000):
+        assert si.parse_exit_code(bad) is None
+
+
 def test_main_bandit_report_takes_the_exit_code(tmp_path):
     clean = str(bandit_json(tmp_path))
     assert si.main(["bandit-report", clean]) == 0
     assert si.main(["bandit-report", clean, "0"]) == 0
     assert si.main(["bandit-report", clean, "1"]) == 1
-    assert si.main(["bandit-report", clean, ""]) == 1
-    assert si.main(["bandit-report", clean, "x"]) == 1
-    # str.isdigit() accepts these but int() raises: they take the same diagnostic path
-    assert si.main(["bandit-report", clean, "\u00b2"]) == 1
-    assert si.main(["bandit-report", clean, "\u0661"]) == 1
-    # an overlong decimal passes isdigit() and then trips int()'s conversion limit
-    assert si.main(["bandit-report", clean, "9" * 5000]) == 1
+    for bad in ("", "x", "\u00b2", "\u0661", "9" * 5000):
+        assert si.main(["bandit-report", clean, bad]) == 1
+
+
+def test_main_a_malformed_exit_code_is_rejected_before_the_report_is_read(tmp_path, capsys):
+    # A parsed status goes on to read the report, so a missing file is what it complains about;
+    # a malformed one never reaches it. The two print different numbers of lines either way,
+    # but what matters is that the missing report is not mentioned for the malformed one.
+    missing = str(tmp_path / "absent.json")
+    si.main(["bandit-report", missing, "1"])
+    parsed = capsys.readouterr()
+    si.main(["bandit-report", missing, "x"])
+    malformed = capsys.readouterr()
+    assert missing in parsed.out + parsed.err
+    assert missing not in malformed.out + malformed.err
+
+
+def test_security_workflow_hands_bandit_its_exit_status():
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "security.yml").read_text("utf-8"))
+    (step,) = [s for s in wf["jobs"]["bandit"]["steps"] if "bandit-report" in s.get("run", "")]
+    lines = [ln.strip() for ln in step["run"].splitlines() if ln.strip()]
+    # the status is saved straight after the scan, before anything else can overwrite $?
+    scan = next(i for i, ln in enumerate(lines) if "security_ignore.py exec bandit" in ln)
+    save = next(i for i, ln in enumerate(lines) if ln == "rc=$?")
+    assert save > scan
+    assert not any(not ln.startswith(("#", "uv ", "-f ")) for ln in lines[scan + 1 : save])
+    report = [ln for ln in lines if "bandit-report" in ln]
+    assert len(report) == 1 and lines.index(report[0]) > save
+    assert report[0].endswith('"$rc"')
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])
