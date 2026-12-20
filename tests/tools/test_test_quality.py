@@ -268,9 +268,11 @@ def test_a_regex_or_empty_match_is_not_a_literal_change():
 
 def test_wording_matches_only_the_code_the_test_names(tmp_path, monkeypatch):
     added = {"pkg/other.py": "raise E('bad value')", "pkg/mod.py": "raise E('else')"}
-    assert tq.added_for("import pkg.mod\n", added) == "raise E('else')"
+    want = "raise E('else')"  # quality-ok: source text, not a message #325
+    assert tq.added_for("import pkg.mod\n", added) == want
     assert tq.added_for("nothing here\n", added) == ""
-    assert tq.added_for("from pkg import other\n", added) == "raise E('bad value')"
+    want = "raise E('bad value')"  # quality-ok: source text, not a message #325
+    assert tq.added_for("from pkg import other\n", added) == want
     init = {"pkg/sub/__init__.py": "x = 'init'"}
     assert tq.added_for("import sub\n", init) == "x = 'init'"
 
@@ -284,7 +286,11 @@ def test_added_code_keeps_plus_lines_skips_comments_and_headers(tmp_path, monkey
     git(tmp_path, "commit", "-qm", "code")
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     added = tq.added_code(base, git(tmp_path, "rev-parse", "HEAD"))
-    assert added == {"pkg/m.py": "++ b/evil.py\nraise E('v')", "pkg/n.py": "y = 'other'"}
+    want = {
+        "pkg/m.py": "++ b/evil.py\nraise E('v')",
+        "pkg/n.py": "y = 'other'",
+    }  # quality-ok: source text, not a message #325
+    assert added == want
 
 
 @pytest.mark.parametrize(
@@ -386,7 +392,10 @@ def test_a_mapping_is_compared_for_wording_but_a_call_argument_is_not():
 def test_a_line_separator_in_a_string_does_not_shift_finding_lines():
     src = 'x = "a\u2028b"\ndef test_a():\n    assert a == "the thing went wrong"\n'
     counts, _ = tq.findings("t.py", src)
-    assert list(counts) == ['t.py::W1::assert a == "the thing went wrong"']
+    want = [
+        't.py::W1::assert a == "the thing went wrong"'
+    ]  # quality-ok: source text, not a message #325
+    assert list(counts) == want
 
 
 def test_a_byte_order_mark_is_not_a_syntax_error(tmp_path, monkeypatch):
