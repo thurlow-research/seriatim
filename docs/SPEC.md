@@ -3724,6 +3724,53 @@ command output, and never just says "tests pass".
     ≤ 150 KB (150,000 bytes: the text diff, plus the full size of every changed binary
     file, because git's binary patches are compressed), so
     that one reviewer can read the whole change.
+  - a test-quality screen (#325). This change ships the scanner only; the `test-quality` CI job,
+    the committed baseline and their settings rows follow in the wiring change, and until then
+    `ci` does not include it. Over the Python test files a pull request adds or edits, `tools/ci/test_quality.py` fails on a wording assert
+    (a `match=` keyword unless its literal pattern appears in a line the change adds to the
+    code under test, or an `assert` against a string literal of 12 or more characters with a
+    space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
+    `patch.object` on a name starting with `_`, dunders excepted), an object built with
+    `__new__`, and a helper stub that raises under an `is None` check in a function not
+    itself named `test_*`. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
+    marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
+    which holds today's findings, keyed by file, rule, the test or helper that holds the finding
+    and its source line, so the existing tests aren't red, and a finding moved to another
+    test is new; a new finding fails. The baseline is read at the merge base of the change, so a
+    change can't add to its own allowance. A finding the change did not write (the base's file
+    has the same one, owner and line) and that the head's whole code excuses (comments
+    removed) passes too, so editing another test in the file doesn't fail a `match=` an earlier
+    change made valid. A file Git shows as renamed is judged under its
+    old path's entries, and the change's own baseline must carry them to the new path
+    (`--refresh-baseline --base <sha> --head <sha>` writes exactly that: each entry at its
+    count or lower, moved to the renamed path, nothing added, and only with `--head` checked out and `tests/` clean; `--write-baseline` is the
+    rollout that creates the file and refuses to run once it exists, and the check fails a
+    head baseline that gains an entry the base's does not allow): they may move, never grow. A rewrite Git shows as a delete and an
+    add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
+    `match=` is excused only by a plain, non-empty literal (optional `^`/`$` anchors and
+    backslash-escaped punctuation; a dot, class, group, quantifier or an escape such as `\d`
+    makes it a regex, not a literal) that one line the change adds contains, with comments
+    (a whole line or the tail of one) removed, in a file the test refers to: a reference,
+    an import or a dotted string passed to a call such as a patch target, that starts with
+    the file's whole module path (its package directories and name, or its path from the
+    repository root). A partial path (`first.mod` for `second/first.py`), a mention of a
+    file's name in a comment or an unrelated import does not refer to it. A finding that spans lines (a wording assert, or a private patch written over several
+    lines) is keyed on all its lines. An alias of `pytest.raises`, `warns` or
+    `unittest.mock.patch` counts as the original, as a bare name, in the scope that imports
+    it, until the line where a function rebinds the name, never where a parameter or local of the
+    same name hides it (this holds for `pytest` and `patch` too); `patch` means that API
+    (`patch`, `mock.patch`, `unittest.mock.patch`), not an object's `.patch` method, and
+    `setattr` means the builtin or the method of a name that is `monkeypatch`, `mp`, `m` or `mpatch`, not another object's method (a differently named `MonkeyPatch` is a stated limit). With no
+    baseline file at the merge base (the rollout), the findings the base's tests already had
+    are the allowance, so touching an old test does not fail on its old findings. An
+    `is None` check, alone, joined by `and`, or in a chained comparison (`x is None is y`),
+    still guards a raise. The command reads each test file from the `--head`
+    commit, not from the checkout. The always-run baseline test requires every baseline
+    entry to match the tree exactly, and lets a finding stand outside the baseline only when
+    the code excuses it. A bare `quality-ok` marker is an error wherever it
+    stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
+    counts. The type check of test files and the 3-run flake
+    guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one
