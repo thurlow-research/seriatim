@@ -3770,8 +3770,20 @@ command output, and never just says "tests pass".
     entry to match the tree exactly, and lets a finding stand outside the baseline only when
     the code excuses it. A bare `quality-ok` marker is an error wherever it
     stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
-    counts. The type check of test files and the 3-run flake
-    guard that #325 also asks for are separate changes.
+    counts.
+  - a type check and a flake guard over changed tests (#325 part 2, #392). The
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only,
+    and the `ci` roll-up requires it (skipped on a push to `main`). Over the Python test
+    files a pull request adds, edits or renames, it runs mypy (the pinned version and the
+    `[tool.mypy]` config of `pyproject.toml`, which is strict) and fails on an error that the
+    committed baseline `tools/ci/test_quality_types_baseline.json` does not hold. The baseline holds
+    today's errors, keyed by file and message (not line) with a count; it is read at the merge
+    base, so a change can't add to its own allowance, a renamed file is judged under its old
+    path's entries, and a head baseline that gains or raises an entry fails. `--write-baseline`
+    is the rollout that creates the file and refuses to run once it exists. It then runs each
+    test function the change adds, or whose code it changes (a line-number-free comparison with the
+    base's function), three times in a row with `CI=true` on the unmutated code, and fails if
+    any run fails. A change to a fixture, a helper or a conftest does not select a test.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one
@@ -3779,9 +3791,9 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals`, `pr-size` and `test-quality`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` and `test-quality` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
   **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
