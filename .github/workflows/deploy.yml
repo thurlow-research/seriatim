@@ -4,6 +4,8 @@
 # ppe and prod change only through a pull request the code owner approves (ruleset
 # deploy-branches, merge commits only), whose source the required promotion-source check
 # accepted. This job then fails closed unless:
+#   - the pushed commit is still the branch's current tip, so an older promotion's run,
+#     approved or re-run late, cannot wipe what a newer one deployed (#251);
 #   - the pushed commit M is a merge whose first parent is the branch's previous tip, and
 #     whose tree equals its second parent's;
 #   - the merged pull request came from this repository, with M's second parent as its head
@@ -56,6 +58,21 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Refuse an obsolete deployment
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$REF_NAME" in ppe|prod) ;; *) echo "::error::unexpected branch"; exit 1 ;; esac
+          # An approved run for an older promotion, re-run or approved late, still passes every
+          # check on its own commit. Only the branch's current tip says it is obsolete, and the
+          # wipe would then remove the project the newer promotion deployed (#251).
+          tip="$(git rev-parse --verify --quiet "refs/remotes/origin/$REF_NAME")" \
+            || { echo "::error::cannot read the current $REF_NAME tip"; exit 1; }
+          [ "$tip" = "$SHA" ] \
+            || { echo "::error::obsolete deployment: $REF_NAME has moved on from this commit"; exit 1; }
 
       - name: Check the merge commit
         id: merge

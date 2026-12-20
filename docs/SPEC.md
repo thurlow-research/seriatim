@@ -2816,6 +2816,9 @@ before S12. It is temporary.
       environment `ppe` or `prod`, and runs on `[self-hosted, seriatim-ppe]` or
       `[self-hosted, seriatim-prod]`.
     - **It checks out the pushed SHA,** and fails closed unless all of these hold:
+      - the pushed commit is still the pushed branch's current tip. An older promotion's run,
+        approved or re-run after a newer promotion, stops before the PPE wipe instead of
+        removing the project the newer one deployed (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;

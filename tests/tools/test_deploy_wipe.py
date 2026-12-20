@@ -246,3 +246,83 @@ def test_a_failed_container_listing_stops_the_job(tmp_path, label):
     assert proc.returncode != 0
     assert "listing PPE containers failed" in proc.stdout
     assert after["volumes"] == [item(VOLUME)]
+
+
+def obsolete_script() -> str:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    steps = [s for job in workflow["jobs"].values() for s in job["steps"]]
+    (step,) = [s for s in steps if s.get("name") == "Refuse an obsolete deployment"]
+    return step["run"]
+
+
+def git(repo: Path, *args: str) -> str:
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    done = subprocess.run(  # nosec B603 # git on a throwaway repository
+        [git_bin, "-C", str(repo), *args], capture_output=True, text=True, check=True
+    )
+    return done.stdout.strip()
+
+
+def run_obsolete(repo: Path, branch: str, sha: str) -> subprocess.CompletedProcess:
+    bash = shutil.which("bash")
+    git_bin = shutil.which("git")
+    assert bash is not None and git_bin is not None
+    env = {
+        "PATH": str(Path(git_bin).parent),
+        "REF_NAME": branch,
+        "SHA": sha,
+    }
+    return subprocess.run(  # nosec B603 # bash runs this repo's own workflow step
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", obsolete_script()],
+        env=env,
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def promoted(tmp_path):
+    """A repository whose `origin/ppe` tip is B, promoted after A: returns (repo, A, B)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.email", "t@example.invalid")
+    git(repo, "config", "user.name", "t")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "a")
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "b")
+    second = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/ppe", second)
+    return repo, first, second
+
+
+def test_an_older_promotions_run_is_refused_before_any_wipe(promoted):
+    """A run for promotion A, approved after promotion B moved the branch, stops here (#251)."""
+    repo, first, _ = promoted
+    proc = run_obsolete(repo, "ppe", first)
+    assert proc.returncode != 0
+    assert "obsolete deployment" in proc.stdout
+
+
+def test_the_current_tip_is_allowed_to_deploy(promoted):
+    repo, _, second = promoted
+    proc = run_obsolete(repo, "ppe", second)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_a_missing_branch_tip_fails_closed(promoted):
+    repo, _, second = promoted
+    proc = run_obsolete(repo, "prod", second)
+    assert proc.returncode != 0
+    assert "cannot read the current prod tip" in proc.stdout
+
+
+def test_the_obsolete_check_runs_before_the_wipe():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    names = [s.get("name", "") for job in workflow["jobs"].values() for s in job["steps"]]
+    assert names.index("Refuse an obsolete deployment") < next(
+        i for i, n in enumerate(names) if n.startswith("Wipe the PPE project")
+    )
