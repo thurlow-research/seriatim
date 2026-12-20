@@ -481,8 +481,12 @@ def base_baseline_or_none(base: str) -> dict[str, int] | None:
     """The baseline at the base commit; None if the base has no baseline file (the rollout)."""
     r = subprocess.run(
         ["git", "show", f"{base}:{BASELINE.relative_to(ROOT).as_posix()}"],
-        capture_output=True, encoding="utf-8", errors="surrogateescape", check=False, cwd=ROOT,
-    )  # fmt: skip
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        check=False,
+        cwd=ROOT,
+    )
     return json.loads(r.stdout) if r.returncode == 0 else None
 
 
@@ -549,9 +553,16 @@ def added_code(
     as the head has them. Comments don't count, whole-line or inline: a comment is not code a
     test can assert on. `source_at` reads a file at the head (default: `read_at(head, path)`)."""
     patch = git(
-        "-c", "core.quotepath=false", "diff", "--no-color", "-U0", f"{base}...{head}",
-        "--", "*.py", ":(exclude)tests",
-    )  # fmt: skip
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "-U0",
+        f"{base}...{head}",
+        "--",
+        "*.py",
+        ":(exclude)tests",
+    )
     files: dict[str, dict[int, str]] = {}
     current: dict[int, str] | None = None
     in_hunk = False
@@ -676,9 +687,7 @@ def read(path: str) -> str:
 
 def read_at(rev: str, path: str) -> str:
     """A test file as the commit `rev` has it, whatever tree is checked out."""
-    r = subprocess.run(
-        ["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT
-    )  # fmt: skip
+    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT)
     if r.returncode:
         raise SystemExit(
             f"::error::git show {rev}:{path} failed: {r.stderr.decode(errors='replace')}"
@@ -780,8 +789,12 @@ def tree_counts_at(rev: str) -> dict[str, int]:
 def head_baseline_of(head: str) -> dict[str, int]:
     r = subprocess.run(
         ["git", "show", f"{head}:{BASELINE.relative_to(ROOT).as_posix()}"],
-        capture_output=True, encoding="utf-8", errors="surrogateescape", check=False, cwd=ROOT,
-    )  # fmt: skip
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        check=False,
+        cwd=ROOT,
+    )
     return json.loads(r.stdout) if r.returncode == 0 else {}
 
 
