@@ -975,22 +975,18 @@ def test_the_first_baseline_grandfathers_findings_the_base_tree_had(tmp_path, mo
     assert tq.tree_counts_at(base)
 
 
-def _job(workflow: str, name: str) -> str:
-    """The text of one top-level job of a workflow file."""
-    start = workflow.index(f"\n  {name}:\n")
-    nxt = workflow.find("\n\n  ", start + 1)
-    return workflow[start : nxt if nxt != -1 else len(workflow)]
-
-
 def test_the_ci_job_runs_the_screen_on_pull_requests_and_the_roll_up_requires_it():
     """#431: a job named test-quality runs the scanner for pull requests only, and `ci`
     lists it (a skipped run is allowed only on a push)."""
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-    job = _job(workflow, "test-quality")
-    assert re.search(r"event_name\s*==\s*'pull_request'", job)
-    assert re.search(r"test_quality\.py\s+--base", job)
-    roll_up = _job(workflow, "ci")
-    assert "test-quality" in roll_up.split("steps:")[0]
+    import yaml
+
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(text)["jobs"]
+    job = jobs["test-quality"]
+    assert job["if"].replace(" ", "") == "github.event_name=='pull_request'"
+    assert any(re.search(r"test_quality\.py\s+--base", s.get("run", "")) for s in job["steps"])
+    assert "test-quality" in jobs["ci"]["needs"]
+    roll_up = "\n".join(s.get("run", "") for s in jobs["ci"]["steps"])
     assert re.search(r"job in \(\"pr-size\",\s*\"test-quality\"\)", roll_up)
 
 

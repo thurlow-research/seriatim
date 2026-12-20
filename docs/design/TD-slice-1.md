@@ -1767,9 +1767,9 @@ A log line, one per request:
     - `lint`;
     - `test` (matrix: ubuntu, windows, macos);
     - `coverage` (ubuntu, `--cov-fail-under=80`);
+    - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `test-quality` (#325, #431): the test-file screen, pull requests only;
-    - `contract-lint`, `ip-literals` and `pr-size`;
     - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
       `Enforced: no` it prints a notice. S1 is a PR series (§9): each PR marks the tests for
