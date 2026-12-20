@@ -22,8 +22,8 @@ modifies:
 A finding is allowed in two ways. A comment on its line, `# quality-ok: <reason> #<issue>`,
 needs both a reason and an issue number; a bare marker fails. Or the finding is in the
 committed baseline (`test_quality_baseline.json`), which records today's findings so the
-existing tests aren't red: it maps `<path>::<rule>::<source line>` to a count, so editing
-a line elsewhere in a file doesn't disturb it, but a new finding does fail.
+existing tests aren't red: it maps `<path>::<rule>::[<test or helper>] <source line>` to a
+count, so editing a line elsewhere in a file doesn't disturb it, but a new finding does fail.
 """
 
 from __future__ import annotations
@@ -236,16 +236,24 @@ def _scope_aliases(scope: ast.AST) -> tuple[set[str], set[str]]:
 
 def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     """The names a function binds itself: its parameters, and what its own body assigns,
-    imports or defines. They shadow an outer alias of the same name."""
+    imports or defines (not what a nested class, comprehension or function binds). They
+    shadow an outer alias of the same name."""
     a = fn.args
     names = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x}
-    for n in _own_nodes(fn):
+    scopes = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        n = stack.pop()
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
             names.add(n.id)
         elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             names.add(n.name)
+            continue
+        elif isinstance(n, (ast.Lambda, *scopes)):
+            continue
         elif isinstance(n, ast.Import | ast.ImportFrom):
             names.update((x.asname or x.name).split(".")[0] for x in n.names)
+        stack.extend(ast.iter_child_nodes(n))
     return names
 
 
@@ -261,6 +269,7 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
     ]
     while stack:
         node, raisers, patchers, owner = stack.pop()
+        outer = (raisers, patchers)  # decorators, defaults and annotations run out here
         if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef):
             r, p = _scope_aliases(node)
             if not isinstance(node, ast.Module):
@@ -269,8 +278,12 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
             raisers, patchers = raisers | r, patchers | p
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             owner = f"{owner}.{node.name}" if owner else node.name
+        header: list[ast.AST] = []
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            header = [*node.decorator_list, node.args, *([node.returns] if node.returns else [])]
         for child in ast.iter_child_nodes(node):
-            stack.append((child, raisers, patchers, owner))
+            inner = not any(child is h for h in header)
+            stack.append((child, *((raisers, patchers) if inner else outer), owner))
         if isinstance(node, ast.Call):
             if _private_target(node, patchers):
                 found.append((node.lineno, "P1", node.end_lineno or node.lineno, owner))
@@ -362,12 +375,18 @@ def git(*args: str) -> str:
 
 
 def base_baseline(base: str) -> dict[str, int]:
-    """The baseline as the base commit has it: a change can't add to its own allowance."""
+    """The baseline as the base commit has it: a change can't add to its own allowance. {}
+    when the base has none."""
+    return base_baseline_or_none(base) or {}
+
+
+def base_baseline_or_none(base: str) -> dict[str, int] | None:
+    """The baseline at the base commit; None if the base has no baseline file (the rollout)."""
     r = subprocess.run(
         ["git", "show", f"{base}:{BASELINE.relative_to(ROOT).as_posix()}"],
         capture_output=True, encoding="utf-8", errors="surrogateescape", check=False, cwd=ROOT,
     )  # fmt: skip
-    return json.loads(r.stdout) if r.returncode == 0 else {}
+    return json.loads(r.stdout) if r.returncode == 0 else None
 
 
 def test_files() -> list[str]:
@@ -415,7 +434,10 @@ def added_code(
         if ln.startswith("diff --git "):
             in_hunk, current = False, None
         elif not in_hunk and ln.startswith("+++ "):
-            current = files.setdefault(ln[4:].removeprefix("b/"), {})
+            # a deleted file adds nothing (and has no head version to read)
+            current = (
+                None if ln[4:] == "/dev/null" else files.setdefault(ln[4:].removeprefix("b/"), {})
+            )
         elif ln.startswith("@@"):
             in_hunk = True
             m = HUNK_NEW_RE.match(ln)
@@ -539,6 +561,7 @@ def check(
     baseline: dict[str, int],
     head_baseline: dict[str, int] | None = None,
     reader: Callable[[str], str] = read,
+    unchanged: tuple[Callable[[str], str], Callable[[], dict[str, str]]] | None = None,
 ) -> list[str]:
     """Findings not allowed by the baseline. A renamed file is read under its old path's
     keys, and the head's baseline must carry those entries to the new path (else the file's
@@ -552,6 +575,8 @@ def check(
         for k, n in sorted(counts.items()):
             _, rule, text = k.split("::", 2)
             if n > baseline.get(k.replace(path, old, 1), 0):
+                if _carried(k, n, path, old, source, unchanged):
+                    continue
                 errors.append(f"{path}: {rule} not in the baseline: {text}")
             elif (
                 head_baseline is not None
@@ -565,6 +590,43 @@ def check(
     return errors
 
 
+def _carried(
+    k: str,
+    n: int,
+    path: str,
+    old: str,
+    source: str,
+    unchanged: tuple[Callable[[str], str], Callable[[], dict[str, str]]] | None,
+) -> bool:
+    """A finding the change did not write: the base's file has it too, and the head's code
+    excuses it (a `match=` a PR before this one made valid). Editing another test in the
+    file must not turn it into a failure. `unchanged` is (the base's file reader, the head's
+    code as {path: text}, read when needed)."""
+    if unchanged is None:
+        return False
+    base_reader, head_code_of = unchanged
+    try:
+        before, _ = findings(old, base_reader(old))
+    except SystemExit:  # no such file at the base: the change wrote it
+        return False
+    if before.get(k.replace(path, old, 1), 0) < n:
+        return False
+    now, _ = findings(path, source, added_for(source, head_code_of()))
+    return now.get(k, 0) < n
+
+
+def head_code(head: str) -> dict[str, str]:
+    """File -> its text at the head, for every tracked Python file outside tests/, comments
+    removed: the code a `match=` may cite."""
+    names = git("ls-tree", "-r", "--name-only", "-z", head).split("\0")
+    out: dict[str, str] = {}
+    for name in names:
+        if name.endswith(".py") and not name.startswith("tests/"):
+            text = read_at(head, name)
+            out[name] = "\n".join(_code_only(text, dict(enumerate(normalize(text).split("\n"), 1))))
+    return out
+
+
 def head_baseline_of(head: str) -> dict[str, int]:
     r = subprocess.run(
         ["git", "show", f"{head}:{BASELINE.relative_to(ROOT).as_posix()}"],
@@ -576,7 +638,10 @@ def head_baseline_of(head: str) -> dict[str, int]:
 def code_text() -> str:
     """Every tracked Python file outside tests/, as one text: the code a test may assert on."""
     names = git("ls-files", "-z", "--", "*.py", ":(exclude)tests").split("\0")
-    return "\n".join(read(n) for n in names if n and (ROOT / n).is_file())
+    texts = [read(n) for n in names if n and (ROOT / n).is_file()]
+    return "\n".join(
+        "\n".join(_code_only(t, dict(enumerate(normalize(t).split("\n"), 1)))) for t in texts
+    )
 
 
 def scan_tree(added: str = "") -> Counter[str]:
@@ -610,12 +675,13 @@ def snapshot_drift(
 
 
 def baseline_growth(
-    base: dict[str, int], head: dict[str, int], renamed: dict[str, str]
+    base: dict[str, int] | None, head: dict[str, int], renamed: dict[str, str]
 ) -> list[str]:
     """Entries the head's baseline has that the base's does not allow: a count above the
     base's, or a new key that isn't the base's entry moved to the new path of a rename. With
-    no baseline at the base (the rollout that creates it) nothing is checked."""
-    if not base:
+    no baseline file at the base (None: the rollout that creates it) nothing is checked; an
+    empty one allows nothing."""
+    if base is None:
         return []
     errors = []
     for k, n in sorted(head.items()):
@@ -677,12 +743,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     renamed = {n: o for n, o in changed_tests(a.base, a.head).items() if n != o}
     if a.refresh_baseline:
-        existing = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
+        existing = base_baseline_or_none(git("merge-base", a.base, a.head).strip())
+        if existing is None:
+            print("::error::the base has no baseline: that is the rollout (--write-baseline)")
+            return 1
         new = refreshed(existing, scan_tree(), renamed)
         BASELINE.write_text(json.dumps(new, indent=1) + "\n")
         print(f"refreshed the baseline: {len(existing)} entries, {len(new)} kept")
         return 0
-    baseline = base_baseline(git("merge-base", a.base, a.head).strip())
+    merge_base = git("merge-base", a.base, a.head).strip()
+    base_or_none = base_baseline_or_none(merge_base)
+    baseline = base_or_none or {}
     paths = changed_tests(a.base, a.head)
     head_baseline = head_baseline_of(a.head)
     errors = check(
@@ -691,8 +762,9 @@ def main(argv: list[str] | None = None) -> int:
         baseline,
         head_baseline,
         lambda p: read_at(a.head, p),
+        (lambda p: read_at(merge_base, p), lambda: head_code(a.head)),
     )
-    errors += baseline_growth(baseline, head_baseline, renamed)
+    errors += baseline_growth(base_or_none, head_baseline, renamed)
     print(f"test-quality: {len(paths)} changed test files, {len(errors)} findings")
     for e in errors:
         print(f"::error::{e}")

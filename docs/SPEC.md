@@ -3735,8 +3735,11 @@ command output, and never just says "tests pass".
     marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
     which holds today's findings, keyed by file, rule, the test or helper that holds the finding
     and its source line, so the existing tests aren't red, and a finding moved to another
-    test is new; a new finding fails. The baseline is read from the base commit, so a
-    change can't add to its own allowance. A file Git shows as renamed is judged under its
+    test is new; a new finding fails. The baseline is read at the merge base of the change, so a
+    change can't add to its own allowance. A finding the change did not write (the base's file
+    has the same one, owner and line) and that the head's whole code excuses (comments
+    removed) passes too, so editing another test in the file doesn't fail a `match=` an earlier
+    change made valid. A file Git shows as renamed is judged under its
     old path's entries, and the change's own baseline must carry them to the new path
     (`--refresh-baseline --base <sha> --head <sha>` writes exactly that: each entry at its
     count or lower, moved to the renamed path, nothing added; `--write-baseline` is the

@@ -655,7 +655,8 @@ def test_a_head_baseline_may_not_grow_beyond_the_base():
     assert tq.baseline_growth(base, {"tests/t.py::W1::[b] x": 1}, {}) != []
     moved = {"tests/u.py::W1::[a] x": 1}
     assert tq.baseline_growth(base, moved, {"tests/u.py": "tests/t.py"}) == []
-    assert tq.baseline_growth({}, {"anything::W1::[a] x": 5}, {}) == []  # the rollout
+    assert tq.baseline_growth(None, {"anything::W1::[a] x": 5}, {}) == []  # the rollout
+    assert tq.baseline_growth({}, {"anything::W1::[a] x": 5}, {}) != []  # an empty one allows none
 
 
 def test_a_finding_moved_to_another_test_is_a_new_finding():
@@ -677,3 +678,73 @@ def test_a_changed_private_target_on_a_continuation_line_changes_the_key():
     old, _ = tq.findings("t.py", call.format("_before"))
     new, _ = tq.findings("t.py", call.format("_after"))
     assert set(old) != set(new)
+
+
+def test_a_deleted_code_file_adds_nothing_and_is_not_read(tmp_path, monkeypatch):
+    """#391 review: `+++ /dev/null` is no file at the head."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/gone.py").write_text("x = 1\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "rm", "-q", "pkg/gone.py")
+    git(tmp_path, "commit", "-qm", "delete")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.added_code(base, git(tmp_path, "rev-parse", "HEAD")) == {}
+
+
+def test_a_match_an_earlier_change_made_valid_survives_an_edit_elsewhere_in_the_file():
+    """#391 review: PR 2 edits another test in the file; PR 1's valid `match=` is not new."""
+    source = "from pkg import m\n" + MATCH
+    code = {"pkg/m.py": 'raise ValueError("bad value")'}
+    base_has_it = (lambda p: source, lambda: code)
+    assert tq.check(["t.py"], {}, {}, None, lambda p: source, base_has_it) == []
+    assert tq.check(["t.py"], {}, {}, None, lambda p: source) != []  # no context: a new finding
+    gone = (lambda p: source, lambda: {"pkg/m.py": "x = 1"})  # the code no longer says it
+    assert tq.check(["t.py"], {}, {}, None, lambda p: source, gone) != []
+
+    def missing(path):
+        raise SystemExit("no such file at the base")
+
+    assert tq.check(["t.py"], {}, {}, None, lambda p: source, (missing, lambda: code)) != []
+    other = (lambda p: "from pkg import m\n", lambda: code)  # the base's file lacked the line
+    assert tq.check(["t.py"], {}, {}, None, lambda p: source, other) != []
+
+
+def test_refresh_needs_a_baseline_at_the_base_and_reads_it_there(tmp_path, monkeypatch, capsys):
+    base = make_repo(tmp_path)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    assert tq.main(["--refresh-baseline", "--base", base, "--head", head]) == 1
+    assert "rollout" in capsys.readouterr().out
+    assert tq.base_baseline_or_none(base) is None
+
+
+def test_main_fails_a_head_baseline_that_gains_an_entry(tmp_path, monkeypatch, capsys):
+    """#391 review: the growth check is wired into the command."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tools/ci").mkdir(parents=True)
+    (tmp_path / "tests/a.py").write_text("x = 1\n")
+    baseline = tmp_path / "tools/ci/test_quality_baseline.json"
+    baseline.write_text("{}")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "tests/b.py").write_text("x = 2\n")
+    baseline.write_text(json.dumps({"tests/untouched.py::W1::[test_a] y": 1}))
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "head")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", baseline)
+    assert tq.main(["--base", base, "--head", git(tmp_path, "rev-parse", "HEAD")]) == 1
+    assert "gains" in capsys.readouterr().out
+
+
+def test_decorators_and_defaults_run_outside_the_function_that_shadows_an_alias():
+    head = "from unittest.mock import patch as mp\n"
+    assert rules(head + '@mp("pkg._x")\ndef test_a(mp):\n    pass\n') == ["P1"]
+    cls = head + 'def test_a():\n    class C:\n        mp = 1\n    mp("pkg._x")\n'
+    assert rules(cls) == ["P1"]  # a nested class's name does not hide the alias
