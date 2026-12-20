@@ -316,14 +316,71 @@ def test_a_report_that_raises_leaves_the_counts_fragment(tmp_path, monkeypatch, 
 
 
 def test_the_report_gets_one_budget_across_packages(tmp_path, monkeypatch):
+    clock = [1000.0]
     times: list[float] = []
+
+    def report(d, pkg, fl, ns, t):
+        times.append(t)
+        clock[0] += 30
+        return []
+
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mutation, "shard_survivors", report)
     out = tmp_path / "f.json"
-    monkeypatch.setattr(
-        mutation, "shard_survivors", lambda d, pkg, fl, ns, t: times.append(t) or []
-    )
-    mutation.add_survivors({}, [("a", [], []), ("b", [], [])], out, budget=100.0)
-    assert times[0] <= 100.0 and times[1] <= times[0]
+    mutation.add_survivors({}, [("a", [], []), ("b", [], []), ("c", [], [])], out, budget=70.0)
+    assert times == [70.0, 40.0, 10.0]
     assert not out.exists()  # nothing to add: the fragment is left alone
+
+
+def test_the_shard_gives_the_report_only_the_time_the_job_has_left(tmp_path, monkeypatch):
+    clock = iter([0.0, mutation.SHARD_SECONDS - 100.0])  # started; then the counts are in
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: next(clock))
+    asked: list[float] = []
+    monkeypatch.setattr(mutation, "add_survivors", lambda f, p, o, budget: asked.append(budget))
+    _run_shard(tmp_path, monkeypatch, lambda *a: [])
+    assert asked == [100.0 - mutation.SHARD_MARGIN]  # negative: no time, so nothing runs
+    assert asked[0] < 0
+
+
+def test_the_budget_reaches_the_helper_and_bounds_classification(tmp_path, monkeypatch, capsys):
+    pdir = _pkg(tmp_path, monkeypatch)
+    seen: list[object] = []
+    listed = [{"name": "m", "file": "seriatim_node/a.py", "diff": LOGIC}] * 2
+    monkeypatch.setattr(
+        mutation, "_helper", lambda d, args, **kw: seen.append(kw["timeout"]) or listed
+    )
+    assert len(mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 42.0)) == 2
+    assert seen == [42.0]
+    ticks = iter([0.0, 0.0, 99.0])  # deadline set; first item in time; second not
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: next(ticks))
+    assert mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 42.0) == []
+    assert "time budget is used up" in capsys.readouterr().out
+    assert pdir.exists()
+
+
+def test_an_empty_plan_writes_no_survivor_report(tmp_path, monkeypatch, capsys):
+    plan = plan_of({}, 0)
+    pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
+    (tmp_path / "shards").mkdir()
+    summary = tmp_path / "s.md"
+    monkeypatch.setenv(
+        "NEEDS",
+        json.dumps(
+            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "skipped"}}
+        ),
+    )
+    argv = [
+        "--merge",
+        str(tmp_path / "shards"),
+        "--plan-file",
+        str(pf),
+        "--run",
+        RUN,
+        "--scope",
+        "files",
+    ]
+    assert mutation.main([*argv, "--summary", str(summary)]) == 0
+    assert not summary.exists()
 
 
 def test_report_names_a_package_whose_survivors_are_missing():

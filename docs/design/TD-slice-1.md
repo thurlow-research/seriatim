@@ -1923,7 +1923,7 @@ A log line, one per request:
           It changes no score and no threshold. #324 was delivered in two PRs: the classifier
           (tests: `tests/tools/test_survivors.py`), and the report.
         - **Survivor report (#324 part 2, report only).** The shard writes its fragment with
-          the counts first. Then, within a budget of 120 s in all (`SURVIVORS_BUDGET`), for each
+          the counts first. Then, within a budget of 120 s in all (`SURVIVORS_BUDGET`, less if the job is near its limit), for each
           package that has survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
           each surviving mutant, what `mutmut show` prints), classifies each one against the
           file's source and the tests the package's mutation run selects (its
@@ -1931,8 +1931,10 @@ A log line, one per request:
           no usable selection the classifier keeps its conservative fallback and a
           `::warning::` says so), and replaces the fragment, atomically, by one that also holds
           the list (`survivors`; no schema change, since the merge reads only the keys it
-          knows). A kill or failure of that work leaves the counts-only fragment, so the score
-          and its upload never wait on the report. The merge collects the well-formed records
+          knows). A failure of that work leaves the counts-only fragment. The report never
+          starts in the last 10 minutes of the job's 60 (`SHARD_MARGIN`), and the budget and the
+          classification loop are bounded by the time left, so the report cannot push a shard
+          past its timeout: the score and its upload never wait on it. The merge collects the well-formed records
           of every fragment and compares, per package, the records with the validated
           `survived` count: a package whose number differs is named **Incomplete** in the
           summary and in the JSON (`incomplete`), never reported as zero; malformed records

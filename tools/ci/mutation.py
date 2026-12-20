@@ -75,6 +75,8 @@ RUN_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 PACKAGES = ("node", "gateway")
 EXPORT = Path("mutants") / "mutmut-cicd-stats.json"
 SURVIVORS_BUDGET = 120.0  # seconds a shard may spend on the survivor report in all (#324)
+SHARD_SECONDS = 3600.0  # the shard job's timeout-minutes in ci.yml
+SHARD_MARGIN = 600.0  # the report never runs in the last SHARD_MARGIN seconds of the job
 SUMMARY_DIFFS = 40  # behavioural survivors shown in the job summary; the JSON holds them all
 SUMMARY_BYTES = 256 * 1024  # UTF-8 bytes of examples the report adds to the job summary
 SUMMARY_LIMIT = 1024 * 1024  # GitHub rejects a step summary over this many bytes
@@ -596,6 +598,7 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
     if not 0 <= index < len(shards):
         raise GateError(f"the plan has no shard {index}")
+    started = time.monotonic()
     counts: dict[str, dict[str, int]] = {}
     pending: list[tuple[str, list[str], list[str]]] = []
     for pkg, names in sorted(shards[index].items()):
@@ -615,7 +618,8 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     for pkg, c in counts.items():
         value, scored = score(c)
         print(f"shard {index}, {pkg}/: {value:.1%} of {scored} mutants (scored at the merge)")
-    add_survivors(fragment, pending, out)
+    left = SHARD_SECONDS - SHARD_MARGIN - (time.monotonic() - started)
+    add_survivors(fragment, pending, out, min(SURVIVORS_BUDGET, left))
     return 0
 
 
@@ -626,9 +630,10 @@ def add_survivors(
     budget: float = SURVIVORS_BUDGET,
 ) -> None:
     """Optional report work (#324), after the fragment with the counts is written (F1): list
-    and classify the survivors within budget seconds in all, then replace the fragment by
-    one that holds them. The replace is atomic, so a kill leaves the counts-only fragment.
-    Nothing here can fail the shard."""
+    and classify the survivors within budget seconds in all (none when the job is near its
+    timeout: the caller passes what is left), then replace the fragment by one that holds
+    them. The replace is atomic, so an exception leaves the counts-only fragment. Nothing here
+    can fail the shard."""
     try:
         deadline = time.monotonic() + budget
         records: list[dict[str, str]] = []
@@ -736,12 +741,15 @@ def shard_survivors(
             os.unlink(f.name)
         if not isinstance(listed, list):
             raise GateError("mutmut_shard.py survivors printed no list")
+        deadline = time.monotonic() + timeout
         classifier = survivor_classifier()
         tests = selected_tests(pdir)
         if tests is None:
             print(f"::warning::{pkg}/: no test selection to read; platform evidence unavailable")
         out: list[dict[str, str]] = []
         for item in listed:
+            if time.monotonic() > deadline:
+                raise GateError("the report's time budget is used up")
             source = (pdir / item["file"]).read_text(encoding="utf-8")
             kind = classifier.classify(item["diff"], source, test_sources=tests)  # type: ignore[attr-defined]
             out.append(
@@ -1015,13 +1023,14 @@ def main(argv: list[str] | None = None) -> int:
             found: list[dict[str, str]] = []
             info: dict[str, object] = {}
             results = merge(a.merge, a.plan_file, a.run, needs, a.scope, found, info)
-            write_survivor_report(
-                found,
-                a.summary,
-                a.survivors_out,
-                info.get("expected"),  # type: ignore[arg-type]
-                int(info.get("malformed", 0)),  # type: ignore[call-overload]
-            )
+            if results:
+                write_survivor_report(
+                    found,
+                    a.summary,
+                    a.survivors_out,
+                    info.get("expected"),  # type: ignore[arg-type]
+                    int(info.get("malformed", 0)),  # type: ignore[call-overload]
+                )
             if not results:
                 print(NOTHING_CHANGED)
                 return 0
