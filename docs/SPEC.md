@@ -3461,7 +3461,8 @@ command output, and never just says "tests pass".
     that replaces it without naming it (a whole-tree or glob checkout, a reset, `cp uv.*`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
-    (#124). Tests aren't type-checked yet;
+    (#124). The tests a pull request changes are type-checked by the separate
+    `test-quality-types` job (below), not by `typecheck`;
   - pytest with coverage;
   - mutmut;
   - the contract lint (`openapi-spec-validator`, OpenAPI 3.1 only) and the
@@ -3775,8 +3776,9 @@ command output, and never just says "tests pass".
     `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only,
     and the `ci` roll-up requires it (skipped on a push to `main`). Over the Python test
     files a pull request adds, edits or renames, it runs mypy (the pinned version and the
-    `[tool.mypy]` config of `pyproject.toml`, which is strict, with the sidecar package on
-    `MYPYPATH` so a call into it is checked against its real signature) and fails when a file has more
+    `[tool.mypy]` config of `pyproject.toml`, which is strict, with the sidecar package and the
+    typed test helpers (`tests/node`: `harness`, `fakefs`) on `MYPYPATH` so a call into either is
+    checked against its real signature) and fails when a file has more
     errors than the committed baseline `tools/ci/test_quality_types_baseline.json` holds for it. The baseline holds
     today's errors, keyed by file and message (not line) with a count, and each diagnostic is
     judged on its own: a changed file passes only if the baseline holds that same message for
@@ -3793,12 +3795,15 @@ command output, and never just says "tests pass".
     move to the new path. `--write-baseline` is the rollout that creates the file and refuses
     to run once it exists. Changed files are read from NUL-delimited git output, so a name with
     a quote, a tab or non-ASCII characters is checked like any other. A mypy error line the
-    parser can't attribute to a file fails the check, so a colon in a file name can't hide it. The check then runs each
+    parser can't attribute to a file fails the check, and a line is attributed by the changed
+    file's own name, so a colon or a line-separator character in a file name can't hide it. The check then runs each
     test function the change adds, or whose code it changes (a line-number-free comparison with
     the base's function, read as Python source with its BOM and coding declaration; a function in a
     `Test*` class without an `__init__`, a `unittest.TestCase` subclass or at module level,
     including under an `if`, `try`, `with` or `match` in any; the module-level data a test's
-    decorators name, such as a parametrize table, counts as part of the test; only files
+    decorators name, such as a parametrize table (including an in-place update such as
+    `CASES.append(2)`), and the conditions the test sits under (an `if` test, a `with` item, a
+    `match` subject) count as part of the test, so flipping a guard that adds a test selects it; only files
     pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path pytest did not
     collect has all its tests new). A test pytest collects from a changed file that this
     discovery does not know fails the check, naming it, so an unsupported form is reported and
@@ -3806,7 +3811,10 @@ command output, and never just says "tests pass".
     three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A run
     fails if the process fails, if any collected case of a selected test (each parameter set
     included) has no PASSED result in it, or if it reports a case the first collection did not
-    hold (a repeat with new or missing cases is not the same test passing again): a skip, a deselected case or a case that isn't
+    hold (a repeat with new or missing cases is not the same test passing again; results are
+    read from pytest's verbose lines by the last outcome word, so a parameter id holding `PASSED`
+    is not a result), or if the collection of the selected tests exits nonzero (it can print
+    the ids and still be no reference set): a skip, a deselected case or a case that isn't
     collected proves nothing, so a test that is skipped on the CI platform can't pass the guard
     (a stated limit). A changed test file that doesn't parse fails before mypy runs. The tests in `tests/behaviour/` get the same three runs in the `ppe`
     job (`--behaviour`, after the behaviour tests, on pull requests), where the PPE is

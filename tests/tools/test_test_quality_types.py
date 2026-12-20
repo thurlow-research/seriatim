@@ -645,3 +645,82 @@ def test_a_collection_that_crashes_is_reported(repo: Path) -> None:
     (repo / "tests").mkdir()
     (repo / "tests" / "test_broken.py").write_text("import not_a_module_here\n", encoding="utf-8")
     assert len(tq.undiscovered({"tests/test_broken.py": None}, False, [])) == 1
+
+
+def test_flipping_a_condition_that_adds_a_test_selects_it(repo: Path) -> None:
+    """Round 3 F1: the test's own code is unchanged, the `if` above it is not."""
+
+    def selected(before: str, after: str) -> list[str]:
+        tail = "    def test_new() -> None:\n        assert 1\n"
+        base = commit(repo, {"tests/test_g.py": before + tail}, "b")
+        head = commit(repo, {"tests/test_g.py": after + tail}, "h")
+        return tq.changed_tests(tq.changed_files(base, head), base, head)[0]
+
+    assert selected("FLAG = False\n\nif FLAG:\n", "FLAG = True\n\nif FLAG:\n") == [
+        "tests/test_g.py::test_new"
+    ]
+    assert selected(
+        "import sys\n\nif sys.maxsize < 0:\n", "import sys\n\nif sys.maxsize > 0:\n"
+    ) == ["tests/test_g.py::test_new"]
+
+
+def test_an_in_place_update_of_a_parametrize_table_selects_the_test(repo: Path) -> None:
+    """Round 3 F2: `CASES.append(2)` is part of the table."""
+    src = (
+        "import pytest\n\nCASES = [1]\nCASES.append({})\n\n\n"
+        "@pytest.mark.parametrize('n', CASES)\ndef test_m(n: int) -> None:\n    assert n\n"
+    )
+    base = commit(repo, {"tests/test_m.py": src.format(2)}, "b")
+    head = commit(repo, {"tests/test_m.py": src.format(3)}, "h")
+    ids, _ = tq.changed_tests(tq.changed_files(base, head), base, head)
+    assert ids == ["tests/test_m.py::test_m"]
+
+
+def test_a_result_word_inside_a_parameter_id_is_part_of_the_id() -> None:
+    """Round 3 F3."""
+    case = "tests/a.py::test_report[label PASSED extra]"
+    out = f"{case} PASSED [100%]\n"
+    assert tq.unpassed([case], out) == []
+    assert tq.extra_cases([case], out) == []
+    skipped = f"{case} SKIPPED (why) [100%]\n"
+    assert tq.unpassed([case], skipped) == [case]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a line separator is not allowed in a Windows name"
+)
+def test_a_line_separator_in_a_file_name_does_not_hide_its_error(repo: Path) -> None:
+    """Round 3 F4: `splitlines` breaks at U+2028; mypy's report must stay whole."""
+    (repo / "tests").mkdir()
+    name = "tests/test_a\u2028b.py"
+    (repo / name).write_text("x: int = 'a'\n", encoding="utf-8")
+    counts = tq.mypy_counts([name])
+    assert sum(counts.values()) == 1 and next(iter(counts))[0] == name
+
+
+def test_the_typed_test_helpers_are_resolved_for_a_test_that_imports_them() -> None:
+    """Round 3 F6: `from harness import exchange_body` is checked against the real signature."""
+    root = TOOL.parents[2]
+    scratch = root / "tests" / "node" / f"test_scratch_f6_{os.getpid()}.py"
+    scratch.write_text(
+        "from harness import exchange_body\n\n\ndef test_a() -> None:\n    exchange_body((1, 2))\n",
+        encoding="utf-8",
+    )
+    try:
+        counts = tq.mypy_counts([scratch.relative_to(root).as_posix()])
+    finally:
+        scratch.unlink()
+    messages = [m for (_, m) in counts]
+    assert any("[arg-type]" in m for m in messages), messages
+    assert not any("import-not-found" in m for m in messages), messages
+
+
+def test_a_collection_that_exits_nonzero_is_not_a_reference_set(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 F7: the node id is printed, but pytest exited 3."""
+    printed = subprocess.CompletedProcess([], 3, "tests/test_a.py::test_a\n", "internal error")
+    monkeypatch.setattr(tq, "run", lambda *a, **k: printed)
+    failures = tq.flake_failures(["tests/test_a.py::test_a"])
+    assert len(failures) == 1 and "collecting the tests failed" in failures[0]
+    assert "exit 3" in failures[0]

@@ -35,12 +35,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "tools/ci/test_quality_types_baseline.json"
 RUNS = 3
+MYPY_DIRS = ("node", "tests/node")
 RUN_TIMEOUT = 240
 COLLECT_TIMEOUT = 240
 BEHAVIOUR_RUN_TIMEOUT = 600  # the PPE's tests wait on CPU-only generation
 # `-v` prints `<node id> <OUTCOME> [ NN%]` for every case: passes, skips, xfails and errors alike.
+# The node id is greedy and the line anchored, so a result word inside a parameter id
+# (`test_x[label PASSED extra]`) is part of the id, and the last word is the outcome.
 OUTCOME_RE = re.compile(
-    r"^(?P<node>\S.*?) (?P<outcome>PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)(?: |$)", re.MULTILINE
+    r"^(?P<node>\S.*) (?P<outcome>PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)"
+    r"(?: \(.*\))?(?: +\[ *\d+%\])?$",
+    re.MULTILINE,
 )
 # The path runs to the first `:<line>: error:`, so a file name may hold a colon.
 ERROR_RE = re.compile(r"^(?P<path>.+?):\d+: error: (?P<message>.*)$")
@@ -124,8 +129,9 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
             "--no-incremental",
             *paths,
         ],
-        # The production package, so a test's call into it is checked against its real signature.
-        env={**os.environ, "MYPYPATH": str(ROOT / "node")},
+        # The production package and the typed test helpers (`harness`, `fakefs`), so a test's
+        # call into either is checked against its real signature.
+        env={**os.environ, "MYPYPATH": os.pathsep.join(str(ROOT / d) for d in MYPY_DIRS)},
     )
     if r.returncode not in (0, 1):
         raise SystemExit(f"::error::mypy failed to run: {r.stdout}{r.stderr}")
@@ -133,23 +139,37 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
     counts: Counter[tuple[str, str]] = Counter()
     unread: list[str] = []
     parsed = 0
-    for line in r.stdout.splitlines():
+    # Only "\n" ends a diagnostic: `splitlines` also breaks at U+2028 and friends, which a file
+    # name may hold.
+    for line in r.stdout.split("\n"):
+        own = _own_diagnostic(line, wanted)
+        if own is not None:
+            parsed += 1
+            counts[own] += 1
+            continue
         m = ERROR_RE.match(line)
         if not m:
             if ": error:" in line:
                 unread.append(line)
             continue
-        parsed += 1
-        shown = Path(m["path"])
-        if shown.is_absolute() and shown.is_relative_to(ROOT):
-            shown = shown.relative_to(ROOT)
-        path = shown.as_posix() if os.sep == "\\" else str(shown)
-        if path in wanted:
-            counts[(path, m["message"])] += 1
+        parsed += 1  # an error in a file this check doesn't judge (an imported module)
     if unread or (r.returncode == 1 and not parsed):
         shown_out = "\n".join(unread) or r.stdout
         raise SystemExit(f"::error::mypy reported errors this check could not read: {shown_out}")
     return counts
+
+
+def _own_diagnostic(line: str, wanted: set[str]) -> tuple[str, str] | None:
+    """(path, message) if the line is a diagnostic for one of the checked files: matched against
+    the file names themselves, so a name holding `:3: error:` is not cut short."""
+    for path in sorted(wanted, key=len, reverse=True):
+        native = path.replace("/", os.sep)  # mypy prints the platform's separator
+        for shown in (native, str(ROOT / native)):
+            if line.startswith(shown + ":"):
+                m = re.match(r"(\d+): error: (.*)$", line[len(shown) + 1 :])
+                if m:
+                    return path, m[2]
+    return None
 
 
 Diagnostics = Counter[tuple[str, str]]
@@ -270,7 +290,14 @@ def test_sources(source: bytes) -> dict[str, str]:
     data: dict[str, list[ast.AST]] = {}  # name -> the values assigned to it
     tree = ast.parse(source)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and isinstance(node.value.func.value, ast.Name)
+        ):  # `CASES.append(2)`, `CASES.extend(...)`: an in-place update of the name's value
+            data.setdefault(node.value.func.value.id, []).append(node.value)
+        elif isinstance(node, ast.Assign):
             for target in node.targets:
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name):
@@ -282,8 +309,9 @@ def test_sources(source: bytes) -> dict[str, str]:
         ):
             data.setdefault(node.target.id, []).append(node.value)
 
-    def inputs(decos: list[ast.expr]) -> str:
-        """The data the decorators (the test's, its classes') and `pytestmark` name."""
+    def inputs(decos: list[ast.AST]) -> str:
+        """The data the decorators (the test's, its classes'), the conditions it sits under and
+        `pytestmark` name."""
         seen: set[str] = set()
         todo = ["pytestmark"] + [
             n.id for deco in decos for n in ast.walk(deco) if isinstance(n, ast.Name)
@@ -299,7 +327,7 @@ def test_sources(source: bytes) -> dict[str, str]:
                 todo += [n.id for n in ast.walk(value) if isinstance(n, ast.Name)]
         return dump
 
-    def walk(body: list[ast.stmt], prefix: str, outer: list[ast.expr] | None = None) -> None:
+    def walk(body: list[ast.stmt], prefix: str, outer: list[ast.AST] | None = None) -> None:
         outer = outer or []
         for node in body:
             if isinstance(node, ast.ClassDef):
@@ -315,8 +343,9 @@ def test_sources(source: bytes) -> dict[str, str]:
                         + inputs(outer + node.decorator_list)
                     )
             elif isinstance(node, ast.If):
-                walk(node.body, prefix, outer)
-                walk(node.orelse, prefix, outer)
+                # The condition is part of each test below it: flipping it adds or drops a test.
+                walk(node.body, prefix, [*outer, node.test])
+                walk(node.orelse, prefix, [*outer, node.test])
             elif isinstance(node, ast.Try | ast.TryStar):
                 walk(node.body, prefix, outer)
                 for handler in node.handlers:
@@ -324,10 +353,14 @@ def test_sources(source: bytes) -> dict[str, str]:
                 walk(node.orelse, prefix, outer)
                 walk(node.finalbody, prefix, outer)
             elif isinstance(node, ast.With | ast.AsyncWith):
-                walk(node.body, prefix, outer)
+                walk(node.body, prefix, [*outer, *node.items])
             elif isinstance(node, ast.Match):
                 for case in node.cases:
-                    walk(case.body, prefix, outer)
+                    walk(
+                        case.body,
+                        prefix,
+                        [*outer, node.subject, case.pattern, *([case.guard] if case.guard else [])],
+                    )
 
     walk(tree.body, "")
     return out
@@ -366,6 +399,10 @@ def changed_tests(
     return ids, failures
 
 
+class CollectionFailed(Exception):
+    """pytest could not collect the selected tests."""
+
+
 def collected(ids: list[str], behaviour: bool, env: dict[str, str]) -> tuple[list[str], list[str]]:
     """(the cases pytest collects for these ids under the marker expression, ids it collects
     no case for). A parametrised test is one id and several cases."""
@@ -375,6 +412,11 @@ def collected(ids: list[str], behaviour: bool, env: dict[str, str]) -> tuple[lis
         env=env,
         timeout=COLLECT_TIMEOUT,
     )
+    if r.returncode:  # a failed collection can print the ids and still be no reference set
+        raise CollectionFailed(
+            f"::error::flake guard: collecting the tests failed (pytest exit {r.returncode}):\n"
+            f"{r.stdout[-2000:]}{r.stderr[-1000:]}"
+        )
     cases = [ln for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")]
     absent = [i for i in ids if not any(c == i or c.startswith(f"{i}[") for c in cases)]
     return cases, absent
@@ -446,6 +488,8 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
         cases, absent = collected(ids, behaviour, env)
     except subprocess.TimeoutExpired:
         return [f"::error::flake guard: collecting the tests hung for {COLLECT_TIMEOUT} s"]
+    except CollectionFailed as exc:
+        return [str(exc)]
     if absent:
         return [f"::error::flake guard: no case is collected for {', '.join(absent)}"]
     for n in range(1, RUNS + 1):
