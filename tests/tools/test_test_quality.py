@@ -122,8 +122,14 @@ def test_the_baseline_allows_existing_findings_and_fails_new_ones(tmp_path, monk
     assert len(tq.check(["t.py"], {}, {})) == 1
 
 
-def test_the_committed_baseline_covers_every_current_test_file():
+def test_the_committed_baseline_is_exactly_todays_findings():
+    total: tq.Counter[str] = tq.Counter()
+    for path in tq.test_files():
+        counts, errors = tq.findings(path, tq.read(path))
+        assert errors == []
+        total.update(counts)
     baseline = json.loads(tq.BASELINE.read_text())
+    assert baseline == dict(total)
     assert tq.check(tq.test_files(), {}, baseline) == []
 
 
@@ -265,17 +271,20 @@ def test_wording_matches_only_the_code_the_test_names(tmp_path, monkeypatch):
     assert tq.added_for("import pkg.mod\n", added) == "raise E('else')"
     assert tq.added_for("nothing here\n", added) == ""
     assert tq.added_for("from pkg import other\n", added) == "raise E('bad value')"
+    init = {"pkg/sub/__init__.py": "x = 'init'"}
+    assert tq.added_for("import sub\n", init) == "x = 'init'"
 
 
 def test_added_code_keeps_plus_lines_skips_comments_and_headers(tmp_path, monkeypatch):
     base = make_repo(tmp_path)
     (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg/m.py").write_text("# a comment: bad value\n++x = 'real line'\nraise E('v')\n")
+    (tmp_path / "pkg/m.py").write_text("# a comment: bad value\n++ b/evil.py\nraise E('v')\n")
+    (tmp_path / "pkg/n.py").write_text("y = 'other'\n")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "code")
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     added = tq.added_code(base, git(tmp_path, "rev-parse", "HEAD"))
-    assert added == {"pkg/m.py": "++x = 'real line'\nraise E('v')"}
+    assert added == {"pkg/m.py": "++ b/evil.py\nraise E('v')", "pkg/n.py": "y = 'other'"}
 
 
 @pytest.mark.parametrize(
@@ -394,3 +403,36 @@ def test_an_imported_alias_of_raises_is_judged_like_raises():
     assert rules(aliased) == ["W1"]
     other = "def test_a():\n    with expect_error(E, match='the thing went wrong'):\n        f()\n"
     assert rules(other) == []
+
+
+def test_a_rename_cannot_grow_its_allowance(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    git(tmp_path, "mv", "tests/old_test.py", "tests/new_test.py")
+    git(tmp_path, "commit", "-qam", "rename")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
+    line = 'assert msg == "the thing went wrong"'
+    grown = {f"tests/new_test.py::W1::{line}": 5}
+    old_base = {f"tests/old_test.py::W1::{line}": 1}
+    assert tq.check(paths, {}, old_base, grown) != []
+
+
+def test_main_reads_the_baseline_at_the_merge_base_and_the_head_baseline(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
+    line = 'assert msg == "the thing went wrong"'
+    (tmp_path / "tools/ci/test_quality_baseline.json").write_text(
+        json.dumps({f"tests/old_test.py::W1::{line}": 1})
+    )
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "baseline")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "mv", "tests/old_test.py", "tests/new_test.py")
+    git(tmp_path, "commit", "-qam", "rename without moving the baseline")
+    assert tq.main(["--base", base, "--head", git(tmp_path, "rev-parse", "HEAD")]) == 1
+    (tmp_path / "tools/ci/test_quality_baseline.json").write_text(
+        json.dumps({f"tests/new_test.py::W1::{line}": 1})
+    )
+    git(tmp_path, "commit", "-qam", "move the baseline")
+    assert tq.main(["--base", base, "--head", git(tmp_path, "rev-parse", "HEAD")]) == 0

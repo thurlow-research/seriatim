@@ -531,7 +531,7 @@
  "tests/tools/test_td_test_ids.py::W1::with pytest.raises(td_test_ids.CheckError, match=message):": 2,
  "tests/tools/test_td_test_ids.py::W1::with pytest.raises(td_test_ids.CheckError, match=one):": 1,
  "tests/tools/test_td_test_ids.py::W1::with pytest.raises(td_test_ids.CheckError, match=r\"ADR-001:\\d+: a fence must start\"):": 1,
- "tests/tools/test_test_quality.py::W1::assert added == {\"pkg/m.py\": \"++x = 'real line'\\nraise E('v')\"}": 1,
+ "tests/tools/test_test_quality.py::W1::assert added == {\"pkg/m.py\": \"++ b/evil.py\\nraise E('v')\", \"pkg/n.py\": \"y = 'other'\"}": 1,
  "tests/tools/test_test_quality.py::W1::assert list(counts) == ['t.py::W1::assert a == \"the thing went wrong\"']": 1,
  "tests/tools/test_test_quality.py::W1::assert tq.added_for(\"from pkg import other\\n\", added) == \"raise E('bad value')\"": 1,
  "tests/tools/test_test_quality.py::W1::assert tq.added_for(\"import pkg.mod\\n\", added) == \"raise E('else')\"": 1

@@ -246,7 +246,14 @@ def findings(path: str, source: str, added: str = "") -> tuple[Counter[str], lis
 
 
 def git(*args: str) -> str:
-    r = subprocess.run(["git", *args], capture_output=True, text=True, check=False, cwd=ROOT)
+    r = subprocess.run(
+        ["git", *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        check=False,
+        cwd=ROOT,
+    )
     if r.returncode:
         raise SystemExit(f"::error::git {args[0]} failed: {r.stderr}")
     return r.stdout
@@ -256,7 +263,7 @@ def base_baseline(base: str) -> dict[str, int]:
     """The baseline as the base commit has it: a change can't add to its own allowance."""
     r = subprocess.run(
         ["git", "show", f"{base}:{BASELINE.relative_to(ROOT).as_posix()}"],
-        capture_output=True, text=True, check=False, cwd=ROOT,
+        capture_output=True, encoding="utf-8", errors="surrogateescape", check=False, cwd=ROOT,
     )  # fmt: skip
     return json.loads(r.stdout) if r.returncode == 0 else {}
 
@@ -304,7 +311,14 @@ def changed_tests(base: str, head: str) -> dict[str, str]:
     """New path -> the path it had in the base (itself, unless the file was renamed).
     NUL-delimited, so a path Git would quote (non-ASCII, a quote) is read as it is."""
     out = git(
-        "diff", "-z", "--name-status", "--diff-filter=AMR", f"{base}...{head}", "--", "tests/*.py"
+        "diff",
+        "-z",
+        "-M",
+        "--name-status",
+        "--diff-filter=AMR",
+        f"{base}...{head}",
+        "--",
+        "tests/*.py",
     )
     cols = out.split("\0")
     paths: dict[str, str] = {}
@@ -344,10 +358,14 @@ def check(
             _, rule, text = k.split("::", 2)
             if n > baseline.get(k.replace(path, old, 1), 0):
                 errors.append(f"{path}: {rule} not in the baseline: {text}")
-            elif head_baseline is not None and old != path and n > head_baseline.get(k, 0):
+            elif (
+                head_baseline is not None
+                and old != path
+                and not (baseline.get(k.replace(path, old, 1), 0) >= head_baseline.get(k, 0) >= n)
+            ):
                 errors.append(
                     f"{path}: {rule} moved from {old}: run test_quality.py --write-baseline "
-                    f"so the baseline carries it: {text}"
+                    f"so the baseline carries exactly it: {text}"
                 )
     return errors
 
@@ -355,7 +373,7 @@ def check(
 def head_baseline_of(head: str) -> dict[str, int]:
     r = subprocess.run(
         ["git", "show", f"{head}:{BASELINE.relative_to(ROOT).as_posix()}"],
-        capture_output=True, text=True, check=False, cwd=ROOT,
+        capture_output=True, encoding="utf-8", errors="surrogateescape", check=False, cwd=ROOT,
     )  # fmt: skip
     return json.loads(r.stdout) if r.returncode == 0 else {}
 
@@ -382,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     if not (a.base and a.head and SHA_RE.fullmatch(a.base) and SHA_RE.fullmatch(a.head)):
         print("::error::--base and --head must be 40-character commit SHAs")
         return 1
-    baseline = base_baseline(a.base)
+    baseline = base_baseline(git("merge-base", a.base, a.head).strip())
     paths = changed_tests(a.base, a.head)
     errors = check(paths, added_code(a.base, a.head), baseline, head_baseline_of(a.head))
     print(f"test-quality: {len(paths)} changed test files, {len(errors)} findings")
