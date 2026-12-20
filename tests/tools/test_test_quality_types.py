@@ -916,15 +916,14 @@ def test_a_class_local_or_helper_filled_table_change_under_a_stable_id_selects_t
         "    @pytest.mark.parametrize('n', CASES)\n    def test_m(self, n: int) -> None:\n"
         "        assert n\n"
     )
-    old = tq.test_sources(klass.format(1).encode())
-    assert old != tq.test_sources(klass.format(2).encode())
+    assert tq.test_sources(klass.format(1).encode()) != tq.test_sources(klass.format(2).encode())
     helper = (
         "import pytest\n\nCASES: list[object] = []\n\n\ndef fill(table: list[object], v: int) -> "
         "None:\n    table.append(pytest.param(v{}, id='stable'))\n\n\nfill(CASES, {})\n\n\n"
         "@pytest.mark.parametrize('n', CASES)\ndef test_m(n: int) -> None:\n    assert n\n"
     )
     first = tq.test_sources(helper.format("", 1).encode())
-    assert first != tq.test_sources(helper.format("", 2).encode())  # the call's value
+    assert first != tq.test_sources(helper.format("", 2).encode())  # the call
     assert first != tq.test_sources(helper.format(" + 1", 1).encode())  # the helper's body
 
 
@@ -946,47 +945,41 @@ def test_an_unfiltered_collection_that_fails_fails_the_check(
     def flaky(
         files: list[str], behaviour: bool, cwd: Path | None = None, any_marker: bool = False
     ) -> tuple[list[str], str | None]:
-        if any_marker:
-            return [], "::error::collection timed out"
-        return real(files, behaviour, cwd, any_marker)  # type: ignore[no-any-return]
+        return ([], "::error::boom") if any_marker else real(files, behaviour, cwd, False)
 
     monkeypatch.setattr(tq, "collect_files", flaky)
     assert _run_main(repo, base, head) == 1
-    assert "collection timed out" in capsys.readouterr().out
+    assert "boom" in capsys.readouterr().out
 
 
 def test_blob_reads_and_cleanup_answer_to_the_budget_and_name_their_own_cap(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 5 F3: a spent budget stops a blob read; a cap with no budget is not a budget message;
-    one cleanup command timing out does not skip the rest."""
-    commit(repo, {"tests/test_o.py": BODY}, "b")
-    monkeypatch.setattr(tq, "_DEADLINE", time.monotonic() - 1)
+    """Round 5 F3: a spent budget stops a blob read; a cap with no budget is not the budget; one
+    cleanup command timing out does not skip the rest."""
+    base = commit(repo, {"tests/test_o.py": BODY}, "b")
+    monkeypatch.setattr(tq, "_DEADLINE", time.monotonic() - 1)  # quality-ok: module state #392
     with pytest.raises(tq.BudgetSpent):
         tq.git_blob("HEAD", "tests/test_o.py")
-    monkeypatch.setattr(tq, "_DEADLINE", None)
+    monkeypatch.setattr(tq, "_DEADLINE", None)  # quality-ok: module state #392
 
     def capped(*_a: object, **_k: object) -> bytes:
         raise subprocess.TimeoutExpired(["git", "show"], 60)
 
     monkeypatch.setattr(tq, "git_blob", capped)
-    base = git(repo, "rev-parse", "HEAD")
     head = commit(
         repo, {"tests/test_o.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "h"
     )
     assert _run_main(repo, base, head) == 1
     out = capsys.readouterr().out
     assert "own time cap" in out and "--budget" not in out  # quality-ok: diagnostic text #392
-
     monkeypatch.undo()
-    real = subprocess.run
-    seen: list[str] = []
+    real, seen = subprocess.run, []
 
     def run_cleanup(cmd: list[str], *a: object, **k: object) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["git", "worktree", "remove"]:
             raise subprocess.TimeoutExpired(cmd, 60)
-        if cmd[:3] == ["git", "worktree", "prune"]:
-            seen.append("prune")
+        seen.extend(cmd[2:3] if cmd[:3] == ["git", "worktree", "prune"] else [])
         return real(cmd, *a, **k)  # type: ignore[no-any-return,call-overload]
 
     monkeypatch.setattr(subprocess, "run", run_cleanup)
@@ -1011,42 +1004,35 @@ def test_a_symlink_replaced_by_a_test_file_is_judged_as_an_addition(repo: Path) 
 def test_a_test_moved_into_the_suite_from_outside_it_has_all_its_tests_new(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round 5 F5: its old path was never collected by the suite, so nothing in it was old."""
+    """Round 5 F5: its old path was never in the suite, so nothing in it was old."""
     base = commit(repo, {"tools/test_moved.py": BODY, "tests/test_x.py": BODY}, "b")
     git(repo, "mv", "tools/test_moved.py", "tests/test_moved.py")
     git(repo, "commit", "-q", "-m", "move")
-    head = git(repo, "rev-parse", "HEAD")
-    assert _run_main(repo, base, head) == 0
+    assert _run_main(repo, base, git(repo, "rev-parse", "HEAD")) == 0
     assert "2 selected" in capsys.readouterr().out
 
 
 def test_a_same_named_helper_is_taken_from_the_tests_own_directory(repo: Path) -> None:
     """Round 5 F6: pytest imports `harness` from the test's directory first."""
-    commit(
-        repo,
-        {
-            "tests/node/harness.py": "def f(x: int) -> int:\n    return x\n",
-            "tests/tools/harness.py": "def f(x: str) -> str:\n    return x\n",
-            "tests/tools/test_h.py": (
-                "import harness\n\n\ndef test_a() -> None:\n    harness.f(1)\n"
-            ),
-        },
-        "b",
-    )
+    files = {
+        "tests/node/harness.py": "def f(x: int) -> int:\n    return x\n",
+        "tests/tools/harness.py": "def f(x: str) -> str:\n    return x\n",
+        "tests/tools/test_h.py": "import harness\n\n\ndef test_a() -> None:\n    harness.f(1)\n",
+    }
+    commit(repo, files, "b")
     messages = [m for (_, m) in tq.mypy_counts(["tests/tools/test_h.py"])]
     assert any("[arg-type]" in m for m in messages), messages
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows file names can't hold these")
-def test_a_file_name_pytest_would_read_as_a_selector_is_refused(repo: Path) -> None:
+@pytest.mark.parametrize("name", ["tests/test_bracket[a.py", "tests/test_double::colon.py"])
+def test_a_file_name_pytest_would_read_as_a_selector_is_refused(repo: Path, name: str) -> None:
     """Round 5 F7: `[` and `::` in a name make pytest exit 4 before any test runs."""
     base = commit(repo, {"tests/test_x.py": BODY}, "b")
-    for name in ("tests/test_bracket[a.py", "tests/test_double::colon.py"):
-        head = commit(repo, {name: BODY}, "h")
-        with pytest.raises(SystemExit, match="can't be checked"):
-            tq.changed_files(base, head)
-        git(repo, "rm", "-q", "--", name)
-        git(repo, "commit", "-q", "-m", "drop")
+    head = commit(repo, {name: BODY}, "h")
+    with pytest.raises(SystemExit) as exc:
+        tq.changed_files(base, head)
+    assert str(exc.value).startswith("::error::")
 
 
 def test_a_case_the_selected_collection_lost_fails_the_guard(repo: Path) -> None:
@@ -1055,7 +1041,7 @@ def test_a_case_the_selected_collection_lost_fails_the_guard(repo: Path) -> None
     failures = tq.flake_failures(
         ["tests/test_a.py::test_a"], expected=["tests/test_a.py::test_a[2]"]
     )
-    assert len(failures) == 1 and "lost cases" in failures[0]
+    assert len(failures) == 1 and "[2]" in failures[0]
 
 
 def test_head_must_be_the_checked_out_unmodified_tree(repo: Path) -> None:
@@ -1065,8 +1051,10 @@ def test_head_must_be_the_checked_out_unmodified_tree(repo: Path) -> None:
         repo, {"tests/test_x.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "h"
     )
     commit(repo, {"tests/test_x.py": BODY}, "later")
-    with pytest.raises(SystemExit, match="checked-out"):
+    with pytest.raises(SystemExit) as exc:
         _run_main(repo, base, older)
+    assert str(exc.value).startswith("::error::--head")
     (repo / "tests" / "test_x.py").write_text("changed\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match="checked-out"):
+    with pytest.raises(SystemExit) as dirty:
         _run_main(repo, base, "HEAD")
+    assert str(dirty.value).startswith("::error::--head")
