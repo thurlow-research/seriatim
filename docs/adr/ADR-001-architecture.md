@@ -874,6 +874,7 @@ as not planned, with a one-line reason.
 
 **Log** each disposition with its reason, so the pattern check can see that no unsafe
 finding was parked as low.
+
 ---
 
 ## Appendix A — Contract draft (`contract/openapi.yaml`)
