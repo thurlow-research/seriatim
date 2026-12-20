@@ -3757,14 +3757,19 @@ command output, and never just says "tests pass".
     file's name in a comment or an unrelated import does not refer to it. A finding that spans lines (a wording assert, or a private patch written over several
     lines) is keyed on all its lines. An alias of `pytest.raises`, `warns` or
     `unittest.mock.patch` counts as the original, as a bare name, in the scope that imports
-    it and not where a parameter or local of the same name hides it; `patch` means that API
-    (`patch`, `mock.patch`, `unittest.mock.patch`), not an object's `.patch` method. An
+    it, until the line where a function rebinds the name, never where a parameter or local of the
+    same name hides it (this holds for `pytest` and `patch` too); `patch` means that API
+    (`patch`, `mock.patch`, `unittest.mock.patch`), not an object's `.patch` method, and
+    `setattr` means the builtin or the method of a name that is `monkeypatch`, `mp`, `m` or `mpatch`, not another object's method (a differently named `MonkeyPatch` is a stated limit). With no
+    baseline file at the merge base (the rollout), the findings the base's tests already had
+    are the allowance, so touching an old test does not fail on its old findings. An
     `is None` check, alone, joined by `and`, or in a chained comparison (`x is None is y`),
     still guards a raise. The command reads each test file from the `--head`
     commit, not from the checkout. The always-run baseline test requires every baseline
     entry to match the tree exactly, and lets a finding stand outside the baseline only when
     the code excuses it. A bare `quality-ok` marker is an error wherever it
-    stands, and only a real comment counts. The type check of test files and the 3-run flake
+    stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
+    counts. The type check of test files and the 3-run flake
     guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`

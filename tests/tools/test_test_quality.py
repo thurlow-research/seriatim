@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -605,7 +606,9 @@ def test_a_shadowing_parameter_hides_an_outer_alias():
 def test_only_the_mock_patch_api_is_a_private_patch():
     """#391 F4: an HTTP client's `.patch("_route")` changes no attribute."""
     assert rules('def test_c(client):\n    client.patch("_route")\n') == []
-    assert rules('def test_c(mock):\n    mock.patch("pkg._hidden")\n') == ["P1"]
+    assert rules('from unittest import mock\n\ndef test_c():\n    mock.patch("pkg._hidden")\n') == [
+        "P1"
+    ]
     assert rules('def test_c():\n    unittest.mock.patch("pkg._hidden")\n') == ["P1"]
     assert rules('def test_c(client):\n    client.patch.object(o, "_x")\n') == []
 
@@ -869,3 +872,100 @@ def test_a_methods_decorator_and_default_see_the_class_aliases():
         "    @p('pkg._a')\n    def test_a(self, x=r(E, match='a b')):\n        p('pkg._c')\n"
     )
     assert rules(src) == ["P1", "W1"]
+
+
+def test_w1_follows_the_binding_at_the_call_not_the_whole_function():
+    """#391 F2: an alias is the alias until the function rebinds the name; the canonical
+    `pytest` is not pytest when a parameter or local of that name hides it."""
+    early = (
+        "def test_a():\n    from pytest import raises as check\n"
+        "    with check(E, match='bad value'):\n        f()\n    check = other\n"
+    )
+    assert rules(early) == ["W1"]
+    late = early.replace("    check = other\n", "").replace(
+        "    with check", "    check = other\n    with check"
+    )
+    assert rules(late) == []
+    assert rules("def test_q(pytest):\n    pytest.raises(E, match='preferred category')\n") == []
+    assert rules("def test_q():\n    pytest.raises(E, match='preferred category')\n") == ["W1"]
+
+
+def test_p1_respects_a_shadowed_patch_and_an_unrelated_setattr_method():
+    """#391 F5."""
+    assert rules('def test_a(patch):\n    patch("example._value")\n') == []
+    assert rules('def test_a():\n    patch("example._value")\n') == ["P1"]
+    assert rules('def test_a(client):\n    client.setattr("config._name", 1)\n') == []
+    assert rules('def test_a(setattr):\n    setattr(o, "_x", 1)\n') == []
+    assert rules('def test_a():\n    setattr(o, "_x", 1)\n') == ["P1"]
+    assert rules('def test_a(monkeypatch):\n    monkeypatch.setattr(o, "_x", 1)\n') == ["P1"]
+
+
+def test_a_git_quoted_header_path_is_unquoted():
+    """#391 F3."""
+    assert tq._unquote('"b/we\\"ird.py"') == 'b/we"ird.py'
+    assert tq._unquote('"b/t\\303\\251.py"') == "b/t\u00e9.py"
+    assert tq._unquote("b/plain.py") == "b/plain.py"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a quote is not allowed in a Windows file name")
+def test_a_changed_source_name_with_a_quote_is_read(tmp_path, monkeypatch):
+    base = make_repo(tmp_path)
+    (tmp_path / 'we"ird.py').write_text("x = 1\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "quoted")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.added_code(base, git(tmp_path, "rev-parse", "HEAD")) == {'we"ird.py': "x = 1"}
+
+
+def test_a_bare_marker_is_an_error_in_the_tree_scan_too(tmp_path, monkeypatch, capsys):
+    """#391 F4."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/t.py").write_text("x = 1  # quality-ok\n")
+    git(tmp_path, "init", "-q", "-b", "main")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert any("reason" in e for e in tq.tree_drift({}))
+    assert tq.main(["--all"]) == 1
+    out = capsys.readouterr().out
+    assert "marker" in out  # quality-ok: a finding about the scanner's own text #325
+
+
+def test_carried_findings_read_the_head_code_once(tmp_path, monkeypatch):
+    """#391 F6: twelve unchanged findings are scanned once each side, not twelve times."""
+    src = "".join(
+        f"def test_{i}():\n    with pytest.raises(E, match='detail {i}'):\n        f()\n"
+        for i in range(12)
+    )
+    real = tq.findings
+    scans: list[str] = []
+
+    def counting(path, source, added=""):
+        scans.append(path)
+        return real(path, source, added)
+
+    monkeypatch.setattr(tq, "findings", counting)
+    tq._findings_cached.cache_clear()
+    reads = (lambda p: src, lambda: {"pkg/mod.py": "x"})
+    tq.check({"tests/t.py": "tests/t.py"}, {}, {}, None, lambda p: src, reads)
+    assert len(scans) <= 4  # the head's file, the base's, and the head's with the code: once
+
+
+def test_a_header_sees_the_enclosing_scope_and_a_shadowed_mock_is_not_the_module():
+    """#391 self-review: a default runs outside the function whose parameter hides pytest."""
+    src = "import pytest\ndef test_a(pytest, x=pytest.raises(E, match='bad value')):\n    pass\n"
+    assert rules(src) == ["W1"]
+    assert rules('def test_c(mock):\n    mock.patch("pkg._hidden")\n') == []
+
+
+def test_the_first_baseline_grandfathers_findings_the_base_tree_had(tmp_path, monkeypatch):
+    """#391 F7: with no baseline at the base, an old finding in a touched test is not new."""
+    base = make_repo(tmp_path)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
+    (tmp_path / "tests/old_test.py").write_text(
+        PAD + WORDING_EQ + "\ndef test_b():\n    assert 1\n"
+    )
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "touch an old test")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    assert tq.main(["--base", base, "--head", head]) == 0
+    assert tq.tree_counts_at(base)

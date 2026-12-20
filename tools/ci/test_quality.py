@@ -38,6 +38,7 @@ import sys
 import tokenize
 from collections import Counter
 from collections.abc import Callable
+from functools import cache, lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,12 +79,20 @@ def _arg(call: ast.Call, index: int, keyword: str) -> ast.AST | None:
     return next((k.value for k in call.keywords if k.arg == keyword), None)
 
 
-def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = frozenset()) -> bool:
+MONKEYPATCH_NAMES = ("monkeypatch", "mp", "m", "mpatch")
+
+
+def _private_target(
+    call: ast.Call,
+    patch_aliases: frozenset[str] | set[str] = frozenset(),
+    shadow: frozenset[str] | set[str] = frozenset(),
+) -> bool:
     """True when a patch call names a private attribute, bound by each API's own signature:
     patch(target, ...), patch.object(target, attribute, ...), setattr(obj, name, value) and
     monkeypatch.setattr(target, name, value) (whose target may be a dotted string).
     `patch_aliases` are the names `unittest.mock.patch` is imported under in scope, and
-    `@name` for each name the `unittest.mock` module is imported under."""
+    `@name` for each name the `unittest.mock` module is imported under. `shadow` are the names
+    an enclosing function binds itself (a parameter named `patch` is not the patch API)."""
     func = call.func
     fn = _name(func)
 
@@ -91,10 +100,12 @@ def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = f
         """`patch`, an imported alias of it, or `mock.patch` / `unittest.mock.patch`: not any
         object's `.patch` method (an HTTP client's `client.patch("_route")`)."""
         if isinstance(node, ast.Name):
-            return node.id == "patch" or node.id in patch_aliases
+            return (node.id == "patch" and node.id not in shadow) or node.id in patch_aliases
+        head = _dotted(node.value).split(".")[0] if isinstance(node, ast.Attribute) else ""
         return (
             isinstance(node, ast.Attribute)
             and node.attr == "patch"
+            and head not in shadow
             and (
                 _dotted(node.value) in ("mock", "unittest.mock")
                 or (isinstance(node.value, ast.Name) and f"@{node.value.id}" in patch_aliases)
@@ -107,7 +118,13 @@ def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = f
     if fn == "object" and isinstance(func, ast.Attribute) and is_patch(func.value):
         attribute = _str(_arg(call, 1, "attribute") or ast.Pass())
         return attribute is not None and _private(attribute)
-    if fn == "setattr":
+    builtin = isinstance(func, ast.Name) and fn == "setattr" and fn not in shadow
+    on_monkeypatch = (
+        isinstance(func, ast.Attribute)
+        and fn == "setattr"
+        and _dotted(func.value).rsplit(".", 1)[-1] in MONKEYPATCH_NAMES
+    )
+    if builtin or on_monkeypatch:
         first = _str(_arg(call, 0, "target") or ast.Pass())
         if first is not None and "." in first:
             return _private(first.rsplit(".", 1)[-1])
@@ -280,6 +297,26 @@ def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef, imports: bool = True) -> 
     return names
 
 
+def _store_lines(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, int]:
+    """Name -> the first line a function's own body assigns or defines it (imports excluded):
+    an alias is the alias until then."""
+    out: dict[str, int] = {}
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            out[n.id] = min(out.get(n.id, n.lineno), n.lineno)
+        elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            out[n.name] = min(out.get(n.name, n.lineno), n.lineno)
+            continue
+        elif isinstance(
+            n, ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(n))
+    return out
+
+
 def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
     """(first line, rule, last line, owner) findings for one test file's source. The owner is
     the test or helper (with its class) that holds the finding. An alias binds only in the
@@ -288,11 +325,12 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
     tree = ast.parse(normalize(source))
     found: list[tuple[int, str, int, str]] = []
     Scope = tuple[frozenset[str], frozenset[str]]
-    stack: list[tuple[ast.AST, frozenset[str], frozenset[str], str, Scope | None]] = [
-        (tree, frozenset(), frozenset(), "", None)
-    ]
+    Late = dict[str, int]
+    Frame = tuple[ast.AST, frozenset[str], frozenset[str], str, Scope | None, frozenset[str], Late]
+    stack: list[Frame] = [(tree, frozenset(), frozenset(), "", None, frozenset(), {})]
     while stack:
-        node, raisers, patchers, owner, header_scope = stack.pop()
+        node, raisers, patchers, owner, header_scope, shadow, late = stack.pop()
+        enclosing = (shadow, late)  # what a decorator or default sees
         # decorators, defaults and annotations run outside the function: in the enclosing scope
         # (a method's, the class body's)
         outer = header_scope or (raisers, patchers)
@@ -301,9 +339,9 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 hidden = _bound(node)
                 raisers, patchers = _without(raisers, hidden), _without(patchers, hidden)
-                # an import the function also rebinds is not the alias at the call
-                rebound = _bound(node, imports=False)
-                r, p = _without(r, rebound), _without(p, rebound)
+                # a function's own import is the alias until the function rebinds the name
+                shadow = shadow | frozenset(_bound(node, imports=False) - set(_store_lines(node)))
+                late = _store_lines(node)
             raisers, patchers = raisers | r, patchers | p
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             owner = f"{owner}.{node.name}" if owner else node.name
@@ -320,20 +358,33 @@ def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 # a class body sees its own imports, and so do a method's header and a nested
                 # class's header; the method's body does not
-                stack.append((child, *scope, owner, class_scope))
+                stack.append((child, *scope, owner, class_scope, shadow | set(late), {}))
             else:
-                stack.append((child, *class_scope, owner, None))
+                stack.append(
+                    (
+                        child,
+                        *class_scope,
+                        owner,
+                        None,
+                        *(enclosing if not inner else (shadow, late)),
+                    )
+                )
         if isinstance(node, ast.Call):
-            if _private_target(node, patchers):
+            gone = {n for n, line in late.items() if line <= node.lineno}
+            if _private_target(node, _without(patchers, gone), shadow | gone):
                 found.append((node.lineno, "P1", node.end_lineno or node.lineno, owner))
             if _name(node.func) == "__new__":
                 found.append((node.lineno, "N1", node.lineno, owner))
             f = node.func
-            is_raiser = (isinstance(f, ast.Name) and f.id in raisers) or (
+            live = _without(raisers, gone)
+            is_raiser = (isinstance(f, ast.Name) and f.id in live) or (
                 isinstance(f, ast.Attribute)
                 and f.attr in ("raises", "warns")
                 and isinstance(f.value, ast.Name)
-                and (f.value.id == "pytest" or f"@{f.value.id}" in raisers)
+                and (
+                    (f.value.id == "pytest" and "pytest" not in shadow | gone)
+                    or f"@{f.value.id}" in live
+                )
             )
             for kw in node.keywords:
                 if kw.arg == "match" and is_raiser and not _match_ok(kw, added):
@@ -378,6 +429,11 @@ def key(path: str, rule: str, line: str, owner: str = "") -> str:
     """`path::rule::[owner] source`: the owning test or helper is part of the key, so a finding
     moved from one test to another is a new finding, not the old one's allowance."""
     return f"{path}::{rule}::[{owner or '<module>'}] {line.strip()}"
+
+
+@lru_cache(maxsize=256)
+def _findings_cached(path: str, source: str, added: str) -> tuple[Counter[str], list[str]]:
+    return findings(path, source, added)
 
 
 def findings(path: str, source: str, added: str = "") -> tuple[Counter[str], list[str]]:
@@ -457,6 +513,35 @@ def _code_only(source: str, numbered: dict[int, str]) -> list[str]:
     return out
 
 
+_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, '"': 34, "\\": 92}
+
+
+def _unquote(name: str) -> str:
+    """A path as Git writes it in a diff header: C-quoted (`"a\\"b.py"`) when it holds a
+    quote, a backslash or a control character, else as it is."""
+    if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
+        return name
+    body, out, i = name[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in _ESCAPES:
+                out.append(_ESCAPES[nxt])
+                i += 2
+            elif nxt.isdigit():
+                digits = body[i + 1 : i + 4]
+                out.append(int(digits, 8) & 255)
+                i += 1 + len(digits)
+            else:
+                out += c.encode()
+                i += 1
+        else:
+            out += c.encode("utf-8", "surrogateescape")
+            i += 1
+    return out.decode("utf-8", "surrogateescape")
+
+
 def added_code(
     base: str, head: str, source_at: Callable[[str], str] | None = None
 ) -> dict[str, str]:
@@ -477,7 +562,7 @@ def added_code(
         elif not in_hunk and ln.startswith("+++ "):
             # a deleted file adds nothing (and has no head version to read)
             # Git ends the header of a path with a space in it with a tab
-            name = ln[4:].removesuffix("\t")
+            name = _unquote(ln[4:].removesuffix("\t"))
             current = None if name == "/dev/null" else files.setdefault(name.removeprefix("b/"), {})
         elif ln.startswith("@@"):
             in_hunk = True
@@ -493,6 +578,7 @@ def added_code(
 _DOTTED_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
+@cache
 def _references(source: str) -> set[tuple[str, ...]]:
     """The dotted names a test module refers to as code: what it imports, and the dotted
     strings it passes to a call (a patch target such as "pkg.mod.func")."""
@@ -653,12 +739,12 @@ def _carried(
         return False
     base_reader, head_code_of = unchanged
     try:
-        before, _ = findings(old, base_reader(old))
+        before, _ = _findings_cached(old, base_reader(old), "")
     except SystemExit:  # no such file at the base: the change wrote it
         return False
     if before.get(k.replace(path, old, 1), 0) < n:
         return False
-    now, _ = findings(path, source, added_for(source, head_code_of(), inits))
+    now, _ = _findings_cached(path, source, added_for(source, head_code_of(), inits))
     return now.get(k, 0) < n
 
 
@@ -678,6 +764,17 @@ def head_inits(head: str) -> set[str]:
     """The directories that hold an `__init__.py` at the head."""
     names = git("ls-tree", "-r", "--name-only", "-z", head).split("\0")
     return {n.rpartition("/")[0] for n in names if n.rsplit("/", 1)[-1] == "__init__.py"}
+
+
+def tree_counts_at(rev: str) -> dict[str, int]:
+    """The findings of every test file as `rev` has them, with no added code: with no baseline
+    file at the base (the rollout), the findings the tests already had are the allowance."""
+    names = git("ls-tree", "-r", "--name-only", "-z", rev, "--", "tests").split("\0")
+    total: Counter[str] = Counter()
+    for name in names:
+        if name.endswith(".py"):
+            total.update(findings(name, read_at(rev, name))[0])
+    return dict(total)
 
 
 def head_baseline_of(head: str) -> dict[str, int]:
@@ -700,14 +797,17 @@ def code_texts() -> dict[str, str]:
     }
 
 
-def scan_tree(added: dict[str, str] | None = None) -> Counter[str]:
+def scan_tree(added: dict[str, str] | None = None, errors: list[str] | None = None) -> Counter[str]:
     """The baseline keys of every finding in tests/. `added` is the code a `match=` may cite,
-    by file: each test module is judged against the files it refers to, as the PR check does."""
+    by file: each test module is judged against the files it refers to, as the PR check does.
+    A bare marker is an error wherever it stands: they are appended to `errors`."""
     total: Counter[str] = Counter()
     for path in test_files():
         source = read(path)
-        counts, _ = findings(path, source, added_for(source, added) if added else "")
+        counts, bad = findings(path, source, added_for(source, added) if added else "")
         total.update(counts)
+        if errors is not None:
+            errors.extend(bad)
     return total
 
 
@@ -769,8 +869,11 @@ def refreshed(
 
 def tree_drift(baseline: dict[str, int]) -> list[str]:
     """How `baseline` differs from the tests as they are: the scan without added code must
-    match it exactly, except for findings the code in the tree excuses."""
-    return snapshot_drift(baseline, scan_tree(), scan_tree(code_texts()))
+    match it exactly, except for findings the code in the tree excuses. A bare marker anywhere
+    in tests/ is reported too."""
+    bad: list[str] = []
+    drift = snapshot_drift(baseline, scan_tree(errors=bad), scan_tree(code_texts()))
+    return bad + drift
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -782,11 +885,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--refresh-baseline", action="store_true")
     a = ap.parse_args(argv)
     if a.write_baseline or a.all:
-        total = scan_tree()
+        bad: list[str] = []
+        total = scan_tree(errors=bad)
         if a.all:
             for k, n in sorted(total.items()):
                 print(f"{n} {k}")
-            return 0
+            for e in bad:
+                print(f"::error::{e}")
+            return 1 if bad else 0
         if BASELINE.exists():
             print(
                 "::error::the baseline exists: --write-baseline is the rollout that creates it; "
@@ -817,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     merge_base = git("merge-base", a.base, a.head).strip()
     base_or_none = base_baseline_or_none(merge_base)
-    baseline = base_or_none or {}
+    baseline = base_or_none if base_or_none is not None else tree_counts_at(merge_base)
     paths = changed_tests(a.base, a.head)
     head_baseline = head_baseline_of(a.head)
     errors = check(
@@ -826,7 +932,10 @@ def main(argv: list[str] | None = None) -> int:
         baseline,
         head_baseline,
         lambda p: read_at(a.head, p),
-        (lambda p: read_at(merge_base, p), lambda: head_code(a.head)),
+        (
+            lru_cache(maxsize=None)(lambda p: read_at(merge_base, p)),
+            lru_cache(maxsize=1)(lambda: head_code(a.head)),
+        ),
         head_inits(a.head),
     )
     errors += baseline_growth(base_or_none, head_baseline, renamed)
