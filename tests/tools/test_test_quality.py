@@ -123,13 +123,6 @@ def test_the_baseline_allows_existing_findings_and_fails_new_ones(tmp_path, monk
     assert len(tq.check(["t.py"], {}, {})) == 2
 
 
-def test_the_committed_baseline_matches_the_tree_allowing_what_the_code_excuses():
-    """#391 F8: the same comparison the PR check makes. The baseline holds every finding the
-    tree has without added code, and a `match=` the code excuses may be absent from it."""
-    baseline = json.loads(tq.BASELINE.read_text())
-    assert tq.tree_drift(baseline) == []
-
-
 def test_a_valid_exemption_absent_from_the_baseline_passes_the_whole_gate(tmp_path, monkeypatch):
     """#391 F8: a `match=` the added code excuses is neither a drift nor a PR-check error."""
     git(tmp_path, "init", "-q", "-b", "main")
