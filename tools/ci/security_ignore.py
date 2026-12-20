@@ -3,7 +3,7 @@
 
     security_ignore.py lint                     check the ignore file and every `# nosec`
     security_ignore.py exec <tool> -- <cmd...>  run a scanner with its ignore arguments added
-    security_ignore.py bandit-report <json>     pass or fail on Bandit's JSON output
+    security_ignore.py bandit-report <json> [<exit code>]     pass or fail on Bandit's JSON output
 
 **The ignore file** is `.security-ignore.toml`. Each exception is an `[[ignore]]` table:
 
@@ -197,7 +197,7 @@ def bandit_report(path: Path, exit_code: int | None = None) -> list[str]:
     """Bandit's JSON output: any result or any error fails. A missing file fails too.
 
     The report must also attest to a scan (a positive line count in its metrics), and an exit
-    code of 1 must be explained by a result or an error in it (F35-A, #253).
+    code of 1 must be explained by a result or an error in it (#253).
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -231,8 +231,10 @@ def main(argv: list[str] | None = None) -> int:
         if args == ["lint"]:
             problems = lint()
         elif len(args) in (2, 3) and args[0] == "bandit-report":
-            code = int(args[2]) if len(args) == 3 else None
-            problems = bandit_report(Path(args[1]), code)
+            if len(args) == 3 and not args[2].isdigit():
+                problems = [f"bandit-report: the exit code must be an integer, got {args[2]!r}"]
+            else:
+                problems = bandit_report(Path(args[1]), int(args[2]) if len(args) == 3 else None)
         elif len(args) >= 4 and args[0] == "exec" and args[1] in TOOLS and args[2] == "--":
             entries = load()
             with tempfile.TemporaryDirectory() as tmp:

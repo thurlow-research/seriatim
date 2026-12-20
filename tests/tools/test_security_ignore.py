@@ -251,6 +251,9 @@ def test_bandit_report_rejects_a_report_with_no_scan_evidence(tmp_path):
 
 def test_bandit_report_rejects_exit_1_with_an_empty_report(tmp_path):
     clean = bandit_json(tmp_path)
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps({"results": [], "errors": [], "metrics": {"_totals": {"loc": 1}}}))
+    assert si.bandit_report(one) == []
     assert si.bandit_report(clean, 0) == [] and si.bandit_report(clean, None) == []
     assert si.bandit_report(clean, 1) == [
         "Bandit exited 1 but its report lists no result and no error"
@@ -262,6 +265,8 @@ def test_main_bandit_report_takes_the_exit_code(tmp_path):
     assert si.main(["bandit-report", clean]) == 0
     assert si.main(["bandit-report", clean, "0"]) == 0
     assert si.main(["bandit-report", clean, "1"]) == 1
+    assert si.main(["bandit-report", clean, ""]) == 1
+    assert si.main(["bandit-report", clean, "x"]) == 1
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])
