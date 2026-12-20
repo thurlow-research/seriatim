@@ -2819,8 +2819,10 @@ before S12. It is temporary.
       - the pushed commit is still the pushed branch's current tip, as fetched when the job
         checked out (read by exact ref, so a missing tracking ref fails closed). An older
         promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
-        instead of removing the project the newer one deployed. A merge after that fetch
-        can't overlap this one: deployments on one branch never run at the same time. The
+        instead of removing the project the newer one deployed. The check is a snapshot: the
+        branch can still advance while this run is active, when another promotion merges after
+        the fetch. The deployment that merge triggers can't overlap this one, because
+        deployments on one branch never run at the same time. The
         group keeps a single pending run, so a run still waiting when a further one enters the
         group is replaced, in queue-arrival order, not queued behind it; a replaced run never
         deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
