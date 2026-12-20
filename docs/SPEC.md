@@ -3778,7 +3778,8 @@ command output, and never just says "tests pass".
     files a pull request adds, edits or renames, it runs mypy (the pinned version and the
     `[tool.mypy]` config of `pyproject.toml`, which is strict, with the sidecar package and the
     typed test helpers (`tests/node`: `harness`, `fakefs`) and the changed file's own directory on
-    `MYPYPATH`, one mypy run per directory, so a call into any of them is checked against its
+    `MYPYPATH`, the file's own directory first (as pytest puts it first on `sys.path`, so a helper
+    of the same name in another directory does not shadow the sibling), one mypy run per directory, so a call into any of them is checked against its
     real signature, as pytest imports it) and fails when a file has more
     errors than the committed baseline `tools/ci/test_quality_types_baseline.json` holds for it. The baseline holds
     today's errors, keyed by file and message (not line) with a count, and each diagnostic is
@@ -3798,30 +3799,40 @@ command output, and never just says "tests pass".
     a quote, a tab or non-ASCII characters is checked like any other. A mypy error line the
     parser can't attribute to a file fails the check, and a line is attributed by the changed
     file's own name, so a colon or a line-separator character in a file name can't hide it; a changed test file
-    whose name holds a CR or LF fails the check, because mypy's report can't be split safely. Pytest's node ids are split on newlines only, so a U+2028 in a path stays in its id. The check then runs each
+    whose name holds a CR or LF fails the check, because mypy's report can't be split safely, and so
+    does one whose name holds `[` or `::`, because pytest reads those in a file named on its command
+    line as a node-id selector and exits before any test runs (a stated filename restriction). A git type change (a symlink replaced by a regular file at one path)
+    is judged as an addition. Pytest's node ids are split on newlines only, so a U+2028 in a path stays in its id. The check then runs each
     test function the change adds, or whose code it changes (a line-number-free comparison with
     the base's function, read as Python source with its BOM and coding declaration; a function in a
     `Test*` class without an `__init__`, a `unittest.TestCase` subclass or at module level,
     including under an `if`, `try`, `with` or `match` in any; the module-level data a test's
     decorators name, such as a parametrize table (including an in-place update such as
-    `CASES.append(2)`, `del CASES[0]` or a loop that appends), and the conditions the test sits
+    `CASES.append(2)`, `del CASES[0]` or a loop that appends; a table in a class body; a table a
+    module-level call such as `fill(CASES)` is given, with that call and the helper's body), and the conditions the test sits
     under (an `if` test, a `with` item, a `match` subject, a `try` body or the exception a handler
     catches) count as part of the test, so flipping a guard that adds a test selects it (a
     module-level `pytest.skip(..., allow_module_level=True)` under an `if` is a stated limit); only files
-    pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path pytest did not
-    collect has all its tests new). A test pytest collects from a changed file that this
+    pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path the suite did not collect (a name it doesn't match, or outside
+    `tests/`) has all its tests new). A test pytest collects from a changed file that this
     discovery does not know fails the check, naming it, so an unsupported form is reported and
     not left out of the three runs. The selection also follows what pytest collects: a test with a
     case that pytest collects at the head and did not collect from the same file at the base
     (a flag, a branch move, a table in a class or any update that adds a case, whatever its
     source form) is selected, and a test inside a class that the source scan names but pytest
     does not collect at all (a class it skips) is left out; a test pytest deselects by the marker
-    expression, in a class or not, fails the check. The base side is collected in a worktree of the
+    expression, in a class or not, fails the check, and so does a collection of the unfiltered set
+    that hangs or fails (no answer is not "pytest skips it"); the cases the first collection
+    held must all still be collected by the selected collection the repeats use, or the check fails. The base side is collected in a worktree of the
     merge base with the head's installed package, a stated limit: a case that only a production
     table the change extends adds is not seen.
     The check, with every subprocess in it, answers to one `--budget` (900 s in the
     `test-quality-types` job, 1500 s in the `ppe` step), so it ends with its own message before
-    Actions cancels the job. The selected tests run
+    Actions cancels the job; the blob reads obey it too, and the worktree cleanup, which must run
+    after a spent budget, is outside it with each command capped at 60 s, one timing out not
+    skipping the rest; an operation reaching its own cap with no budget spent says so, not that
+    the budget ended. `--head` must name the checked-out commit with no tracked changes,
+    since discovery reads its blobs while mypy and pytest read the working tree. The selected tests run
     three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A run
     fails if the process fails, if any collected case of a selected test (each parameter set
     included) has no PASSED result in it, or if it reports a case the first collection did not

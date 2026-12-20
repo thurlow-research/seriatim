@@ -42,6 +42,7 @@ RUNS = 3
 MYPY_DIRS = ("node", "tests/node")
 RUN_TIMEOUT = 240
 COLLECT_TIMEOUT = 240
+GIT_TIMEOUT = 60  # one blob read; the cleanup's commands have the same cap, outside the budget
 BEHAVIOUR_RUN_TIMEOUT = 600  # the PPE's tests wait on CPU-only generation
 # `-v` prints `<node id> <OUTCOME> [ NN%]` for every case: passes, skips, xfails and errors alike.
 # The node id is greedy and the line anchored, so a result word inside a parameter id
@@ -58,27 +59,44 @@ ERROR_RE = re.compile(r"^(?P<path>.+?):\d+: error: (?P<message>.*)$")
 _DEADLINE: float | None = None  # monotonic time by which every subprocess must be done (--budget)
 
 
+class BudgetSpent(subprocess.TimeoutExpired):
+    """The shared `--budget` ran out (an operation's own cap expiring is a plain TimeoutExpired)."""
+
+
+def _limit(args: list[str], timeout: float | None) -> float | None:
+    """The time an operation may take: its own cap, cut to what the shared budget has left."""
+    if _DEADLINE is None:
+        return timeout
+    left = _DEADLINE - time.monotonic()
+    if left <= 0:
+        raise BudgetSpent(args, 0)
+    return left if timeout is None else min(timeout, left)
+
+
 def run(
     args: list[str],
     env: dict[str, str] | None = None,
     timeout: float | None = None,
     cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    if _DEADLINE is not None:
-        left = _DEADLINE - time.monotonic()
-        if left <= 0:
-            raise subprocess.TimeoutExpired(args, 0)
-        timeout = left if timeout is None else min(timeout, left)
-    return subprocess.run(
-        args,
-        capture_output=True,
-        encoding="utf-8",
-        errors="surrogateescape",
-        check=False,
-        cwd=cwd or ROOT,
-        env=env,
-        timeout=timeout,
-    )
+    timeout = _limit(args, timeout)
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+            cwd=cwd or ROOT,
+            env=env,
+            timeout=timeout,
+        )
+    except BudgetSpent:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        if _DEADLINE is not None and time.monotonic() >= _DEADLINE:
+            raise BudgetSpent(args, exc.timeout) from None  # the shared budget ended it
+        raise
 
 
 def git(*args: str) -> str:
@@ -98,19 +116,40 @@ def is_collected_file(path: str) -> bool:
     return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
 
 
+def in_suite(path: str) -> bool:
+    """A path the suite collects from at the base: under `tests/` (the `testpaths`) and named as
+    pytest names test files. A file moved in from elsewhere had no tests there, so all are new."""
+    return is_test_file(path) and is_collected_file(path)
+
+
 def git_blob(rev: str, path: str) -> bytes | None:
     """The file's bytes at a commit (undecoded: Python source declares its own encoding)."""
-    r = subprocess.run(
-        ["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT, timeout=60
-    )
+    cmd = ["git", "show", f"{rev}:{path}"]
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, check=False, cwd=ROOT, timeout=_limit(cmd, GIT_TIMEOUT)
+        )
+    except BudgetSpent:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        if _DEADLINE is not None and time.monotonic() >= _DEADLINE:
+            raise BudgetSpent(cmd, exc.timeout) from None
+        raise
     return r.stdout if r.returncode == 0 else None
 
 
 def _refuse_line_break(path: str) -> None:
     """A CR or LF in a name can't be told from the end of a mypy diagnostic line (and the
-    captured output's newline translation would split it), so such a test file fails the check."""
+    captured output's newline translation would split it), and a `[` or `::` is read by pytest as
+    a node-id selector when the file is named on its command line (exit 4, before any test runs),
+    so such a test file fails the check, with this message (SPEC REQ-63: a filename restriction)."""
     if "\r" in path or "\n" in path:
         raise SystemExit(f"::error::a test file name with a line break can't be checked: {path!r}")
+    if "[" in path or "::" in path:
+        raise SystemExit(
+            f"::error::a test file name with `[` or `::` can't be checked (pytest reads it as a "
+            f"selector): {path!r}"
+        )
 
 
 def changed_files(base: str, head: str) -> dict[str, str | None]:
@@ -131,7 +170,9 @@ def changed_files(base: str, head: str) -> dict[str, str | None]:
             continue
         path = fields[i + 1]
         i += 2
-        if status in "AM" and is_test_file(path):
+        # `T`: a symlink replaced by a regular file (or the reverse) at one path; the new content
+        # has no old test to compare with, so it is judged as an addition.
+        if status in ("A", "M", "T") and is_test_file(path):
             _refuse_line_break(path)
             out[path] = path if status == "M" else None
     return out
@@ -151,7 +192,9 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
 
 
 def _mypy_group(paths: list[str], directory: str) -> Counter[tuple[str, str]]:
-    dirs = [str(ROOT / d) for d in (*MYPY_DIRS, directory)]
+    dirs = [
+        str(ROOT / d) for d in (directory, *MYPY_DIRS)
+    ]  # pytest puts the file's own directory first
     r = run(
         [
             sys.executable,
@@ -356,9 +399,16 @@ def test_sources(source: bytes) -> dict[str, str]:
                 for target in node.targets:
                     record(root(target), whole)
             elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                # `CASES.append(2)`, `T['k'].extend(...)`: an in-place update
-                if isinstance(node.value.func, ast.Attribute):
-                    record(root(node.value.func.value), whole if loop else node.value)
+                # `CASES.append(2)`, `T['k'].extend(...)`: an in-place update; `fill(CASES)`: a
+                # helper that may update what it is given (it and its body are the value).
+                call = node.value
+                if isinstance(call.func, ast.Attribute):
+                    record(root(call.func.value), whole if loop else call)
+                for arg in [*call.args, *(k.value for k in call.keywords)]:
+                    record(root(arg), whole if loop else call)
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                if not node.name.startswith("test") and not node.name.startswith("Test"):
+                    record(node.name, node)  # a helper a table's value or update may call
             elif isinstance(node, ast.For | ast.AsyncFor | ast.While):
                 collect(node.body + node.orelse, loop or node)
             elif isinstance(node, ast.If):
@@ -395,7 +445,15 @@ def test_sources(source: bytes) -> dict[str, str]:
         for node in body:
             if isinstance(node, ast.ClassDef):
                 if _is_testcase(node) or (node.name.startswith("Test") and not _has_init(node)):
-                    walk(node.body, f"{prefix}{node.name}::", [*outer, *node.decorator_list])
+                    # The class's own data (a table in its body) is part of each of its methods.
+                    local = [
+                        n
+                        for n in node.body
+                        if not isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                    ]
+                    walk(
+                        node.body, f"{prefix}{node.name}::", [*outer, *node.decorator_list, *local]
+                    )
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 if node.name.startswith("test"):
                     key = f"{prefix}{node.name}"
@@ -452,7 +510,7 @@ def changed_tests(
             continue
         old_tests: dict[str, str] = {}
         # An old path pytest wouldn't have collected from has no tests: all of the new are new.
-        old_blob = git_blob(base, old) if old and is_collected_file(old) else None
+        old_blob = git_blob(base, old) if old and in_suite(old) else None
         if old_blob is not None:
             try:
                 old_tests = test_sources(old_blob)
@@ -533,6 +591,8 @@ def collect_files(
             timeout=COLLECT_TIMEOUT,
             cwd=cwd,
         )
+    except BudgetSpent:
+        raise
     except subprocess.TimeoutExpired:
         return [], f"::error::collecting the changed test files hung for {COLLECT_TIMEOUT} s"
     if r.returncode not in (0, 5):
@@ -559,7 +619,7 @@ def new_cases(
     class or an in-place update adds, whatever source form made it. A base that can't be
     collected counts every head case as new."""
     old_of = {p: o for p, o in changed.items() if o and p in in_mode(changed, behaviour)}
-    olds = sorted(o for o in old_of.values() if is_collected_file(o))
+    olds = sorted(o for o in old_of.values() if in_suite(o))
     before: set[str] = set()
     if olds:
         tmp = Path(tempfile.mkdtemp(prefix="tq-base-"))
@@ -572,11 +632,18 @@ def new_cases(
                     for c in cases:
                         file, _, rest = c.partition("::")
                         before.add(f"{to_new[file]}::{rest}")
-        finally:  # outside the deadline: a spent budget must not leave the worktree behind
+        finally:  # outside the budget (each command capped): a spent budget must not leave it
             for cmd in (["worktree", "remove", "--force", str(tmp)], ["worktree", "prune"]):
-                subprocess.run(
-                    ["git", *cmd], cwd=ROOT, capture_output=True, check=False, timeout=60
-                )
+                try:
+                    subprocess.run(
+                        ["git", *cmd],
+                        cwd=ROOT,
+                        capture_output=True,
+                        check=False,
+                        timeout=GIT_TIMEOUT,
+                    )
+                except subprocess.TimeoutExpired:
+                    pass  # the next command and the directory removal still run
             shutil.rmtree(tmp, ignore_errors=True)
     return sorted({test_id(c) for c in head_cases if c not in before})
 
@@ -607,7 +674,9 @@ def undiscovered(
     ]
 
 
-def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
+def flake_failures(
+    ids: list[str], behaviour: bool = False, expected: list[str] | None = None
+) -> list[str]:
     """Three runs of the selected tests. Under `behaviour` (the PPE), run 1 is the whole
     selection together and runs 2 and 3 run each test alone: a test that needs another to run
     first fails there (SPEC REQ-63)."""
@@ -618,12 +687,19 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
     marker = "behaviour" if behaviour else "not behaviour"
     try:
         cases, absent = collected(ids, behaviour, env)
+    except BudgetSpent:
+        raise
     except subprocess.TimeoutExpired:
         return [f"::error::flake guard: collecting the tests hung for {COLLECT_TIMEOUT} s"]
     except CollectionFailed as exc:
         return [str(exc)]
     if absent:
         return [f"::error::flake guard: no case is collected for {', '.join(absent)}"]
+    lost = [c for c in expected or [] if test_id(c) in ids and c not in cases]
+    if lost:  # a case the first collection saw and this one does not: nothing stable to repeat
+        return [
+            f"::error::flake guard: the collection lost cases it held before: {', '.join(lost)}"
+        ]
     for n in range(1, RUNS + 1):
         alone = behaviour and n > 1
         for unit in [[i] for i in ids] if alone else [ids]:
@@ -635,6 +711,8 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
                     env=env,
                     timeout=limit,
                 )
+            except BudgetSpent:
+                raise
             except subprocess.TimeoutExpired:
                 return [f"::error::flake guard: run {n} of {RUNS} hung or ran out of time"]
             how = f"on its own ({unit[0]})" if alone else "on the unmutated code"
@@ -667,8 +745,11 @@ def main(argv: list[str] | None = None) -> int:
     global _DEADLINE
     try:
         return _main(argv)
-    except subprocess.TimeoutExpired:
+    except BudgetSpent:
         print("::error::test-quality part 2 ran out of its --budget")
+        return 1
+    except subprocess.TimeoutExpired as exc:
+        print(f"::error::test-quality part 2: an operation hit its own time cap: {exc.cmd}")
         return 1
     finally:
         _DEADLINE = None  # the budget is this call's own
@@ -693,6 +774,13 @@ def _main(argv: list[str] | None = None) -> int:
     if args.budget:
         global _DEADLINE
         _DEADLINE = time.monotonic() + args.budget
+    head_sha = git("rev-parse", "--verify", f"{args.head}^{{commit}}").strip()
+    if (
+        head_sha != git("rev-parse", "HEAD").strip()
+        or git("status", "--porcelain", "--untracked-files=no").strip()
+    ):
+        # Discovery reads --head's blobs; mypy and pytest read the working tree: they must agree.
+        raise SystemExit(f"::error::--head {args.head} is not the checked-out, unmodified tree")
     base_sha = git("merge-base", args.base, args.head).strip()
     changed = changed_files(base_sha, args.head)
     ids, failures = changed_tests(changed, base_sha, args.head, args.behaviour)
@@ -710,6 +798,7 @@ def _main(argv: list[str] | None = None) -> int:
         renames: dict[str, str | None] = {p: o for p, o in changed.items() if o}
         failures += baseline_growth(head_baseline or Counter(), base, renames)
         failures += stale_baseline(changed, found, head_baseline or Counter())
+    expected: list[str] = []
     cases, err = collect_files(in_mode(changed, args.behaviour), args.behaviour)
     if err:
         failures.append(err)
@@ -722,20 +811,21 @@ def _main(argv: list[str] | None = None) -> int:
         # A module-level test the source names and pytest does not collect (a marker, say) was
         # not run: that fails. In a class, the scanner only approximates pytest's rules, so pytest
         # decides and the test is left out.
-        unfiltered = {
-            test_id(c)
-            for c in collect_files(
-                in_mode(changed, args.behaviour), args.behaviour, any_marker=True
-            )[0]
-        }
+        every, every_err = collect_files(
+            in_mode(changed, args.behaviour), args.behaviour, any_marker=True
+        )
+        if every_err:  # no answer is not "pytest skips it": a hung or failed collection fails
+            failures.append(every_err)
+        unfiltered = {test_id(c) for c in every}
         failures += [
             f"::error::flake guard: no case is collected for {i}"
             for i in ids
             if i not in seen and (i.count("::") == 1 or i in unfiltered)
         ]
         ids = sorted({*ids, *grown} & seen)
+        expected = [c for c in cases if test_id(c) in ids]
         failures += undiscovered(changed, args.behaviour, ids, cases)
-    failures += flake_failures(ids, args.behaviour)
+    failures += flake_failures(ids, args.behaviour, expected)
     for f in failures:
         print(f)
     print(
