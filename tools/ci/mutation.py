@@ -912,11 +912,30 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
 
 
 _SELECTING = (
-    "--keyword", "--deselect", "--ignore", "--ignore-glob", "--last-failed", "--lf",
-    "--last-failed-no-failures", "--lfnf", "--failed-first", "--ff", "--new-first", "--nf",
-    "--stepwise", "--sw", "--stepwise-skip", "--sw-skip", "--pyargs", "--collect-only", "--co",
-    "--override-ini", "--rootdir", "--config-file", "--confcutdir",
-)  # fmt: skip
+    "--keyword",
+    "--deselect",
+    "--ignore",
+    "--ignore-glob",
+    "--last-failed",
+    "--lf",
+    "--last-failed-no-failures",
+    "--lfnf",
+    "--failed-first",
+    "--ff",
+    "--new-first",
+    "--nf",
+    "--stepwise",
+    "--sw",
+    "--stepwise-skip",
+    "--sw-skip",
+    "--pyargs",
+    "--collect-only",
+    "--co",
+    "--override-ini",
+    "--rootdir",
+    "--config-file",
+    "--confcutdir",
+)
 
 
 def _selects(arg: str) -> bool:
@@ -1029,9 +1048,14 @@ def shard_survivors(
             source = (pdir / item["file"]).read_text(encoding="utf-8")
             kind = classifier.classify(item["diff"], source, test_sources=tests)  # type: ignore[attr-defined]
             out.append(
-                {"pkg": pkg, "file": item["file"], "name": item["name"], "class": kind,
-                 "diff": item["diff"]}
-            )  # fmt: skip
+                {
+                    "pkg": pkg,
+                    "file": item["file"],
+                    "name": item["name"],
+                    "class": kind,
+                    "diff": item["diff"],
+                }
+            )
         if time.monotonic() > deadline:  # F4
             raise GateError("the report's time budget is used up")
         return out
