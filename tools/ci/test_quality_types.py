@@ -35,9 +35,14 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "tools/ci/test_quality_types_baseline.json"
 RUNS = 3
 RUN_TIMEOUT = 240
+COLLECT_TIMEOUT = 240
 BEHAVIOUR_RUN_TIMEOUT = 600  # the PPE's tests wait on CPU-only generation
-PASSED_RE = re.compile(r"^PASSED (?P<node>\S.*)$", re.MULTILINE)
-ERROR_RE = re.compile(r"^(?P<path>[^:\n]+):\d+: error: (?P<message>.*)$")
+# `-v` prints `<node id> <OUTCOME> [ NN%]` for every case: passes, skips, xfails and errors alike.
+OUTCOME_RE = re.compile(
+    r"^(?P<node>\S.*?) (?P<outcome>PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)(?: |$)", re.MULTILINE
+)
+# The path runs to the first `:<line>: error:`, so a file name may hold a colon.
+ERROR_RE = re.compile(r"^(?P<path>.+?):\d+: error: (?P<message>.*)$")
 
 
 def run(
@@ -117,25 +122,32 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
             "--hide-error-end",
             "--no-incremental",
             *paths,
-        ]
+        ],
+        # The production package, so a test's call into it is checked against its real signature.
+        env={**os.environ, "MYPYPATH": str(ROOT / "node")},
     )
     if r.returncode not in (0, 1):
         raise SystemExit(f"::error::mypy failed to run: {r.stdout}{r.stderr}")
     wanted = set(paths)
     counts: Counter[tuple[str, str]] = Counter()
+    unread: list[str] = []
     parsed = 0
     for line in r.stdout.splitlines():
         m = ERROR_RE.match(line)
-        if m:
-            parsed += 1
-            shown = Path(m["path"])
-            if shown.is_absolute() and shown.is_relative_to(ROOT):
-                shown = shown.relative_to(ROOT)
-            path = shown.as_posix() if os.sep == "\\" else str(shown)
-            if path in wanted:
-                counts[(path, m["message"])] += 1
-    if r.returncode == 1 and not parsed:
-        raise SystemExit(f"::error::mypy reported errors this check could not read: {r.stdout}")
+        if not m:
+            if ": error:" in line:
+                unread.append(line)
+            continue
+        parsed += 1
+        shown = Path(m["path"])
+        if shown.is_absolute() and shown.is_relative_to(ROOT):
+            shown = shown.relative_to(ROOT)
+        path = shown.as_posix() if os.sep == "\\" else str(shown)
+        if path in wanted:
+            counts[(path, m["message"])] += 1
+    if unread or (r.returncode == 1 and not parsed):
+        shown_out = "\n".join(unread) or r.stdout
+        raise SystemExit(f"::error::mypy reported errors this check could not read: {shown_out}")
     return counts
 
 
@@ -233,22 +245,63 @@ def stale_baseline(
     return failures
 
 
+def _is_testcase(node: ast.ClassDef) -> bool:
+    """A class unittest's `TestCase` family: pytest collects it whatever its name."""
+    for base in node.bases:
+        name = base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "")
+        if name.endswith("TestCase"):
+            return True
+    return False
+
+
+def _has_init(node: ast.ClassDef) -> bool:
+    return any(isinstance(n, ast.FunctionDef) and n.name == "__init__" for n in node.body)
+
+
 def test_sources(source: bytes) -> dict[str, str]:
     """Qualified name -> a line-number-free dump, for each test function in a module, as pytest
-    collects them: also inside a module-level or class-level `if`, `try` or `with`. A name
-    defined in several branches joins their dumps. `source` is bytes, so Python's own rules for
-    a BOM and a coding declaration apply."""
+    collects them: also inside an `if`, `try`, `with` or `match`, in a `Test*` class without an
+    `__init__` or in any `TestCase` subclass. A name defined in several branches joins their
+    dumps. The dump also holds the module-level data a decorator names (a parametrize table), so
+    a change to a case's input selects the test. `source` is bytes, so Python's own rules for a
+    BOM and a coding declaration apply."""
     out: dict[str, str] = {}
+    data: dict[str, list[ast.AST]] = {}  # name -> the values assigned to it
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name):
+                        data.setdefault(name.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
+            data.setdefault(node.target.id, []).append(node.value)
+
+    def inputs(func: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        seen: set[str] = set()
+        todo = [
+            n.id for deco in func.decorator_list for n in ast.walk(deco) if isinstance(n, ast.Name)
+        ]
+        dump = ""
+        while todo:
+            name = todo.pop()
+            if name in seen or name not in data:
+                continue
+            seen.add(name)
+            for value in data[name]:
+                dump += f"|{name}={ast.dump(value)}"
+                todo += [n.id for n in ast.walk(value) if isinstance(n, ast.Name)]
+        return dump
 
     def walk(body: list[ast.stmt], prefix: str) -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                if node.name.startswith("Test"):
+                if _is_testcase(node) or (node.name.startswith("Test") and not _has_init(node)):
                     walk(node.body, f"{prefix}{node.name}::")
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 if node.name.startswith("test"):
                     key = f"{prefix}{node.name}"
-                    out[key] = out.get(key, "") + ast.dump(node)
+                    out[key] = out.get(key, "") + ast.dump(node) + inputs(node)
             elif isinstance(node, ast.If):
                 walk(node.body, prefix)
                 walk(node.orelse, prefix)
@@ -260,8 +313,11 @@ def test_sources(source: bytes) -> dict[str, str]:
                 walk(node.finalbody, prefix)
             elif isinstance(node, ast.With | ast.AsyncWith):
                 walk(node.body, prefix)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    walk(case.body, prefix)
 
-    walk(ast.parse(source).body, "")
+    walk(tree.body, "")
     return out
 
 
@@ -285,7 +341,8 @@ def changed_tests(
             failures.append(f"::error file={path}::cannot parse the test file: {exc}")
             continue
         old_tests: dict[str, str] = {}
-        old_blob = git_blob(base, old) if old else None
+        # An old path pytest wouldn't have collected from has no tests: all of the new are new.
+        old_blob = git_blob(base, old) if old and is_collected_file(old) else None
         if old_blob is not None:
             try:
                 old_tests = test_sources(old_blob)
@@ -304,17 +361,63 @@ def collected(ids: list[str], behaviour: bool, env: dict[str, str]) -> tuple[lis
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
         + ["-m", "behaviour" if behaviour else "not behaviour", *ids],
         env=env,
-        timeout=RUN_TIMEOUT,
+        timeout=COLLECT_TIMEOUT,
     )
     cases = [ln for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")]
     absent = [i for i in ids if not any(c == i or c.startswith(f"{i}[") for c in cases)]
     return cases, absent
 
 
+def outcomes(output: str) -> dict[str, str]:
+    """Case -> outcome, from pytest's `-v` lines."""
+    return {m["node"]: m["outcome"] for m in OUTCOME_RE.finditer(output)}
+
+
 def unpassed(cases: list[str], output: str) -> list[str]:
-    """The cases with no PASSED line in pytest's `-rA` report (a skip proves nothing)."""
-    passed = {m["node"] for m in PASSED_RE.finditer(output)}
-    return [c for c in cases if c not in passed]
+    """The collected cases that did not pass in this run (a skip proves nothing, and a case
+    the run did not report is missing)."""
+    seen = outcomes(output)
+    return [c for c in cases if seen.get(c) != "PASSED"]
+
+
+def extra_cases(cases: list[str], output: str) -> list[str]:
+    """Cases the run reported that the first collection did not hold: a repeat with new cases
+    is not the same test passing again."""
+    return [c for c in outcomes(output) if c not in cases]
+
+
+def undiscovered(changed: dict[str, str | None], behaviour: bool, ids: list[str]) -> list[str]:
+    """Tests pytest collects from the changed files that source discovery does not know: a
+    form this scanner does not follow must be reported, not left out of the three runs."""
+    files = [
+        p
+        for p in sorted(changed)
+        if (p.startswith("tests/behaviour/") == behaviour) and is_collected_file(p)
+    ]
+    if not files:
+        return []
+    env = {**os.environ, "CI": "true"}
+    marker = "behaviour" if behaviour else "not behaviour"
+    try:
+        r = run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
+            + ["-m", marker, *files],
+            env=env,
+            timeout=COLLECT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return [f"::error::collecting the changed test files hung for {COLLECT_TIMEOUT} s"]
+    known: set[str] = set()
+    for path in files:
+        known |= {f"{path}::{name}" for name in test_sources((ROOT / path).read_bytes())}
+    found = {
+        ln.split("[", 1)[0] for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")
+    }
+    return [
+        f"::error file={n.split('::', 1)[0]}::pytest collects {n} but test discovery does not "
+        f"know it: extend test_sources in {Path(__file__).name}"
+        for n in sorted(found - known)
+    ]
 
 
 def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
@@ -325,7 +428,7 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
     try:
         cases, absent = collected(ids, behaviour, env)
     except subprocess.TimeoutExpired:
-        return [f"::error::flake guard: collecting the tests hung for {RUN_TIMEOUT} s"]
+        return [f"::error::flake guard: collecting the tests hung for {COLLECT_TIMEOUT} s"]
     if absent:
         return [f"::error::flake guard: no case is collected for {', '.join(absent)}"]
     for n in range(1, RUNS + 1):
@@ -338,7 +441,7 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
                     "-m",
                     "behaviour" if behaviour else "not behaviour",
                 ]
-                + ["-p", "no:cacheprovider", "-q", "-rA", *ids],
+                + ["-p", "no:cacheprovider", "-v", *ids],
                 env=env,
                 timeout=limit,
             )
@@ -347,11 +450,13 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
         tail = f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
         if r.returncode:
             return [f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n{tail}"]
-        missing = unpassed(cases, r.stdout)
-        if missing:
+        missing = unpassed(cases, r.stdout)  # -v: every case, whatever its outcome
+        extra = extra_cases(cases, r.stdout)
+        if missing or extra:
             return [
-                f"::error::flake guard: run {n} of {RUNS} has no passing result for "
-                f"{', '.join(missing)} (skipped, deselected or not run)\n{tail}"
+                f"::error::flake guard: run {n} of {RUNS} is not the collected cases passing "
+                f"(no pass for: {', '.join(missing) or 'none'}; cases the collection did not "
+                f"hold: {', '.join(extra) or 'none'})\n{tail}"
             ]
     return []
 
@@ -397,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         renames: dict[str, str | None] = {p: o for p, o in changed.items() if o}
         failures += baseline_growth(head_baseline or Counter(), base, renames)
         failures += stale_baseline(changed, found, head_baseline or Counter())
+    failures += undiscovered(changed, args.behaviour, ids)
     failures += flake_failures(ids, args.behaviour)
     for f in failures:
         print(f)

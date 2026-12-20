@@ -168,10 +168,11 @@ jobs:
           SERIATIM_BASE_URL: http://127.0.0.1:11436
           SERIATIM_PPE_CAPTURE_OUT: ${{ runner.temp }}/ollama-guard.json
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # HEAD, not the PR head: this job runs the merge checkout, so the tests are chosen from
+        # (and run in) that one tree, with a rename on main applied.
         run: >-
           uv run --frozen python tools/ci/test_quality_types.py --behaviour
-          --base "$BASE_SHA" --head "$HEAD_SHA"
+          --base "$BASE_SHA" --head HEAD
       # The fresh capture, for review: committed as tests/fixtures/ollama-0.40.21.json when a
       # fixture changes (#26; SPEC §8.1). The shape check above compares it with the committed
       # file.

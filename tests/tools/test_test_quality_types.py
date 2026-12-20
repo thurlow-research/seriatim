@@ -390,12 +390,148 @@ def test_flake_guard_needs_a_pass_for_every_selected_case(repo: Path) -> None:
     assert len(failures) == 1 and "test_s.py::test_s" in failures[0] and "run 1 of 3" in failures[0]
 
 
-def test_unpassed_names_each_case_without_a_pass() -> None:
-    out = "PASSED tests/a.py::test_x[1]\nSKIPPED [1] tests/a.py:3: why\nPASSED tests/a.py::T::y\n"
+def test_unpassed_and_extra_cases_are_read_from_the_verbose_report() -> None:
+    out = (
+        "tests/a.py::test_x[1] PASSED [ 33%]\ntests/a.py::test_x[2] SKIPPED (why) [ 66%]\n"
+        "tests/a.py::T::y PASSED [100%]\n"
+    )
     assert tq.unpassed(["tests/a.py::test_x[1]", "tests/a.py::T::y"], out) == []
+    assert tq.extra_cases(["tests/a.py::test_x[1]", "tests/a.py::T::y"], out) == [
+        "tests/a.py::test_x[2]"
+    ]
     assert tq.unpassed(["tests/a.py::test_x[1]", "tests/a.py::test_x[2]"], out) == [
         "tests/a.py::test_x[2]"
     ]
+    assert tq.unpassed(["tests/a.py::test_gone"], "") == ["tests/a.py::test_gone"]
+
+
+def test_a_repeat_run_with_an_extra_skipped_case_is_not_the_same_test_passing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: collection that differs between invocations fails, even with exit status 0."""
+    (repo / "tests").mkdir()
+    body = (
+        "import os\nimport pytest\n\nN = int(open(os.environ['COUNT_FILE']).read())\n\n\n"
+        "@pytest.mark.parametrize('n', range(N))\n"
+        "def test_m(n: int) -> None:\n    if n:\n        pytest.skip('x')\n"
+    )
+    (repo / "tests" / "test_m.py").write_text(body, encoding="utf-8")
+    count = repo / "count.txt"
+    count.write_text("1")
+    monkeypatch.setenv("COUNT_FILE", str(count))
+    real = tq.run
+    calls: list[int] = []
+
+    def grow(args: list[str], env: dict[str, str] | None = None, timeout: float | None = None):  # type: ignore[no-untyped-def]
+        if "--collect-only" not in args:
+            calls.append(1)
+            count.write_text("2")  # the runs see one more case than the collection did
+        return real(args, env, timeout)
+
+    monkeypatch.setattr(tq, "run", grow)
+    failures = tq.flake_failures(["tests/test_m.py::test_m"])
+    assert len(failures) == 1 and "test_m[1]" in failures[0] and "run 1 of 3" in failures[0]
+
+
+def test_a_colon_in_a_file_name_is_read_and_an_unreadable_error_fails(repo: Path) -> None:
+    """F1: mypy's `path:line: error:` with a colon in the path still counts; a line the parser
+    can't attribute stops the check even beside readable ones."""
+    (repo / "tests").mkdir()
+    bad = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
+    (repo / "tests" / "test_a:b.py").write_text(bad, encoding="utf-8")
+    (repo / "tests" / "test_c.py").write_text(bad, encoding="utf-8")
+    counts = tq.mypy_counts(["tests/test_a:b.py", "tests/test_c.py"])
+    assert sorted(p for (p, _) in counts) == ["tests/test_a:b.py", "tests/test_c.py"]
+    assert tq.ERROR_RE.match("a:b.py:3: error: m [x]")["path"] == "a:b.py"  # type: ignore[index]
+
+
+def test_mypy_counts_stops_on_an_error_line_it_cannot_attribute(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_c.py").write_text("x: int = 'a'\n", encoding="utf-8")
+    out = "tests/test_c.py:1: error: bad  [assignment]\ntests/odd.py: error: no line number here\n"
+    done = subprocess.CompletedProcess([], 1, out, "")
+    monkeypatch.setattr(tq, "run", lambda *a, **k: done)
+    with pytest.raises(SystemExit) as exc:
+        tq.mypy_counts(["tests/test_c.py"])
+    assert out.splitlines()[1] in str(exc.value.code)
+
+
+def test_a_new_path_pytest_collects_makes_all_its_tests_new(repo: Path) -> None:
+    """F3: the old path was a helper pytest does not collect from."""
+    base = commit(repo, {"tests/helper.py": BODY}, "base")
+    git(repo, "mv", "tests/helper.py", "tests/test_helper.py")
+    head = commit(repo, {}, "head")
+    changed = tq.changed_files(base, head)
+    assert changed == {"tests/test_helper.py": "tests/helper.py"}
+    ids, failures = tq.changed_tests(changed, base, head)
+    assert failures == [] and ids == [
+        "tests/test_helper.py::test_a",
+        "tests/test_helper.py::test_b",
+    ]
+
+
+def test_discovery_follows_match_cases_and_testcase_classes() -> None:
+    """F4."""
+    src = (
+        b"import sys\nimport unittest\n\n"
+        b"match sys.platform:\n    case _:\n        def test_m() -> None:\n            assert 1\n\n"
+        b"class Storage(unittest.TestCase):\n    def test_s(self) -> None:\n        assert 1\n\n"
+        b"class TestHeld:\n    def __init__(self) -> None:\n        pass\n"
+        b"    def test_h(self) -> None:\n        assert 1\n"
+    )
+    assert sorted(tq.test_sources(src)) == ["Storage::test_s", "test_m"]
+
+
+def test_a_collected_test_that_discovery_does_not_know_is_reported(repo: Path) -> None:
+    (repo / "tests").mkdir()
+    body = (
+        "class Base:\n    def test_inherited(self) -> None:\n        assert 1\n\n\n"
+        "class TestSub(Base):\n    pass\n"
+    )
+    (repo / "tests" / "test_i.py").write_text(body, encoding="utf-8")
+    changed: dict[str, str | None] = {"tests/test_i.py": None}
+    out = tq.undiscovered(changed, False, [])
+    assert len(out) == 1 and "TestSub::test_inherited" in out[0]
+    (repo / "tests" / "test_i.py").write_text(BODY, encoding="utf-8")
+    assert tq.undiscovered(changed, False, []) == []
+    assert tq.undiscovered({"tests/behaviour/test_p.py": None}, False, []) == []
+
+
+def test_a_change_to_a_parametrize_table_selects_the_test(repo: Path) -> None:
+    """F6: the decorator's module-level data is part of the test."""
+    one = "import pytest\n\nCASES = [1]\n\n\n@pytest.mark.parametrize('n', CASES)\n"
+    one += "def test_m(n: int) -> None:\n    assert n\n"
+    base = commit(
+        repo, {"tests/test_m.py": one + "\n\ndef test_other() -> None:\n    assert 1\n"}, "b"
+    )
+    head = commit(
+        repo,
+        {
+            "tests/test_m.py": one.replace("[1]", "[1, 2]")
+            + "\n\ndef test_other() -> None:\n    assert 1\n"
+        },
+        "h",
+    )
+    ids, _ = tq.changed_tests(tq.changed_files(base, head), base, head)
+    assert ids == ["tests/test_m.py::test_m"]
+
+
+def test_mypy_resolves_the_production_package_signatures(repo: Path) -> None:
+    """F8: a call into the sidecar package is checked against its real signature, not skipped as
+    an untyped import."""
+    pkg = repo / "node" / "fakepkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mod.py").write_text(
+        "def shared(name: str) -> str:\n    return name\n", encoding="utf-8"
+    )
+    (repo / "tests").mkdir()
+    bad = "from fakepkg.mod import shared\n\n\ndef test_a() -> None:\n    shared((1, 2))\n"
+    (repo / "tests" / "test_bad.py").write_text(bad, encoding="utf-8")
+    counts = tq.mypy_counts(["tests/test_bad.py"])
+    assert [m for (_, m) in counts if "[arg-type]" in m], counts
 
 
 def test_flake_guard_needs_every_case_of_a_parametrised_test_to_pass(repo: Path) -> None:
@@ -456,6 +592,28 @@ def test_flake_guard_reports_a_hung_run(repo: Path, monkeypatch: pytest.MonkeyPa
     (repo / "tests").mkdir()
     hang = "import time\n\n\ndef test_hang() -> None:\n    time.sleep(30)\n"
     (repo / "tests" / "test_hang.py").write_text(hang, encoding="utf-8")
-    monkeypatch.setattr(tq, "RUN_TIMEOUT", 1)
+    monkeypatch.setattr(tq, "RUN_TIMEOUT", 1)  # collection keeps its own limit
     failures = tq.flake_failures(["tests/test_hang.py::test_hang"])
     assert len(failures) == 1 and "run 1 of 3" in failures[0]
+
+
+def test_a_call_into_the_real_sidecar_package_is_checked_against_its_signature(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F8, with the repo's own function: #325's motivating tuple-for-str call is an `arg-type`
+    error, where it was an `import-untyped` one before the package was on the path."""
+    real_root = TOOL.parents[2]
+    monkeypatch.setattr(tq, "ROOT", real_root)
+    bad = (
+        "from seriatim_node.num_ctx import shared_name\n\n\n"
+        "def test_a() -> None:\n    shared_name((1, 2))\n"
+    )
+    target = real_root / "tests" / "_scratch_f8_check.py"
+    target.write_text(bad, encoding="utf-8")
+    try:
+        counts = tq.mypy_counts(["tests/_scratch_f8_check.py"])
+    finally:
+        target.unlink()
+    messages = [m for (_, m) in counts]
+    assert any("[arg-type]" in m for m in messages), messages
+    assert not any("import-untyped" in m for m in messages), messages
