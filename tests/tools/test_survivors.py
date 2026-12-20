@@ -418,9 +418,71 @@ def test_module_replacement_and_unpacked_fakes_abstain():  # self-review
         'monkeypatch.setitem(os.__dict__, "name", "nt")',
     ):
         assert survivors.platform_is_faked([text]), text
-    assert not survivors.platform_is_faked(["x.name = 1\nprint(sys.platform)\n"])
+    assert not survivors.platform_is_faked(["x.size = 1\nprint(sys.platform)\n"])
+    assert not survivors.platform_is_faked(["sys.platform: str\n"])  # annotation only (F5)
+    for text in (  # aliases and namespace forms (F1)
+        'import os as platform_os\nplatform_os.name = "nt"',
+        'monkeypatch.setitem(vars(sys), "platform", "win32")',
+        'monkeypatch.setattr(alias, "name", "nt")',
+    ):
+        assert survivors.platform_is_faked([text]), text
 
 
 def test_a_bare_precision_conversion_is_a_conversion():  # self-review
     d = diff('    log.info("n=%.d", x)', '    log.info("N=%.D", x)')
     assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_round_5_classifier_abstentions():
+    src = "import sys\n\nif sys.platform == 'win32':\n    pass\n    probe = 1\n"
+    d = diff("    probe = 1", "probe = 1", line=5)
+    assert survivors.classify(d, src, "linux", test_sources=[]) == survivors.BEHAVIOURAL  # F7
+    d = diff("    probe = 1", "    probe = 2", line=5)
+    assert survivors.classify(d, src, "linux", test_sources=[]) == survivors.PLATFORM_UNREACHABLE
+    rebound = "import sys\nsys = Fake()\nif sys.platform == 'win32':\n    status = 1\n"
+    d = diff("    status = 1", "    status = 2", line=4)
+    assert survivors.classify(d, rebound, "linux", test_sources=[]) == survivors.BEHAVIOURAL  # F2
+
+
+def test_nested_mapping_key_and_comment_and_value_exceptions_abstain():
+    assert not survivors.message_only(
+        '    log.info("%((item))d", data)', '    log.info("%((item))x", data)'
+    )
+    old, new = 'raise ValueError("m")  # old', 'raise ValueError("m")  # new'
+    assert not survivors.message_only(old, new)  # F8
+    assert not survivors.message_only('raise KeyError("slot")', 'raise KeyError("stage")')  # F9
+    assert not survivors.message_only(
+        'return catalog.problem("config", "a")', 'return catalog.problem("config", "b")'
+    )
+
+
+def test_malformed_hunk_markers_are_unreadable():
+    base = "--- a/m.py\n+++ b/m.py\n"
+    for bad in (
+        "@@ -1 +1 @@\n-a\n+b\n\\ malformed\n",
+        "@@ -0,1 +1 @@\n-a\n+b\n",
+        "@@ -1 +99999999999999999999 @@\n-a\n+b\n",
+    ):
+        assert survivors.changed_lines(base + bad) == ([], [], None), bad
+    ok = base + "@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n"
+    assert survivors.changed_lines(ok) == (["a"], ["b"], 1)
+
+
+def test_round_5_self_review_abstentions():
+    for text in (
+        "patch(f'{MOD}.sys.platform', 'win32')",
+        "monkeypatch.setattr(MOD + '.sys.platform', 'win32')",
+        "T = 'pkg.sys.platform'\npatch(T, 'win32')",
+        "monkeypatch.setattr(sys, attr, 'win32')",
+        "object.__setattr__(sys, 'platform', 'win32')",
+    ):
+        assert survivors.platform_is_faked([text]), text
+    for binding in (
+        "try:\n    pass\nexcept Exception as sys:\n    pass",
+        "match 1:\n    case _ as os:\n        pass",
+    ):
+        src = f"import sys\nimport os\n{binding}\nif sys.platform == 'win32':\n    status = 1\n"
+        assert not survivors.platform_unreachable(src, "    status = 1", "linux"), binding
+    src = "import sys\nsys.platform = 'win32'\nif sys.platform == 'win32':\n    status = 1\n"
+    assert not survivors.platform_unreachable(src, "    status = 1", "linux")
+    assert not survivors.message_only("        raise ValueError('a')", "    raise ValueError('b')")

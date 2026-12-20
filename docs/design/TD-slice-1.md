@@ -1902,7 +1902,24 @@ A log line, one per request:
           or `behavioural` (everything else, including any diff it can't read: more than one
           line, a hunk that does not match its header's counts or has lines outside a hunk
           (changed lines that look like `---` or `+++` are read by the counts, so they stay
-          content), a statement spanning lines, source that doesn't parse).
+          content), a statement spanning lines, source that doesn't parse). A hunk marker
+          other than the exact `\ No newline at end of file`, a non-empty range starting at
+          line 0 and a range of more than nine digits are unreadable too. Further abstentions
+          (round 5): a `KeyError`, `StopIteration` or `SystemExit` (their argument is a
+          value) and a `.problem(` on a receiver other than the capture's (`c`, `cap`,
+          `capture`, `self`, `err`) are behaviour; a `%` template with a conversion the
+          reader can't parse (a nested mapping key) abstains; a change that leaves the
+          message equal (a comment) is not `message-only`; the platform class abstains when
+          the source rebinds `sys` or `os`, when the edit changes the line's indentation (it
+          can move the line out of the branch), and when a test sets any `.name` or
+          `.platform` attribute, passes `vars(...)` or `globals()` to a replacing call or
+          names the key `"platform"` or `"name"` (an alias of the module).
+          It also abstains on a replacing call whose target is built at run time (an
+          f-string, a concatenation, a variable given to `patch`) or that is handed `sys` or
+          `os`; when the source itself rebinds `sys`/`os` (an `except ... as`, a `match`
+          capture) or sets `.platform`/`os.name`; and a `message-only` edit that also changes
+          the indentation. `self` counts as a capture receiver because `capture.py` holds
+          the only `problem` method.
           It changes no score and no threshold. #324 is delivered in two PRs: this one, the
           classifier, and a second that puts the classes in the job summary and the JSON
           next to the shard fragments; nothing uses the classes until then. Tests:

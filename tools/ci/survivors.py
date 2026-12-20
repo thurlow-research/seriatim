@@ -27,11 +27,11 @@ PLATFORM_UNREACHABLE = "platform-unreachable"
 BEHAVIOURAL = "behavioural"
 CLASSES = (BEHAVIOURAL, PLATFORM_UNREACHABLE, MESSAGE_ONLY)
 
-HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 _PLATFORM_NAMES = {("sys", "platform"), ("os", "name")}
 
 
-HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = re.compile(r"^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
+_NO_NEWLINE = "\\ No newline at end of file"
 _FILE_HEADERS = ("--- ", "+++ ", "diff ", "index ")
 
 
@@ -63,6 +63,8 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
         cursor = int(m.group(1))
         want_old = 1 if m.group(2) is None else int(m.group(2))
         want_new = 1 if m.group(4) is None else int(m.group(4))
+        if (want_old and cursor == 0) or (want_new and int(m.group(3)) == 0):
+            return [], [], None  # a non-empty range cannot start at line 0
         i += 1
         got_old = got_new = 0
         while got_old < want_old or got_new < want_new:
@@ -82,13 +84,13 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
             elif tag in (" ", ""):
                 got_old += 1
                 got_new += 1
-            elif tag == "\\":
-                continue  # "\ No newline at end of file"
+            elif raw == _NO_NEWLINE:
+                continue
             else:
                 return [], [], None
         if got_old != want_old or got_new != want_new:
             return [], [], None
-        while i < len(lines) and lines[i].startswith("\\"):
+        while i < len(lines) and lines[i] == _NO_NEWLINE:
             i += 1
     return old, new, lineno
 
@@ -96,6 +98,10 @@ def changed_lines(diff: str) -> tuple[list[str], list[str], int | None]:
 _LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical"}
 _LOGGERS = {"log", "logger", "_log", "_logger"}
 _EXCEPTION_SUFFIXES = ("Error", "Exception", "Warning")
+# Exceptions whose one argument is a value, not a message (``KeyError("slot")`` is the key).
+_VALUE_EXCEPTIONS = {"KeyError", "StopIteration", "StopAsyncIteration", "SystemExit"}
+# Receivers whose ``.problem(where, what)`` is the capture's; any other ``problem`` is unknown.
+_CAPTURES = {"c", "cap", "capture", "self", "err"}
 
 
 def _last(node: ast.expr) -> str | None:
@@ -118,7 +124,11 @@ def _message_call(stmt: ast.stmt) -> tuple[ast.Call, str] | None:
         call = stmt.exc
         if isinstance(call, ast.Call):
             name = _last(call.func)
-            if name is not None and name.endswith(_EXCEPTION_SUFFIXES):
+            if (
+                name is not None
+                and name.endswith(_EXCEPTION_SUFFIXES)
+                and name not in _VALUE_EXCEPTIONS
+            ):
                 return call, "raise"
         return None
     if isinstance(stmt, (ast.Expr, ast.Return)) and isinstance(stmt.value, ast.Call):
@@ -126,9 +136,9 @@ def _message_call(stmt: ast.stmt) -> tuple[ast.Call, str] | None:
         func = call.func
         if not isinstance(func, ast.Attribute):
             return None
-        if func.attr == "problem":
-            return call, "problem"
         recv = _last(func.value)
+        if func.attr == "problem":
+            return (call, "problem") if recv in _CAPTURES else None
         if func.attr in _LOG_METHODS and recv in _LOGGERS:
             return call, "log"
     return None
@@ -200,17 +210,28 @@ def _read(line: str) -> tuple[str, ast.expr | None, bool] | None:
 _PLACEHOLDER_RE = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.(?:\d+|\*)?)?[hlL]?[a-zA-Z%]")
 
 
-def _conversions(message: ast.expr | None) -> list[str]:
-    """The ``%`` conversions in the message's literal text, in order."""
+def _conversions(message: ast.expr | None) -> list[str] | None:
+    """The ``%`` conversions in the message's literal text, in order.
+
+    None when some ``%`` is not part of a conversion this reads (a nested mapping key): the
+    template cannot be compared, so the caller abstains.
+    """
+    texts: list[str] = []
     if isinstance(message, ast.Constant) and isinstance(message.value, str):
-        return _PLACEHOLDER_RE.findall(message.value)
-    if isinstance(message, ast.JoinedStr):
-        found: list[str] = []
-        for v in message.values:
-            if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                found += _PLACEHOLDER_RE.findall(v.value)
-        return found
-    return []
+        texts = [message.value]
+    elif isinstance(message, ast.JoinedStr):
+        texts = [
+            v.value
+            for v in message.values
+            if isinstance(v, ast.Constant) and isinstance(v.value, str)
+        ]
+    found: list[str] = []
+    for text in texts:
+        got = _PLACEHOLDER_RE.findall(text)
+        if text.count("%") != sum(g.count("%") for g in got):
+            return None
+        found += got
+    return found
 
 
 def _whole_statement(source: str, line: str) -> bool:
@@ -237,14 +258,19 @@ def _whole_statement(source: str, line: str) -> bool:
 
 def message_only(old: str, new: str, source: str | None = None) -> bool:
     """Only message text differs between two lines of a raise, problem or log call."""
-    if old.strip() == new.strip():
-        return False
+    if old.strip() == new.strip() or _indent(old) != _indent(new):
+        return False  # a re-indent can move the statement out of its block
     a, b = _read(old), _read(new)
     if a is None or b is None or a[0] != b[0]:
         return False
     # A changed ``%`` conversion changes how the message formats: that is behaviour.  It only
     # matters when the call passes arguments to format; with none, ``%`` is literal text.
-    if a[2] and _conversions(a[1]) != _conversions(b[1]):
+    if a[2]:
+        ca, cb = _conversions(a[1]), _conversions(b[1])
+        if ca is None or cb is None or ca != cb:
+            return False
+    # Equal messages mean only something outside the message (a comment) changed.
+    if (None if a[1] is None else ast.dump(a[1])) == (None if b[1] is None else ast.dump(b[1])):
         return False
     return source is None or _whole_statement(source, old)
 
@@ -275,7 +301,7 @@ def _lines(source: str) -> list[str]:
     return re.split(r"\r\n|\r|\n", source)
 
 
-_FAKE_CALLS = {"setattr", "patch", "object", "dict", "setitem"}
+_FAKE_CALLS = {"setattr", "patch", "object", "dict", "setitem", "multiple", "__setattr__"}
 _FAKE_PAIRS = _PLATFORM_NAMES
 
 
@@ -283,7 +309,7 @@ def _targets(node: ast.stmt) -> list[ast.expr]:
     """Every assignment target of the statement, tuples and lists unpacked."""
     if isinstance(node, ast.Assign):
         found = list(node.targets)
-    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+    elif isinstance(node, ast.AugAssign) or (isinstance(node, ast.AnnAssign) and node.value):
         found = [node.target]
     else:
         return []
@@ -308,18 +334,28 @@ def _faked_in(tree: ast.AST) -> bool:
         if isinstance(node, ast.stmt):
             for t in _targets(node):
                 if isinstance(t, ast.Attribute) and (
-                    t.attr == "platform"
-                    or (t.attr == "name" and isinstance(t.value, ast.Name) and t.value.id == "os")
+                    t.attr == "platform" or (t.attr == "name" and isinstance(t.value, ast.Name))
                 ):
                     return True
         if not isinstance(node, ast.Call) or _last(node.func) not in _FAKE_CALLS:
             continue
         values = list(node.args) + [k.value for k in node.keywords]
+        if any(isinstance(v, ast.Call) and _last(v.func) in {"vars", "globals"} for v in values):
+            return True  # a module's namespace passed to a replacing call
         names = {n for v in values for n in [_last(v)] if n}
         texts = {
             v.value for v in values if isinstance(v, ast.Constant) and isinstance(v.value, str)
         }
+        for v in values:
+            if isinstance(v, ast.JoinedStr | ast.BinOp):
+                return True  # a target built at run time cannot be read
+            if _last(v) in {"sys", "os"}:
+                return True  # the module itself handed to a replacing call
+            if _last(node.func) == "patch" and isinstance(v, ast.Name):
+                return True  # a target held in a variable
         for text in texts:
+            if text in {"platform", "name"}:
+                return True  # an attribute key, whatever the module is called here
             if text.rsplit(".", 1)[-1] in {"sys", "os"}:
                 return True
             if any(text == f"{a}.{b}" or text.endswith(f".{a}.{b}") for a, b in _FAKE_PAIRS):
@@ -351,6 +387,33 @@ def platform_is_faked(test_sources: list[str]) -> bool:
     return False
 
 
+def _rebinds_platform_modules(tree: ast.AST) -> bool:
+    """Does the source bind ``sys`` or ``os`` to anything but the plain ``import``?"""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            if node.id in {"sys", "os"}:
+                return True
+        elif isinstance(node, ast.arg) and node.arg in {"sys", "os"}:
+            return True
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar):
+            if node.name in {"sys", "os"}:
+                return True
+        elif isinstance(node, ast.MatchMapping) and node.rest in {"sys", "os"}:
+            return True
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            for a in node.names:
+                bound = a.asname or a.name.split(".")[0]
+                plain = (
+                    isinstance(node, ast.Import) and a.asname is None and a.name in {"sys", "os"}
+                )
+                if bound in {"sys", "os"} and not plain:
+                    return True
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            if node.name in {"sys", "os"}:
+                return True
+    return False
+
+
 def platform_unreachable(source: str, line: str, platform: str = sys.platform) -> bool:
     """Is every line of the source that reads ``line`` in a branch this platform never takes?
 
@@ -365,6 +428,8 @@ def platform_unreachable(source: str, line: str, platform: str = sys.platform) -
     hits = [i for i, t in enumerate(_lines(source), 1) if t.strip() == want]
     if not want or not hits:
         return False
+    if _rebinds_platform_modules(tree) or _faked_in(tree):
+        return False  # the source itself replaces the module or sets the attribute
     values = {
         ("sys", "platform"): platform,
         ("os", "name"): "nt" if platform.startswith("win") else "posix",
@@ -386,6 +451,10 @@ def platform_unreachable(source: str, line: str, platform: str = sys.platform) -
             if first > node.test.end_lineno:  # not an inline ``if c: stmt``
                 dead_spans.append((first, dead[-1].end_lineno or dead[-1].lineno))
     return all(any(lo <= h <= hi for lo, hi in dead_spans) for h in hits)
+
+
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
 
 
 def classify(
@@ -410,6 +479,7 @@ def classify(
     if (
         source is not None
         and test_sources is not None  # no test text is no evidence the branch is unreached
+        and _indent(old[0]) == _indent(new[0])  # a re-indent can move the line out of the branch
         and not platform_is_faked(test_sources)
         and platform_unreachable(source, old[0], platform)
     ):
