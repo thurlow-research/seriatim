@@ -289,18 +289,52 @@ def test_main_a_malformed_exit_code_is_rejected_before_the_report_is_read(tmp_pa
     assert missing not in malformed.out + malformed.err
 
 
-def test_security_workflow_hands_bandit_its_exit_status():
+FAKE_UV = """#!/bin/sh
+# stands in for `uv run --frozen bandit ... -o FILE`: writes REPORT to FILE, exits FAKE_RC
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then printf '%s' "$FAKE_REPORT" > "$2"; fi
+  shift
+done
+exit "$FAKE_RC"
+"""
+SCANNED = {"results": [], "errors": [], "metrics": {"_totals": {"loc": 10}}}
+
+
+def run_bandit_step(tmp_path, rc, report):
+    """Run the workflow's Bandit step with a controlled scanner; returns its exit status."""
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "security.yml").read_text("utf-8"))
     (step,) = [s for s in wf["jobs"]["bandit"]["steps"] if "bandit-report" in s.get("run", "")]
-    lines = [ln.strip() for ln in step["run"].splitlines() if ln.strip()]
-    # the status is saved straight after the scan, before anything else can overwrite $?
-    scan = next(i for i, ln in enumerate(lines) if "security_ignore.py exec bandit" in ln)
-    save = next(i for i, ln in enumerate(lines) if ln == "rc=$?")
-    assert save > scan
-    assert not any(not ln.startswith(("#", "uv ", "-f ")) for ln in lines[scan + 1 : save])
-    report = [ln for ln in lines if "bandit-report" in ln]
-    assert len(report) == 1 and lines.index(report[0]) > save
-    assert report[0].endswith('"$rc"')
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    uv = bindir / "uv"
+    uv.write_text(FAKE_UV)
+    uv.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "RUNNER_TEMP": str(tmp_path),
+        "FAKE_RC": str(rc),
+        "FAKE_REPORT": json.dumps(report),
+    }
+    done = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, check=False,
+        text=True, timeout=60,
+    )  # fmt: skip
+    return done.returncode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step is a bash script")
+@pytest.mark.parametrize(
+    ("rc", "report", "passes"),
+    [
+        (0, SCANNED, True),
+        (1, SCANNED, False),  # exit 1 with nothing in the report: contradictory
+        (1, {**SCANNED, "results": [{"x": 1}]}, False),  # findings
+        (0, {"results": [], "errors": []}, False),  # no scan evidence
+        (2, SCANNED, False),  # scanner error
+    ],
+)
+def test_bandit_step_exit_status_follows_the_scanner_and_report(tmp_path, rc, report, passes):
+    assert (run_bandit_step(tmp_path, rc, report) == 0) is passes
 
 
 @pytest.mark.parametrize("content", [None, "", "{}", '{"results": {}, "errors": []}'])
