@@ -3724,6 +3724,18 @@ command output, and never just says "tests pass".
     ≤ 150 KB (150,000 bytes: the text diff, plus the full size of every changed binary
     file, because git's binary patches are compressed), so
     that one reviewer can read the whole change.
+  - a test-quality screen (`test-quality`, #325), on pull requests: over the Python test
+    files the change adds or edits, `tools/ci/test_quality.py` fails on a wording assert
+    (a `match=` keyword unless its literal pattern appears in a line the change adds to the
+    code under test, or an `assert` against a string literal of 12 or more characters with a
+    space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
+    `patch.object` on a name starting with `_`, dunders excepted), an object built with
+    `__new__`, and a helper stub that raises under an `is None` check outside a `test_`
+    function. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
+    marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
+    which holds today's findings, keyed by file, rule and source line, so the existing
+    tests aren't red; a new finding fails. The type check of test files and the 3-run flake
+    guard that #325 also asks for are separate changes.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one
@@ -3731,9 +3743,9 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals` and `pr-size`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals`, `pr-size` and `test-quality`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size` and `test-quality` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
   **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
