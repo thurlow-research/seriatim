@@ -2821,9 +2821,12 @@ before S12. It is temporary.
         promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
         instead of removing the project the newer one deployed. A merge after that fetch
         can't overlap this one: deployments on one branch never run at the same time. The
-        group keeps a single pending run, so a run still waiting when a further one arrives
-        is replaced, not queued behind it; a replaced run never deploys, and the newest
-        promotion's run is the one that stays (#251);
+        group keeps a single pending run, so a run still waiting when a further one enters the
+        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
+        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
+        of an older promotion enters later, keeps its original ref and SHA, and can replace a
+        newer one, so it then fails this check and the newer promotion stays undeployed (the
+        queue setting predates this guard: #444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;

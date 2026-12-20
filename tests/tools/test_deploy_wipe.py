@@ -265,13 +265,19 @@ def obsolete_script() -> str:
     return step["run"]
 
 
+def _no_user_config(repo: Path) -> dict[str, str]:
+    # GIT_CONFIG_GLOBAL needs Git 2.32; older Git finds user configuration through the home
+    # and XDG directories, so point those at the (config-free) repository directory too.
+    return {"HOME": str(repo), "USERPROFILE": str(repo), "XDG_CONFIG_HOME": str(repo)}
+
+
 def git(repo: Path, *args: str) -> str:
     git_bin = shutil.which("git")
     assert git_bin is not None
     # Every inherited GIT_* variable goes (GIT_CONFIG_COUNT and its entries set command-scope
     # configuration, such as commit signing, that the config-file overrides do not reach).
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", **_no_user_config(repo))
     done = subprocess.run(  # nosec B603 # git on a throwaway repository
         [git_bin, "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env
     )
@@ -286,6 +292,7 @@ def run_obsolete(repo: Path, branch: str, sha: str) -> subprocess.CompletedProce
         "PATH": str(Path(git_bin).parent),
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
+        **_no_user_config(repo),
         "REF_NAME": branch,
         "SHA": sha,
     }
