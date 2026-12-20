@@ -356,6 +356,38 @@ def test_the_obsolete_check_runs_before_the_wipe_in_the_job_that_owns_it():
     assert len(guards) == 1
 
 
+def test_a_refused_guard_stops_the_job_before_the_wipe():
+    """A failing guard must fail the job and the wipe must run only after every earlier step
+    succeeded: no `continue-on-error`, no `if:` on the guard, no status function in the wipe's
+    condition, and the guard's script stops on its first error (#251)."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    job = next(
+        j
+        for j in workflow["jobs"].values()
+        if any(s.get("name", "").startswith("Wipe the PPE project") for s in j["steps"])
+    )
+    assert not job.get("continue-on-error")
+    steps = job["steps"]
+    wipe_at = next(
+        i for i, s in enumerate(steps) if s.get("name", "").startswith("Wipe the PPE project")
+    )
+    guard_at = next(
+        i for i, s in enumerate(steps) if s.get("name") == "Refuse an obsolete deployment"
+    )
+    guard, wipe = steps[guard_at], steps[wipe_at]
+    assert guard_at < wipe_at
+    # Every step from the guard up to the wipe is one that a failure stops the job at.
+    for step in steps[guard_at : wipe_at + 1]:
+        assert not step.get("continue-on-error"), step.get("name")
+    assert "if" not in guard  # runs on the default success() condition
+    assert "shell" not in guard  # the default bash -e shell, plus the script's own flags
+    assert guard["run"].lstrip().startswith("set -euo pipefail")
+    condition = str(wipe.get("if", ""))
+    for status in ("always()", "failure()", "cancelled()", "success()"):
+        assert status not in condition  # a wipe that ignored the guard's failure
+    assert condition == "github.ref_name == 'ppe'"
+
+
 def test_a_run_for_an_older_promotion_reaches_no_wipe_call(promoted, tmp_path):
     """The two real step scripts back to back, as the runner runs them (a failed step stops the
     job), against the fake docker's state: a stale push leaves every resource and logs no call

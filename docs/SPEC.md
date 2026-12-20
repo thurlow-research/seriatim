@@ -2820,8 +2820,10 @@ before S12. It is temporary.
         checked out (read by exact ref, so a missing tracking ref fails closed). An older
         promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
         instead of removing the project the newer one deployed. A merge after that fetch
-        can't interleave: the per-branch concurrency group holds the newer run until this one
-        ends (#251);
+        can't overlap this one: deployments on one branch never run at the same time. The
+        group keeps a single pending run, so a run still waiting when a further one arrives
+        is replaced, not queued behind it; a replaced run never deploys, and the newest
+        promotion's run is the one that stays (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
