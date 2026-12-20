@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "tools/ci/test_quality_types_baseline.json"
 RUNS = 3
 RUN_TIMEOUT = 240
+BEHAVIOUR_RUN_TIMEOUT = 600  # the PPE's tests wait on CPU-only generation
 PASSED_RE = re.compile(r"^PASSED (?P<node>\S.*)$", re.MULTILINE)
 ERROR_RE = re.compile(r"^(?P<path>[^:\n]+):\d+: error: (?P<message>.*)$")
 
@@ -65,6 +66,12 @@ def is_test_file(path: str) -> bool:
     return path.startswith("tests/") and path.endswith(".py")
 
 
+def is_collected_file(path: str) -> bool:
+    """A file pytest collects tests from (its default `python_files`)."""
+    name = path.rsplit("/", 1)[-1]
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+
+
 def git_blob(rev: str, path: str) -> bytes | None:
     """The file's bytes at a commit (undecoded: Python source declares its own encoding)."""
     r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT)
@@ -80,13 +87,11 @@ def changed_files(base: str, head: str) -> dict[str, str | None]:
     i = 0
     while i < len(fields) and fields[i]:
         status = fields[i][0]
-        if status in "RC":
+        if status == "R":
             old, new = fields[i + 1], fields[i + 2]
             i += 3
-            if status == "R" and is_test_file(new):
+            if is_test_file(new):
                 out[new] = old
-            elif status == "C" and is_test_file(new):
-                out[new] = None
             continue
         path = fields[i + 1]
         i += 2
@@ -123,8 +128,12 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
         m = ERROR_RE.match(line)
         if m:
             parsed += 1
-            if m["path"].replace("\\", "/") in wanted:
-                counts[(m["path"].replace("\\", "/"), m["message"])] += 1
+            shown = Path(m["path"])
+            if shown.is_absolute() and shown.is_relative_to(ROOT):
+                shown = shown.relative_to(ROOT)
+            path = shown.as_posix() if os.sep == "\\" else str(shown)
+            if path in wanted:
+                counts[(path, m["message"])] += 1
     if r.returncode == 1 and not parsed:
         raise SystemExit(f"::error::mypy reported errors this check could not read: {r.stdout}")
     return counts
@@ -264,7 +273,7 @@ def changed_tests(
     ids: list[str] = []
     failures: list[str] = []
     for path, old in sorted(changed.items()):
-        if path.startswith("tests/behaviour/") != behaviour:
+        if path.startswith("tests/behaviour/") != behaviour or not is_collected_file(path):
             continue
         new_blob = git_blob(head, path)
         if new_blob is None:
@@ -288,18 +297,37 @@ def changed_tests(
     return ids, failures
 
 
-def selected_passed(ids: list[str], output: str) -> list[str]:
-    """The ids with no PASSED case in pytest's `-rA` report (a skipped, deselected or
-    not-collected case has none; a parametrised test is `id[...]`)."""
+def collected(ids: list[str], behaviour: bool, env: dict[str, str]) -> tuple[list[str], list[str]]:
+    """(the cases pytest collects for these ids under the marker expression, ids it collects
+    no case for). A parametrised test is one id and several cases."""
+    r = run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
+        + ["-m", "behaviour" if behaviour else "not behaviour", *ids],
+        env=env,
+        timeout=RUN_TIMEOUT,
+    )
+    cases = [ln for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")]
+    absent = [i for i in ids if not any(c == i or c.startswith(f"{i}[") for c in cases)]
+    return cases, absent
+
+
+def unpassed(cases: list[str], output: str) -> list[str]:
+    """The cases with no PASSED line in pytest's `-rA` report (a skip proves nothing)."""
     passed = {m["node"] for m in PASSED_RE.finditer(output)}
-    return [i for i in ids if not any(node == i or node.startswith(f"{i}[") for node in passed)]
+    return [c for c in cases if c not in passed]
 
 
 def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
     if not ids:
         return []
     env = {**os.environ, "CI": "true"}
-    marker = "behaviour" if behaviour else "not behaviour"
+    limit = BEHAVIOUR_RUN_TIMEOUT if behaviour else RUN_TIMEOUT
+    try:
+        cases, absent = collected(ids, behaviour, env)
+    except subprocess.TimeoutExpired:
+        return [f"::error::flake guard: collecting the tests hung for {RUN_TIMEOUT} s"]
+    if absent:
+        return [f"::error::flake guard: no case is collected for {', '.join(absent)}"]
     for n in range(1, RUNS + 1):
         try:
             r = run(
@@ -308,26 +336,22 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
                     "-m",
                     "pytest",
                     "-m",
-                    marker,
-                    "-p",
-                    "no:cacheprovider",
-                    "-q",
-                    "-rA",
-                    *ids,
-                ],
+                    "behaviour" if behaviour else "not behaviour",
+                ]
+                + ["-p", "no:cacheprovider", "-q", "-rA", *ids],
                 env=env,
-                timeout=RUN_TIMEOUT,
+                timeout=limit,
             )
         except subprocess.TimeoutExpired:
-            return [f"::error::flake guard: run {n} of {RUNS} hung for {RUN_TIMEOUT} s"]
+            return [f"::error::flake guard: run {n} of {RUNS} hung for {limit} s"]
         tail = f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
         if r.returncode:
             return [f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n{tail}"]
-        missing = selected_passed(ids, r.stdout)
+        missing = unpassed(cases, r.stdout)
         if missing:
             return [
                 f"::error::flake guard: run {n} of {RUNS} has no passing result for "
-                f"{', '.join(missing)} (skipped, deselected or not collected)\n{tail}"
+                f"{', '.join(missing)} (skipped, deselected or not run)\n{tail}"
             ]
     return []
 
@@ -358,16 +382,21 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--base and --head are required")
     base_sha = git("merge-base", args.base, args.head).strip()
     changed = changed_files(base_sha, args.head)
-    failures: list[str] = []
+    ids, failures = changed_tests(changed, base_sha, args.head, args.behaviour)
+    if failures:  # a file that doesn't parse: mypy would stop on it, with a worse message
+        for f in failures:
+            print(f)
+        return 1
     if not args.behaviour:
         base = baseline_at(base_sha, "base")
-        head_baseline = baseline_at(args.head, "head") or Counter()
+        head_baseline = baseline_at(args.head, "head")
+        if base is not None and head_baseline is None:
+            failures.append(f"::error::{BASELINE_REL} is deleted; it may shrink, never go away")
         found = mypy_counts(sorted(changed))
         failures += type_failures(changed, found, base or Counter())
-        failures += baseline_growth(head_baseline, base, {p: o for p, o in changed.items() if o})
-        failures += stale_baseline(changed, found, head_baseline)
-    ids, parse_failures = changed_tests(changed, base_sha, args.head, args.behaviour)
-    failures += parse_failures
+        renames: dict[str, str | None] = {p: o for p, o in changed.items() if o}
+        failures += baseline_growth(head_baseline or Counter(), base, renames)
+        failures += stale_baseline(changed, found, head_baseline or Counter())
     failures += flake_failures(ids, args.behaviour)
     for f in failures:
         print(f)

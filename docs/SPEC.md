@@ -3785,7 +3785,7 @@ command output, and never just says "tests pass".
     because the growth rule fails that change (a stated limit). The baseline is read at the merge
     base, so a change can't add to its own allowance. A head baseline is read from the head
     commit, validated (a JSON object of `[path, message]` keys with positive integer counts; a
-    malformed one fails with a clear message) and must satisfy three rules: no entry exceeds the
+    malformed one fails with a clear message) and must satisfy these rules: it may not be deleted; no entry exceeds the
     base's for the same diagnostic (a renamed file's entries are measured against its old
     path); for each changed file it holds exactly what mypy reports now, so a fixed error
     leaves the baseline and can't pass again if it comes back; and a renamed file's entries
@@ -3794,13 +3794,16 @@ command output, and never just says "tests pass".
     a quote, a tab or non-ASCII characters is checked like any other. The check then runs each
     test function the change adds, or whose code it changes (a line-number-free comparison with
     the base's function, read as Python source with its BOM and coding declaration; a function in a
-    `Test*` class or at module level, including under a module-level `if`, `try` or `with`),
+    `Test*` class or at module level, including under an `if`, `try` or `with` in either; only files
+    pytest collects, `test_*.py` and `*_test.py`),
     three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A run
-    fails if the process fails or if any selected case has no PASSED result in it (a skip,
-    a deselected case or a case that isn't collected proves nothing), and a changed test file that
-    doesn't parse fails. The tests in `tests/behaviour/` get the same three runs in the `ppe`
+    fails if the process fails or if any collected case of a selected test (each parameter set
+    included) has no PASSED result in it: a skip, a deselected case or a case that isn't
+    collected proves nothing, so a test that is skipped on the CI platform can't pass the guard
+    (a stated limit). A changed test file that doesn't parse fails before mypy runs. The tests in `tests/behaviour/` get the same three runs in the `ppe`
     job (`--behaviour`, after the behaviour tests, on pull requests), where the PPE is
-    available. A change to a fixture, a helper or a conftest does not select a test.
+    available, each run limited to 600 s; so a behaviour test must pass when run alone and
+    again after the full suite (idempotent and order-independent). A change to a fixture, a helper or a conftest does not select a test.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one

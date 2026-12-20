@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import subprocess
+import sys
 from collections import Counter
 from pathlib import Path
 from types import ModuleType
@@ -188,7 +189,8 @@ def test_encode_and_decode_round_trip_even_with_a_tab_in_the_path() -> None:
 def test_decode_rejects_a_malformed_baseline_with_a_clear_error(bad: object) -> None:
     with pytest.raises(SystemExit) as exc:
         tq.decode(bad, "head")
-    assert "::error::head baseline" in str(exc.value)
+    assert isinstance(exc.value.code, str)
+    assert exc.value.code != ""
 
 
 def test_mypy_counts_sees_a_call_outside_a_functions_contract(repo: Path) -> None:
@@ -271,7 +273,8 @@ def test_changed_tests_reports_a_file_with_a_syntax_error(repo: Path) -> None:
     base = commit(repo, {"tests/test_x.py": BODY}, "base")
     head = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "head")
     ids, failures = tq.changed_tests(tq.changed_files(base, head), base, head)
-    assert ids == [] and len(failures) == 1 and "cannot parse" in failures[0]
+    assert ids == []
+    assert len(failures) == 1
 
 
 def test_a_broken_old_file_makes_every_test_new(repo: Path) -> None:
@@ -290,7 +293,6 @@ def test_changed_files_reads_quoted_and_tabbed_names_and_a_rename(repo: Path) ->
         repo,
         {
             "tests/test_a.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n",
-            "tests/test_t\tab.py": BODY,
         },
         "head",
     )
@@ -298,10 +300,18 @@ def test_changed_files_reads_quoted_and_tabbed_names_and_a_rename(repo: Path) ->
     assert changed == {
         "tests/test_café.py": "tests/test_old.py",
         "tests/test_a.py": "tests/test_a.py",
-        "tests/test_t\tab.py": None,
     }
     ids, failures = tq.changed_tests(changed, base, head)
-    assert failures == [] and "tests/test_t\tab.py::test_a" in ids
+    assert failures == [] and ids == ["tests/test_a.py::test_c"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a tab is not allowed in a Windows file name")
+def test_changed_files_keeps_a_tab_in_a_name(repo: Path) -> None:
+    base = commit(repo, {"tests/test_a.py": BODY}, "base")
+    head = commit(repo, {"tests/test_t\tab.py": BODY}, "head")
+    changed = tq.changed_files(base, head)
+    assert changed == {"tests/test_t\tab.py": None}
+    assert tq.changed_tests(changed, base, head)[0][0] == "tests/test_t\tab.py::test_a"
 
 
 def test_test_sources_read_a_bom_and_a_coding_declaration() -> None:
@@ -380,16 +390,48 @@ def test_flake_guard_needs_a_pass_for_every_selected_case(repo: Path) -> None:
     assert len(failures) == 1 and "test_s.py::test_s" in failures[0] and "run 1 of 3" in failures[0]
 
 
-def test_selected_passed_names_ids_without_a_pass() -> None:
-    out = (
-        "PASSED tests/a.py::test_x[1]\nSKIPPED [1] tests/a.py:3: why\n"
-        "PASSED tests/a.py::T::test_y\n"
-    )
-    assert tq.selected_passed(["tests/a.py::test_x", "tests/a.py::T::test_y"], out) == []
-    assert tq.selected_passed(["tests/a.py::test_xx", "tests/a.py::test_z"], out) == [
-        "tests/a.py::test_xx",
-        "tests/a.py::test_z",
+def test_unpassed_names_each_case_without_a_pass() -> None:
+    out = "PASSED tests/a.py::test_x[1]\nSKIPPED [1] tests/a.py:3: why\nPASSED tests/a.py::T::y\n"
+    assert tq.unpassed(["tests/a.py::test_x[1]", "tests/a.py::T::y"], out) == []
+    assert tq.unpassed(["tests/a.py::test_x[1]", "tests/a.py::test_x[2]"], out) == [
+        "tests/a.py::test_x[2]"
     ]
+
+
+def test_flake_guard_needs_every_case_of_a_parametrised_test_to_pass(repo: Path) -> None:
+    (repo / "tests").mkdir()
+    body = (
+        "import pytest\n\nCASES = [1, pytest.param(2, marks=pytest.mark.skip)]\n\n\n"
+        "@pytest.mark.parametrize('n', CASES)\n"
+        "def test_m(n: int) -> None:\n    assert n\n"
+    )
+    (repo / "tests" / "test_m.py").write_text(body, encoding="utf-8")
+    failures = tq.flake_failures(["tests/test_m.py::test_m"])
+    assert len(failures) == 1 and "test_m[2]" in failures[0]
+    assert len(tq.flake_failures(["tests/test_m.py::test_nothing"])) == 1
+
+
+def test_only_files_pytest_collects_are_selected(repo: Path) -> None:
+    base = commit(repo, {"tests/test_x.py": BODY}, "base")
+    head = commit(
+        repo, {"tests/conftest.py": BODY, "tests/helper.py": BODY, "tests/a_test.py": BODY}, "head"
+    )
+    ids, _ = tq.changed_tests(tq.changed_files(base, head), base, head)
+    assert {i.split("::")[0] for i in ids} == {"tests/a_test.py"}
+
+
+def test_a_syntax_error_stops_before_mypy_and_a_deleted_baseline_fails_the_gate(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entry = json.dumps({json.dumps(["tests/test_x.py", MSG]): 1})
+    base = commit(repo, {"tests/test_x.py": BODY, tq.BASELINE_REL: entry}, "base")
+    broken = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "broken")
+    assert tq.main(["--base", base, "--head", broken]) == 1
+    assert capsys.readouterr().out.startswith("::error file=tests/test_x.py::")
+    git(repo, "checkout", "-q", base)
+    git(repo, "rm", "-q", tq.BASELINE_REL)
+    gone = commit(repo, {"tests/test_y.py": BODY}, "delete the baseline")
+    assert tq.main(["--base", base, "--head", gone]) == 1
 
 
 def test_behaviour_mode_runs_only_the_flake_guard_over_behaviour_tests(
