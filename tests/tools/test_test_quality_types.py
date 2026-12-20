@@ -53,6 +53,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+MSG = 'Argument 1 to "f" has incompatible type "int"; expected "str"  [arg-type]'
 BODY = "def test_a() -> None:\n    assert 1\n\n\ndef test_b() -> None:\n    assert 2\n"
 
 
@@ -87,10 +88,10 @@ def test_changed_tests_selects_new_and_edited_functions_only(repo: Path) -> None
     )
     head = commit(repo, {"tests/test_x.py": edited}, "head")
     changed = tq.changed_files(base, head)
-    assert tq.changed_tests(changed, base, head) == [
-        "tests/test_x.py::test_b",
-        "tests/test_x.py::TestK::test_m",
-    ]
+    assert tq.changed_tests(changed, base, head) == (
+        ["tests/test_x.py::test_b", "tests/test_x.py::TestK::test_m"],
+        [],
+    )
 
 
 def test_changed_tests_compares_a_renamed_file_with_its_old_path(repo: Path) -> None:
@@ -100,35 +101,94 @@ def test_changed_tests_compares_a_renamed_file_with_its_old_path(repo: Path) -> 
         repo, {"tests/test_new.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "head"
     )
     changed = tq.changed_files(base, head)
-    assert tq.changed_tests(changed, base, head) == ["tests/test_new.py::test_c"]
+    assert tq.changed_tests(changed, base, head) == (["tests/test_new.py::test_c"], [])
 
 
-def test_type_failures_allow_a_files_total_even_if_messages_are_reworded() -> None:
+def key(path: str, message: str) -> tuple[str, str]:
+    return (path, message)
+
+
+def test_type_failures_judge_each_diagnostic_under_the_old_path() -> None:
     changed: dict[str, str | None] = {"tests/test_n.py": "tests/test_o.py", "tests/test_a.py": None}
-    found: Counter[tuple[str, str]] = Counter(
-        {("tests/test_n.py", "Reworded"): 2, ("tests/test_a.py", "Missing return"): 1}
-    )
-    base = {"tests/test_o.py\tMissing return": 2, "tests/test_a.py\tMissing return": 5}
+    found = Counter({key("tests/test_n.py", "Missing return"): 2, key("tests/test_a.py", "X"): 1})
+    base = Counter({key("tests/test_o.py", "Missing return"): 2, key("tests/test_a.py", "Y"): 5})
     failures = tq.type_failures(changed, found, base)
-    assert len(failures) == 1
-    assert "tests/test_a.py" in failures[0] and "1 more" in failures[0]
-    found[("tests/test_n.py", "Reworded")] = 3
+    assert len(failures) == 1 and "tests/test_a.py" in failures[0] and "1 more" in failures[0]
+    found[key("tests/test_n.py", "Missing return")] = 3
     assert len(tq.type_failures(changed, found, base)) == 2
 
 
-def test_baseline_growth_judges_a_files_total_and_not_a_rollout() -> None:
-    base = {"a\tm": 2}
-    assert tq.baseline_growth({"a\tm": 2}, base) == []
-    assert tq.baseline_growth({"a\tm": 1}, base) == []
-    assert tq.baseline_growth({"a\tother": 2}, base) == []
-    assert len(tq.baseline_growth({"a\tm": 3}, base)) == 1
-    assert len(tq.baseline_growth({"b\tm": 1}, base)) == 1
-    assert tq.baseline_growth({"a\tm": 3}, None) == []
+def test_a_different_error_of_the_same_count_is_a_new_error() -> None:
+    """F1: a tuple passed to a `str` parameter must not hide behind an old assignment error."""
+    changed: dict[str, str | None] = {"tests/t.py": "tests/t.py"}
+    base = Counter({key("tests/t.py", "Incompatible types in assignment"): 1})
+    found = Counter({key("tests/t.py", 'Argument 1 to "f" has incompatible type'): 1})
+    assert len(tq.type_failures(changed, found, base)) == 1
 
 
-def test_encode_and_decode_round_trip() -> None:
-    counts: Counter[tuple[str, str]] = Counter({("tests/t.py", "msg: with colon"): 4})
-    assert tq.decode(tq.encode(counts)) == counts
+def test_baseline_growth_judges_each_diagnostic_and_not_a_rollout() -> None:
+    base = Counter({key("a", "m"): 2})
+    assert tq.baseline_growth(Counter({key("a", "m"): 2}), base, {}) == []
+    assert tq.baseline_growth(Counter({key("a", "m"): 1}), base, {}) == []
+    assert len(tq.baseline_growth(Counter({key("a", "other"): 2}), base, {})) == 1
+    assert len(tq.baseline_growth(Counter({key("a", "m"): 3}), base, {})) == 1
+    assert len(tq.baseline_growth(Counter({key("b", "m"): 1}), base, {})) == 1
+    assert tq.baseline_growth(Counter({key("b", "m"): 2}), base, {"b": "a"}) == []
+    assert tq.baseline_growth(Counter({key("a", "m"): 3}), None, {}) == []
+
+
+def test_stale_baseline_wants_exactly_what_mypy_reports_and_a_rename_to_move_entries() -> None:
+    changed: dict[str, str | None] = {"tests/new.py": "tests/old.py", "tests/k.py": "tests/k.py"}
+    found = Counter({key("tests/new.py", "m"): 1})
+    moved = Counter({key("tests/new.py", "m"): 1})
+    assert tq.stale_baseline(changed, found, moved) == []
+    # F10: k.py was fixed, but its allowance stays
+    assert len(tq.stale_baseline(changed, found, moved + Counter({key("tests/k.py", "z"): 1}))) == 1
+    # F8: the entry still sits under the old path
+    left = Counter({key("tests/old.py", "m"): 1})
+    assert len(tq.stale_baseline(changed, found, left)) == 2
+    both = moved + left
+    assert len(tq.stale_baseline(changed, found, both)) == 1
+
+
+def test_a_fixed_error_cannot_come_back_under_its_old_allowance(repo: Path) -> None:
+    """F10: a two-change regression."""
+    err = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
+    ok = err.replace("f(1)", 'f("1")')
+    rel = tq.BASELINE_REL
+    baseline = {json.dumps(["tests/test_x.py", "x"]): 1}
+    base = commit(repo, {"tests/test_x.py": err, rel: json.dumps(baseline)}, "base")
+    fixed = commit(repo, {"tests/test_x.py": ok}, "fixed but the allowance stays")
+    assert tq.main(["--base", base, "--head", fixed]) == 1
+    cleaned = commit(repo, {rel: "{}"}, "allowance retired")
+    assert tq.main(["--base", base, "--head", cleaned]) == 0
+    again = commit(repo, {"tests/test_x.py": err}, "the error comes back")
+    assert tq.main(["--base", cleaned, "--head", again]) == 1
+
+
+def test_encode_and_decode_round_trip_even_with_a_tab_in_the_path() -> None:
+    counts = Counter({("tests/t.py", "msg: with colon"): 4, ("tests/a\tb.py", "m\tm"): 1})
+    assert tq.decode(tq.encode(counts), "t") == counts
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        {"not json": 1},
+        {json.dumps(["a"]): 1},
+        {json.dumps(["a", 2]): 1},
+        {json.dumps(["a", "b"]): -7},
+        {json.dumps(["a", "b"]): 0},
+        {json.dumps(["a", "b"]): 1.5},
+        {json.dumps(["a", "b"]): "1"},
+        {json.dumps(["a", "b"]): True},
+    ],
+)
+def test_decode_rejects_a_malformed_baseline_with_a_clear_error(bad: object) -> None:
+    with pytest.raises(SystemExit) as exc:
+        tq.decode(bad, "head")
+    assert "::error::head baseline" in str(exc.value)
 
 
 def test_mypy_counts_sees_a_call_outside_a_functions_contract(repo: Path) -> None:
@@ -181,7 +241,7 @@ def test_write_baseline_refuses_to_overwrite(repo: Path) -> None:
     target = repo / tq.BASELINE_REL
     assert tq.main(["--write-baseline"]) == 0
     written = json.loads(target.read_text(encoding="utf-8"))
-    assert written and all(k.startswith("tests/test_x.py\t") for k in written)
+    assert written and all(json.loads(k)[0] == "tests/test_x.py" for k in written)
     assert tq.main(["--write-baseline"]) == 1
 
 
@@ -200,20 +260,83 @@ def test_changed_tests_skips_behaviour_files_and_classes_pytest_does_not_collect
         "head",
     )
     changed = tq.changed_files(base, head)
-    assert tq.changed_tests(changed, base, head) == ["tests/test_h.py::TestOk::test_y"]
+    assert tq.changed_tests(changed, base, head) == (["tests/test_h.py::TestOk::test_y"], [])
+    assert tq.changed_tests(changed, base, head, behaviour=True) == (
+        ["tests/behaviour/test_p.py::test_a", "tests/behaviour/test_p.py::test_b"],
+        [],
+    )
 
 
-def test_changed_tests_ignores_a_file_with_a_syntax_error(repo: Path) -> None:
+def test_changed_tests_reports_a_file_with_a_syntax_error(repo: Path) -> None:
     base = commit(repo, {"tests/test_x.py": BODY}, "base")
     head = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "head")
-    assert tq.changed_tests(tq.changed_files(base, head), base, head) == []
+    ids, failures = tq.changed_tests(tq.changed_files(base, head), base, head)
+    assert ids == [] and len(failures) == 1 and "cannot parse" in failures[0]
+
+
+def test_a_broken_old_file_makes_every_test_new(repo: Path) -> None:
+    base = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "base")
+    head = commit(repo, {"tests/test_x.py": BODY}, "head")
+    assert tq.changed_tests(tq.changed_files(base, head), base, head)[0] == [
+        "tests/test_x.py::test_a",
+        "tests/test_x.py::test_b",
+    ]
+
+
+def test_changed_files_reads_quoted_and_tabbed_names_and_a_rename(repo: Path) -> None:
+    base = commit(repo, {"tests/test_old.py": BODY, "tests/test_a.py": BODY}, "base")
+    git(repo, "mv", "tests/test_old.py", "tests/test_café.py")
+    head = commit(
+        repo,
+        {
+            "tests/test_a.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n",
+            "tests/test_t\tab.py": BODY,
+        },
+        "head",
+    )
+    changed = tq.changed_files(base, head)
+    assert changed == {
+        "tests/test_café.py": "tests/test_old.py",
+        "tests/test_a.py": "tests/test_a.py",
+        "tests/test_t\tab.py": None,
+    }
+    ids, failures = tq.changed_tests(changed, base, head)
+    assert failures == [] and "tests/test_t\tab.py::test_a" in ids
+
+
+def test_test_sources_read_a_bom_and_a_coding_declaration() -> None:
+    assert set(tq.test_sources(b"\xef\xbb\xbf" + BODY.encode())) == {"test_a", "test_b"}
+    latin = "# -*- coding: latin-1 -*-\ndef test_é() -> None:\n    assert 1\n".encode("latin-1")
+    assert set(tq.test_sources(latin)) == {"test_é"}
+
+
+def test_test_sources_reach_tests_under_if_try_and_with() -> None:
+    src = (
+        "import sys\n"
+        "if sys.platform == 'linux':\n    def test_a() -> None:\n        assert 1\n"
+        "else:\n    def test_a() -> None:\n        assert 2\n"
+        "try:\n    pass\nexcept ImportError:\n    def test_b() -> None:\n        assert 1\n"
+        "with open(__file__):\n    def test_c() -> None:\n        assert 1\n"
+        "class TestK:\n    if True:\n        def test_d(self) -> None:\n            assert 1\n"
+    )
+    out = tq.test_sources(src.encode())
+    assert set(out) == {"test_a", "test_b", "test_c", "TestK::test_d"}
+    assert out["test_a"].count("FunctionDef") == 2
+
+
+def test_a_test_under_a_platform_if_is_selected(repo: Path) -> None:
+    base = commit(repo, {"tests/test_x.py": BODY}, "base")
+    cond = BODY + "\n\nif True:\n\n    def test_p() -> None:\n        assert 1\n"
+    head = commit(repo, {"tests/test_x.py": cond}, "head")
+    ids, _ = tq.changed_tests(tq.changed_files(base, head), base, head)
+    assert ids == ["tests/test_x.py::test_p"]
 
 
 def test_main_uses_the_base_baseline_and_rejects_a_head_baseline_that_grows(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     typed = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
-    entry = json.dumps({"tests/test_x.py\tdummy": 1})
+    entry = json.dumps({json.dumps(["tests/test_x.py", MSG]): 1})
     base = commit(repo, {"tests/test_x.py": typed, tq.BASELINE_REL: entry}, "base")
     same = commit(
         repo, {"tests/test_x.py": typed + "\n\ndef test_b() -> None:\n    assert 1\n"}, "same"
@@ -222,7 +345,10 @@ def test_main_uses_the_base_baseline_and_rejects_a_head_baseline_that_grows(
     worse = typed + "\n\ndef test_c() -> None:\n    f(2)\n"
     own = commit(
         repo,
-        {"tests/test_x.py": worse, tq.BASELINE_REL: json.dumps({"tests/test_x.py\tdummy": 5})},
+        {
+            "tests/test_x.py": worse,
+            tq.BASELINE_REL: json.dumps({json.dumps(["tests/test_x.py", MSG]): 5}),
+        },
         "own allowance",
     )
     assert tq.main(["--base", base, "--head", own]) == 1
@@ -238,6 +364,50 @@ def test_mypy_output_with_column_numbers_configured_is_still_read(repo: Path) ->
     bad = "def f(x: str) -> str:\n    return x\n\n\nf(1)\n"
     (repo / "tests" / "test_c.py").write_text(bad, encoding="utf-8")
     assert sum(tq.mypy_counts(["tests/test_c.py"]).values()) == 1
+
+
+def test_flake_guard_needs_a_pass_for_every_selected_case(repo: Path) -> None:
+    """F3: one passing and one skipped case is not two passes."""
+    (repo / "tests").mkdir()
+    body = (
+        "import pytest\n\n\ndef test_p() -> None:\n    assert 1\n\n\n"
+        "@pytest.mark.skip(reason='elsewhere')\ndef test_s() -> None:\n    assert 1\n\n\n"
+        "@pytest.mark.parametrize('n', [1, 2])\ndef test_m(n: int) -> None:\n    assert n\n"
+    )
+    (repo / "tests" / "test_s.py").write_text(body, encoding="utf-8")
+    assert tq.flake_failures(["tests/test_s.py::test_p", "tests/test_s.py::test_m"]) == []
+    failures = tq.flake_failures(["tests/test_s.py::test_p", "tests/test_s.py::test_s"])
+    assert len(failures) == 1 and "test_s.py::test_s" in failures[0] and "run 1 of 3" in failures[0]
+
+
+def test_selected_passed_names_ids_without_a_pass() -> None:
+    out = (
+        "PASSED tests/a.py::test_x[1]\nSKIPPED [1] tests/a.py:3: why\n"
+        "PASSED tests/a.py::T::test_y\n"
+    )
+    assert tq.selected_passed(["tests/a.py::test_x", "tests/a.py::T::test_y"], out) == []
+    assert tq.selected_passed(["tests/a.py::test_xx", "tests/a.py::test_z"], out) == [
+        "tests/a.py::test_xx",
+        "tests/a.py::test_z",
+    ]
+
+
+def test_behaviour_mode_runs_only_the_flake_guard_over_behaviour_tests(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F4: the PPE's tests get their three runs where the PPE is. Here the marker is applied
+    to a stand-in test; the real run is the `ppe` job."""
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["behaviour: x"]\n', encoding="utf-8"
+    )
+    base = commit(repo, {"tests/test_x.py": BODY}, "base")
+    marked = "import pytest\n\n\n@pytest.mark.behaviour\ndef test_b1() -> None:\n    assert 1\n"
+    head = commit(repo, {"tests/behaviour/test_p.py": marked, "tests/test_y.py": BODY}, "head")
+    assert tq.main(["--base", base, "--head", head, "--behaviour"]) == 0
+    assert "1 selected" in capsys.readouterr().out
+    unmarked = marked.replace("@pytest.mark.behaviour\n", "")
+    head2 = commit(repo, {"tests/behaviour/test_p.py": unmarked}, "head2")
+    assert tq.main(["--base", base, "--head", head2, "--behaviour"]) == 1
 
 
 def test_flake_guard_reports_a_hung_run(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -5,12 +5,17 @@ Over the Python test files a pull request adds, edits or renames:
 
 1. `mypy` (the repo's pinned version and `[tool.mypy]` config) runs on those files. An error
    passes only if the base commit's baseline `tools/ci/test_quality_types_baseline.json` holds
-   it at that count or higher. The baseline is read at the merge base, so a change can't add to
-   its own allowance, and a head baseline that gains an entry or a count fails.
-2. Each test function the change adds or whose code it changes passes three runs in a row with
-   `CI=true`, on the unmutated code.
+   that diagnostic for the file (under its old path, for a rename) at that count or higher. The
+   baseline is read at the merge base, so a change can't add to its own allowance; a head
+   baseline may not gain an entry or a count, must match what mypy reports for each changed
+   file (a fixed error leaves the baseline, a renamed file's entries move with it), and is
+   validated.
+2. Each test function the change adds or whose code it changes (in a module-level `if`, `try`
+   or `with` too) passes three runs in a row with `CI=true`, on the unmutated code: every
+   selected case must report PASSED in every run, so a skip proves nothing. `--behaviour` runs
+   the same guard over the changed `tests/behaviour/` tests, for the `ppe` job.
 
-    python3 tools/ci/test_quality_types.py --base <sha> --head <sha>
+    python3 tools/ci/test_quality_types.py --base <sha> --head <sha> [--behaviour]
     python3 tools/ci/test_quality_types.py --write-baseline     # the rollout; refuses to overwrite
 """
 
@@ -30,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "tools/ci/test_quality_types_baseline.json"
 RUNS = 3
 RUN_TIMEOUT = 240
-RUN_TIMEOUT = 240
+PASSED_RE = re.compile(r"^PASSED (?P<node>\S.*)$", re.MULTILINE)
 ERROR_RE = re.compile(r"^(?P<path>[^:\n]+):\d+: error: (?P<message>.*)$")
 
 
@@ -60,17 +65,33 @@ def is_test_file(path: str) -> bool:
     return path.startswith("tests/") and path.endswith(".py")
 
 
+def git_blob(rev: str, path: str) -> bytes | None:
+    """The file's bytes at a commit (undecoded: Python source declares its own encoding)."""
+    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT)
+    return r.stdout if r.returncode == 0 else None
+
+
 def changed_files(base: str, head: str) -> dict[str, str | None]:
     """New path -> old path (None for an added file), for each test file added, edited or
-    renamed between base and head."""
+    renamed between base and head. NUL-delimited, so a name with a quote, a tab or non-ASCII
+    characters comes through as it is."""
+    fields = git("diff", "--name-status", "-z", "-M", "--no-color", f"{base}...{head}").split("\0")
     out: dict[str, str | None] = {}
-    for line in git("diff", "--name-status", "-M", "--no-color", f"{base}...{head}").splitlines():
-        fields = line.split("\t")
-        status = fields[0]
-        if status[0] in "AM" and is_test_file(fields[1]):
-            out[fields[1]] = fields[1] if status[0] == "M" else None
-        elif status[0] == "R" and is_test_file(fields[2]):
-            out[fields[2]] = fields[1]
+    i = 0
+    while i < len(fields) and fields[i]:
+        status = fields[i][0]
+        if status in "RC":
+            old, new = fields[i + 1], fields[i + 2]
+            i += 3
+            if status == "R" and is_test_file(new):
+                out[new] = old
+            elif status == "C" and is_test_file(new):
+                out[new] = None
+            continue
+        path = fields[i + 1]
+        i += 2
+        if status in "AM" and is_test_file(path):
+            out[path] = path if status == "M" else None
     return out
 
 
@@ -109,65 +130,105 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
     return counts
 
 
-def encode(counts: Counter[tuple[str, str]]) -> dict[str, int]:
-    return {f"{p}\t{m}": n for (p, m), n in sorted(counts.items())}
+Diagnostics = Counter[tuple[str, str]]
 
 
-def decode(data: dict[str, int]) -> Counter[tuple[str, str]]:
-    out: Counter[tuple[str, str]] = Counter()
+def encode(counts: Diagnostics) -> dict[str, int]:
+    return {json.dumps([p, m]): n for (p, m), n in sorted(counts.items())}
+
+
+def decode(data: object, label: str) -> Diagnostics:
+    """A baseline's counts, or a stop with a clear error if it is malformed: a JSON object of
+    `[path, message]` keys with positive integer counts."""
+    if not isinstance(data, dict):
+        raise SystemExit(f"::error::{label} baseline is not a JSON object")
+    out: Diagnostics = Counter()
     for k, n in data.items():
-        path, _, message = k.partition("\t")
-        out[(path, message)] = n
+        try:
+            key = json.loads(k)
+        except ValueError:
+            key = None
+        if not (isinstance(key, list) and len(key) == 2 and all(isinstance(x, str) for x in key)):
+            raise SystemExit(
+                f"::error::{label} baseline has a key that is not [path, message]: {k!r}"
+            )
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise SystemExit(f"::error::{label} baseline count for {k!r} is not a positive integer")
+        out[(key[0], key[1])] = n
     return out
 
 
-def baseline_at(rev: str) -> dict[str, int] | None:
+def baseline_at(rev: str, label: str) -> Diagnostics | None:
     """The baseline at a commit; None if that commit has none (the rollout)."""
-    r = run(["git", "show", f"{rev}:{BASELINE_REL}"])
-    return json.loads(r.stdout) if r.returncode == 0 else None
-
-
-def per_file(counts: Counter[tuple[str, str]]) -> Counter[str]:
-    total: Counter[str] = Counter()
-    for (path, _), n in counts.items():
-        total[path] += n
-    return total
+    blob = git_blob(rev, BASELINE_REL)
+    if blob is None:
+        return None
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        raise SystemExit(f"::error::{label} baseline is not valid JSON") from None
+    return decode(data, label)
 
 
 def type_failures(
-    changed: dict[str, str | None], found: Counter[tuple[str, str]], base: dict[str, int]
+    changed: dict[str, str | None], found: Diagnostics, base: Diagnostics
 ) -> list[str]:
-    """A changed file may have no more errors than the base baseline holds for it (under the
-    old path of a renamed file; none for an added file). The total, not each message, so a mypy
-    or source change that rewords an inherited error doesn't turn it into a new one."""
-    allowed = per_file(decode(base))
+    """Each diagnostic in a changed file needs a base-baseline entry for that same message,
+    under the old path of a renamed file (none for an added file), at that count or higher."""
     failures: list[str] = []
-    for path, n in sorted(per_file(found).items()):
+    for (path, message), n in sorted(found.items()):
         old = changed[path]
-        over = n - (allowed.get(old, 0) if old else 0)
+        over = n - (base[(old, message)] if old else 0)
         if over > 0:
-            first = next(m for (p, m) in sorted(found) if p == path)
             failures.append(
-                f"::error file={path}::mypy: {over} more error(s) than the baseline; first: {first}"
+                f"::error file={path}::mypy: {over} more than the baseline of: {message}"
             )
     return failures
 
 
-def baseline_growth(head: dict[str, int], base: dict[str, int] | None) -> list[str]:
-    """Files whose total in a head baseline exceeds the base's total for that file; none when
-    the base has none (the rollout). Entries may be re-worded or moved, never grow in total."""
+def baseline_growth(
+    head: Diagnostics, base: Diagnostics | None, renames: dict[str, str | None]
+) -> list[str]:
+    """Head baseline entries that exceed the base's for the same diagnostic (a renamed file's
+    entries are measured against its old path); nothing when the base has none (the rollout)."""
     if base is None:
         return []
-    allowed = per_file(decode(base))
-    return [
-        f"::error::baseline entry grew: {path} ({allowed.get(path, 0)} -> {n})"
-        for path, n in sorted(per_file(decode(head)).items())
-        if n > allowed.get(path, 0)
-    ]
+    failures = []
+    for (path, message), n in sorted(head.items()):
+        allowed = base[(renames.get(path) or path, message)]
+        if n > allowed:
+            failures.append(f"::error::baseline entry grew: {path}: {message} ({allowed} -> {n})")
+    return failures
 
 
-def test_sources(source: str) -> dict[str, str]:
-    """Qualified name -> a line-number-free dump, for each test function in a module."""
+def stale_baseline(
+    changed: dict[str, str | None], found: Diagnostics, head: Diagnostics
+) -> list[str]:
+    """For each changed file, the head baseline must hold exactly what mypy reports now: a fixed
+    error leaves the baseline (or it would pass again if the error came back), and a renamed
+    file's entries move to the new path."""
+    failures = []
+    for path, old in sorted(changed.items()):
+        have = Counter({k: n for k, n in head.items() if k[0] == path})
+        want = Counter({k: n for k, n in found.items() if k[0] == path})
+        if have != want:
+            failures.append(
+                f"::error file={path}::baseline out of date: update its entries in {BASELINE_REL} "
+                f"to what mypy reports now ({sum(want.values())}, not {sum(have.values())})"
+            )
+        if old and old != path and any(k[0] == old for k in head):
+            failures.append(
+                f"::error file={old}::baseline still has entries for the renamed path {old}; "
+                f"move them to {path}"
+            )
+    return failures
+
+
+def test_sources(source: bytes) -> dict[str, str]:
+    """Qualified name -> a line-number-free dump, for each test function in a module, as pytest
+    collects them: also inside a module-level or class-level `if`, `try` or `with`. A name
+    defined in several branches joins their dumps. `source` is bytes, so Python's own rules for
+    a BOM and a coding declaration apply."""
     out: dict[str, str] = {}
 
     def walk(body: list[ast.stmt], prefix: str) -> None:
@@ -175,36 +236,70 @@ def test_sources(source: str) -> dict[str, str]:
             if isinstance(node, ast.ClassDef):
                 if node.name.startswith("Test"):
                     walk(node.body, f"{prefix}{node.name}::")
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
-                "test"
-            ):
-                out[f"{prefix}{node.name}"] = ast.dump(node)
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                if node.name.startswith("test"):
+                    key = f"{prefix}{node.name}"
+                    out[key] = out.get(key, "") + ast.dump(node)
+            elif isinstance(node, ast.If):
+                walk(node.body, prefix)
+                walk(node.orelse, prefix)
+            elif isinstance(node, ast.Try | ast.TryStar):
+                walk(node.body, prefix)
+                for handler in node.handlers:
+                    walk(handler.body, prefix)
+                walk(node.orelse, prefix)
+                walk(node.finalbody, prefix)
+            elif isinstance(node, ast.With | ast.AsyncWith):
+                walk(node.body, prefix)
 
     walk(ast.parse(source).body, "")
     return out
 
 
-def changed_tests(changed: dict[str, str | None], base: str, head: str) -> list[str]:
-    """pytest node ids of the tests the change adds or whose code it changes."""
+def changed_tests(
+    changed: dict[str, str | None], base: str, head: str, behaviour: bool = False
+) -> tuple[list[str], list[str]]:
+    """(pytest node ids of the tests the change adds or whose code it changes, failures). The
+    `tests/behaviour/` files are the PPE's: selected only with `behaviour`."""
     ids: list[str] = []
+    failures: list[str] = []
     for path, old in sorted(changed.items()):
-        if path.startswith("tests/behaviour/"):
-            continue  # black-box PPE tests: the ppe job runs them, not this guard
+        if path.startswith("tests/behaviour/") != behaviour:
+            continue
+        new_blob = git_blob(head, path)
+        if new_blob is None:
+            failures.append(f"::error file={path}::not readable at {head}")
+            continue
         try:
-            new_tests = test_sources(git("show", f"{head}:{path}"))
-            old_tests = test_sources(git("show", f"{base}:{old}")) if old else {}
-        except SyntaxError:
-            continue  # mypy reports the syntax error
+            new_tests = test_sources(new_blob)
+        except (SyntaxError, ValueError) as exc:
+            failures.append(f"::error file={path}::cannot parse the test file: {exc}")
+            continue
+        old_tests: dict[str, str] = {}
+        old_blob = git_blob(base, old) if old else None
+        if old_blob is not None:
+            try:
+                old_tests = test_sources(old_blob)
+            except (SyntaxError, ValueError):
+                old_tests = {}  # the old file didn't parse: every test counts as new
         for name, dump in new_tests.items():
             if old_tests.get(name) != dump:
                 ids.append(f"{path}::{name}")
-    return ids
+    return ids, failures
 
 
-def flake_failures(ids: list[str]) -> list[str]:
+def selected_passed(ids: list[str], output: str) -> list[str]:
+    """The ids with no PASSED case in pytest's `-rA` report (a skipped, deselected or
+    not-collected case has none; a parametrised test is `id[...]`)."""
+    passed = {m["node"] for m in PASSED_RE.finditer(output)}
+    return [i for i in ids if not any(node == i or node.startswith(f"{i}[") for node in passed)]
+
+
+def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
     if not ids:
         return []
     env = {**os.environ, "CI": "true"}
+    marker = "behaviour" if behaviour else "not behaviour"
     for n in range(1, RUNS + 1):
         try:
             r = run(
@@ -213,10 +308,11 @@ def flake_failures(ids: list[str]) -> list[str]:
                     "-m",
                     "pytest",
                     "-m",
-                    "not behaviour",
+                    marker,
                     "-p",
                     "no:cacheprovider",
                     "-q",
+                    "-rA",
                     *ids,
                 ],
                 env=env,
@@ -224,10 +320,14 @@ def flake_failures(ids: list[str]) -> list[str]:
             )
         except subprocess.TimeoutExpired:
             return [f"::error::flake guard: run {n} of {RUNS} hung for {RUN_TIMEOUT} s"]
+        tail = f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
         if r.returncode:
+            return [f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n{tail}"]
+        missing = selected_passed(ids, r.stdout)
+        if missing:
             return [
-                f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n"
-                f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
+                f"::error::flake guard: run {n} of {RUNS} has no passing result for "
+                f"{', '.join(missing)} (skipped, deselected or not collected)\n{tail}"
             ]
     return []
 
@@ -248,6 +348,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base")
     ap.add_argument("--head")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument(
+        "--behaviour", action="store_true", help="only the flake guard, over tests/behaviour"
+    )
     args = ap.parse_args(argv)
     if args.write_baseline:
         return write_baseline()
@@ -255,15 +358,23 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--base and --head are required")
     base_sha = git("merge-base", args.base, args.head).strip()
     changed = changed_files(base_sha, args.head)
-    base = baseline_at(base_sha)
-    failures = type_failures(changed, mypy_counts(sorted(changed)), base or {})
-    head_file = ROOT / BASELINE_REL
-    head_baseline = json.loads(head_file.read_text()) if head_file.exists() else {}
-    failures += baseline_growth(head_baseline, base)
-    failures += flake_failures(changed_tests(changed, base_sha, args.head))
+    failures: list[str] = []
+    if not args.behaviour:
+        base = baseline_at(base_sha, "base")
+        head_baseline = baseline_at(args.head, "head") or Counter()
+        found = mypy_counts(sorted(changed))
+        failures += type_failures(changed, found, base or Counter())
+        failures += baseline_growth(head_baseline, base, {p: o for p, o in changed.items() if o})
+        failures += stale_baseline(changed, found, head_baseline)
+    ids, parse_failures = changed_tests(changed, base_sha, args.head, args.behaviour)
+    failures += parse_failures
+    failures += flake_failures(ids, args.behaviour)
     for f in failures:
         print(f)
-    print(f"test-quality part 2: {len(changed)} changed test file(s), {len(failures)} failure(s)")
+    print(
+        f"test-quality part 2: {len(changed)} changed test file(s), {len(ids)} selected test(s), "
+        f"{len(failures)} failure(s)"
+    )
     return 1 if failures else 0
 
 
