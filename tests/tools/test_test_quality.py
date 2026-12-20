@@ -107,7 +107,7 @@ def test_findings_skip_marked_lines_and_report_bare_ones():
         '    assert c == "a third thing"\n'
     )
     counts, errors = tq.findings("t.py", src)
-    expected = ['t.py::W1::assert c == "a third thing"']
+    expected = ['t.py::W1::[test_a] assert c == "a third thing"']
     assert list(counts) == expected
     assert len(errors) == 1
 
@@ -115,19 +115,34 @@ def test_findings_skip_marked_lines_and_report_bare_ones():
 def test_the_baseline_allows_existing_findings_and_fails_new_ones(tmp_path, monkeypatch):
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     (tmp_path / "t.py").write_text(WORDING_EQ + "\n" + WORDING_EQ.replace("test_a", "test_b"))
-    k = 'assert msg == "the thing went wrong"'
-    base = {f"t.py::W1::{k}": 2}
+    k = '[test_a] assert msg == "the thing went wrong"'
+    b = '[test_b] assert msg == "the thing went wrong"'
+    base = {f"t.py::W1::{k}": 1, f"t.py::W1::{b}": 1}
     assert tq.check(["t.py"], {}, base) == []
     assert len(tq.check(["t.py"], {}, {f"t.py::W1::{k}": 1})) == 1
-    assert len(tq.check(["t.py"], {}, {})) == 1
+    assert len(tq.check(["t.py"], {}, {})) == 2
 
 
-def test_the_committed_baseline_is_exactly_todays_findings():
-    total = tq.scan_tree()
-    assert json.loads(tq.BASELINE.read_text()) == dict(total)
+def test_the_committed_baseline_matches_the_tree_allowing_what_the_code_excuses():
+    """#391 F8: the same comparison the PR check makes. The baseline holds every finding the
+    tree has without added code, and a `match=` the code excuses may be absent from it."""
     baseline = json.loads(tq.BASELINE.read_text())
-    assert tq.snapshot_drift(baseline, total, tq.scan_tree(tq.code_text())) == []
-    assert tq.check(tq.test_files(), {}, baseline) == []
+    assert tq.tree_drift(baseline) == []
+
+
+def test_a_valid_exemption_absent_from_the_baseline_passes_the_whole_gate(tmp_path, monkeypatch):
+    """#391 F8: a `match=` the added code excuses is neither a drift nor a PR-check error."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    (tmp_path / "pkg/m.py").write_text('raise ValueError("bad value")\n')
+    (tmp_path / "tests/t.py").write_text("from pkg import m\n" + MATCH)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "x")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.tree_drift({}) == []  # excused by the code: no baseline entry needed
+    assert tq.tree_drift({"tests/t.py::W1::[test_a] gone": 1}) != []  # a stale entry is drift
 
 
 def test_the_snapshot_allows_a_match_the_code_excuses_but_not_a_stale_entry():
@@ -231,7 +246,7 @@ def test_a_renamed_and_edited_file_is_checked_under_its_old_baseline(tmp_path, m
     head = git(tmp_path, "rev-parse", "HEAD")
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     assert tq.changed_tests(base, head) == {"tests/new_test.py": "tests/old_test.py"}
-    key = 'tests/old_test.py::W1::assert msg == "the thing went wrong"'
+    key = 'tests/old_test.py::W1::[test_a] assert msg == "the thing went wrong"'
     errors = tq.check(tq.changed_tests(base, head), {}, {key: 1})
     assert len(errors) == 1 and "bad value" in errors[0]
 
@@ -258,7 +273,7 @@ def test_all_lists_and_write_baseline_writes_the_findings(tmp_path, monkeypatch,
     assert capsys.readouterr().out.startswith("1 tests/t.py::W1::")
     assert tq.main(["--write-baseline"]) == 0
     written = list(json.loads((tmp_path / "b.json").read_text()))
-    expected = ['tests/t.py::W1::assert msg == "the thing went wrong"']
+    expected = ['tests/t.py::W1::[test_a] assert msg == "the thing went wrong"']
     assert written == expected
 
 
@@ -283,7 +298,21 @@ def test_wording_matches_only_the_code_the_test_names(tmp_path, monkeypatch):
     assert tq.added_for("from pkg.other import f\n", added) == want
     assert tq.added_for("def test_a():\n    patch('pkg.other.f')\n", added) == want
     init = {"pkg/sub/__init__.py": "x = 'init'"}
-    assert tq.added_for("import sub\n", init) == "x = 'init'"
+    (tmp_path / "pkg" / "sub").mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "sub" / "__init__.py").write_text("")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    assert tq.added_for("import pkg.sub\n", init) == "x = 'init'"
+    assert tq.added_for("import sub\n", init) == ""  # `sub` is not a top-level module here
+
+
+def test_a_partial_module_path_does_not_name_a_file(tmp_path, monkeypatch):
+    """#391 F1: `first.mod` is not `second/first.py`; only the whole module path names a file."""
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    added = {"second/first.py": "raise E('invalid fixture')"}
+    assert tq.added_for("import first.mod\nfirst.mod.read()\n", added) == ""
+    assert tq.added_for("import second.first\n", added) != ""
+    assert tq.added_for("import first\n", added) == ""
 
 
 def test_a_mention_of_a_files_name_does_not_name_the_file():
@@ -378,7 +407,7 @@ def test_a_rename_must_carry_its_baseline_entries_with_it(tmp_path, monkeypatch)
     git(tmp_path, "commit", "-qam", "rename")
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
-    line = 'assert msg == "the thing went wrong"'
+    line = '[test_a] assert msg == "the thing went wrong"'
     old_base = {f"tests/old_test.py::W1::{line}": 1}
     assert tq.check(paths, {}, old_base, {}) != []
     moved = {f"tests/new_test.py::W1::{line}": 1}
@@ -409,7 +438,7 @@ def test_a_line_separator_in_a_string_does_not_shift_finding_lines():
     src = 'x = "a\u2028b"\ndef test_a():\n    assert a == "the thing went wrong"\n'
     counts, _ = tq.findings("t.py", src)
     want = [
-        't.py::W1::assert a == "the thing went wrong"'
+        't.py::W1::[test_a] assert a == "the thing went wrong"'
     ]  # quality-ok: source text, not a message #325
     assert list(counts) == want
 
@@ -436,7 +465,7 @@ def test_a_rename_cannot_grow_its_allowance(tmp_path, monkeypatch):
     git(tmp_path, "commit", "-qam", "rename")
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     paths = tq.changed_tests(base, git(tmp_path, "rev-parse", "HEAD"))
-    line = 'assert msg == "the thing went wrong"'
+    line = '[test_a] assert msg == "the thing went wrong"'
     grown = {f"tests/new_test.py::W1::{line}": 5}
     old_base = {f"tests/old_test.py::W1::{line}": 1}
     assert tq.check(paths, {}, old_base, grown) != []
@@ -446,7 +475,7 @@ def test_main_reads_the_baseline_at_the_merge_base_and_the_head_baseline(tmp_pat
     base = make_repo(tmp_path)
     monkeypatch.setattr(tq, "ROOT", tmp_path)
     monkeypatch.setattr(tq, "BASELINE", tmp_path / "tools/ci/test_quality_baseline.json")
-    line = 'assert msg == "the thing went wrong"'
+    line = '[test_a] assert msg == "the thing went wrong"'
     (tmp_path / "tools/ci/test_quality_baseline.json").write_text(
         json.dumps({f"tests/old_test.py::W1::{line}": 1})
     )
@@ -546,3 +575,105 @@ def test_the_command_reads_the_head_commit_not_the_checkout(tmp_path, monkeypatc
 def test_the_baseline_path_is_resolved_like_the_root():
     assert tq.BASELINE == tq.BASELINE.resolve()
     assert tq.BASELINE.relative_to(tq.ROOT).as_posix() == "tools/ci/test_quality_baseline.json"
+
+
+def test_an_inline_comment_is_not_added_code(tmp_path, monkeypatch):
+    """#391 F2: `def read():  # invalid fixture` adds no wording a test can assert on."""
+    base = make_repo(tmp_path)
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/m.py").write_text(
+        "def read():  # invalid fixture\n    return 'a # b'  # trailing\n# whole line\n"
+    )
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "code")
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    added = tq.added_code(base, git(tmp_path, "rev-parse", "HEAD"))
+    want = {"pkg/m.py": "def read():  \n    return 'a # b'  "}  # quality-ok: source text #325
+    assert added == want
+    assert rules(raises_with("invalid fixture"), added["pkg/m.py"]) == ["W1"]
+    string = "def read():\n    raise E('invalid fixture')  # why\n"
+    assert (
+        rules(raises_with("invalid fixture"), tq._code_only(string, {2: string.split("\n")[1]})[0])
+        == []
+    )
+
+
+def test_a_shadowing_parameter_hides_an_outer_alias():
+    """#391 F3."""
+    head = "from pytest import raises as check\n"
+    shadowed = head + "def test_client(check):\n    check(match='predicate')\n"
+    assert rules(shadowed) == []
+    local = head + "def test_client():\n    check = make()\n    check(match='predicate')\n"
+    assert rules(local) == []
+    genuine = head + "def test_a():\n    with check(E, match='some detail'):\n        f()\n"
+    assert rules(genuine) == ["W1"]
+
+
+def test_only_the_mock_patch_api_is_a_private_patch():
+    """#391 F4: an HTTP client's `.patch("_route")` changes no attribute."""
+    assert rules('def test_c(client):\n    client.patch("_route")\n') == []
+    assert rules('def test_c(mock):\n    mock.patch("pkg._hidden")\n') == ["P1"]
+    assert rules('def test_c():\n    unittest.mock.patch("pkg._hidden")\n') == ["P1"]
+    assert rules('def test_c(client):\n    client.patch.object(o, "_x")\n') == []
+
+
+def test_a_chained_is_none_comparison_is_a_none_check():
+    """#391 F5."""
+    chain = "def helper(x, y):\n    if x is None is y:\n        raise ValueError()\n"
+    assert rules(chain) == ["S1"]
+    plain = "def helper(x, y):\n    if x is None:\n        raise ValueError()\n"
+    assert rules(plain) == ["S1"]
+    other = "def helper(x, y):\n    if x is y:\n        raise ValueError()\n"
+    assert rules(other) == []
+
+
+def test_the_baseline_is_created_once_and_afterwards_only_shrinks_or_moves(
+    tmp_path, monkeypatch, capsys
+):
+    """#391 F6: --write-baseline is the rollout; a refresh adds nothing."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/t.py").write_text(WORDING_EQ)
+    monkeypatch.setattr(tq, "ROOT", tmp_path)
+    monkeypatch.setattr(tq, "BASELINE", tmp_path / "b.json")
+    assert tq.main(["--write-baseline"]) == 0
+    assert tq.main(["--write-baseline"]) == 1  # now it exists: not a way to add allowances
+    assert "--refresh-baseline" in capsys.readouterr().out
+    k = 'tests/t.py::W1::[test_a] assert msg == "the thing went wrong"'
+    total = tq.Counter({k: 1, "tests/t.py::W1::[test_b] new": 1})
+    assert tq.refreshed({k: 3, "gone.py::W1::[x] y": 1}, total, {}) == {k: 1}  # shrunk; no new
+    moved = tq.Counter({k.replace("t.py", "u.py"): 1})
+    assert tq.refreshed({k: 1}, moved, {"tests/u.py": "tests/t.py"}) == {
+        k.replace("t.py", "u.py"): 1
+    }
+
+
+def test_a_head_baseline_may_not_grow_beyond_the_base():
+    base = {"tests/t.py::W1::[a] x": 1}
+    assert tq.baseline_growth(base, {"tests/t.py::W1::[a] x": 1}, {}) == []
+    assert tq.baseline_growth(base, {}, {}) == []
+    assert tq.baseline_growth(base, {"tests/t.py::W1::[a] x": 2}, {}) != []
+    assert tq.baseline_growth(base, {"tests/t.py::W1::[b] x": 1}, {}) != []
+    moved = {"tests/u.py::W1::[a] x": 1}
+    assert tq.baseline_growth(base, moved, {"tests/u.py": "tests/t.py"}) == []
+    assert tq.baseline_growth({}, {"anything::W1::[a] x": 5}, {}) == []  # the rollout
+
+
+def test_a_finding_moved_to_another_test_is_a_new_finding():
+    """#391 F9: the same assertion in test_b cannot borrow test_a's allowance."""
+    old = "def test_a():\n    assert result == 'invalid fixture'\n\ndef test_b():\n    pass\n"
+    new = "def test_a():\n    pass\n\ndef test_b():\n    assert result == 'invalid fixture'\n"
+    before, _ = tq.findings("t.py", old)
+    after, _ = tq.findings("t.py", new)
+    assert set(before) != set(after)
+    assert next(iter(after)).endswith("[test_b] assert result == 'invalid fixture'")
+
+
+def test_a_changed_private_target_on_a_continuation_line_changes_the_key():
+    """#391 F10."""
+    call = (
+        "def test_a(monkeypatch):\n    monkeypatch.setattr(\n"
+        "        obj,\n        {!r},\n        1,\n    )\n"
+    )
+    old, _ = tq.findings("t.py", call.format("_before"))
+    new, _ = tq.findings("t.py", call.format("_after"))
+    assert set(old) != set(new)

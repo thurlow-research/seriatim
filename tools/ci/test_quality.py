@@ -3,7 +3,9 @@
 
     test_quality.py --base <sha> --head <sha>     check the test files the change adds or edits
     test_quality.py --all                         list every finding in tests/ (no baseline)
-    test_quality.py --write-baseline              rewrite the committed baseline from tests/
+    test_quality.py --write-baseline              create the baseline from tests/ (the rollout)
+    test_quality.py --refresh-baseline --base <sha> --head <sha>
+                                                  shrink it, or follow a rename; never grow it
 
 A test can kill a mutant and still be a poor test. This screen flags the four shapes that
 the 2026-12-15/16 mutant-killing trial found, over the Python test files a change adds or
@@ -50,6 +52,16 @@ def _name(node: ast.AST) -> str:
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
 
 
+def _dotted(node: ast.AST) -> str:
+    """`a.b.c` for a chain of attribute accesses on a name; "" for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        head = _dotted(node.value)
+        return f"{head}.{node.attr}" if head else ""
+    return ""
+
+
 def _private(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
@@ -75,7 +87,15 @@ def _private_target(call: ast.Call, patch_aliases: frozenset[str] | set[str] = f
     fn = _name(func)
 
     def is_patch(node: ast.AST) -> bool:
-        return _name(node) == "patch" or (isinstance(node, ast.Name) and node.id in patch_aliases)
+        """`patch`, an imported alias of it, or `mock.patch` / `unittest.mock.patch`: not any
+        object's `.patch` method (an HTTP client's `client.patch("_route")`)."""
+        if isinstance(node, ast.Name):
+            return node.id == "patch" or node.id in patch_aliases
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == "patch"
+            and _dotted(node.value) in ("mock", "unittest.mock")
+        )
 
     if is_patch(func):
         target = _str(_arg(call, 0, "target") or ast.Pass())
@@ -178,16 +198,19 @@ def _raises(body: list[ast.stmt]) -> bool:
 
 
 def _none_check(test: ast.expr) -> bool:
-    """`x is None` or `None is x`, alone or as one operand of an `and` (which still needs it)."""
+    """A test that needs an `x is None` link: `x is None` or `None is x`, anywhere in a
+    chained comparison (`x is None is y` needs both), alone or as one operand of an `and`."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return any(_none_check(v) for v in test.values)
-    return (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.Is)
+    if not isinstance(test, ast.Compare):
+        return False
+    operands = [test.left, *test.comparators]
+    return any(
+        isinstance(op, ast.Is)
         and any(
-            isinstance(s, ast.Constant) and s.value is None for s in (test.left, *test.comparators)
+            isinstance(o, ast.Constant) and o.value is None for o in (operands[i], operands[i + 1])
         )
+        for i, op in enumerate(test.ops)
     )
 
 
@@ -211,46 +234,72 @@ def _scope_aliases(scope: ast.AST) -> tuple[set[str], set[str]]:
     return raisers, patchers
 
 
-def _scan(source: str, added: str = "") -> list[tuple[int, str, int]]:
-    """(first line, rule, last line) findings for one test file's source. An alias binds only
-    in the scope that imports it, and only as a bare name: `client.check(...)` is not `check`."""
+def _bound(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The names a function binds itself: its parameters, and what its own body assigns,
+    imports or defines. They shadow an outer alias of the same name."""
+    a = fn.args
+    names = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x}
+    for n in _own_nodes(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names.add(n.id)
+        elif isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(n.name)
+        elif isinstance(n, ast.Import | ast.ImportFrom):
+            names.update((x.asname or x.name).split(".")[0] for x in n.names)
+    return names
+
+
+def _scan(source: str, added: str = "") -> list[tuple[int, str, int, str]]:
+    """(first line, rule, last line, owner) findings for one test file's source. The owner is
+    the test or helper (with its class) that holds the finding. An alias binds only in the
+    scope that imports it (a parameter or local of the same name hides it), and only as a bare
+    name: `client.check(...)` is not `check`."""
     tree = ast.parse(normalize(source))
-    found: list[tuple[int, str, int]] = []
-    stack: list[tuple[ast.AST, frozenset[str], frozenset[str]]] = [(tree, frozenset(), frozenset())]
+    found: list[tuple[int, str, int, str]] = []
+    stack: list[tuple[ast.AST, frozenset[str], frozenset[str], str]] = [
+        (tree, frozenset(), frozenset(), "")
+    ]
     while stack:
-        node, raisers, patchers = stack.pop()
+        node, raisers, patchers, owner = stack.pop()
         if isinstance(node, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef):
             r, p = _scope_aliases(node)
+            if not isinstance(node, ast.Module):
+                hidden = _bound(node)
+                raisers, patchers = raisers - hidden, patchers - hidden
             raisers, patchers = raisers | r, patchers | p
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            owner = f"{owner}.{node.name}" if owner else node.name
         for child in ast.iter_child_nodes(node):
-            stack.append((child, raisers, patchers))
+            stack.append((child, raisers, patchers, owner))
         if isinstance(node, ast.Call):
             if _private_target(node, patchers):
-                found.append((node.lineno, "P1", node.lineno))
+                found.append((node.lineno, "P1", node.end_lineno or node.lineno, owner))
             if _name(node.func) == "__new__":
-                found.append((node.lineno, "N1", node.lineno))
+                found.append((node.lineno, "N1", node.lineno, owner))
             is_raiser = _name(node.func) in ("raises", "warns") or (
                 isinstance(node.func, ast.Name) and node.func.id in raisers
             )
             for kw in node.keywords:
                 if kw.arg == "match" and is_raiser and not _match_ok(kw, added):
-                    found.append((kw.value.lineno, "W1", kw.value.end_lineno or kw.value.lineno))
+                    found.append(
+                        (kw.value.lineno, "W1", kw.value.end_lineno or kw.value.lineno, owner)
+                    )
         elif isinstance(node, ast.Assert):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare) and _wording(sub):
-                    found.append((sub.lineno, "W1", sub.end_lineno or sub.lineno))
+                    found.append((sub.lineno, "W1", sub.end_lineno or sub.lineno, owner))
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             if node.name.startswith("test_"):
                 continue
             for sub in _own_nodes(node):
                 if isinstance(sub, ast.If) and _none_check(sub.test) and _raises(sub.body):
-                    found.append((sub.lineno, "S1", sub.lineno))
+                    found.append((sub.lineno, "S1", sub.lineno, owner))
     return sorted(set(found))
 
 
 def scan(source: str, added: str = "") -> list[tuple[int, str]]:
     """Return (line, rule) findings for one test file's source."""
-    return [(line, rule) for line, rule, _ in _scan(source, added)]
+    return [(line, rule) for line, rule, _, _ in _scan(source, added)]
 
 
 def comments(source: str) -> dict[int, str]:
@@ -271,8 +320,10 @@ def mark_of(comment: str) -> str:
     return "ok" if VALID_MARKER_RE.match(m.group(1)) else "bare"
 
 
-def key(path: str, rule: str, line: str) -> str:
-    return f"{path}::{rule}::{line.strip()}"
+def key(path: str, rule: str, line: str, owner: str = "") -> str:
+    """`path::rule::[owner] source`: the owning test or helper is part of the key, so a finding
+    moved from one test to another is a new finding, not the old one's allowance."""
+    return f"{path}::{rule}::[{owner or '<module>'}] {line.strip()}"
 
 
 def findings(path: str, source: str, added: str = "") -> tuple[Counter[str], list[str]]:
@@ -286,12 +337,13 @@ def findings(path: str, source: str, added: str = "") -> tuple[Counter[str], lis
         for n, m in sorted(marks.items())
         if m == "bare"
     ]
-    for lineno, rule, end in _scan(source, added):
+    for lineno, rule, end, owner in _scan(source, added):
         if marks.get(lineno) in ("ok", "bare"):
             continue
         # A finding that spans lines is keyed on all of them, so changing its wording on a
         # continuation line changes the key (an unchanged first line must not keep it).
-        counts[key(path, rule, " ".join(ln.strip() for ln in lines[lineno - 1 : end]))] += 1
+        text = " ".join(ln.strip() for ln in lines[lineno - 1 : end])
+        counts[key(path, rule, text, owner)] += 1
     return counts, errors
 
 
@@ -322,27 +374,57 @@ def test_files() -> list[str]:
     return sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("*.py"))
 
 
-def added_code(base: str, head: str) -> dict[str, str]:
-    """File -> the lines the change adds to a Python file outside tests/ (the code under test).
-    Comment lines don't count: a comment is not code a test can assert on."""
+HUNK_NEW_RE = re.compile(r"^@@ -\S+ \+(\d+)")
+
+
+def _code_only(source: str, numbered: dict[int, str]) -> list[str]:
+    """The given lines of source (line number -> text) without comments: a whole-line comment
+    is dropped and an inline one is cut off, by the tokenizer, so a `#` inside a string stays.
+    A file that doesn't tokenize gives no evidence at all."""
+    try:
+        cut = {
+            tok.start[0]: tok.start[1]
+            for tok in tokenize.generate_tokens(io.StringIO(normalize(source)).readline)
+            if tok.type == tokenize.COMMENT
+        }
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return []
+    out = []
+    for n, text in sorted(numbered.items()):
+        kept = text[: cut[n]] if n in cut else text
+        if kept.strip():
+            out.append(kept)
+    return out
+
+
+def added_code(
+    base: str, head: str, source_at: Callable[[str], str] | None = None
+) -> dict[str, str]:
+    """File -> the lines the change adds to a Python file outside tests/ (the code under test),
+    as the head has them. Comments don't count, whole-line or inline: a comment is not code a
+    test can assert on. `source_at` reads a file at the head (default: `read_at(head, path)`)."""
     patch = git(
         "-c", "core.quotepath=false", "diff", "--no-color", "-U0", f"{base}...{head}",
         "--", "*.py", ":(exclude)tests",
     )  # fmt: skip
-    files: dict[str, list[str]] = {}
-    current: list[str] | None = None
+    files: dict[str, dict[int, str]] = {}
+    current: dict[int, str] | None = None
     in_hunk = False
+    line_no = 0
     for ln in patch.split("\n"):
         if ln.startswith("diff --git "):
             in_hunk, current = False, None
         elif not in_hunk and ln.startswith("+++ "):
-            current = files.setdefault(ln[4:].removeprefix("b/"), [])
+            current = files.setdefault(ln[4:].removeprefix("b/"), {})
         elif ln.startswith("@@"):
             in_hunk = True
+            m = HUNK_NEW_RE.match(ln)
+            line_no = int(m.group(1)) if m else 0
         elif in_hunk and current is not None and ln.startswith("+"):
-            if not ln[1:].lstrip().startswith("#"):
-                current.append(ln[1:])
-    return {f: "\n".join(lines) for f, lines in files.items()}
+            current[line_no] = ln[1:]
+            line_no += 1
+    reader = source_at or (lambda path: read_at(head, path))
+    return {f: "\n".join(_code_only(reader(f), numbered)) for f, numbered in files.items()}
 
 
 _DOTTED_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
@@ -367,22 +449,37 @@ def _references(source: str) -> set[tuple[str, ...]]:
     return refs
 
 
+def _module_paths(path: str) -> list[tuple[str, ...]]:
+    """The dotted module paths a file can be imported by: through its package directories
+    (each holding an `__init__.py`, so `node/seriatim_node/a.py` is `seriatim_node.a`), and
+    from the repository root (a namespace package, `pkg/mod.py` is `pkg.mod`). A package's
+    `__init__.py` is the package itself. Never a bare suffix: `second/first.py` is not `first`."""
+    p = Path(path)
+    own = [] if p.stem == "__init__" else [p.stem]
+    rooted = (*p.parent.parts, *own)
+    chain = list(own)
+    d = p.parent
+    packaged = False
+    while d.parts and (ROOT / d / "__init__.py").is_file():
+        chain.insert(0, d.name)
+        d = d.parent
+        packaged = True
+    found = [rooted]
+    if packaged:  # without a package directory the name `first` would need its dir on sys.path
+        found.insert(0, tuple(chain))
+    return [m for m in dict.fromkeys(found) if m]
+
+
 def added_for(source: str, added: dict[str, str]) -> str:
     """The added code of the files a test module names: what it imports and patches says
     which code it tests, so an added line elsewhere, or a mention of a file's name in a
     comment or an unrelated import, does not excuse its wording. A reference names a file
-    when its leading parts are the file's trailing module path (`pkg.mod.func` -> pkg/mod.py)."""
+    when it starts with one of the file's whole module paths (`pkg.mod.func` names pkg/mod.py;
+    `first.mod` does not name `second/first.py`)."""
     refs = _references(source)
     texts = []
     for path, text in added.items():
-        parts = list(Path(path).with_suffix("").parts)
-        if parts and parts[-1] == "__init__":
-            parts.pop()
-        if any(
-            tuple(parts[-k:]) == ref[:k]
-            for ref in refs
-            for k in range(1, min(len(ref), len(parts)) + 1)
-        ):
+        if any(ref[: len(m)] == m for m in _module_paths(path) for ref in refs):
             texts.append(text)
     return "\n".join(texts)
 
@@ -462,7 +559,7 @@ def check(
                 and not (baseline.get(k.replace(path, old, 1), 0) >= head_baseline.get(k, 0) >= n)
             ):
                 errors.append(
-                    f"{path}: {rule} moved from {old}: run test_quality.py --write-baseline "
+                    f"{path}: {rule} moved from {old}: run test_quality.py --refresh-baseline "
                     f"so the baseline carries exactly it: {text}"
                 )
     return errors
@@ -512,12 +609,53 @@ def snapshot_drift(
     return errors
 
 
+def baseline_growth(
+    base: dict[str, int], head: dict[str, int], renamed: dict[str, str]
+) -> list[str]:
+    """Entries the head's baseline has that the base's does not allow: a count above the
+    base's, or a new key that isn't the base's entry moved to the new path of a rename. With
+    no baseline at the base (the rollout that creates it) nothing is checked."""
+    if not base:
+        return []
+    errors = []
+    for k, n in sorted(head.items()):
+        path = k.split("::", 1)[0]
+        old = renamed.get(path, path)
+        if n > base.get(k.replace(path, old, 1), 0):
+            errors.append(f"the baseline gains {n} of {k!r}: it may only shrink or move")
+    return errors
+
+
+def refreshed(
+    existing: dict[str, int], total: Counter[str], renamed: dict[str, str]
+) -> dict[str, int]:
+    """An ordinary refresh of the baseline: each existing entry, at its count or the tree's
+    if that is lower, on the new path if its file was renamed; nothing new is added. An
+    allowance never grows outside the rollout."""
+    out: dict[str, int] = {}
+    moved = {old: new for new, old in renamed.items()}
+    for k, n in existing.items():
+        path = k.split("::", 1)[0]
+        new_key = k.replace(path, moved.get(path, path), 1)
+        have = min(n, total.get(new_key, 0))
+        if have:
+            out[new_key] = have
+    return dict(sorted(out.items()))
+
+
+def tree_drift(baseline: dict[str, int]) -> list[str]:
+    """How `baseline` differs from the tests as they are: the scan without added code must
+    match it exactly, except for findings the code in the tree excuses."""
+    return snapshot_drift(baseline, scan_tree(), scan_tree(code_text()))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base")
     ap.add_argument("--head")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--refresh-baseline", action="store_true")
     a = ap.parse_args(argv)
     if a.write_baseline or a.all:
         total = scan_tree()
@@ -525,21 +663,36 @@ def main(argv: list[str] | None = None) -> int:
             for k, n in sorted(total.items()):
                 print(f"{n} {k}")
             return 0
+        if BASELINE.exists():
+            print(
+                "::error::the baseline exists: --write-baseline is the rollout that creates it; "
+                "use --refresh-baseline --base <sha> --head <sha> to shrink it or follow a rename"
+            )
+            return 1
         BASELINE.write_text(json.dumps(dict(sorted(total.items())), indent=1) + "\n")
         print(f"wrote {len(total)} baseline entries")
         return 0
     if not (a.base and a.head and SHA_RE.fullmatch(a.base) and SHA_RE.fullmatch(a.head)):
         print("::error::--base and --head must be 40-character commit SHAs")
         return 1
+    renamed = {n: o for n, o in changed_tests(a.base, a.head).items() if n != o}
+    if a.refresh_baseline:
+        existing = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
+        new = refreshed(existing, scan_tree(), renamed)
+        BASELINE.write_text(json.dumps(new, indent=1) + "\n")
+        print(f"refreshed the baseline: {len(existing)} entries, {len(new)} kept")
+        return 0
     baseline = base_baseline(git("merge-base", a.base, a.head).strip())
     paths = changed_tests(a.base, a.head)
+    head_baseline = head_baseline_of(a.head)
     errors = check(
         paths,
         added_code(a.base, a.head),
         baseline,
-        head_baseline_of(a.head),
+        head_baseline,
         lambda p: read_at(a.head, p),
     )
+    errors += baseline_growth(baseline, head_baseline, renamed)
     print(f"test-quality: {len(paths)} changed test files, {len(errors)} findings")
     for e in errors:
         print(f"::error::{e}")

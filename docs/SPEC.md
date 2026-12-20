@@ -3733,21 +3733,30 @@ command output, and never just says "tests pass".
     `__new__`, and a helper stub that raises under an `is None` check in a function not
     itself named `test_*`. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
     marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
-    which holds today's findings, keyed by file, rule and source line, so the existing
-    tests aren't red; a new finding fails. The baseline is read from the base commit, so a
+    which holds today's findings, keyed by file, rule, the test or helper that holds the finding
+    and its source line, so the existing tests aren't red, and a finding moved to another
+    test is new; a new finding fails. The baseline is read from the base commit, so a
     change can't add to its own allowance. A file Git shows as renamed is judged under its
     old path's entries, and the change's own baseline must carry them to the new path
-    (`--write-baseline`): they may move, never grow. A rewrite Git shows as a delete and an
+    (`--refresh-baseline --base <sha> --head <sha>` writes exactly that: each entry at its
+    count or lower, moved to the renamed path, nothing added; `--write-baseline` is the
+    rollout that creates the file and refuses to run once it exists, and the check fails a
+    head baseline that gains an entry the base's does not allow): they may move, never grow. A rewrite Git shows as a delete and an
     add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
     `match=` is excused only by a plain, non-empty literal (optional `^`/`$` anchors and
     backslash-escaped punctuation; a dot, class, group, quantifier or an escape such as `\d`
-    makes it a regex, not a literal) that one non-comment line the change adds contains, in a
-    file the test refers to: one it imports, or names in a dotted string passed to a call such
-    as a patch target. A mention of a file's name in a comment or an unrelated import does not
-    refer to it. A finding that spans lines (a wording assert written over several lines) is
-    keyed on all its lines. An alias of `pytest.raises`, `warns` or `unittest.mock.patch`
-    counts as the original, as a bare name, in the scope that imports it. An `is None` check
-    joined by `and` still guards a raise. The command reads each test file from the `--head`
+    makes it a regex, not a literal) that one line the change adds contains, with comments
+    (a whole line or the tail of one) removed, in a file the test refers to: a reference,
+    an import or a dotted string passed to a call such as a patch target, that starts with
+    the file's whole module path (its package directories and name, or its path from the
+    repository root). A partial path (`first.mod` for `second/first.py`), a mention of a
+    file's name in a comment or an unrelated import does not refer to it. A finding that spans lines (a wording assert, or a private patch written over several
+    lines) is keyed on all its lines. An alias of `pytest.raises`, `warns` or
+    `unittest.mock.patch` counts as the original, as a bare name, in the scope that imports
+    it and not where a parameter or local of the same name hides it; `patch` means that API
+    (`patch`, `mock.patch`, `unittest.mock.patch`), not an object's `.patch` method. An
+    `is None` check, alone, joined by `and`, or in a chained comparison (`x is None is y`),
+    still guards a raise. The command reads each test file from the `--head`
     commit, not from the checkout. The always-run baseline test requires every baseline
     entry to match the tree exactly, and lets a finding stand outside the baseline only when
     the code excuses it. A bare `quality-ok` marker is an error wherever it
