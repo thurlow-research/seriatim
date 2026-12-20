@@ -985,8 +985,12 @@ def test_the_ci_job_runs_the_screen_on_pull_requests_and_the_roll_up_requires_it
     text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(text)["jobs"]
     job = jobs["test-quality"]
-    assert job["if"].replace(" ", "") == "github.event_name=='pull_request'"
-    assert any(re.search(r"test_quality\.py\s+--base", s.get("run", "")) for s in job["steps"])
+    # `${{ ... }}` around an `if` is optional in GitHub Actions: both forms mean the same.
+    condition = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", job["if"].replace(" ", ""))
+    assert condition == "github.event_name=='pull_request'"
+    # the scanner needs both ends of the PR: without --head it exits 1 and checks nothing
+    scan = r'test_quality\.py\s+--base\s+"\$BASE_SHA"\s+--head\s+"\$HEAD_SHA"'
+    assert any(re.search(scan, s.get("run", "")) for s in job["steps"])
     assert "test-quality" in jobs["ci"]["needs"]
 
 
@@ -1036,4 +1040,6 @@ def test_the_committed_baseline_is_json_with_positive_counts_the_tests_still_pro
     bad: list[str] = []
     fresh = tq.scan_tree(errors=bad)
     assert bad == []
-    assert [k for k, n in data.items() if fresh.get(k, 0) < n] == []  # no stale or orphaned entry
+    # REQ-63: the counts are exact, so a recorded count that is too high (a cleaned-up finding) or
+    # too low (one that would later be charged to an unrelated edit) both fail here.
+    assert {k: fresh.get(k, 0) for k in data if fresh.get(k, 0) != data[k]} == {}
