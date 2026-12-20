@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -67,7 +68,6 @@ def fragment(plan: dict, k: int, per_pkg=None, run: str = RUN) -> dict:
         "run": run,
         "shard": k,
         "counts": c,
-        "survivors": [],
     }
 
 
@@ -226,24 +226,63 @@ def fake_completed(rc=0, out=b"", err=b""):
     return subprocess.CompletedProcess([], rc, stdout=out, stderr=err)
 
 
+class FakePopen:
+    """What _helper starts: answers communicate() with a canned (stdout, stderr), or times out
+    once, and records how it was started and killed."""
+
+    started: list = []
+
+    def __init__(self, argv, **kw):
+        FakePopen.started.append((argv, kw))
+        self.pid = 4242
+        self.returncode = FakePopen.rc
+        self.killed = False
+
+    rc = 0
+    out = b""
+    err = b""
+    hang = False
+
+    def communicate(self, timeout=None):
+        if FakePopen.hang and not self.killed:
+            self.killed = True
+            raise subprocess.TimeoutExpired("uv", timeout)
+        return FakePopen.out, FakePopen.err
+
+    def kill(self):
+        self.killed = True
+
+
+def fake_popen(monkeypatch, rc=0, out=b"", err=b"", hang=False):
+    FakePopen.started = []
+    FakePopen.rc, FakePopen.out, FakePopen.err, FakePopen.hang = rc, out, err, hang
+    monkeypatch.setattr(mutation.subprocess, "Popen", FakePopen)
+
+
 def test_helper_runs_in_the_package_directory_and_reads_json(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        mutation.subprocess,
-        "run",
-        lambda argv, **kw: calls.append((argv, kw)) or fake_completed(out=b"[1]"),
-    )
+    fake_popen(monkeypatch, out=b"[1]")
     assert mutation._helper(Path("node"), ["names", "a.py"]) == [1]
-    argv, kw = calls[0]
+    argv, kw = FakePopen.started[0]
     assert argv[-3:] == [str(mutation.HELPER), "names", "a.py"] and kw["cwd"] == Path("node")
-    monkeypatch.setattr(
-        mutation.subprocess, "run", lambda argv, **kw: fake_completed(2, err=b"x\nboom")
-    )
+    assert kw["start_new_session"] is False  # no timeout: no group to kill
+    fake_popen(monkeypatch, rc=2, err=b"x\nboom")
     with pytest.raises(mutation.GateError, match="exited 2.*boom"):
         mutation._helper(Path("node"), ["names"])
-    monkeypatch.setattr(mutation.subprocess, "run", lambda argv, **kw: fake_completed(out=b"no"))
+    fake_popen(monkeypatch, out=b"no")
     with pytest.raises(mutation.GateError, match="no JSON"):
         mutation._helper(Path("node"), ["names"])
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="process groups are POSIX")
+def test_a_helper_that_passes_its_timeout_is_killed_with_its_children(monkeypatch):
+    """#400 F1: `uv run` starts a child that outlives the wrapper, so the whole group goes."""
+    killed: list = []
+    monkeypatch.setattr(mutation.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    fake_popen(monkeypatch, hang=True)
+    with pytest.raises(subprocess.TimeoutExpired):
+        mutation._helper(Path("node"), ["survivors", "f"], timeout=5.0)
+    assert FakePopen.started[0][1]["start_new_session"] is True
+    assert killed == [(4242, mutation.signal.SIGKILL)]
 
 
 @pytest.mark.parametrize(

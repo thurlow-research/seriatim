@@ -1922,20 +1922,27 @@ A log line, one per request:
           the only `problem` method.
           It changes no score and no threshold. #324 was delivered in two PRs: the classifier
           (tests: `tests/tools/test_survivors.py`), and the report.
-        - **Survivor report (#324 part 2, report only).** The shard writes its fragment with
-          the counts first. Then, within a budget of 120 s in all (`SURVIVORS_BUDGET`, less if the job is near its limit), for each
-          package that has survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
+        - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
+          counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
+          step of the same job (`--shard-report <k>`, `continue-on-error`, its own
+          `timeout-minutes: 8`; the score step has `timeout-minutes: 55` and the job 75) lists
+          and classifies the survivors, so the report can never hold up or fail the score or its
+          upload (F1). It has one deadline, `SURVIVORS_BUDGET` (120 s) from its own start, for
+          every package, the `mutmut_shard.py survivors` process and the classification: the
+          process is started in its own session and its whole group is killed at the deadline
+          (`uv run` leaves a child that would outlive the wrapper). For each package whose
+          counts show survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
           each surviving mutant, what `mutmut show` prints), classifies each one against the
           file's source and the tests the package's mutation run selects (its
           `pytest_add_cli_args_test_selection` paths and the conftest.py files they load; with
-          no usable selection the classifier keeps its conservative fallback and a
-          `::warning::` says so), and replaces the fragment, atomically, by one that also holds
-          the list (`survivors`; no schema change, since the merge reads only the keys it
-          knows). A failure of that work leaves the counts-only fragment. The report never
-          starts in the last 10 minutes of the job's 60 (`SHARD_MARGIN`), and the budget and the
-          classification loop are bounded by the time left, so the report cannot push a shard
-          past its timeout: the score and its upload never wait on it. The merge collects the well-formed records
-          of every fragment and compares, per package, the records with the validated
+          no usable selection, or when the `-m` expression excludes a marker (`not process`)
+          that a selected file uses, since the text can't then say which tests run, the
+          classifier keeps its conservative fallback and a `::warning::` says so), and writes
+          `survivors-<k>.json` (`seriatim-mutation-survivors-shard/1`, bound to the plan hash,
+          run and shard), uploaded as `mutation-survivors-<k>`. Its failure leaves no file and
+          never a failed job. The merge reads those files if they came
+          (an unreadable or foreign one is counted as malformed, never a failure), collects the
+          well-formed records and compares, per package, the records with the validated
           `survived` count: a package whose number differs is named **Incomplete** in the
           summary and in the JSON (`incomplete`), never reported as zero; malformed records
           are counted and named (`malformed`); a record with an unknown class is counted as
@@ -1943,7 +1950,8 @@ A log line, one per request:
           behavioural. When given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`) it
           appends a table of counts per class and the diffs of the first behavioural
           survivors, at most 40 and at most 256 KiB of UTF-8 (less if the summary already
-          holds much: GitHub rejects a summary over 1 MiB); the counts are always kept and the
+          holds much: GitHub rejects a summary over 1 MiB, so the whole append, its table and a
+          newline for an unterminated last line, is left out with a warning if it would not fit); the counts are always kept and the
           text says when diffs are left out. When given `--survivors-out <file>` it writes all
           of them as JSON (`seriatim-mutation-survivors/1`: counts, then survivors with
           behavioural first), which the `mutation` job uploads as the `mutation-survivors`

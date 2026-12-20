@@ -3742,6 +3742,18 @@ command output, and never just says "tests pass".
   no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
   its notice.
 
+  **The survivor report** (#324, report only). Each shard's score step writes its counts and
+  they are uploaded first. A later step of the same job, with its own timeout and allowed to
+  fail, lists and classifies the shard's surviving mutants, and uploads them as a separate
+  artifact, so that nothing in it can delay or fail the score or its upload. `mutation` adds
+  to the job summary a table of survivors by class and the diffs of the first behavioural
+  ones, and writes all of them as the `mutation-survivors` JSON artifact. The data can be
+  incomplete: a shard whose report step failed or ran out of time, a survivor mutmut
+  produced no diff for, or a platform class for which the shard's selected tests give no
+  usable evidence (it then keeps the conservative `behavioural` class, with a warning).
+  The summary and the JSON say which package is incomplete. Scores use the validated shard
+  counts only, never the report.
+
   CI runs on every pull request (`opened`, `synchronize`, `reopened`) and on every push to
   `main`, with one run per head: a newer push to the same pull request cancels its run in
   progress, and a body edit starts no run (the waiver rule above). Nor does a retarget to

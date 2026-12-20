@@ -4,9 +4,7 @@ Report only: nothing here may change the gate's score or its pass/fail."""
 
 from __future__ import annotations
 
-import contextlib
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -31,6 +29,18 @@ LOGIC = "--- a.py\n+++ a.py\n@@ -1,1 +1,1 @@\n-    return a + b\n+    return a -
 
 def rec(name: str, kind: str, diff: str = LOGIC, pkg: str = "node") -> dict[str, str]:
     return {"pkg": pkg, "file": "seriatim_node/a.py", "name": name, "class": kind, "diff": diff}
+
+
+def survivors_file(p: dict, k: int, records: list, **over) -> dict:
+    """The report step's file for shard k (#400 F1)."""
+    doc = {
+        "schema": mutation.SURVIVORS_SCHEMA,
+        "plan": mutation.plan_hash(p),
+        "run": RUN,
+        "shard": k,
+        "survivors": records,
+    }
+    return {**doc, **over}
 
 
 def test_report_counts_every_class_and_lists_behavioural_first():
@@ -79,12 +89,38 @@ def test_merge_collects_the_survivors_of_every_shard(tmp_path):
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frags = tmp_path / "shards"
     for k in (0, 1):
-        frag = fragment(plan, k)
-        frag["survivors"] = [rec(f"n.x_f__mutmut_{k}", "behavioural"), {"junk": 1}]
-        write(frags / f"mutation-shard-{k}" / f"shard-{k}.json", frag)
+        write(frags / f"mutation-shard-{k}" / f"shard-{k}.json", fragment(plan, k))
+        records = [rec(f"n.x_f__mutmut_{k}", "behavioural"), {"junk": 1}]
+        write(
+            frags / f"mutation-survivors-{k}" / f"survivors-{k}.json",
+            survivors_file(plan, k, records),
+        )
     found: list[dict[str, str]] = []
-    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found)
+    info: dict[str, object] = {}
+    mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
     assert sorted(r["name"] for r in found) == ["n.x_f__mutmut_0", "n.x_f__mutmut_1"]
+    assert info["malformed"] == 2  # the junk record of each file
+
+
+def test_the_merge_never_fails_on_a_bad_or_foreign_survivor_file(tmp_path):
+    plan = plan_of({"node": names("n.x_f", 2)}, 1)
+    pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
+    frags = tmp_path / "shards"
+    write(
+        frags / "s" / "shard-0.json",
+        fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)}),
+    )
+    (frags / "x").mkdir()
+    (frags / "x" / "survivors-0.json").write_text("{")
+    write(
+        frags / "y" / "survivors-1.json",
+        survivors_file(plan, 0, [rec("n", "behavioural")], plan="other"),
+    )
+    write(frags / "z" / "survivors-2.json", survivors_file(plan, 7, [rec("n", "behavioural")]))
+    found: list[dict[str, str]] = []
+    info: dict[str, object] = {}
+    results = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info)
+    assert results["node"][1] == 2 and found == [] and info["malformed"] == 3
 
 
 def test_write_report_to_the_summary_and_the_json(tmp_path):
@@ -113,8 +149,11 @@ def test_main_merge_writes_the_report_without_changing_the_result(tmp_path, monk
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frags = tmp_path / "shards"
     frag = fragment(plan, 0, {"node": counts(killed=4, total=4)})
-    frag["survivors"] = [rec("n.x_f__mutmut_1", "behavioural")]
     write(frags / "mutation-shard-0" / "shard-0.json", frag)
+    write(
+        frags / "mutation-survivors-0" / "survivors-0.json",
+        survivors_file(plan, 0, [rec("n.x_f__mutmut_1", "behavioural")]),
+    )
     summary, out = tmp_path / "s.md", tmp_path / "o.json"
     monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
     argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
@@ -173,6 +212,11 @@ def _pkg(tmp_path, monkeypatch, tests=True):
     return pdir
 
 
+def _in(seconds: float) -> float:
+    """A deadline this many seconds from now."""
+    return mutation.time.monotonic() + seconds
+
+
 def test_shard_survivors_classifies_each_survivor(tmp_path, monkeypatch):
     pdir = _pkg(tmp_path, monkeypatch)
     original = (pdir / "pyproject.toml").read_bytes()
@@ -181,7 +225,9 @@ def test_shard_survivors_classifies_each_survivor(tmp_path, monkeypatch):
         {"name": "m2", "file": "seriatim_node/a.py", "diff": LOGIC},
     ]
     monkeypatch.setattr(mutation, "_helper", lambda d, args, **kw: listed)
-    got = mutation.shard_survivors(Path("node"), "node", ["seriatim_node/a.py"], ["m1", "m2"], 60)
+    got = mutation.shard_survivors(
+        Path("node"), "node", ["seriatim_node/a.py"], ["m1", "m2"], _in(60)
+    )
     assert [(r["name"], r["class"]) for r in got] == [("m1", "message-only"), ("m2", "behavioural")]
     assert all(r["pkg"] == "node" for r in got)
     assert (pdir / "pyproject.toml").read_bytes() == original  # patched only while it ran
@@ -202,8 +248,8 @@ def test_shard_survivors_warns_and_returns_nothing_when_it_cannot_report(
         return [{"name": "m", "file": "missing.py", "diff": LOGIC}]
 
     monkeypatch.setattr(mutation, "_helper", fake_helper)
-    timeout = 0 if why == "no time" else 60
-    assert mutation.shard_survivors(Path("node"), "node", ["f.py"], ["m"], timeout) == []
+    deadline = _in(-1) if why == "no time" else _in(60)
+    assert mutation.shard_survivors(Path("node"), "node", ["f.py"], ["m"], deadline) == []
     assert "::warning::survivor report for node/ unavailable" in capsys.readouterr().out
     assert (pdir / "pyproject.toml").read_bytes() == original
 
@@ -250,110 +296,106 @@ def test_platform_evidence_ignores_tests_outside_the_selection(tmp_path, monkeyp
         "_helper",
         lambda d, args, **kw: [{"name": "m", "file": "seriatim_node/a.py", "diff": diff}],
     )
-    got = mutation.shard_survivors(Path("node"), "node", ["seriatim_node/a.py"], ["m"], 60)
+    got = mutation.shard_survivors(Path("node"), "node", ["seriatim_node/a.py"], ["m"], _in(60))
     assert got[0]["class"] == "platform-unreachable"
 
 
-def test_shard_package_records_a_pending_report_only_when_some_survived(tmp_path, monkeypatch):
-    pdir = tmp_path / "node"
-    pdir.mkdir()
-    (pdir / "pyproject.toml").write_bytes(b'[tool.mutmut]\nonly_mutate = ["x"]\n')
-    ns = ["n.x_f__mutmut_1", "n.x_f__mutmut_2"]
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        mutation.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess([], 0)
+def _report(tmp_path, monkeypatch, survived=1, report=None):
+    """Run the report step for shard 0 of a one-package plan; return (counts file, out file)."""
+    plan = plan_of({"node": names("n.x_f", 2)}, 1)
+    pf = write(tmp_path / "plan.json", plan)
+    cf = write(
+        tmp_path / "shard" / "shard-0.json",
+        fragment(plan, 0, {"node": counts(killed=2 - survived, survived=survived, total=2)}),
     )
-    monkeypatch.setattr(mutation, "staged", lambda pdir: contextlib.nullcontext())
-    for answer, want in (
-        (counts(killed=2, total=2), 0),
-        (counts(killed=1, survived=1, total=2), 1),
-    ):
-        monkeypatch.setattr(mutation, "_helper", lambda d, args, answer=answer: answer)
-        pending: list = []
-        mutation.shard_package("node", ["seriatim_node/a.py"], ns, ns, pending)
-        assert len(pending) == want
+    out = tmp_path / "survivors" / "survivors-0.json"
+    if report is not None:
+        monkeypatch.setattr(mutation, "shard_survivors", report)
+    return pf, cf, out
 
 
-def _run_shard(tmp_path, monkeypatch, report):
+def test_the_shard_step_writes_only_the_counts(tmp_path, monkeypatch):
     plan = plan_of({"node": names("n.x_f", 2)}, 1)
     pf = write(tmp_path / "plan.json", plan)
     out = tmp_path / "shard" / "shard-0.json"
+    monkeypatch.setattr(mutation, "shard_package", lambda *a: counts(killed=1, survived=1, total=2))
     monkeypatch.setattr(
-        mutation,
-        "shard_package",
-        lambda pkg, files, ns, gen, pending: (
-            pending.append((pkg, files, ns)) or counts(killed=1, survived=1, total=2)
-        ),
+        mutation, "shard_survivors", lambda *a: pytest.fail("the score step lists no survivors")
     )
-    monkeypatch.setattr(mutation, "shard_survivors", report)
-    mutation.run_shard(0, pf, out)
-    return out
+    assert mutation.run_shard(0, pf, out) == 0
+    assert json.loads(out.read_text())["counts"]["node"]["survived"] == 1
+    assert "survivors" not in json.loads(out.read_text())
 
 
-def test_the_shard_writes_its_counts_before_it_lists_survivors(tmp_path, monkeypatch):
-    seen: list[dict] = []
-    holder: list[Path] = []
-
-    def report(pdir, pkg, files, ns, timeout):
-        seen.append(json.loads(holder[0].read_text()))  # what a kill here would leave behind
-        return [rec("n.x_f__mutmut_1", "behavioural")]
-
-    holder.append(tmp_path / "shard" / "shard-0.json")
-    out = _run_shard(tmp_path, monkeypatch, report)
-    assert seen[0]["counts"]["node"]["survived"] == 1 and seen[0]["survivors"] == []
-    final = json.loads(out.read_text())
-    assert [r["name"] for r in final["survivors"]] == ["n.x_f__mutmut_1"]
+def test_the_report_step_writes_the_records_bound_to_the_plan(tmp_path, monkeypatch):
+    pf, cf, out = _report(
+        tmp_path, monkeypatch, report=lambda *a: [rec("n.x_f__mutmut_1", "behavioural")]
+    )
+    assert mutation.run_report(0, pf, cf, out) == 0
+    doc = json.loads(out.read_text())
+    assert doc["schema"] == mutation.SURVIVORS_SCHEMA and doc["shard"] == 0
+    assert doc["plan"] == json.loads(cf.read_text())["plan"]
+    assert [r["name"] for r in doc["survivors"]] == ["n.x_f__mutmut_1"]
     assert not out.with_name(out.name + ".part").exists()
 
 
-def test_a_report_that_raises_leaves_the_counts_fragment(tmp_path, monkeypatch, capsys):
-    def report(*a):
+def test_the_report_step_skips_a_package_with_no_survivors(tmp_path, monkeypatch):
+    pf, cf, out = _report(
+        tmp_path, monkeypatch, survived=0, report=lambda *a: pytest.fail("nothing to list")
+    )
+    assert mutation.run_report(0, pf, cf, out) == 0
+    assert not out.exists()
+
+
+def test_a_report_that_raises_or_has_foreign_counts_still_exits_zero(tmp_path, monkeypatch, capsys):
+    def boom(*a):
         raise RuntimeError("late")
 
-    out = _run_shard(tmp_path, monkeypatch, report)
-    assert json.loads(out.read_text())["counts"]["node"]["survived"] == 1
-    assert "::warning::survivor report not stored" in capsys.readouterr().out
+    pf, cf, out = _report(tmp_path, monkeypatch, report=boom)
+    assert mutation.run_report(0, pf, cf, out) == 0
+    assert mutation.run_report(1, pf, cf, out) == 0  # not this shard's counts
+    assert capsys.readouterr().out.count("::warning::survivor report not stored") == 2
+    assert not out.exists()
 
 
-def test_the_report_gets_one_budget_across_packages(tmp_path, monkeypatch):
+def test_the_report_has_one_deadline_for_every_package_and_the_classification(
+    tmp_path, monkeypatch
+):
+    """#400 F1: the deadline is fixed when the step starts, and each package gets what is left."""
     clock = [1000.0]
-    times: list[float] = []
+    seen: list[float] = []
 
-    def report(d, pkg, fl, ns, t):
-        times.append(t)
+    def report(pdir, pkg, files, ns, deadline):
+        seen.append(deadline)
         clock[0] += 30
         return []
 
+    plan = plan_of({"node": names("n.x_f", 2), "gateway": names("g.x_f", 2)}, 1)
+    pf = write(tmp_path / "plan.json", plan)
+    cf = write(
+        tmp_path / "shard-0.json",
+        fragment(plan, 0, {p: counts(killed=1, survived=1, total=2) for p in ("node", "gateway")}),
+    )
     monkeypatch.setattr(mutation.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(mutation, "shard_survivors", report)
-    out = tmp_path / "f.json"
-    mutation.add_survivors({}, [("a", [], []), ("b", [], []), ("c", [], [])], out, budget=70.0)
-    assert times == [70.0, 40.0, 10.0]
-    assert not out.exists()  # nothing to add: the fragment is left alone
+    mutation.run_report(0, pf, cf, tmp_path / "o.json", budget=70.0)
+    assert seen == [1070.0, 1070.0]
 
 
-def test_the_shard_gives_the_report_only_the_time_the_job_has_left(tmp_path, monkeypatch):
-    clock = iter([0.0, mutation.SHARD_SECONDS - 100.0])  # started; then the counts are in
-    monkeypatch.setattr(mutation.time, "monotonic", lambda: next(clock))
-    asked: list[float] = []
-    monkeypatch.setattr(mutation, "add_survivors", lambda f, p, o, budget: asked.append(budget))
-    _run_shard(tmp_path, monkeypatch, lambda *a: [])
-    assert asked == [100.0 - mutation.SHARD_MARGIN]  # negative: no time, so nothing runs
-    assert asked[0] < 0
-
-
-def test_the_budget_reaches_the_helper_and_bounds_classification(tmp_path, monkeypatch, capsys):
+def test_the_deadline_reaches_the_helper_and_bounds_classification(tmp_path, monkeypatch, capsys):
     pdir = _pkg(tmp_path, monkeypatch)
     seen: list[object] = []
     listed = [{"name": "m", "file": "seriatim_node/a.py", "diff": LOGIC}] * 2
     monkeypatch.setattr(
         mutation, "_helper", lambda d, args, **kw: seen.append(kw["timeout"]) or listed
     )
-    assert len(mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 42.0)) == 2
-    assert seen == [42.0]
-    ticks = iter([0.0, 0.0, 99.0])  # deadline set; first item in time; second not
+    clock = [100.0]
+    monkeypatch.setattr(mutation.time, "monotonic", lambda: clock[0])
+    assert len(mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 142.0)) == 2
+    assert seen == [42.0]  # what is left of the one deadline
+    ticks = iter([100.0, 100.0, 100.0, 199.0])  # in time for the first item only
     monkeypatch.setattr(mutation.time, "monotonic", lambda: next(ticks))
-    assert mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 42.0) == []
+    assert mutation.shard_survivors(Path("node"), "node", ["f"], ["m"], 142.0) == []
     assert "time budget is used up" in capsys.readouterr().out
     assert pdir.exists()
 
@@ -403,8 +445,8 @@ def test_merge_reports_expected_and_malformed(tmp_path):
     plan = plan_of({"node": names("n.x_f", 2)}, 1)
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frag = fragment(plan, 0, {"node": counts(killed=1, survived=1, total=2)})
-    frag["survivors"] = [{"junk": 1}]
     write(tmp_path / "shards" / "s" / "shard-0.json", frag)
+    write(tmp_path / "shards" / "s" / "survivors-0.json", survivors_file(plan, 0, [{"junk": 1}]))
     found: list[dict[str, str]] = []
     info: dict[str, object] = {}
     mutation.merge(tmp_path / "shards", pf, RUN, OK_NEEDS, "files", found, info)
@@ -446,8 +488,11 @@ def test_main_merge_below_threshold_still_fails_with_the_report(tmp_path, monkey
     pf = write(tmp_path / "plan" / "mutation-plan.json", plan)
     frags = tmp_path / "shards"
     frag = fragment(plan, 0, {"node": counts(survived=4, total=4)})
-    frag["survivors"] = [rec("n.x_f__mutmut_1", "behavioural")]
     write(frags / "mutation-shard-0" / "shard-0.json", frag)
+    write(
+        frags / "mutation-survivors-0" / "survivors-0.json",
+        survivors_file(plan, 0, [rec("n.x_f__mutmut_1", "behavioural")]),
+    )
     out = tmp_path / "o.json"
     monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
     argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
@@ -462,3 +507,84 @@ def test_summary_fence_is_longer_than_any_run_in_the_diff():
     diff = LOGIC + "\n~~~~~~\n"
     text, _ = mutation.survivor_report([rec("n", "behavioural", diff)])
     assert "~~~~~~~diff" in text
+
+
+def test_a_summary_that_cannot_be_measured_still_lets_the_json_through(tmp_path, monkeypatch):
+    """#400 F2: the summary vanishing between exists() and stat() is the summary's failure."""
+    summary = tmp_path / "s.md"
+    summary.write_text("earlier\n")
+    out = tmp_path / "o.json"
+    real = Path.stat
+
+    def stat(self, *a, **kw):
+        if self == summary:
+            raise FileNotFoundError("gone")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    mutation.write_survivor_report([rec("n", "behavioural")], summary, out)
+    assert json.loads(out.read_text())["counts"]["behavioural"] == 1
+    assert summary.read_text() == "earlier\n"  # left alone
+
+
+def test_the_append_is_budgeted_whole_and_the_summary_kept_as_it_is(tmp_path, capsys):
+    """#400 F6: a summary with no room for the table is left as it is; the JSON is written."""
+    summary = tmp_path / "s.md"
+    summary.write_bytes(b"x" * (mutation.SUMMARY_LIMIT - 1))
+    out = tmp_path / "o.json"
+    mutation.write_survivor_report([rec("n", "behavioural")], summary, out)
+    assert summary.stat().st_size == mutation.SUMMARY_LIMIT - 1
+    assert out.exists() and "no room" in capsys.readouterr().out
+
+
+def test_a_line_without_a_final_newline_does_not_absorb_the_heading(tmp_path):
+    summary = tmp_path / "s.md"
+    summary.write_bytes(b"earlier text")
+    mutation.write_survivor_report([rec("n", "behavioural")], summary, None)
+    lines = summary.read_text().splitlines()
+    assert lines[0] == "earlier text" and lines[1].startswith("### Mutation survivors")
+
+
+def test_the_whole_append_fits_exactly_or_is_left_out(tmp_path):
+    text = "t" * 100
+    summary = tmp_path / "s.md"
+    summary.write_bytes(b"x" * (mutation.SUMMARY_LIMIT - 100))  # no final newline: one more byte
+    mutation._append_summary(summary, text)
+    assert summary.stat().st_size == mutation.SUMMARY_LIMIT - 100  # 1 + 100 would be one over
+    mutation._append_summary(summary, "t" * 99)
+    assert summary.stat().st_size == mutation.SUMMARY_LIMIT
+
+
+def _selection(tmp_path, monkeypatch, args, test_text):
+    pdir = tmp_path / "node"
+    pdir.mkdir()
+    (pdir / "pyproject.toml").write_text(
+        '[tool.mutmut]\nonly_mutate = ["x"]\n'
+        f"pytest_add_cli_args = {json.dumps(args)}\n"
+        'pytest_add_cli_args_test_selection = ["tests/node"]\n'
+    )
+    (tmp_path / "tests" / "node").mkdir(parents=True)
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(test_text)
+    monkeypatch.chdir(tmp_path)
+    return pdir
+
+
+def test_selected_tests_abstain_when_the_marker_expression_excludes_a_used_marker(
+    tmp_path, monkeypatch
+):
+    """#400 F3: a platform fake in a `process`-marked test is not run by the shard."""
+    marked = "import pytest\n@pytest.mark.process\ndef test_p(monkeypatch):\n    pass\n"
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process and not behaviour"], marked)
+    assert mutation.selected_tests(pdir) is None
+    plain = "def test_p(monkeypatch):\n    pass\n"
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(plain)
+    assert mutation.selected_tests(pdir) == [
+        plain
+    ]  # no excluded marker used: the text is the evidence
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(marked)
+    (pdir / "pyproject.toml").write_text(
+        (pdir / "pyproject.toml")
+        .read_text()
+        .replace('["-m", "not process and not behaviour"]', "[]")
+    )
+    assert mutation.selected_tests(pdir) == [marked]  # no expression: nothing is excluded
