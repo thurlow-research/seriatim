@@ -3787,7 +3787,7 @@ command output, and never just says "tests pass".
     inherited error therefore needs the baseline re-keyed by hand under a maintainer ruling,
     because the growth rule fails that change (a stated limit). The baseline is read at the merge
     base, so a change can't add to its own allowance. A head baseline is read from the head
-    commit, validated (a JSON object of `[path, message]` keys with positive integer counts; a
+    commit, validated (a JSON object of paths, each an object of messages with positive integer counts; a
     malformed one fails with a clear message) and must satisfy these rules: it may not be deleted; no entry exceeds the
     base's for the same diagnostic (a renamed file's entries are measured against its old
     path); for each changed file it holds exactly what mypy reports now, so a fixed error

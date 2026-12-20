@@ -185,28 +185,29 @@ def _own_diagnostic(line: str, wanted: set[str]) -> tuple[str, str] | None:
 Diagnostics = Counter[tuple[str, str]]
 
 
-def encode(counts: Diagnostics) -> dict[str, int]:
-    return {json.dumps([p, m]): n for (p, m), n in sorted(counts.items())}
+def encode(counts: Diagnostics) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for (path, message), n in sorted(counts.items()):
+        out.setdefault(path, {})[message] = n
+    return out
 
 
 def decode(data: object, label: str) -> Diagnostics:
     """A baseline's counts, or a stop with a clear error if it is malformed: a JSON object of
-    `[path, message]` keys with positive integer counts."""
+    paths, each holding an object of messages with positive integer counts."""
     if not isinstance(data, dict):
         raise SystemExit(f"::error::{label} baseline is not a JSON object")
     out: Diagnostics = Counter()
-    for k, n in data.items():
-        try:
-            key = json.loads(k)
-        except ValueError:
-            key = None
-        if not (isinstance(key, list) and len(key) == 2 and all(isinstance(x, str) for x in key)):
-            raise SystemExit(
-                f"::error::{label} baseline has a key that is not [path, message]: {k!r}"
-            )
-        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
-            raise SystemExit(f"::error::{label} baseline count for {k!r} is not a positive integer")
-        out[(key[0], key[1])] = n
+    for path, messages in data.items():
+        if not isinstance(messages, dict):
+            raise SystemExit(f"::error::{label} baseline entry for {path!r} is not an object")
+        for message, n in messages.items():
+            if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+                raise SystemExit(
+                    f"::error::{label} baseline count for {path!r}: {message!r} "
+                    "is not a positive integer"
+                )
+            out[(path, message)] = n
     return out
 
 
