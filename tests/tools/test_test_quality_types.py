@@ -888,3 +888,21 @@ def test_behaviour_tests_that_need_each_other_fail_the_run_alone(repo: Path) -> 
         behaviour=True,
     )
     assert len(failures) == 1 and "on its own" in failures[0]
+
+
+def test_a_class_test_the_marker_expression_deselects_fails_the_check(repo: Path) -> None:
+    """Self-review: a marked class in the normal run is collected nowhere, so it can't pass."""
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["behaviour: x"]\n', encoding="utf-8"
+    )
+    src = (
+        "import pytest\n\n\n@pytest.mark.behaviour\nclass TestK:\n"
+        "    def test_new(self) -> None:\n        assert 0\n"
+    )
+    base = commit(repo, {"tests/test_x.py": BODY}, "b")
+    head = commit(repo, {"tests/test_k.py": src}, "h")
+    assert _run_main(repo, base, head) == 1
+
+
+def test_a_node_id_keeps_a_bracket_in_its_path() -> None:
+    assert tq.test_id("tests/test_[x].py::TestK::test_a[1]") == "tests/test_[x].py::TestK::test_a"

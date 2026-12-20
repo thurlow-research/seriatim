@@ -3815,7 +3815,10 @@ command output, and never just says "tests pass".
     case that pytest collects at the head and did not collect from the same file at the base
     (a flag, a branch move, a table in a class or any update that adds a case, whatever its
     source form) is selected, and a test inside a class that the source scan names but pytest
-    does not collect is left out (a module-level one that pytest does not collect fails the check).
+    does not collect at all (a class it skips) is left out; a test pytest deselects by the marker
+    expression, in a class or not, fails the check. The base side is collected in a worktree of the
+    merge base with the head's installed package, a stated limit: a case that only a production
+    table the change extends adds is not seen.
     The check, with every subprocess in it, answers to one `--budget` (900 s in the
     `test-quality-types` job, 1500 s in the `ppe` step), so it ends with its own message before
     Actions cancels the job. The selected tests run

@@ -100,7 +100,9 @@ def is_collected_file(path: str) -> bool:
 
 def git_blob(rev: str, path: str) -> bytes | None:
     """The file's bytes at a commit (undecoded: Python source declares its own encoding)."""
-    r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT)
+    r = subprocess.run(
+        ["git", "show", f"{rev}:{path}"], capture_output=True, check=False, cwd=ROOT, timeout=60
+    )
     return r.stdout if r.returncode == 0 else None
 
 
@@ -470,7 +472,8 @@ def case_lines(stdout: str) -> list[str]:
 
 def test_id(case: str) -> str:
     """The test a case belongs to (a parametrised test is one id and several cases)."""
-    return case.split("[", 1)[0]
+    file, _, rest = case.partition("::")
+    return f"{file}::{rest.split('[', 1)[0]}"
 
 
 class CollectionFailed(Exception):
@@ -515,13 +518,13 @@ def extra_cases(cases: list[str], output: str) -> list[str]:
 
 
 def collect_files(
-    files: list[str], behaviour: bool, cwd: Path | None = None
+    files: list[str], behaviour: bool, cwd: Path | None = None, any_marker: bool = False
 ) -> tuple[list[str], str | None]:
     """(the cases pytest collects from these files under the marker expression, an error line if
     it could not). `cwd` is the tree to collect in: the base worktree, for the old files."""
     if not files:
         return [], None
-    marker = "behaviour" if behaviour else "not behaviour"
+    marker = "" if any_marker else "behaviour" if behaviour else "not behaviour"
     try:
         r = run(
             [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
@@ -569,8 +572,11 @@ def new_cases(
                     for c in cases:
                         file, _, rest = c.partition("::")
                         before.add(f"{to_new[file]}::{rest}")
-        finally:
-            run(["git", "worktree", "remove", "--force", str(tmp)])
+        finally:  # outside the deadline: a spent budget must not leave the worktree behind
+            for cmd in (["worktree", "remove", "--force", str(tmp)], ["worktree", "prune"]):
+                subprocess.run(
+                    ["git", *cmd], cwd=ROOT, capture_output=True, check=False, timeout=60
+                )
             shutil.rmtree(tmp, ignore_errors=True)
     return sorted({test_id(c) for c in head_cases if c not in before})
 
@@ -716,10 +722,16 @@ def _main(argv: list[str] | None = None) -> int:
         # A module-level test the source names and pytest does not collect (a marker, say) was
         # not run: that fails. In a class, the scanner only approximates pytest's rules, so pytest
         # decides and the test is left out.
+        unfiltered = {
+            test_id(c)
+            for c in collect_files(
+                in_mode(changed, args.behaviour), args.behaviour, any_marker=True
+            )[0]
+        }
         failures += [
             f"::error::flake guard: no case is collected for {i}"
             for i in ids
-            if i not in seen and i.count("::") == 1
+            if i not in seen and (i.count("::") == 1 or i in unfiltered)
         ]
         ids = sorted({*ids, *grown} & seen)
         failures += undiscovered(changed, args.behaviour, ids, cases)
