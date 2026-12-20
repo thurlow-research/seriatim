@@ -654,7 +654,8 @@ def test_flipping_a_condition_that_adds_a_test_selects_it(repo: Path) -> None:
         tail = "    def test_new() -> None:\n        assert 1\n"
         base = commit(repo, {"tests/test_g.py": before + tail}, "b")
         head = commit(repo, {"tests/test_g.py": after + tail}, "h")
-        return tq.changed_tests(tq.changed_files(base, head), base, head)[0]
+        ids: list[str] = tq.changed_tests(tq.changed_files(base, head), base, head)[0]
+        return ids
 
     assert selected("FLAG = False\n\nif FLAG:\n", "FLAG = True\n\nif FLAG:\n") == [
         "tests/test_g.py::test_new"
