@@ -10,9 +10,9 @@ Over the Python test files a pull request adds, edits or renames:
    baseline may not gain an entry or a count, must match what mypy reports for each changed
    file (a fixed error leaves the baseline, a renamed file's entries move with it), and is
    validated.
-2. Each test function the change adds or whose code it changes (in a module-level `if`, `try`
-   or `with` too) passes three runs in a row with `CI=true`, on the unmutated code: every
-   selected case must report PASSED in every run, so a skip proves nothing. `--behaviour` runs
+2. Each test function the change adds or whose code it changes (also under `if`, `try`, `with` or
+   `match`, in a `Test*` class or a `TestCase`, and counting the parametrize data it names)
+   passes three runs in a row with `CI=true`, on the unmutated code: every selected case must report PASSED in every run, so a skip proves nothing. `--behaviour` runs
    the same guard over the changed `tests/behaviour/` tests, for the `ppe` job.
 
     python3 tools/ci/test_quality_types.py --base <sha> --head <sha> [--behaviour]
@@ -274,13 +274,18 @@ def test_sources(source: bytes) -> dict[str, str]:
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name):
                         data.setdefault(name.id, []).append(node.value)
-        elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
+        elif (
+            isinstance(node, ast.AnnAssign | ast.AugAssign)
+            and node.value
+            and isinstance(node.target, ast.Name)
+        ):
             data.setdefault(node.target.id, []).append(node.value)
 
-    def inputs(func: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    def inputs(decos: list[ast.expr]) -> str:
+        """The data the decorators (the test's, its classes') and `pytestmark` name."""
         seen: set[str] = set()
-        todo = [
-            n.id for deco in func.decorator_list for n in ast.walk(deco) if isinstance(n, ast.Name)
+        todo = ["pytestmark"] + [
+            n.id for deco in decos for n in ast.walk(deco) if isinstance(n, ast.Name)
         ]
         dump = ""
         while todo:
@@ -293,29 +298,35 @@ def test_sources(source: bytes) -> dict[str, str]:
                 todo += [n.id for n in ast.walk(value) if isinstance(n, ast.Name)]
         return dump
 
-    def walk(body: list[ast.stmt], prefix: str) -> None:
+    def walk(body: list[ast.stmt], prefix: str, outer: list[ast.expr] | None = None) -> None:
+        outer = outer or []
         for node in body:
             if isinstance(node, ast.ClassDef):
                 if _is_testcase(node) or (node.name.startswith("Test") and not _has_init(node)):
-                    walk(node.body, f"{prefix}{node.name}::")
+                    walk(node.body, f"{prefix}{node.name}::", outer + node.decorator_list)
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 if node.name.startswith("test"):
                     key = f"{prefix}{node.name}"
-                    out[key] = out.get(key, "") + ast.dump(node) + inputs(node)
+                    out[key] = (
+                        out.get(key, "")
+                        + ast.dump(node)
+                        + "".join(ast.dump(d) for d in outer)
+                        + inputs(outer + node.decorator_list)
+                    )
             elif isinstance(node, ast.If):
-                walk(node.body, prefix)
-                walk(node.orelse, prefix)
+                walk(node.body, prefix, outer)
+                walk(node.orelse, prefix, outer)
             elif isinstance(node, ast.Try | ast.TryStar):
-                walk(node.body, prefix)
+                walk(node.body, prefix, outer)
                 for handler in node.handlers:
-                    walk(handler.body, prefix)
-                walk(node.orelse, prefix)
-                walk(node.finalbody, prefix)
+                    walk(handler.body, prefix, outer)
+                walk(node.orelse, prefix, outer)
+                walk(node.finalbody, prefix, outer)
             elif isinstance(node, ast.With | ast.AsyncWith):
-                walk(node.body, prefix)
+                walk(node.body, prefix, outer)
             elif isinstance(node, ast.Match):
                 for case in node.cases:
-                    walk(case.body, prefix)
+                    walk(case.body, prefix, outer)
 
     walk(tree.body, "")
     return out
@@ -407,6 +418,11 @@ def undiscovered(changed: dict[str, str | None], behaviour: bool, ids: list[str]
         )
     except subprocess.TimeoutExpired:
         return [f"::error::collecting the changed test files hung for {COLLECT_TIMEOUT} s"]
+    if r.returncode not in (0, 5):
+        return [
+            f"::error::collecting the changed test files failed:\n"
+            f"{r.stdout[-2000:]}{r.stderr[-1000:]}"
+        ]
     known: set[str] = set()
     for path in files:
         known |= {f"{path}::{name}" for name in test_sources((ROOT / path).read_bytes())}

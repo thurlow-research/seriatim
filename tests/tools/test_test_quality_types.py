@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -433,6 +434,7 @@ def test_a_repeat_run_with_an_extra_skipped_case_is_not_the_same_test_passing(
     assert len(failures) == 1 and "test_m[1]" in failures[0] and "run 1 of 3" in failures[0]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a colon is not allowed in a Windows file name")
 def test_a_colon_in_a_file_name_is_read_and_an_unreadable_error_fails(repo: Path) -> None:
     """F1: mypy's `path:line: error:` with a colon in the path still counts; a line the parser
     can't attribute stops the check even beside readable ones."""
@@ -609,12 +611,37 @@ def test_a_call_into_the_real_sidecar_package_is_checked_against_its_signature(
         "from seriatim_node.num_ctx import shared_name\n\n\n"
         "def test_a() -> None:\n    shared_name((1, 2))\n"
     )
-    target = real_root / "tests" / "_scratch_f8_check.py"
+    target = real_root / "tests" / f"_scratch_f8_{os.getpid()}.py"
     target.write_text(bad, encoding="utf-8")
     try:
-        counts = tq.mypy_counts(["tests/_scratch_f8_check.py"])
+        counts = tq.mypy_counts([target.relative_to(real_root).as_posix()])
     finally:
         target.unlink()
     messages = [m for (_, m) in counts]
     assert any("[arg-type]" in m for m in messages), messages
     assert not any("import-untyped" in m for m in messages), messages
+
+
+def test_class_level_and_pytestmark_parametrize_data_are_part_of_each_method() -> None:
+    def src(table: str) -> bytes:
+        return (
+            "import pytest\n\nC = "
+            + table
+            + "\npytestmark = pytest.mark.skipif(len(C) > 9, reason='x')\n"
+            "\n\n@pytest.mark.parametrize('n', C)\nclass TestX:\n"
+            "    def test_m(self, n: int) -> None:\n"
+            "        assert n\n"
+        ).encode()
+
+    assert tq.test_sources(src("[1]")) != tq.test_sources(src("[1, 0]"))
+    aug = (
+        b"import pytest\n\nC = [1]\nC += [2]\n\n\n@pytest.mark.parametrize('n', C)\n"
+        b"def test_m(n: int) -> None:\n    assert n\n"
+    )
+    assert tq.test_sources(aug) != tq.test_sources(aug.replace(b"[2]", b"[3]"))
+
+
+def test_a_collection_that_crashes_is_reported(repo: Path) -> None:
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_broken.py").write_text("import not_a_module_here\n", encoding="utf-8")
+    assert len(tq.undiscovered({"tests/test_broken.py": None}, False, [])) == 1
