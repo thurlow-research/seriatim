@@ -3724,9 +3724,9 @@ command output, and never just says "tests pass".
     ≤ 150 KB (150,000 bytes: the text diff, plus the full size of every changed binary
     file, because git's binary patches are compressed), so
     that one reviewer can read the whole change.
-  - a test-quality screen (#325). This change ships the scanner only; the `test-quality` CI job,
-    the committed baseline and their settings rows follow in the wiring change, and until then
-    `ci` does not include it. Over the Python test files a pull request adds or edits, `tools/ci/test_quality.py` fails on a wording assert
+  - a test-quality screen (#325). The `test-quality` CI job runs it on pull requests only, and the
+    `ci` roll-up requires it (skipped on a push to `main`, where there is no change to judge).
+    Over the Python test files a pull request adds or edits, `tools/ci/test_quality.py` fails on a wording assert
     (a `match=` keyword unless its literal pattern appears in a line the change adds to the
     code under test, or an `assert` against a string literal of 12 or more characters with a
     space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
@@ -3778,9 +3778,9 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals` and `pr-size`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals`, `pr-size` and `test-quality`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size` and `test-quality` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
   **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
