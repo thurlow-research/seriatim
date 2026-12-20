@@ -28,8 +28,13 @@ tq = load()
 
 
 def git(repo: Path, *args: str) -> str:
+    # No user, system or command-scope configuration (a signing default, say) reaches the fixture.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
     r = subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        + ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+        env=env,
         cwd=repo,
         capture_output=True,
         encoding="utf-8",
@@ -610,12 +615,9 @@ def test_a_call_into_the_real_sidecar_package_is_checked_against_its_signature(
         "from seriatim_node.num_ctx import shared_name\n\n\n"
         "def test_a() -> None:\n    shared_name((1, 2))\n"
     )
-    target = real_root / "tests" / f"_scratch_f8_{os.getpid()}.py"
+    target = tmp_path / "test_scratch.py"  # outside the source tree: a read-only checkout is fine
     target.write_text(bad, encoding="utf-8")
-    try:
-        counts = tq.mypy_counts([target.relative_to(real_root).as_posix()])
-    finally:
-        target.unlink()
+    counts = tq.mypy_counts([str(target)])
     messages = [m for (_, m) in counts]
     assert any("[arg-type]" in m for m in messages), messages
     assert not any("import-untyped" in m for m in messages), messages
@@ -773,3 +775,116 @@ def test_a_collection_that_exits_nonzero_is_not_a_reference_set(
     assert len(failures) == 1
     assert "collecting the tests failed" in failures[0]  # quality-ok: diagnostic text #392
     assert "exit 3" in failures[0]
+
+
+def _run_main(repo: Path, base: str, head: str, *extra: str) -> int:
+    return int(tq.main(["--base", base, "--head", head, *extra]))
+
+
+def test_moving_a_test_between_the_arms_of_an_if_selects_it(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 4 F1: the body and the condition are unchanged; only the arm that collects it is."""
+    arms = "FLAG = False\n\nif FLAG:\n{}else:\n{}"
+    test = "    def test_new() -> None:\n        assert 1\n"
+    base = commit(repo, {"tests/test_g.py": arms.format(test, "    pass\n")}, "b")
+    head = commit(repo, {"tests/test_g.py": arms.format("    pass\n", test)}, "h")
+    assert _run_main(repo, base, head) == 0
+    assert "1 selected" in capsys.readouterr().out
+
+
+def test_a_guarded_or_class_scope_table_update_that_adds_a_case_selects_the_test(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 4 F2: the added cases come from a flag, or from a table in a class."""
+    guarded = (
+        "import pytest\n\nFLAG = {}\nCASES = [1]\nif FLAG:\n    CASES.append(2)\n\n\n"
+        "@pytest.mark.parametrize('n', CASES)\ndef test_m(n: int) -> None:\n    assert n\n"
+    )
+    base = commit(repo, {"tests/test_g.py": guarded.format("False")}, "b")
+    head = commit(repo, {"tests/test_g.py": guarded.format("True")}, "h")
+    assert _run_main(repo, base, head) == 0
+    assert "1 selected" in capsys.readouterr().out
+    klass = (
+        "import pytest\n\n\nclass TestK:\n    CASES = {}\n\n"
+        "    @pytest.mark.parametrize('n', CASES)\n"
+        "    def test_m(self, n: int) -> None:\n        assert n\n"
+    )
+    base2 = commit(repo, {"tests/test_k.py": klass.format("[1]")}, "b2")
+    head2 = commit(repo, {"tests/test_k.py": klass.format("[1, 2]")}, "h2")
+    assert _run_main(repo, base2, head2) == 0
+    assert "1 selected" in capsys.readouterr().out
+
+
+def test_a_node_id_with_a_line_separator_in_its_path_stays_whole() -> None:
+    """Round 4 F3: U+2028 is part of a checkout path, not the end of a line."""
+    line = "tests/test_a\u2028b.py::test_ok"
+    assert tq.case_lines(f"{line}\n\n1 test collected in 0.01s\n") == [line]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the guard's own regression runs on Linux")
+def test_the_flake_guard_runs_a_test_in_a_file_named_with_a_line_separator(repo: Path) -> None:
+    name = "tests/test_a\u2028b.py"
+    commit(repo, {name: "def test_ok() -> None:\n    assert 1\n"}, "b")
+    assert tq.flake_failures([f"{name}::test_ok"]) == []
+
+
+def test_a_class_with_an_inherited_constructor_is_left_to_pytest(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 4 F4: pytest skips the class, so its method is no node to run."""
+    src = (
+        "class Base:\n    def __init__(self) -> None:\n        pass\n\n\n"
+        "class TestSupport(Base):\n    def test_helper(self) -> None:\n        assert 1\n\n\n"
+        "def test_normal() -> None:\n    assert 1\n"
+    )
+    base = commit(repo, {"tests/test_x.py": BODY}, "b")
+    head = commit(repo, {"tests/test_s.py": src}, "h")
+    assert _run_main(repo, base, head) == 0
+    assert "1 selected" in capsys.readouterr().out
+
+
+def test_a_spent_budget_fails_the_check_with_its_own_message(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 4 F5: the check as a whole answers to one deadline, not only each run."""
+    base = commit(repo, {"tests/test_x.py": BODY}, "b")
+    head = commit(
+        repo, {"tests/test_x.py": BODY + "\n\ndef test_c() -> None:\n    assert 3\n"}, "h"
+    )
+    assert _run_main(repo, base, head, "--budget", "0.000001") == 1
+    assert "::error::" in capsys.readouterr().out
+    assert tq.run([sys.executable, "-c", "pass"]).returncode == 0  # the budget did not outlive it
+
+
+def test_a_typed_helper_next_to_the_test_is_resolved(repo: Path) -> None:
+    """Round 4 F8: pytest imports a sibling helper by name, so mypy checks the call against it."""
+    folder = repo / "tests" / "tools"
+    folder.mkdir(parents=True)
+    (folder / "shards.py").write_text(
+        "def names(text: str) -> str:\n    return text\n", encoding="utf-8"
+    )
+    (folder / "test_s.py").write_text(
+        "from shards import names\n\n\ndef test_a() -> None:\n    names(1)\n", encoding="utf-8"
+    )
+    messages = [m for (_, m) in tq.mypy_counts(["tests/tools/test_s.py"])]
+    assert any("[arg-type]" in m for m in messages), messages
+    assert not any("import-not-found" in m for m in messages), messages
+
+
+def test_behaviour_tests_that_need_each_other_fail_the_run_alone(repo: Path) -> None:
+    """Round 4 F9: the whole selection together passes; the second test alone does not."""
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["behaviour: x"]\n', encoding="utf-8"
+    )
+    src = (
+        "import pytest\n\nSTATE: list[int] = []\n\n\n@pytest.mark.behaviour\n"
+        "def test_first() -> None:\n    STATE.append(1)\n\n\n@pytest.mark.behaviour\n"
+        "def test_second() -> None:\n    assert STATE\n"
+    )
+    commit(repo, {"tests/behaviour/test_p.py": src}, "b")
+    failures = tq.flake_failures(
+        ["tests/behaviour/test_p.py::test_first", "tests/behaviour/test_p.py::test_second"],
+        behaviour=True,
+    )
+    assert len(failures) == 1 and "on its own" in failures[0]

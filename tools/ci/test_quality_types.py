@@ -28,8 +28,11 @@ import ast
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -52,16 +55,27 @@ OUTCOME_RE = re.compile(
 ERROR_RE = re.compile(r"^(?P<path>.+?):\d+: error: (?P<message>.*)$")
 
 
+_DEADLINE: float | None = None  # monotonic time by which every subprocess must be done (--budget)
+
+
 def run(
-    args: list[str], env: dict[str, str] | None = None, timeout: float | None = None
+    args: list[str],
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if _DEADLINE is not None:
+        left = _DEADLINE - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(args, 0)
+        timeout = left if timeout is None else min(timeout, left)
     return subprocess.run(
         args,
         capture_output=True,
         encoding="utf-8",
         errors="surrogateescape",
         check=False,
-        cwd=ROOT,
+        cwd=cwd or ROOT,
         env=env,
         timeout=timeout,
     )
@@ -122,9 +136,20 @@ def changed_files(base: str, head: str) -> dict[str, str | None]:
 
 
 def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
-    """(path, message) -> count of mypy errors in exactly these files."""
-    if not paths:
-        return Counter()
+    """(path, message) -> count of mypy errors in exactly these files. One mypy run per
+    directory, with that directory on MYPYPATH, so a test's call into a typed sibling helper is
+    checked against its real signature (as pytest imports it)."""
+    counts: Counter[tuple[str, str]] = Counter()
+    by_dir: dict[str, list[str]] = {}
+    for path in paths:
+        by_dir.setdefault(path.rsplit("/", 1)[0] if "/" in path else ".", []).append(path)
+    for directory, group in sorted(by_dir.items()):
+        counts += _mypy_group(group, directory)
+    return counts
+
+
+def _mypy_group(paths: list[str], directory: str) -> Counter[tuple[str, str]]:
+    dirs = [str(ROOT / d) for d in (*MYPY_DIRS, directory)]
     r = run(
         [
             sys.executable,
@@ -139,9 +164,9 @@ def mypy_counts(paths: list[str]) -> Counter[tuple[str, str]]:
             "--no-incremental",
             *paths,
         ],
-        # The production package and the typed test helpers (`harness`, `fakefs`), so a test's
-        # call into either is checked against its real signature.
-        env={**os.environ, "MYPYPATH": os.pathsep.join(str(ROOT / d) for d in MYPY_DIRS)},
+        # The production package, the typed test helpers (`harness`, `fakefs`) and the file's own
+        # directory, so a test's call into any of them is checked against its real signature.
+        env={**os.environ, "MYPYPATH": os.pathsep.join(dirs)},
     )
     if r.returncode not in (0, 1):
         raise SystemExit(f"::error::mypy failed to run: {r.stdout}{r.stderr}")
@@ -368,7 +393,7 @@ def test_sources(source: bytes) -> dict[str, str]:
         for node in body:
             if isinstance(node, ast.ClassDef):
                 if _is_testcase(node) or (node.name.startswith("Test") and not _has_init(node)):
-                    walk(node.body, f"{prefix}{node.name}::", outer + node.decorator_list)
+                    walk(node.body, f"{prefix}{node.name}::", [*outer, *node.decorator_list])
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 if node.name.startswith("test"):
                     key = f"{prefix}{node.name}"
@@ -376,7 +401,7 @@ def test_sources(source: bytes) -> dict[str, str]:
                         out.get(key, "")
                         + ast.dump(node)
                         + "".join(ast.dump(d) for d in outer)
-                        + inputs(outer + node.decorator_list)
+                        + inputs([*outer, *node.decorator_list])
                     )
             elif isinstance(node, ast.If):
                 # The condition is part of each test below it: flipping it adds or drops a test.
@@ -437,6 +462,17 @@ def changed_tests(
     return ids, failures
 
 
+def case_lines(stdout: str) -> list[str]:
+    """The node ids in `--collect-only -q` output. Only "\\n" ends one: `splitlines` also breaks at
+    U+2028 and friends, which a checkout path may hold."""
+    return [ln for ln in stdout.split("\n") if "::" in ln and not ln.startswith(" ")]
+
+
+def test_id(case: str) -> str:
+    """The test a case belongs to (a parametrised test is one id and several cases)."""
+    return case.split("[", 1)[0]
+
+
 class CollectionFailed(Exception):
     """pytest could not collect the selected tests."""
 
@@ -455,7 +491,7 @@ def collected(ids: list[str], behaviour: bool, env: dict[str, str]) -> tuple[lis
             f"::error::flake guard: collecting the tests failed (pytest exit {r.returncode}):\n"
             f"{r.stdout[-2000:]}{r.stderr[-1000:]}"
         )
-    cases = [ln for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")]
+    cases = case_lines(r.stdout)
     absent = [i for i in ids if not any(c == i or c.startswith(f"{i}[") for c in cases)]
     return cases, absent
 
@@ -478,38 +514,86 @@ def extra_cases(cases: list[str], output: str) -> list[str]:
     return [c for c in outcomes(output) if c not in cases]
 
 
-def undiscovered(changed: dict[str, str | None], behaviour: bool, ids: list[str]) -> list[str]:
-    """Tests pytest collects from the changed files that source discovery does not know: a
-    form this scanner does not follow must be reported, not left out of the three runs."""
-    files = [
-        p
-        for p in sorted(changed)
-        if (p.startswith("tests/behaviour/") == behaviour) and is_collected_file(p)
-    ]
+def collect_files(
+    files: list[str], behaviour: bool, cwd: Path | None = None
+) -> tuple[list[str], str | None]:
+    """(the cases pytest collects from these files under the marker expression, an error line if
+    it could not). `cwd` is the tree to collect in: the base worktree, for the old files."""
     if not files:
-        return []
-    env = {**os.environ, "CI": "true"}
+        return [], None
     marker = "behaviour" if behaviour else "not behaviour"
     try:
         r = run(
             [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
             + ["-m", marker, *files],
-            env=env,
+            env={**os.environ, "CI": "true"},
             timeout=COLLECT_TIMEOUT,
+            cwd=cwd,
         )
     except subprocess.TimeoutExpired:
-        return [f"::error::collecting the changed test files hung for {COLLECT_TIMEOUT} s"]
+        return [], f"::error::collecting the changed test files hung for {COLLECT_TIMEOUT} s"
     if r.returncode not in (0, 5):
-        return [
+        return [], (
             f"::error::collecting the changed test files failed:\n"
             f"{r.stdout[-2000:]}{r.stderr[-1000:]}"
-        ]
+        )
+    return case_lines(r.stdout), None
+
+
+def in_mode(changed: dict[str, str | None], behaviour: bool) -> list[str]:
+    return [
+        p
+        for p in sorted(changed)
+        if (p.startswith("tests/behaviour/") == behaviour) and is_collected_file(p)
+    ]
+
+
+def new_cases(
+    changed: dict[str, str | None], base: str, behaviour: bool, head_cases: list[str]
+) -> list[str]:
+    """The test ids of cases pytest collects at the head and did not collect at the base, from
+    the same file (under its old path for a rename): what a changed guard, a table in a
+    class or an in-place update adds, whatever source form made it. A base that can't be
+    collected counts every head case as new."""
+    old_of = {p: o for p, o in changed.items() if o and p in in_mode(changed, behaviour)}
+    olds = sorted(o for o in old_of.values() if is_collected_file(o))
+    before: set[str] = set()
+    if olds:
+        tmp = Path(tempfile.mkdtemp(prefix="tq-base-"))
+        try:
+            added = run(["git", "worktree", "add", "--detach", "-q", str(tmp), base])
+            if added.returncode == 0:
+                cases, err = collect_files(olds, behaviour, tmp)
+                if err is None:
+                    to_new = {o: p for p, o in old_of.items()}
+                    for c in cases:
+                        file, _, rest = c.partition("::")
+                        before.add(f"{to_new[file]}::{rest}")
+        finally:
+            run(["git", "worktree", "remove", "--force", str(tmp)])
+            shutil.rmtree(tmp, ignore_errors=True)
+    return sorted({test_id(c) for c in head_cases if c not in before})
+
+
+def undiscovered(
+    changed: dict[str, str | None],
+    behaviour: bool,
+    ids: list[str],
+    cases: list[str] | None = None,
+) -> list[str]:
+    """Tests pytest collects from the changed files that source discovery does not know: a
+    form this scanner does not follow must be reported, not left out of the three runs."""
+    files = in_mode(changed, behaviour)
+    if not files:
+        return []
+    if cases is None:
+        cases, err = collect_files(files, behaviour)
+        if err:
+            return [err]
     known: set[str] = set()
     for path in files:
         known |= {f"{path}::{name}" for name in test_sources((ROOT / path).read_bytes())}
-    found = {
-        ln.split("[", 1)[0] for ln in r.stdout.splitlines() if "::" in ln and not ln.startswith(" ")
-    }
+    found = {test_id(c) for c in cases}
     return [
         f"::error file={n.split('::', 1)[0]}::pytest collects {n} but test discovery does not "
         f"know it: extend test_sources in {Path(__file__).name}"
@@ -518,10 +602,14 @@ def undiscovered(changed: dict[str, str | None], behaviour: bool, ids: list[str]
 
 
 def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
+    """Three runs of the selected tests. Under `behaviour` (the PPE), run 1 is the whole
+    selection together and runs 2 and 3 run each test alone: a test that needs another to run
+    first fails there (SPEC REQ-63)."""
     if not ids:
         return []
     env = {**os.environ, "CI": "true"}
     limit = BEHAVIOUR_RUN_TIMEOUT if behaviour else RUN_TIMEOUT
+    marker = "behaviour" if behaviour else "not behaviour"
     try:
         cases, absent = collected(ids, behaviour, env)
     except subprocess.TimeoutExpired:
@@ -531,32 +619,30 @@ def flake_failures(ids: list[str], behaviour: bool = False) -> list[str]:
     if absent:
         return [f"::error::flake guard: no case is collected for {', '.join(absent)}"]
     for n in range(1, RUNS + 1):
-        try:
-            r = run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "-m",
-                    "behaviour" if behaviour else "not behaviour",
+        alone = behaviour and n > 1
+        for unit in [[i] for i in ids] if alone else [ids]:
+            mine = [c for c in cases if test_id(c) in unit]
+            try:
+                r = run(
+                    [sys.executable, "-m", "pytest", "-m", marker]
+                    + ["-p", "no:cacheprovider", "-v", *unit],
+                    env=env,
+                    timeout=limit,
+                )
+            except subprocess.TimeoutExpired:
+                return [f"::error::flake guard: run {n} of {RUNS} hung or ran out of time"]
+            how = f"on its own ({unit[0]})" if alone else "on the unmutated code"
+            tail = f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
+            if r.returncode:
+                return [f"::error::flake guard: run {n} of {RUNS} failed {how}\n{tail}"]
+            missing = unpassed(mine, r.stdout)  # -v: every case, whatever its outcome
+            extra = extra_cases(mine, r.stdout)
+            if missing or extra:
+                return [
+                    f"::error::flake guard: run {n} of {RUNS} is not the collected cases passing "
+                    f"(no pass for: {', '.join(missing) or 'none'}; cases the collection did not "
+                    f"hold: {', '.join(extra) or 'none'})\n{tail}"
                 ]
-                + ["-p", "no:cacheprovider", "-v", *ids],
-                env=env,
-                timeout=limit,
-            )
-        except subprocess.TimeoutExpired:
-            return [f"::error::flake guard: run {n} of {RUNS} hung for {limit} s"]
-        tail = f"{r.stdout[-3000:]}{r.stderr[-1000:]}"
-        if r.returncode:
-            return [f"::error::flake guard: run {n} of {RUNS} failed on the unmutated code\n{tail}"]
-        missing = unpassed(cases, r.stdout)  # -v: every case, whatever its outcome
-        extra = extra_cases(cases, r.stdout)
-        if missing or extra:
-            return [
-                f"::error::flake guard: run {n} of {RUNS} is not the collected cases passing "
-                f"(no pass for: {', '.join(missing) or 'none'}; cases the collection did not "
-                f"hold: {', '.join(extra) or 'none'})\n{tail}"
-            ]
     return []
 
 
@@ -572,6 +658,17 @@ def write_baseline() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _DEADLINE
+    try:
+        return _main(argv)
+    except subprocess.TimeoutExpired:
+        print("::error::test-quality part 2 ran out of its --budget")
+        return 1
+    finally:
+        _DEADLINE = None  # the budget is this call's own
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base")
     ap.add_argument("--head")
@@ -579,11 +676,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--behaviour", action="store_true", help="only the flake guard, over tests/behaviour"
     )
+    ap.add_argument(
+        "--budget", type=float, help="seconds for every subprocess together; the check fails after"
+    )
     args = ap.parse_args(argv)
     if args.write_baseline:
         return write_baseline()
     if not (args.base and args.head):
         ap.error("--base and --head are required")
+    if args.budget:
+        global _DEADLINE
+        _DEADLINE = time.monotonic() + args.budget
     base_sha = git("merge-base", args.base, args.head).strip()
     changed = changed_files(base_sha, args.head)
     ids, failures = changed_tests(changed, base_sha, args.head, args.behaviour)
@@ -601,7 +704,25 @@ def main(argv: list[str] | None = None) -> int:
         renames: dict[str, str | None] = {p: o for p, o in changed.items() if o}
         failures += baseline_growth(head_baseline or Counter(), base, renames)
         failures += stale_baseline(changed, found, head_baseline or Counter())
-    failures += undiscovered(changed, args.behaviour, ids)
+    cases, err = collect_files(in_mode(changed, args.behaviour), args.behaviour)
+    if err:
+        failures.append(err)
+    else:
+        # What pytest collects, not only what the source diff shows: a guard, table or update
+        # that adds a case selects its test; a test the source names but pytest doesn't collect
+        # (a class it skips) is not run.
+        grown = new_cases(changed, base_sha, args.behaviour, cases)
+        seen = {test_id(c) for c in cases}
+        # A module-level test the source names and pytest does not collect (a marker, say) was
+        # not run: that fails. In a class, the scanner only approximates pytest's rules, so pytest
+        # decides and the test is left out.
+        failures += [
+            f"::error::flake guard: no case is collected for {i}"
+            for i in ids
+            if i not in seen and i.count("::") == 1
+        ]
+        ids = sorted({*ids, *grown} & seen)
+        failures += undiscovered(changed, args.behaviour, ids, cases)
     failures += flake_failures(ids, args.behaviour)
     for f in failures:
         print(f)

@@ -3777,8 +3777,9 @@ command output, and never just says "tests pass".
     and the `ci` roll-up requires it (skipped on a push to `main`). Over the Python test
     files a pull request adds, edits or renames, it runs mypy (the pinned version and the
     `[tool.mypy]` config of `pyproject.toml`, which is strict, with the sidecar package and the
-    typed test helpers (`tests/node`: `harness`, `fakefs`) on `MYPYPATH` so a call into either is
-    checked against its real signature) and fails when a file has more
+    typed test helpers (`tests/node`: `harness`, `fakefs`) and the changed file's own directory on
+    `MYPYPATH`, one mypy run per directory, so a call into any of them is checked against its
+    real signature, as pytest imports it) and fails when a file has more
     errors than the committed baseline `tools/ci/test_quality_types_baseline.json` holds for it. The baseline holds
     today's errors, keyed by file and message (not line) with a count, and each diagnostic is
     judged on its own: a changed file passes only if the baseline holds that same message for
@@ -3797,7 +3798,7 @@ command output, and never just says "tests pass".
     a quote, a tab or non-ASCII characters is checked like any other. A mypy error line the
     parser can't attribute to a file fails the check, and a line is attributed by the changed
     file's own name, so a colon or a line-separator character in a file name can't hide it; a changed test file
-    whose name holds a CR or LF fails the check, because mypy's report can't be split safely. The check then runs each
+    whose name holds a CR or LF fails the check, because mypy's report can't be split safely. Pytest's node ids are split on newlines only, so a U+2028 in a path stays in its id. The check then runs each
     test function the change adds, or whose code it changes (a line-number-free comparison with
     the base's function, read as Python source with its BOM and coding declaration; a function in a
     `Test*` class without an `__init__`, a `unittest.TestCase` subclass or at module level,
@@ -3810,7 +3811,14 @@ command output, and never just says "tests pass".
     pytest collects, `test_*.py` and `*_test.py`; a renamed file from a path pytest did not
     collect has all its tests new). A test pytest collects from a changed file that this
     discovery does not know fails the check, naming it, so an unsupported form is reported and
-    not left out of the three runs,
+    not left out of the three runs. The selection also follows what pytest collects: a test with a
+    case that pytest collects at the head and did not collect from the same file at the base
+    (a flag, a branch move, a table in a class or any update that adds a case, whatever its
+    source form) is selected, and a test inside a class that the source scan names but pytest
+    does not collect is left out (a module-level one that pytest does not collect fails the check).
+    The check, with every subprocess in it, answers to one `--budget` (900 s in the
+    `test-quality-types` job, 1500 s in the `ppe` step), so it ends with its own message before
+    Actions cancels the job. The selected tests run
     three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A run
     fails if the process fails, if any collected case of a selected test (each parameter set
     included) has no PASSED result in it, or if it reports a case the first collection did not
@@ -3822,7 +3830,9 @@ command output, and never just says "tests pass".
     (a stated limit). A changed test file that doesn't parse fails before mypy runs. The tests in `tests/behaviour/` get the same three runs in the `ppe`
     job (`--behaviour`, after the behaviour tests, on pull requests), where the PPE is
     available, each run limited to 600 s; so a behaviour test must pass when run alone and
-    again after the full suite (idempotent and order-independent). The `ppe` job runs the pull
+    again after the full suite (idempotent and order-independent): run 1 is the whole
+    selection together, and runs 2 and 3 run each selected test alone, so a test that needs
+    another to run first fails. The `ppe` job runs the pull
     request's merge checkout, so the guard selects the tests from that tree (`--head HEAD`, against
     the base commit) and runs them in it: a file main renamed is found at its new path. A change to a fixture, a helper or a conftest does not select a test.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`

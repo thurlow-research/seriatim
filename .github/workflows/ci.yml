@@ -163,6 +163,7 @@ jobs:
       # a row against this PPE, where it can run. The `test-quality-types` job covers the others.
       - name: Flake guard over the changed behaviour tests
         if: github.event_name == 'pull_request'
+        timeout-minutes: 30  # --budget 1500 s below, and its own message first
         env:
           SERIATIM_PPE_URL: http://127.0.0.1:11434
           SERIATIM_BASE_URL: http://127.0.0.1:11436
@@ -172,7 +173,7 @@ jobs:
         # (and run in) that one tree, with a rename on main applied.
         run: >-
           uv run --frozen python tools/ci/test_quality_types.py --behaviour
-          --base "$BASE_SHA" --head HEAD
+          --base "$BASE_SHA" --head HEAD --budget 1500
       # The fresh capture, for review: committed as tests/fixtures/ollama-0.40.21.json when a
       # fixture changes (#26; SPEC §8.1). The shape check above compares it with the committed
       # file.
@@ -591,7 +592,12 @@ jobs:
       - env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: uv run --frozen python tools/ci/test_quality_types.py --base "$BASE_SHA" --head "$HEAD_SHA"
+        # 15 of the job's 20 minutes, for the script's every subprocess together: checkout and
+        # `uv sync` come first, and the budget ends the check with its own message before Actions
+        # cancels the job.
+        run: >-
+          uv run --frozen python tools/ci/test_quality_types.py
+          --base "$BASE_SHA" --head "$HEAD_SHA" --budget 900
 
   ci:
     if: always()

@@ -580,7 +580,7 @@
 "Call to untyped function \"_pkg\" in typed context  [no-untyped-call]": 7,
 "Call to untyped function \"_report\" in typed context  [no-untyped-call]": 7,
 "Call to untyped function \"_selection\" in typed context  [no-untyped-call]": 14,
-"Cannot find implementation or library stub for module named \"test_mutation_shards\"  [import-not-found]": 1,
+"Call to untyped function \"counts\" in typed context  [no-untyped-call]": 11,
 "Function is missing a return type annotation  [no-untyped-def]": 10,
 "Function is missing a type annotation  [no-untyped-def]": 69,
 "Function is missing a type annotation for one or more parameters  [no-untyped-def]": 2,
