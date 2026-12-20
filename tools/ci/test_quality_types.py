@@ -255,29 +255,40 @@ def _own_diagnostic(line: str, wanted: set[str]) -> tuple[str, str] | None:
 Diagnostics = Counter[tuple[str, str]]
 
 
-def encode(counts: Diagnostics) -> dict[str, dict[str, int]]:
-    out: dict[str, dict[str, int]] = {}
+def encode(counts: Diagnostics) -> dict[str, object]:
+    """The baseline's JSON form: each distinct message once, and per file its messages by index
+    (the same message recurs across files, so the file stays small enough to review)."""
+    messages = sorted({m for (_, m) in counts})
+    index = {m: str(i) for i, m in enumerate(messages)}
+    files: dict[str, dict[str, int]] = {}
     for (path, message), n in sorted(counts.items()):
-        out.setdefault(path, {})[message] = n
-    return out
+        files.setdefault(path, {})[index[message]] = n
+    return {"messages": messages, "files": files}
 
 
 def decode(data: object, label: str) -> Diagnostics:
-    """A baseline's counts, or a stop with a clear error if it is malformed: a JSON object of
-    paths, each holding an object of messages with positive integer counts."""
-    if not isinstance(data, dict):
-        raise SystemExit(f"::error::{label} baseline is not a JSON object")
+    """A baseline's counts, or a stop with a clear error if it is malformed: an object holding
+    a `messages` list of strings and `files`, paths each mapping message indexes to positive
+    integer counts."""
+    if not isinstance(data, dict) or set(data) != {"messages", "files"}:
+        raise SystemExit(f"::error::{label} baseline is not an object of messages and files")
+    messages, files = data["messages"], data["files"]
+    if not isinstance(messages, list) or not all(isinstance(m, str) for m in messages):
+        raise SystemExit(f"::error::{label} baseline messages are not a list of strings")
+    if not isinstance(files, dict):
+        raise SystemExit(f"::error::{label} baseline files are not an object")
     out: Diagnostics = Counter()
-    for path, messages in data.items():
-        if not isinstance(messages, dict):
+    for path, entries in files.items():
+        if not isinstance(entries, dict):
             raise SystemExit(f"::error::{label} baseline entry for {path!r} is not an object")
-        for message, n in messages.items():
+        for i, n in entries.items():
+            if not (i.isdecimal() and int(i) < len(messages)):
+                raise SystemExit(f"::error::{label} baseline index {i!r} for {path!r} is unknown")
             if not isinstance(n, int) or isinstance(n, bool) or n < 1:
                 raise SystemExit(
-                    f"::error::{label} baseline count for {path!r}: {message!r} "
-                    "is not a positive integer"
+                    f"::error::{label} baseline count for {path!r}: {i!r} is not a positive integer"
                 )
-            out[(path, message)] = n
+            out[(path, messages[int(i)])] = n
     return out
 
 

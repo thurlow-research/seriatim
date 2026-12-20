@@ -3781,12 +3781,13 @@ command output, and never just says "tests pass".
     `sys.path`, one run per directory, so a call into any of them is checked against its real
     signature. A file fails when it has more errors than the committed baseline
     `tools/ci/test_quality_types_baseline.json` holds. The baseline records today's errors by file
-    and message (not line) with a count, and each diagnostic is judged on its own: it passes only
+    and message (not line) with a count (each distinct message is stored once, and a file's
+    entries refer to it by index), and each diagnostic is judged on its own: it passes only
     if the baseline holds that message for the file (under the old path for a rename; an added
     file has none) at that count or higher. A mypy upgrade that rewords an inherited error needs
     the baseline re-keyed under a maintainer ruling (a stated limit). The baseline is read at the
-    merge base, so a change can't add to its own allowance. The head baseline is validated (an
-    object of paths, each an object of messages with positive integer counts), may not be
+    merge base, so a change can't add to its own allowance. The head baseline is validated (a
+    `messages` list and a `files` object whose entries are known indexes with positive integer counts), may not be
     deleted, may not exceed the base's entry for any diagnostic (a rename is measured against the
     old path), and for each changed file holds exactly what mypy reports now, so a fixed error
     leaves it and a renamed file's entries move. `--write-baseline` is the rollout; it refuses to

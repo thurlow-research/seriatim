@@ -164,11 +164,11 @@ def test_a_fixed_error_cannot_come_back_under_its_old_allowance(repo: Path) -> N
     err = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
     ok = err.replace("f(1)", 'f("1")')
     rel = tq.BASELINE_REL
-    baseline = {"tests/test_x.py": {"x": 1}}
+    baseline = tq.encode(Counter({("tests/test_x.py", "x"): 1}))
     base = commit(repo, {"tests/test_x.py": err, rel: json.dumps(baseline)}, "base")
     fixed = commit(repo, {"tests/test_x.py": ok}, "fixed but the allowance stays")
     assert tq.main(["--base", base, "--head", fixed]) == 1
-    cleaned = commit(repo, {rel: "{}"}, "allowance retired")
+    cleaned = commit(repo, {rel: json.dumps(tq.encode(Counter()))}, "allowance retired")
     assert tq.main(["--base", base, "--head", cleaned]) == 0
     again = commit(repo, {"tests/test_x.py": err}, "the error comes back")
     assert tq.main(["--base", cleaned, "--head", again]) == 1
@@ -183,13 +183,17 @@ def test_encode_and_decode_round_trip_even_with_a_tab_in_the_path() -> None:
     "bad",
     [
         [],
-        {"a": 1},
-        {"a": []},
-        {"a": {"b": -7}},
-        {"a": {"b": 0}},
-        {"a": {"b": 1.5}},
-        {"a": {"b": "1"}},
-        {"a": {"b": True}},
+        {"messages": [], "files": []},
+        {"messages": "m", "files": {}},
+        {"messages": [1], "files": {}},
+        {"messages": ["m"], "files": {"a": 1}},
+        {"messages": ["m"], "files": {"a": {"1": 1}}},
+        {"messages": ["m"], "files": {"a": {"x": 1}}},
+        {"messages": ["m"], "files": {"a": {"0": -7}}},
+        {"messages": ["m"], "files": {"a": {"0": 0}}},
+        {"messages": ["m"], "files": {"a": {"0": 1.5}}},
+        {"messages": ["m"], "files": {"a": {"0": True}}},
+        {"files": {}},
     ],
 )
 def test_decode_rejects_a_malformed_baseline_with_a_clear_error(bad: object) -> None:
@@ -249,7 +253,7 @@ def test_write_baseline_refuses_to_overwrite(repo: Path) -> None:
     target = repo / tq.BASELINE_REL
     assert tq.main(["--write-baseline"]) == 0
     written = json.loads(target.read_text(encoding="utf-8"))
-    assert list(written) == ["tests/test_x.py"] and written["tests/test_x.py"]
+    assert list(written["files"]) == ["tests/test_x.py"] and written["files"]["tests/test_x.py"]
     assert tq.main(["--write-baseline"]) == 1
 
 
@@ -352,7 +356,7 @@ def test_main_uses_the_base_baseline_and_rejects_a_head_baseline_that_grows(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     typed = "def f(x: str) -> str:\n    return x\n\n\ndef test_a() -> None:\n    f(1)\n"
-    entry = json.dumps({"tests/test_x.py": {MSG: 1}})
+    entry = json.dumps(tq.encode(Counter({("tests/test_x.py", MSG): 1})))
     base = commit(repo, {"tests/test_x.py": typed, tq.BASELINE_REL: entry}, "base")
     same = commit(
         repo, {"tests/test_x.py": typed + "\n\ndef test_b() -> None:\n    assert 1\n"}, "same"
@@ -363,7 +367,7 @@ def test_main_uses_the_base_baseline_and_rejects_a_head_baseline_that_grows(
         repo,
         {
             "tests/test_x.py": worse,
-            tq.BASELINE_REL: json.dumps({"tests/test_x.py": {MSG: 5}}),
+            tq.BASELINE_REL: json.dumps(tq.encode(Counter({("tests/test_x.py", MSG): 5}))),
         },
         "own allowance",
     )
@@ -567,7 +571,7 @@ def test_only_files_pytest_collects_are_selected(repo: Path) -> None:
 def test_a_syntax_error_stops_before_mypy_and_a_deleted_baseline_fails_the_gate(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    entry = json.dumps({"tests/test_x.py": {MSG: 1}})
+    entry = json.dumps(tq.encode(Counter({("tests/test_x.py", MSG): 1})))
     base = commit(repo, {"tests/test_x.py": BODY, tq.BASELINE_REL: entry}, "base")
     broken = commit(repo, {"tests/test_x.py": "def test_a(:\n"}, "broken")
     assert tq.main(["--base", base, "--head", broken]) == 1
