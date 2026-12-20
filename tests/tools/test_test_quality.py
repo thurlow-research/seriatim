@@ -152,8 +152,11 @@ def test_the_snapshot_allows_a_match_the_code_excuses_but_not_a_stale_entry():
 def git(cwd, *args):
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-        cwd=cwd, check=True, capture_output=True, text=True,
-    ).stdout.strip()  # fmt: skip
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
 
 def test_main_checks_only_the_files_the_change_touches(tmp_path, monkeypatch, capsys):
