@@ -94,7 +94,7 @@ EXPECTED_KEYS = frozenset(
     }
 )
 OUTCOMES = ("killed", "survived", "no_tests", "skipped", "suspicious", "timeout", "segfault")
-ONLY_MUTATE_RE = re.compile(r"^only_mutate = \[.*\]$", re.M)
+ONLY_MUTATE_RE = re.compile(r"^only_mutate = \[.*\](?=\r?$)", re.M)  # a CRLF checkout keeps its \r
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NOTHING_CHANGED = "::notice::no changed Python files under node/ or gateway/; nothing to mutate"
 SCOPES = ("functions", "files")
