@@ -2878,7 +2878,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 
 | setting | value | from |
 |---|---|---|
-| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b and, from #431, `test-quality`, a pull-request-only subcheck that a push to `main` may skip; the ruleset's contexts are unchanged), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
+| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b and, from #431, `test-quality` and, from #392, `test-quality-types`, pull-request-only subchecks that a push to `main` may skip; the ruleset's contexts are unchanged), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
 | Default branch | `main`, and it stays `main`: `pull_request_target` workflows run from it, so changing it would change which `promotion-source` runs. `promotion-source` fails if the event reports another default branch | now |
 | Ruleset `deploy-branches` (targets `ppe`, `prod`; already active) | changes by pull request only, with the code owner's approval after the last push (CODEOWNERS has a catch-all `*` entry for the maintainer, so every promotion needs that approval); stale approvals dismissed; threads resolved; merge commits only; no force push, no deletion; an empty bypass list, so no App, `seriatim-worker` included, can bypass it | interim deploy |
 | Rulesets `deploy-checks-ppe` and `deploy-checks-prod` | require the check `promotion-source`, bound to the **GitHub Actions** app, so no other integration can report it. **"Require branches to be up to date before merging" is on for `ppe` only** (`deploy-checks-ppe`, strict), so a promotion built on an older `ppe` tip can't merge and is rebuilt instead. `deploy-checks-prod` is not strict: every merge adds a merge commit to `prod` that `main` never has, so a strict rule would leave every later `main` → `prod` pull request behind. Where the organisation supports it, also an organisation-required workflow pinned to `promotion-source.yml` on `main`, which no branch workflow can stand in for | interim deploy |
@@ -3461,7 +3461,8 @@ command output, and never just says "tests pass".
     that replaces it without naming it (a whole-tree or glob checkout, a reset, `cp uv.*`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
-    (#124). Tests aren't type-checked yet;
+    (#124). The tests a pull request changes are type-checked by the separate
+    `test-quality-types` job (below), not by `typecheck`;
   - pytest with coverage;
   - mutmut;
   - the contract lint (`openapi-spec-validator`, OpenAPI 3.1 only) and the
@@ -3770,8 +3771,70 @@ command output, and never just says "tests pass".
     entry to match the tree exactly, and lets a finding stand outside the baseline only when
     the code excuses it. A bare `quality-ok` marker is an error wherever it
     stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
-    counts. The type check of test files and the 3-run flake
-    guard that #325 also asks for are separate changes.
+    counts.
+  - a type check and a flake guard over changed tests (#325 part 2, #392). The
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
+    `ci` roll-up requires it (skipped on a push to `main`). Over the Python test files a pull
+    request adds, edits or renames, it runs mypy (the pinned version and the strict
+    `[tool.mypy]` config) with the sidecar package, the typed test helpers (`tests/node`) and the
+    file's own directory on `MYPYPATH`, that directory first as pytest puts it first on
+    `sys.path`, one run per directory, so a call into any of them is checked against its real
+    signature. A file fails when it has more errors than the committed baseline
+    `tools/ci/test_quality_types_baseline.json` holds. The baseline records today's errors by file
+    and message (not line) with a count (each distinct message is stored once, and a file's
+    entries refer to it by index), and each diagnostic is judged on its own: it passes only
+    if the baseline holds that message for the file (under the old path for a rename; an added
+    file has none) at that count or higher. A mypy upgrade that rewords an inherited error needs
+    the baseline re-keyed under a maintainer ruling (a stated limit). The baseline is read at the
+    merge base, so a change can't add to its own allowance. The head baseline is validated (a
+    `messages` list and a `files` object whose entries are known indexes with positive integer counts), may not be
+    deleted, may not exceed the base's entry for any diagnostic (a rename is measured against the
+    old path), and for each changed file holds exactly what mypy reports now, so a fixed error
+    leaves it and a renamed file's entries move. `--write-baseline` is the rollout; it refuses to
+    run once the file exists. Changed files come from NUL-delimited git output, so quotes, tabs
+    and non-ASCII names work; a git type change (symlink to file) counts as an addition. A mypy
+    error line that can't be attributed fails the check, and lines are attributed by the file's
+    own name, so a colon or U+2028 in a name can't hide one. A test file name with a CR or LF, or
+    with `[` or `::` if pytest collects it (it reads those as a node-id selector and exits before any test runs),
+    fails the check: a stated filename restriction. A file that doesn't parse fails before mypy.
+    The check then runs each test function the change adds or whose code it changes. The
+    comparison is a line-number-free AST dump against the base's function, read as Python source
+    (BOM and coding declaration honoured); only `test_*.py` and `*_test.py` under `tests/`; a
+    function in a `Test*` class without an `__init__`, in a `unittest.TestCase` subclass or at
+    module level, also under an `if`, `try`, `with` or `match`. Part of a test are the data its
+    decorators name (a parametrize table, with in-place updates such as `CASES.append(2)`, a
+    table in a class body, a module-level call to a helper that fills it, such as `fill(CASES)` or `fill()`, with the helper's
+    body; a helper in a class body) and the conditions
+    it sits under (an `if` test, a `with` item, a `match` subject, the exception a handler
+    catches). A renamed file from a path the suite did not collect has all its tests new. Limits:
+    a module-level `pytest.skip(..., allow_module_level=True)` under an `if` is not followed; a
+    change to a fixture, helper or conftest selects no test.
+    Selection also follows what pytest collects: a test with a case pytest collects at the head
+    and did not at the base (same file, old path for a rename; a flag, a branch move, a class table,
+    whatever the source form) is selected, and a class test the scan names but pytest skips is
+    left out. A test pytest collects that discovery does not know fails the check, naming it. A
+    test the marker expression deselects fails it, and so does an unfiltered collection that hangs
+    or fails (no answer is not "pytest skips it"). The base side is collected in a worktree of the
+    merge base with the head's installed package: a case that only a production table the change
+    extends adds is not seen (a stated limit).
+    Every subprocess answers to one `--budget` (900 s in the job, 1500 s in the `ppe` step), so the
+    check ends with its own message before Actions cancels it; blob reads obey it, and the
+    worktree cleanup, which must run after a spent budget, is outside it with each command capped
+    at 60 s and one timing out not skipping the rest. An operation reaching its own cap with no
+    budget spent says so. `--head` must name the checked-out commit with no tracked changes:
+    discovery reads its blobs while mypy and pytest read the working tree. The selected tests
+    run three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A
+    run fails if the process fails, if any collected case (each parameter set) has no PASSED
+    result, if it reports a case the first collection did not hold, if the collection the repeats
+    use lacks a case the first collection held, or if that collection exits nonzero. Results are
+    read from pytest's verbose lines by the last outcome word, so a parameter id holding `PASSED`
+    is no result. A skip, a deselected case or an uncollected case proves nothing, so a test
+    skipped on the CI platform can't pass (a stated limit). The `tests/behaviour/` tests get the
+    same three runs in the `ppe` job (`--behaviour`, after the behaviour tests, each run limited
+    to 600 s) and must pass alone and after the full suite: run 1 is the whole selection
+    together, runs 2 and 3 run each selected test alone. That job runs the pull request's merge
+    checkout, so the guard selects from and runs in that tree (`--head HEAD`): a file main renamed
+    is found at its new path.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one
@@ -3779,9 +3842,9 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals`, `pr-size` and `test-quality`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` and `test-quality` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
   **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed

@@ -123,10 +123,11 @@ jobs:
   # its P tests, P1-P13 from S4c-4 (tests/behaviour/test_sidecar.py).
   ppe:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 0  # the flake guard below compares a pull request with its merge base
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
@@ -158,6 +159,21 @@ jobs:
         run: >-
           uv run --frozen pytest -m behaviour tests/behaviour -rA
           --junitxml="$RUNNER_TEMP/junit-ppe.xml"
+      # SPEC REQ-63 (#392): each behaviour test a pull request adds or changes passes three runs in
+      # a row against this PPE, where it can run. The `test-quality-types` job covers the others.
+      - name: Flake guard over the changed behaviour tests
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 30  # --budget 1500 s below, and its own message first
+        env:
+          SERIATIM_PPE_URL: http://127.0.0.1:11434
+          SERIATIM_BASE_URL: http://127.0.0.1:11436
+          SERIATIM_PPE_CAPTURE_OUT: ${{ runner.temp }}/ollama-guard.json
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # HEAD, not the PR head: this job runs the merge checkout, so the tests are chosen from
+        # (and run in) that one tree, with a rename on main applied.
+        run: >-
+          uv run --frozen python tools/ci/test_quality_types.py --behaviour
+          --base "$BASE_SHA" --head HEAD --budget 1500
       # The fresh capture, for review: committed as tests/fixtures/ollama-0.40.21.json when a
       # fixture changes (#26; SPEC §8.1). The shape check above compares it with the committed
       # file.
@@ -557,10 +573,36 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 -I tools/ci/test_quality.py --base "$BASE_SHA" --head "$HEAD_SHA"
 
+  # SPEC REQ-63: the type check and 3-run flake guard over the test files a PR adds or edits (#392).
+  test-quality-types:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --locked
+      - env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # 15 of the job's 20 minutes, for the script's every subprocess together: checkout and
+        # `uv sync` come first, and the budget ends the check with its own message before Actions
+        # cancels the job.
+        run: >-
+          uv run --frozen python tools/ci/test_quality_types.py
+          --base "$BASE_SHA" --head "$HEAD_SHA" --budget 900
+
   ci:
     if: always()
     needs:
-      [lint, typecheck, test, ppe, td-test-ids, coverage, mutation, contract-lint, ip-literals, pr-size, test-quality]
+      [lint, typecheck, test, ppe, td-test-ids, coverage, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -574,7 +616,7 @@ jobs:
           results = {job: v["result"] for job, v in json.loads(os.environ["NEEDS"]).items()}
           ok = True
           for job, result in sorted(results.items()):
-              allowed = {"success"} | ({"skipped"} if job in ("pr-size", "test-quality") and os.environ["EVENT"] == "push" else set())
+              allowed = {"success"} | ({"skipped"} if job in ("pr-size", "test-quality", "test-quality-types") and os.environ["EVENT"] == "push" else set())
               print(f"{job}: {result}")
               ok = ok and result in allowed
           if not ok:
