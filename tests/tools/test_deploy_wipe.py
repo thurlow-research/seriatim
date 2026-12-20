@@ -6,6 +6,7 @@ Docker does, and refuses to remove a volume a remaining container still holds, a
 
 import importlib.util
 import json
+import os
 import shlex
 import shutil
 import subprocess  # nosec B404 # runs this repo's own workflow script
@@ -258,8 +259,10 @@ def obsolete_script() -> str:
 def git(repo: Path, *args: str) -> str:
     git_bin = shutil.which("git")
     assert git_bin is not None
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     done = subprocess.run(  # nosec B603 # git on a throwaway repository
-        [git_bin, "-C", str(repo), *args], capture_output=True, text=True, check=True
+        [git_bin, "-C", str(repo), *args], capture_output=True, text=True, check=True, env=env
     )
     return done.stdout.strip()
 
@@ -270,6 +273,8 @@ def run_obsolete(repo: Path, branch: str, sha: str) -> subprocess.CompletedProce
     assert bash is not None and git_bin is not None
     env = {
         "PATH": str(Path(git_bin).parent),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
         "REF_NAME": branch,
         "SHA": sha,
     }
@@ -304,7 +309,7 @@ def test_an_older_promotions_run_is_refused_before_any_wipe(promoted):
     repo, first, _ = promoted
     proc = run_obsolete(repo, "ppe", first)
     assert proc.returncode != 0
-    assert "obsolete deployment" in proc.stdout
+    assert "obsolete deployment" in proc.stdout  # quality-ok: tip mismatch vs other #251
 
 
 def test_the_current_tip_is_allowed_to_deploy(promoted):
@@ -317,7 +322,7 @@ def test_a_missing_branch_tip_fails_closed(promoted):
     repo, _, second = promoted
     proc = run_obsolete(repo, "prod", second)
     assert proc.returncode != 0
-    assert "cannot read the current prod tip" in proc.stdout
+    assert "cannot read the current prod tip" in proc.stdout  # quality-ok: fail-closed #251
 
 
 def test_the_obsolete_check_runs_before_the_wipe():
@@ -326,3 +331,13 @@ def test_the_obsolete_check_runs_before_the_wipe():
     assert names.index("Refuse an obsolete deployment") < next(
         i for i, n in enumerate(names) if n.startswith("Wipe the PPE project")
     )
+
+
+def test_the_checkout_keeps_every_branch_the_tip_check_reads():
+    """The tip check reads refs/remotes/origin/<branch>, which only a full-depth checkout of
+    the pushed SHA refreshes on the persistent runner (#251)."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    steps = [s for job in workflow["jobs"].values() for s in job["steps"]]
+    (checkout,) = [s for s in steps if s.get("name") == "Check out the pushed commit"]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["ref"] == "${{ github.sha }}"  # quality-ok: the pinned ref #251

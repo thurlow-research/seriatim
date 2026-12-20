@@ -52,6 +52,7 @@ jobs:
           echo "::error::forced push refused"
           exit 1
 
+      # fetch-depth 0 refreshes refs/remotes/origin/*, which the obsolete-deployment check reads.
       - name: Check out the pushed commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
