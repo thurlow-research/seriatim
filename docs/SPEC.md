@@ -3795,7 +3795,7 @@ command output, and never just says "tests pass".
     and non-ASCII names work; a git type change (symlink to file) counts as an addition. A mypy
     error line that can't be attributed fails the check, and lines are attributed by the file's
     own name, so a colon or U+2028 in a name can't hide one. A test file name with a CR or LF, or
-    with `[` or `::` (pytest reads those as a node-id selector and exits before any test runs),
+    with `[` or `::` if pytest collects it (it reads those as a node-id selector and exits before any test runs),
     fails the check: a stated filename restriction. A file that doesn't parse fails before mypy.
     The check then runs each test function the change adds or whose code it changes. The
     comparison is a line-number-free AST dump against the base's function, read as Python source
@@ -3803,7 +3803,8 @@ command output, and never just says "tests pass".
     function in a `Test*` class without an `__init__`, in a `unittest.TestCase` subclass or at
     module level, also under an `if`, `try`, `with` or `match`. Part of a test are the data its
     decorators name (a parametrize table, with in-place updates such as `CASES.append(2)`, a
-    table in a class body, a call such as `fill(CASES)` and that helper's body) and the conditions
+    table in a class body, a module-level call to a helper that fills it, such as `fill(CASES)` or `fill()`, with the helper's
+    body; a helper in a class body) and the conditions
     it sits under (an `if` test, a `with` item, a `match` subject, the exception a handler
     catches). A renamed file from a path the suite did not collect has all its tests new. Limits:
     a module-level `pytest.skip(..., allow_module_level=True)` under an `if` is not followed; a

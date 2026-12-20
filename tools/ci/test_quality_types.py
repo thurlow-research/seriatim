@@ -145,7 +145,7 @@ def _refuse_line_break(path: str) -> None:
     so such a test file fails the check, with this message (SPEC REQ-63: a filename restriction)."""
     if "\r" in path or "\n" in path:
         raise SystemExit(f"::error::a test file name with a line break can't be checked: {path!r}")
-    if "[" in path or "::" in path:
+    if ("[" in path or "::" in path) and is_collected_file(path):
         raise SystemExit(
             f"::error::a test file name with `[` or `::` can't be checked (pytest reads it as a "
             f"selector): {path!r}"
@@ -417,6 +417,8 @@ def test_sources(source: bytes) -> dict[str, str]:
                     record(root(call.func.value), whole if loop else call)
                 for arg in [*call.args, *(k.value for k in call.keywords)]:
                     record(root(arg), whole if loop else call)
+                if isinstance(call.func, ast.Name):
+                    calls.append(call)
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 if not node.name.startswith("test") and not node.name.startswith("Test"):
                     record(node.name, node)  # a helper a table's value or update may call
@@ -431,7 +433,14 @@ def test_sources(source: bytes) -> dict[str, str]:
             elif isinstance(node, ast.With | ast.AsyncWith):
                 collect(node.body, loop)
 
+    calls: list[ast.Call] = []
     collect(tree.body)
+    for call in calls:  # a helper that reads or changes a module name with no argument for it
+        fn = getattr(call.func, "id", "")
+        for helper in list(data.get(fn, [])):
+            for used in ast.walk(helper):
+                if isinstance(used, ast.Name) and used.id in data and used.id != fn:
+                    data[used.id].append(call)
 
     def inputs(decos: list[ast.AST]) -> str:
         """The data the decorators (the test's, its classes'), the conditions it sits under and
@@ -460,7 +469,11 @@ def test_sources(source: bytes) -> dict[str, str]:
                     local = [
                         n
                         for n in node.body
-                        if not isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                        if not isinstance(n, ast.ClassDef)
+                        and not (
+                            isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+                            and n.name.startswith("test")
+                        )
                     ]
                     walk(
                         node.body, f"{prefix}{node.name}::", [*outer, *node.decorator_list, *local]

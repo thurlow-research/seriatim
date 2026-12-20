@@ -1040,3 +1040,26 @@ def test_head_must_be_the_checked_out_unmodified_tree(repo: Path) -> None:
     with pytest.raises(SystemExit) as dirty:
         _run_main(repo, base, "HEAD")
     assert str(dirty.value).startswith("::error::--head")
+
+
+def test_a_class_helper_and_a_no_argument_helper_that_fill_a_table_select_the_test() -> None:
+    """Self-review: the table reaches the decorator through a class method or a global."""
+    klass = (
+        "import pytest\n\n\nclass TestA:\n    def _cases():\n"
+        "        return [pytest.param({}, id='one')]\n\n"
+        "    @pytest.mark.parametrize('x', _cases())\n    def test_x(self, x): assert x\n"
+    )
+    assert tq.test_sources(klass.format(1).encode()) != tq.test_sources(klass.format(2).encode())
+    bare = (
+        "import pytest\n\nCASES: list[object] = []\n\n\ndef fill() -> None:\n"
+        "    CASES.append(pytest.param({}, id='one'))\n\n\nfill()\n\n\n"
+        "@pytest.mark.parametrize('x', CASES)\ndef test_y(x: int) -> None:\n    assert x\n"
+    )
+    assert tq.test_sources(bare.format(1).encode()) != tq.test_sources(bare.format(2).encode())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names can't hold these")
+def test_a_selector_name_is_refused_only_for_a_file_pytest_collects(repo: Path) -> None:
+    base = commit(repo, {"tests/test_x.py": BODY}, "b")
+    head = commit(repo, {"tests/data/helper[1].py": "X = 1\n"}, "h")
+    assert tq.changed_files(base, head) == {"tests/data/helper[1].py": None}
