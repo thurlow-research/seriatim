@@ -103,7 +103,8 @@ def test_findings_skip_marked_lines_and_report_bare_ones():
         '    assert c == "a third thing"\n'
     )
     counts, errors = tq.findings("t.py", src)
-    assert list(counts) == ['t.py::W1::assert c == "a third thing"']
+    expected = ['t.py::W1::assert c == "a third thing"']
+    assert list(counts) == expected
     assert len(errors) == 1
 
 
@@ -237,6 +238,6 @@ def test_all_lists_and_write_baseline_writes_the_findings(tmp_path, monkeypatch,
     assert tq.main(["--all"]) == 0
     assert capsys.readouterr().out.startswith("1 tests/t.py::W1::")
     assert tq.main(["--write-baseline"]) == 0
-    assert list(json.loads((tmp_path / "b.json").read_text())) == [
-        'tests/t.py::W1::assert msg == "the thing went wrong"'
-    ]
+    written = list(json.loads((tmp_path / "b.json").read_text()))
+    expected = ['tests/t.py::W1::assert msg == "the thing went wrong"']
+    assert written == expected
