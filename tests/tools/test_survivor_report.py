@@ -926,3 +926,107 @@ def test_a_second_report_for_one_shard_is_left_out(tmp_path):
     info: dict[str, object] = {}
     mutation.merge(frags, pf, RUN, OK_NEEDS, "files", found, info, reps)
     assert [r["name"] for r in found] == [a] and info["malformed"] == 1
+
+
+def test_a_deeply_nested_report_is_malformed_not_a_failure(tmp_path):
+    """#400 F2: a report nested past the decoder's limit is counted and skipped; the score and
+    its exit stay as the counts say."""
+    plan, pf, frag, frags, reps = _shard_setup(tmp_path, survived=1)
+    (reps / "r").mkdir(parents=True)
+    (reps / "r" / "survivors-0.json").write_text("[" * 100000 + "]" * 100000)
+    info: dict[str, object] = {}
+    got = mutation.merge(frags, pf, RUN, OK_NEEDS, "files", [], info, reps)
+    assert got["node"][0] == 0.75 and info["malformed"] == 1
+
+
+def test_the_workflow_scores_without_the_report_and_budgets_the_report_inside_the_job():
+    """#400 F1: the required jobs are as before; the report is its own job the rollup doesn't
+    need, and the shard's report steps are capped by the clock, never by a longer job limit."""
+    import re
+
+    text = (Path(__file__).parents[2] / ".github" / "workflows" / "ci.yml").read_text()
+
+    def job(name: str) -> str:
+        m = re.search(rf"^  {name}:\n(.*?)(?=^  \S|\Z)", text, re.S | re.M)
+        assert m, name
+        return m.group(1)
+
+    shard, score, report = job("mutation-shard"), job("mutation"), job("mutation-report")
+    assert "timeout-minutes: 60" in shard and "timeout-minutes: 10\n" in score
+    assert "--survivors" not in score and "--summary" not in score  # nothing optional in it
+    assert "continue-on-error: true" in report and "--survivors-in" in report
+    assert "mutation-report" not in re.search(r"^  ci:\n(.*?)(?=^  \S|\Z)", text, re.S | re.M)[1]
+    assert "steps.budget.outputs.minutes" in shard  # the report and its upload wait on the clock
+    assert shard.count("timeout-minutes") >= 4
+
+
+def test_a_second_pytestmark_assignment_makes_the_report_abstain(tmp_path, monkeypatch):
+    """#400 F3: `pytestmark = []` replaces the mark, so the test is collected and runs."""
+    text = (
+        "import pytest\npytestmark = pytest.mark.process\npytestmark = []\n"
+        "def test_win(monkeypatch):\n    monkeypatch.setattr('sys.platform', 'win32')\n"
+    )
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], text)
+    assert mutation.selected_tests(pdir) is None
+    nested = (
+        "import pytest\nif True:\n    pytestmark = pytest.mark.process\ndef test_a():\n    f()\n"
+    )
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(nested)
+    assert mutation.selected_tests(pdir) is None  # one the walk did not read as a statement
+
+
+def test_a_deselected_test_whose_definition_runs_code_makes_the_report_abstain(
+    tmp_path, monkeypatch
+):
+    """#400 F3: a default argument that patches at definition time still happens."""
+    text = "import pytest\n@pytest.mark.process\ndef test_win(x=patch_platform()):\n    pass\n"
+    pdir = _selection(tmp_path, monkeypatch, ["-m", "not process"], text)
+    assert mutation.selected_tests(pdir) is None
+    plain = (
+        "import pytest\n@pytest.mark.process\ndef test_win(x=1):\n    pass\n"
+        "def test_k():\n    k()\n"
+    )
+    (tmp_path / "tests" / "node" / "test_a.py").write_text(plain)
+    assert "k()" in "".join(mutation.selected_tests(pdir) or [])  # constants are safe
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        ["-k", "not test_fake"],
+        ["-knot_x"],
+        ["--deselect=a::b"],
+        ["--ignore", "x"],
+        ["--lf"],
+        ["--last"],
+    ],
+)
+def test_an_option_that_selects_tests_makes_the_report_abstain(tmp_path, monkeypatch, arg):
+    """#400 F5: -k, --deselect, --ignore and the last-failed modes change which tests run."""
+    pdir = _selection(
+        tmp_path, monkeypatch, ["-m", "not process", *arg], "def test_a():\n    f()\n"
+    )
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_the_helper_input_is_removed_when_writing_it_fails(tmp_path, monkeypatch):
+    """#400 F7: a failure part-way through writing the helper's input leaves no file behind."""
+    import tempfile
+
+    _pkg(tmp_path, monkeypatch)
+    made: list[str] = []
+    real = tempfile.NamedTemporaryFile
+
+    def tracking(*a, **kw):
+        f = real(*a, **kw)
+        made.append(f.name)
+        return f
+
+    def broken(obj, fp, *a, **kw):
+        fp.write("{")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", tracking)
+    monkeypatch.setattr(mutation.json, "dump", broken)
+    assert mutation.shard_survivors(Path("node"), "node", ["f.py"], ["m"], _in(60)) == []
+    assert made and not any(Path(n).exists() for n in made)

@@ -726,11 +726,13 @@ def shard_package(
             if r.returncode:
                 raise GateError(f"`mutmut run` in {pkg}/ exited {r.returncode}")
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-                json.dump({"files": files, "generated": generated, "wanted": names}, f)
+                name = f.name
             try:
-                counts = _helper(pdir, ["stats", f.name])
+                with open(name, "w", encoding="utf-8") as w:
+                    json.dump({"files": files, "generated": generated, "wanted": names}, w)
+                counts = _helper(pdir, ["stats", name])
             finally:
-                os.unlink(f.name)
+                os.unlink(name)
     finally:
         pyproject.write_bytes(original)
     score(counts)  # the export's own checks: format, nothing unchecked
@@ -787,15 +789,39 @@ def _names(node: ast.AST) -> set[str]:
     }
 
 
-def _pytestmark(body: list[ast.stmt]) -> set[str]:
-    """The markers a module or class body applies to all its tests with `pytestmark = ...`."""
+def _pytestmark(body: list[ast.stmt]) -> tuple[set[str], int]:
+    """The markers a module or class body applies to all its tests with `pytestmark = ...`,
+    and how many statements in that body assign `pytestmark`."""
     found: set[str] = set()
+    count = 0
     for node in body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets
-        ):
-            found |= _marks(node.value)
-    return found
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AugAssign | ast.AnnAssign):
+            targets = [node.target]
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
+            count += 1
+            value = getattr(node, "value", None)
+            found |= _marks(value) if value is not None else set()
+    return found, count
+
+
+def _runs_code(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether defining node runs code of its own: a default value, an annotation or a decorator
+    argument that calls something (F3). Such a function's definition can have an effect
+    (a patch applied at definition time) that survives its deselection."""
+    parts: list[ast.AST] = [*node.args.defaults, *[d for d in node.args.kw_defaults if d]]
+    for d in node.decorator_list:
+        if isinstance(d, ast.Call):
+            parts += [*d.args, *[k.value for k in d.keywords]]
+        elif not isinstance(d, ast.Attribute | ast.Name):
+            parts.append(d)
+    return any(isinstance(n, ast.Call) for part in parts for n in ast.walk(part))
+
+
+class _Abstain(Exception):  # noqa: N818 - control flow: the text can't be read with certainty
+    """The test selection can't be read from the source (F3)."""
 
 
 def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = None) -> str | None:
@@ -820,9 +846,15 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
         if any(_marks(v) & excluded or _names(v) & excluded for v in applied):
             return None
     drop: list[tuple[int, int]] = []
+    assigned = 0  # the `pytestmark` assignments the walk below read
 
     def visit(body: list[ast.stmt], inherited: set[str], classes: tuple[str, ...] = ()) -> None:
-        here = inherited | _pytestmark(body)
+        nonlocal assigned
+        marks, count = _pytestmark(body)
+        assigned += count
+        if count > 1:  # a later assignment replaces an earlier one: the union would be wrong
+            raise _Abstain
+        here = inherited | marks
         for node in body:
             if isinstance(node, ast.ClassDef):
                 own = {m for d in node.decorator_list for m in _marks(d)}
@@ -830,12 +862,24 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 own = {m for d in node.decorator_list for m in _marks(d)}
                 if node.name.startswith("test") and (here | own) & excluded:
+                    if _runs_code(node):
+                        raise _Abstain
                     first = min([d.lineno for d in node.decorator_list] + [node.lineno])
                     drop.append((first, node.end_lineno or node.lineno))
                     if dropped is not None:
                         dropped.update([node.name, *classes])
 
-    visit(tree.body, set())
+    try:
+        visit(tree.body, set())
+    except _Abstain:
+        return None
+    stored = sum(
+        1
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id == "pytestmark" and isinstance(n.ctx, ast.Store)
+    )
+    if stored != assigned:  # a `pytestmark` set somewhere the walk didn't read (an `if`, a loop)
+        return None
     lines = text.split("\n")
     last_end = 0
     for first, last in sorted(drop):  # a union: nothing is deleted twice, so no range shifts
@@ -849,6 +893,23 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
             lines[first - 1] = f"{indent}pass"
         last_end = last
     return "\n".join(lines)
+
+
+_SELECTING = (
+    "--keyword", "--deselect", "--ignore", "--ignore-glob", "--last-failed", "--lf",
+    "--failed-first", "--ff", "--new-first", "--nf", "--stepwise", "--sw", "--pyargs",
+    "--collect-only", "--co",
+)  # fmt: skip
+
+
+def _selects(arg: str) -> bool:
+    """Whether a pytest argument can change which tests run, other than `-m` (F5): `-k`, a
+    deselect or ignore, the last-failed and stepwise modes, `--pyargs`, or any abbreviation
+    of those, in any attached form."""
+    if arg.startswith("--"):
+        name = arg.split("=", 1)[0]
+        return len(name) > 2 and any(o.startswith(name) for o in _SELECTING)
+    return arg.startswith("-") and "k" in arg[1:]
 
 
 def selected_tests(pdir: Path) -> list[str] | None:
@@ -883,6 +944,8 @@ def selected_tests(pdir: Path) -> list[str] | None:
             and a != "-m"
             for a in args
         ):
+            return None
+        if any(_selects(a) for a in args):  # F5: -k, --deselect, --ignore ...: unknown selection
             return None
         expression = " ".join(
             a2
@@ -928,11 +991,13 @@ def shard_survivors(
             raise GateError("the report's time budget is used up")
         pyproject.write_text(set_only_mutate(original.decode("utf-8"), files), encoding="utf-8")
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"files": files, "generated": [], "wanted": wanted}, f)
-        try:
-            listed = _helper(pdir, ["survivors", f.name], timeout=deadline - time.monotonic())
+            name = f.name
+        try:  # F7: the input is removed even if writing it fails part-way
+            with open(name, "w", encoding="utf-8") as w:
+                json.dump({"files": files, "generated": [], "wanted": wanted}, w)
+            listed = _helper(pdir, ["survivors", name], timeout=deadline - time.monotonic())
         finally:
-            os.unlink(f.name)
+            os.unlink(name)
         if not isinstance(listed, list):
             raise GateError("mutmut_shard.py survivors printed no list")
         classifier = survivor_classifier()
@@ -1129,7 +1194,7 @@ def report_survivors(
             else:
                 out += [recs[n] for n in sorted(recs)]
         return out
-    except (OSError, ValueError, AttributeError, KeyError):
+    except Exception:  # noqa: BLE001 - report only: nesting past the decoder's limit too (F2)
         bad[0] += 1
         return []
 

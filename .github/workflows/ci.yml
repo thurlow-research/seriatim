@@ -349,30 +349,24 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
     runs-on: ubuntu-latest
-    # Every step has its own limit, and the job's is their sum: the required steps (checkout 5,
-    # setup-uv 5, sync 10, plan download 5, the score step's 60, the counts upload 5) and the
-    # optional report's (8, and its upload 2). So the job's limit never fires, and an optional
-    # step can only fail itself, never the required verdict (#400 F1).
-    timeout-minutes: 100
+    timeout-minutes: 60  # the required work's own limit, as it was (REQ-61); the report fits inside it
     steps:
+      - name: Note when this job's limit falls
+        id: clock
+        run: echo "end=$(( $(date +%s) + 3600 ))" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        timeout-minutes: 5
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        timeout-minutes: 5
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       - run: uv sync --locked
-        timeout-minutes: 10
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        timeout-minutes: 5
         with:
           name: mutation-plan
           path: ${{ runner.temp }}/plan
       - name: Mutate this shard's mutants
-        timeout-minutes: 60  # the whole-run timeout, which fails the job (REQ-61)
         env:
           SHARD: ${{ matrix.shard }}
         run: >-
@@ -380,7 +374,6 @@ jobs:
           --plan-file "$RUNNER_TEMP/plan/mutation-plan.json"
           --out "$RUNNER_TEMP/shard/shard-$SHARD.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        timeout-minutes: 5
         with:
           name: mutation-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard
@@ -388,20 +381,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The survivor report (#324) is optional: its own step, timeout and artifact, after the
-      # counts are uploaded, so that nothing in it can hold up or fail the score.
-      - name: List and classify this shard's survivors (report only)
+      # The survivor report (#324) is optional and runs only in the time the job's own 60
+      # minutes leave after the counts are uploaded. The budget step reads the clock (its own
+      # limit is a minute), keeps 5 minutes back for the upload and the job's closing steps,
+      # and gives the report step what is left, at most 8 minutes, as its timeout. With less
+      # than a minute left the report and its upload are skipped. So no optional step can be
+      # running when the job's limit falls, and the counts are already uploaded (#400 F1).
+      - name: Time left for the survivor report
+        id: budget
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 1
+        env:
+          END: ${{ steps.clock.outputs.end }}
+        run: |
+          left=$(( (END - $(date +%s)) / 60 - 5 ))
+          if [ "$left" -gt 8 ]; then left=8; fi
+          if [ "$left" -ge 1 ]; then
+            echo "minutes=$left" >> "$GITHUB_OUTPUT"
+            echo "job-end=$(( END - 300 ))" >> "$GITHUB_OUTPUT"
+          fi
+      - name: List and classify this shard's survivors (report only)
+        if: steps.budget.outputs.minutes != ''
+        continue-on-error: true
+        timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes || '1') }}
         env:
           SHARD: ${{ matrix.shard }}
+          JOB_END: ${{ steps.budget.outputs.job-end }}
         run: >-
           uv run --frozen python -I tools/ci/mutation.py --shard-report "$SHARD"
           --plan-file "$RUNNER_TEMP/plan/mutation-plan.json"
           --counts-file "$RUNNER_TEMP/shard/shard-$SHARD.json"
-          --out "$RUNNER_TEMP/survivors/survivors-$SHARD.json"
+          --out "$RUNNER_TEMP/survivors/survivors-$SHARD.json" --job-end "$JOB_END"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: always()
+        if: always() && steps.budget.outputs.minutes != ''
         continue-on-error: true
         timeout-minutes: 2
         with:
@@ -411,41 +423,67 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The gate's own check (ci needs it). It always runs, so a failed plan (which skips the
-  # shards) can't pass as skipped, and it fails closed on any job result but success, and on
-  # a missing, failed, duplicated or foreign shard report. In a run the concurrency group
-  # cancelled (a newer push) it still runs, on the superseded head.
+  # The gate's own check (ci needs it), as it was before the report: it always runs, so a
+  # failed plan (which skips the shards) can't pass as skipped, and it fails closed on any
+  # job result but success, and on a missing, failed, duplicated or foreign shard report. In a
+  # run the concurrency group cancelled (a newer push) it still runs, on the superseded head.
   mutation:
     if: always()
     needs: [mutation-plan, mutation-shard]
     runs-on: ubuntu-latest
-    timeout-minutes: 22  # the sum of the steps' limits below (#400 F1)
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         if: needs.mutation-plan.result == 'success'
-        timeout-minutes: 2
         with:
           name: mutation-plan
           path: ${{ runner.temp }}/plan
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         if: needs.mutation-shard.result == 'success'
-        timeout-minutes: 3
+        with:
+          pattern: mutation-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Mutation score >= 75 % on the changed functions (PR) or files (main)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          RUN: ${{ github.run_id }}.${{ github.run_attempt }}
+          SCOPE: ${{ github.event_name == 'pull_request' && 'functions' || 'files' }}
+        run: >-
+          python3 -I tools/ci/mutation.py --merge "$RUNNER_TEMP/shards"
+          --plan-file "$RUNNER_TEMP/plan/mutation-plan.json" --run "$RUN" --scope "$SCOPE"
+
+  # The survivor report (#324), a job of its own that the ci rollup does not need: the
+  # `mutation` job above scores without it, so nothing here (a missing artifact, a malformed
+  # report, a timeout) can change that verdict (#400 F1, F2). It validates the counts again
+  # with the same merge, then reads the shards' reports and writes the summary and the
+  # `mutation-survivors` artifact.
+  mutation-report:
+    if: always() && needs.mutation-shard.result == 'success'
+    needs: [mutation-plan, mutation-shard]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: mutation-plan
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: mutation-shard-*
           path: ${{ runner.temp }}/shards
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        if: needs.mutation-shard.result == 'success'
-        continue-on-error: true  # the survivor report is optional (#324)
-        timeout-minutes: 2  # and it can't use the gate's own 10 minutes
+        continue-on-error: true
         with:
           pattern: mutation-survivors-*
           path: ${{ runner.temp }}/survivors  # apart from the counts (F2)
-      - name: Mutation score >= 75 % on the changed functions (PR) or files (main)
-        timeout-minutes: 10
+      - name: Survivors by class (report only)
         env:
           NEEDS: ${{ toJSON(needs) }}
           RUN: ${{ github.run_id }}.${{ github.run_attempt }}
@@ -457,13 +495,12 @@ jobs:
           --survivors-out "$RUNNER_TEMP/report/mutation-survivors.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
-        continue-on-error: true  # report only: a failed upload must not fail the gate
-        timeout-minutes: 2
+        continue-on-error: true
         with:
           name: mutation-survivors
           path: ${{ runner.temp }}/report/mutation-survivors.json  # not a .part
           overwrite: true  # a rerun uploads under the same run id
-          if-no-files-found: ignore  # report only: a failed gate may write none
+          if-no-files-found: ignore  # report only: a failed merge may write none
           retention-days: 7
 
   contract-lint:
