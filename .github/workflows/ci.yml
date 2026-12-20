@@ -384,7 +384,7 @@ jobs:
       # The survivor report (#324) is optional and runs only in the time the job's own 60
       # minutes leave after the counts are uploaded. The budget step reads the clock (its own
       # limit is a minute), keeps 5 minutes back for the upload and the job's closing steps,
-      # and gives the report step what is left, at most 8 minutes, as its timeout. With less
+      # and gives the report step what is left, at most 4 minutes, as its timeout. With less
       # than a minute left the report and its upload are skipped. So no optional step can be
       # running when the job's limit falls, and the counts are already uploaded (#400 F1).
       - name: Time left for the survivor report
@@ -395,7 +395,7 @@ jobs:
           END: ${{ steps.clock.outputs.end }}
         run: |
           left=$(( (END - $(date +%s)) / 60 - 5 ))
-          if [ "$left" -gt 8 ]; then left=8; fi
+          if [ "$left" -gt 4 ]; then left=4; fi
           if [ "$left" -ge 1 ]; then
             echo "minutes=$left" >> "$GITHUB_OUTPUT"
             echo "job-end=$(( END - 300 ))" >> "$GITHUB_OUTPUT"

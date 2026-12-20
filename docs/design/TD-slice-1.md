@@ -1925,15 +1925,16 @@ A log line, one per request:
         - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
           counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
           step of the same job (`--shard-report <k>`, `continue-on-error`) lists
-          and classifies the survivors, so the report can never hold up or fail the score or its
+          and classifies the survivors, so the report can never fail the score or its
           upload (F1). The shard job keeps its 60-minute limit and the score step has none of
           its own, as before: the required deadline is unchanged. The report fits the time the
           job leaves: a first step notes the job's end (now + 60 min), a budget step after the
           counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and
-          outputs the rest, at most 8, which is the report step's `timeout-minutes` and, as an
+          outputs the rest, at most 4, which is the report step's `timeout-minutes` and, as an
           epoch time, its `--job-end`; with under a minute the report and its upload are
-          skipped. The upload's limit is 2 minutes, so the optional steps end at least 3
-          minutes before the job's limit. The `mutation` job is as before the report (10
+          skipped. The upload's limit is 2 minutes, so the optional steps end about 3
+          minutes before the job's limit (the job's own clock starts a little before the first
+          step's). They can hold the `mutation` job back by at most 6 minutes, never past the 60. The `mutation` job is as before the report (10
           minutes, `--merge` with no report arguments). A separate job, `mutation-report`
           (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
           merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,

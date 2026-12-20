@@ -1030,3 +1030,48 @@ def test_the_helper_input_is_removed_when_writing_it_fails(tmp_path, monkeypatch
     monkeypatch.setattr(mutation.json, "dump", broken)
     assert mutation.shard_survivors(Path("node"), "node", ["f.py"], ["m"], _in(60)) == []
     assert made and not any(Path(n).exists() for n in made)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@pytest.mark.process\ndef test_w(x: patch()):\n    pass\n",
+        "@pytest.mark.process\ndef test_w() -> setup():\n    pass\n",
+        "@register\n@pytest.mark.process\ndef test_w():\n    pass\n",
+        "@pytest.mark.process\n@register()\ndef test_w():\n    pass\n",
+        "@pytest.mark.process(arg=patch())\ndef test_w():\n    pass\n",
+        "from shared import pytestmark\ndef test_w():\n    pass\n",
+        "import shared as pytestmark\ndef test_w():\n    pass\n",
+    ],
+)
+def test_a_dropped_test_that_runs_code_when_defined_or_imports_its_mark_abstains(source):
+    """Self-review: an annotation, any non-marker decorator and an imported `pytestmark` count."""
+    assert mutation._selected_text("import pytest\n" + source, {"process"}) is None
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [["--sw-skip"], ["--stepwise-skip"], ["--lfnf"], ["--last-failed-no-failures"], ["-o", "x=1"]],
+)
+def test_more_selecting_options_abstain(tmp_path, monkeypatch, arg):
+    pdir = _selection(
+        tmp_path, monkeypatch, ["-m", "not process", *arg], "def test_a():\n    f()\n"
+    )
+    assert mutation.selected_tests(pdir) is None
+
+
+def test_the_score_alone_reads_no_report(tmp_path, monkeypatch):
+    """Self-review: `--merge` with no report arguments does none of the report's bookkeeping."""
+    seen: list[object] = []
+    real = mutation.merge
+
+    def spy(*a, **kw):
+        seen.append(a[5])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(mutation, "merge", spy)
+    plan, pf, frag, frags, reps = _shard_setup(tmp_path)
+    monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
+    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
+    assert mutation.main(argv) == 1  # 2 of 4 killed: below the threshold, as the counts say
+    assert seen == [None]

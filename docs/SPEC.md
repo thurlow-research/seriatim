@@ -3745,14 +3745,16 @@ command output, and never just says "tests pass".
   **The survivor report** (#324, report only). Each shard's score step writes its counts and
   they are uploaded first, under the job's own 60 minutes as before. The shard then reads the
   clock: it keeps 5 minutes back for the upload and the job's closing steps and gives the
-  report step what is left, at most 8 minutes, as its timeout; with less than a minute left
+  report step what is left, at most 4 minutes, as its timeout; with less than a minute left
   the report and its upload are skipped. The report step lists and classifies the shard's
   surviving mutants, may fail, and uploads them as a separate artifact. The `mutation` job
   scores from the counts alone, as it did before the report. A separate job, `mutation-report`,
   that the `ci` rollup does not need and that may fail, validates the counts again, reads the
   reports from a directory of their own, and adds to the job summary a table of survivors by
   class and the diffs of the first behavioural ones, and writes all of them as the
-  `mutation-survivors` JSON artifact. So nothing in the report can delay or fail the score.
+  `mutation-survivors` JSON artifact. So nothing in the report can fail the score or take the
+  job past its 60 minutes; the shard report can hold the `mutation` job back by at most its
+  4 minutes and the upload's 2.
   A report is accepted only for the execution whose counts it read. The report's time budget
   decides whether it is published; the step's own timeout is what ends its work. The data can
   be incomplete: a shard whose report step failed, was skipped or ran out of time, or a

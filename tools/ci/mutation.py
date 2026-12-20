@@ -807,16 +807,24 @@ def _pytestmark(body: list[ast.stmt]) -> tuple[set[str], int]:
     return found, count
 
 
-def _runs_code(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether defining node runs code of its own: a default value, an annotation or a decorator
-    argument that calls something (F3). Such a function's definition can have an effect
-    (a patch applied at definition time) that survives its deselection."""
-    parts: list[ast.AST] = [*node.args.defaults, *[d for d in node.args.kw_defaults if d]]
+def _runs_code(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: set[str]) -> bool:
+    """Whether defining node runs code of its own (F3): a default value or an annotation that
+    calls something, a decorator that is not a pytest marker (or a module-level name bound to
+    one), or a marker's argument that calls something. Such a definition can have an effect
+    (a patch applied at definition time) that survives the function's deselection."""
+    a = node.args
+    every = [*a.posonlyargs, *a.args, *a.kwonlyargs, *[x for x in (a.vararg, a.kwarg) if x]]
+    parts: list[ast.AST] = [*a.defaults, *[d for d in a.kw_defaults if d]]
+    parts += [x.annotation for x in every if x.annotation]
+    if node.returns:
+        parts.append(node.returns)
     for d in node.decorator_list:
-        if isinstance(d, ast.Call):
+        if isinstance(d, ast.Call) and _marks(d.func):
             parts += [*d.args, *[k.value for k in d.keywords]]
-        elif not isinstance(d, ast.Attribute | ast.Name):
-            parts.append(d)
+        elif not (isinstance(d, ast.Attribute) and _marks(d)) and not (
+            isinstance(d, ast.Name) and d.id in aliases
+        ):
+            parts.append(ast.Call(func=d, args=[], keywords=[]))  # any other decorator is called
     return any(isinstance(n, ast.Call) for part in parts for n in ast.walk(part))
 
 
@@ -845,6 +853,13 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
             applied += call.args
         if any(_marks(v) & excluded or _names(v) & excluded for v in applied):
             return None
+    aliases = {  # module-level names bound to a marker: `POSIX_ONLY = pytest.mark.skipif(...)`
+        t.id
+        for n in tree.body
+        if isinstance(n, ast.Assign) and _marks(n.value)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
     drop: list[tuple[int, int]] = []
     assigned = 0  # the `pytestmark` assignments the walk below read
 
@@ -862,7 +877,7 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 own = {m for d in node.decorator_list for m in _marks(d)}
                 if node.name.startswith("test") and (here | own) & excluded:
-                    if _runs_code(node):
+                    if _runs_code(node, aliases):
                         raise _Abstain
                     first = min([d.lineno for d in node.decorator_list] + [node.lineno])
                     drop.append((first, node.end_lineno or node.lineno))
@@ -876,7 +891,8 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
     stored = sum(
         1
         for n in ast.walk(tree)
-        if isinstance(n, ast.Name) and n.id == "pytestmark" and isinstance(n.ctx, ast.Store)
+        if (isinstance(n, ast.Name) and n.id == "pytestmark" and isinstance(n.ctx, ast.Store))
+        or (isinstance(n, ast.alias) and (n.asname or n.name) == "pytestmark")  # an import
     )
     if stored != assigned:  # a `pytestmark` set somewhere the walk didn't read (an `if`, a loop)
         return None
@@ -897,19 +913,21 @@ def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = Non
 
 _SELECTING = (
     "--keyword", "--deselect", "--ignore", "--ignore-glob", "--last-failed", "--lf",
-    "--failed-first", "--ff", "--new-first", "--nf", "--stepwise", "--sw", "--pyargs",
-    "--collect-only", "--co",
+    "--last-failed-no-failures", "--lfnf", "--failed-first", "--ff", "--new-first", "--nf",
+    "--stepwise", "--sw", "--stepwise-skip", "--sw-skip", "--pyargs", "--collect-only", "--co",
+    "--override-ini", "--rootdir", "--config-file", "--confcutdir",
 )  # fmt: skip
 
 
 def _selects(arg: str) -> bool:
     """Whether a pytest argument can change which tests run, other than `-m` (F5): `-k`, a
-    deselect or ignore, the last-failed and stepwise modes, `--pyargs`, or any abbreviation
+    deselect or ignore, the last-failed and stepwise modes, `--pyargs`, an override of the
+    ini options (which can rename what a test is), the configuration file, or any abbreviation
     of those, in any attached form."""
     if arg.startswith("--"):
         name = arg.split("=", 1)[0]
         return len(name) > 2 and any(o.startswith(name) for o in _SELECTING)
-    return arg.startswith("-") and "k" in arg[1:]
+    return arg.startswith("-") and any(c in arg[1:] for c in "kco")
 
 
 def selected_tests(pdir: Path) -> list[str] | None:
@@ -1405,12 +1423,20 @@ def main(argv: list[str] | None = None) -> int:
                 needs = json.loads(os.environ.get("NEEDS", ""))
             except ValueError:
                 raise GateError("NEEDS is not the jobs' results as JSON") from None
+            reporting = any(x is not None for x in (a.summary, a.survivors_in, a.survivors_out))
             found: list[dict[str, str]] = []
             info: dict[str, object] = {}
             results = merge(
-                a.merge, a.plan_file, a.run, needs, a.scope, found, info, a.survivors_in
+                a.merge,
+                a.plan_file,
+                a.run,
+                needs,
+                a.scope,
+                found if reporting else None,  # the score alone reads no report
+                info,
+                a.survivors_in,
             )
-            if results:
+            if results and reporting:
                 write_survivor_report(
                     found,
                     a.summary,
