@@ -1873,18 +1873,20 @@ A log line, one per request:
         - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
           survivor from its diff as `message-only` (one line, a `raise` (not `SystemExit`),
           `.problem(` or `log.<level>(` call that parses; its AST is identical once a string
-          or `None` given as the first positional argument, and the literal pieces of an
-          f-string given as it, are blanked, so a string inside any expression (a key, a
+          or `None` given as the message argument, and the literal pieces of an f-string
+          given as it, are blanked (the first positional argument, or the second of a
+          capture `.problem(where, what)` call, whose first is a location that stays), so a string inside any expression (a key, a
           comparison, a nested call), a keyword value, a later positional argument (a
           `%` value, an `errno`, a `filename`), or any change to a `%` conversion
-          (`%s` to `%S`) is behaviour; a `raise` with more than one argument abstains),
+          (`%s` to `%S`) or in their order is behaviour; a `raise` with more than one argument
+          abstains, whether the constructor is qualified or not),
           `platform-unreachable` (every source line with that text is in the branch of a
           `sys.platform` or `os.name` test that this platform never takes, not a branch that
           shares its line with the test; found by text on the parser's own line numbering,
           because mutmut's hunk numbers count from the function's start; and only when
           the tests' text was supplied and none of it fakes the platform (`setattr`,
           `patch`, `patch.object` or `patch.dict` on `sys.platform` or `os.name`, in any
-          form, or an assignment), since a faked branch can hold a real test gap; with no
+          form and across lines, or an assignment), since a faked branch can hold a real test gap; with no
           test text the class abstains)
           or `behavioural` (everything else, including any diff it can't read: more than one
           line, a statement spanning lines, source that doesn't parse).

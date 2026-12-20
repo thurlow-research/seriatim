@@ -67,18 +67,22 @@ def _is_call_line(first: str) -> bool:
     return _CALL_RE.match(first) is not None
 
 
-def _message_call(tree: ast.AST) -> ast.Call | None:
-    """The outermost raise, ``.problem`` or log call of a one-line statement."""
+def _message_call(tree: ast.AST) -> tuple[ast.Call, bool] | None:
+    """The outermost raise, ``.problem`` or log call of a one-line statement, and is-raise."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-            return node.exc
+            return node.exc, True
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in _LOG_METHODS
         ):
-            return node
+            return node, False
     return None
+
+
+def _is_problem(call: ast.Call) -> bool:
+    return isinstance(call.func, ast.Attribute) and call.func.attr == "problem"
 
 
 def _shape(line: str) -> str | None:
@@ -93,24 +97,27 @@ def _shape(line: str) -> str | None:
         tree = ast.parse(line.strip())
     except (SyntaxError, ValueError):
         return None
-    call = _message_call(tree)
-    if call is None:
+    found = _message_call(tree)
+    if found is None:
         return None
-    # Only the first positional argument is message text, and only for a call whose
-    # signature says so: a log or ``.problem`` call, or a raise with that one argument.
-    # Further arguments are values (``%`` substitutions, ``errno``, ``filename``) and stay.
-    if not call.args or (not isinstance(call.func, ast.Attribute) and len(call.args) > 1):
+    call, is_raise = found
+    # One positional argument is message text, and only for a call whose signature says so:
+    # a log call's first, a capture ``.problem(where, what)`` call's second (its first is a
+    # location, which stays), or a raise with that one argument, qualified or not.  Further
+    # arguments are values (``%`` substitutions, ``errno``, ``filename``, a structured code).
+    if not call.args or (is_raise and len(call.args) > 1):
         return None
     args: list[ast.expr] = list(call.args)
-    first = args[0]
+    at = 1 if _is_problem(call) and len(args) > 1 else 0
+    first = args[at]
     if isinstance(first, ast.Constant) and (isinstance(first.value, str) or first.value is None):
-        args[0] = ast.Constant(value="<message>")
+        args[at] = ast.Constant(value="<message>")
     elif isinstance(first, ast.JoinedStr):
         parts = [
             ast.Constant(value="<message>") if isinstance(v, ast.Constant) else v
             for v in first.values
         ]
-        args[0] = ast.JoinedStr(values=parts)
+        args[at] = ast.JoinedStr(values=parts)
     call.args = args
     return ast.dump(tree)
 
@@ -128,7 +135,7 @@ def _placeholders(line: str) -> list[str] | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             found += _PLACEHOLDER_RE.findall(node.value)
-    return sorted(found)
+    return found
 
 
 def message_only(old: str, new: str) -> bool:
@@ -171,7 +178,7 @@ def _lines(source: str) -> list[str]:
 
 
 _FAKE_RE = re.compile(
-    r"""(?:setattr|patch|object|dict)\b[^\n]*?"""
+    r"""(?:setattr|patch|object|dict)\b[\s\S]{0,300}?"""
     r"""(?:sys\.platform|os\.name|\bsys\b\s*,\s*["']platform["']|\bos\b\s*,\s*["']name["'])"""
     r"|(?:sys\.platform|os\.name)\s*=(?!=)"
 )

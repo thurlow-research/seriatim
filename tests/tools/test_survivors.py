@@ -270,3 +270,39 @@ def test_unavailable_test_sources_abstain():  # round 2 F4
     d = diff("    y = 1", "    y = None", line=1)
     assert survivors.classify(d, PLAT, "linux") == survivors.BEHAVIOURAL
     assert survivors.classify(d, PLAT, "linux", []) == survivors.PLATFORM_UNREACHABLE
+
+
+def test_capture_problem_wording_is_the_second_argument():  # round 3 F1
+    d = diff(
+        '    c.problem("once.metal.has_unified_memory", "not a boolean")',
+        '    c.problem("once.metal.has_unified_memory", "XXnot a booleanXX")',
+    )
+    assert survivors.classify(d, None, "linux") == survivors.MESSAGE_ONLY
+    where = diff(
+        '    c.problem("once.metal.has_unified_memory", "not a boolean")',
+        '    c.problem("XXonce.metal.has_unified_memoryXX", "not a boolean")',
+    )
+    assert survivors.classify(where, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_multiline_platform_fake_makes_the_class_abstain():  # round 3 F2
+    fake = [
+        "def test_x():\n    with patch.object(\n"
+        "        sys, 'platform', 'win32'\n    ):\n        pass\n"
+    ]
+    assert survivors.platform_is_faked(fake)
+    d = diff("    y = 1", "    y = None", line=1)
+    assert survivors.classify(d, PLAT, "linux", fake) == survivors.BEHAVIOURAL
+
+
+def test_qualified_structured_raise_is_behavioural():  # round 3 F4
+    d = diff(
+        '    raise errors.Structured("E_KIND", "problem")',
+        '    raise errors.Structured("XXE_KINDXX", "problem")',
+    )
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
+
+
+def test_reordered_percent_conversions_are_behavioural():  # round 3 F5
+    d = diff('    log.info("%s %d", name, count)', '    log.info("%d %s", name, count)')
+    assert survivors.classify(d, None, "linux") == survivors.BEHAVIOURAL
