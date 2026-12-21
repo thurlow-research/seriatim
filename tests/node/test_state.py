@@ -374,14 +374,27 @@ def test_init_state_checks_the_parent_chain_before_it_creates_anything(
 def test_init_state_reports_a_parent_it_cannot_look_up_and_never_initialises(
     tmp_path: Path,
 ) -> None:
+    class Recording(state.RealFs):
+        def __init__(self) -> None:
+            self.creations: list[Path] = []
+
+        def mkdir(self, path: Path, mode: int) -> None:
+            self.creations.append(path)
+            super().mkdir(path, mode)
+
+        def open_excl(self, path: Path, mode: int) -> int:
+            self.creations.append(path)
+            return super().open_excl(path, mode)
+
+    fs = Recording()
     d = tmp_path / "gone" / "state"
-    result = state.init_state(d, test_mode=False)
+    result = state.init_state(d, test_mode=False, fs=fs)
     assert result.outcome == "failed"
     gone = str(tmp_path / "gone")
     assert gone in result.detail
     assert os.strerror(errno.ENOENT) in result.detail
-    # nothing was initialised: neither the missing parent nor the directory exists
-    assert not (tmp_path / "gone").exists()
+    # the lookup refusal stopped it before the write path: no mkdir or file was attempted
+    assert fs.creations == []
 
 
 @pytest.mark.td("AS13")
