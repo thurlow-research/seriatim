@@ -2893,6 +2893,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 | Environments `ppe`, `prod` | the maintainer as required reviewer; deployment branches limited to `ppe` and `prod` respectively; no secrets | interim deploy |
 | `seriatim-worker` App | `contents: write` and `pull-requests: write`. GitHub can't limit an App to a branch prefix, so its reach is bounded by the rulesets: it can't push `main`, `ppe`, `prod` or a `v*` tag. It is a bypass actor only on `promote-branches`, so that it alone makes promotion branches. It pushes working branches and `promote/ppe-*`, and opens pull requests. Its key never sits in Actions secrets; tokens are minted per use, outside the repository | interim deploy |
 | Fork pull request workflows | "Require approval for all external contributors". It does not cover members of the repository or organisation, so it adds to the runner-group limits and does not replace them | now |
+| CI runner group (mutation shards, #458) | one organisation runner group, `engsys-seriatim`, limited to this repository, with public repositories allowed on this group alone, and its workflows limited to `thurlow-research/seriatim/.github/workflows/ci.yml@refs/heads/main`, so a workflow on any other ref can't use it. The runner is a non-login account of its own with an egress policy that allows only DNS to its resolver and HTTP/HTTPS to public addresses. Only the `mutation-shard-selfhosted` job runs on it (the plan and the merge stay hosted); that job has no secrets. A hosted `runner-guard` job routes there only for a push to `main` by an operator (`ENGSYS_RUNNER_OPERATORS`, checked for the actor and the re-run actor) and only when the API lists a runner with the label (`ENGSYS_RUNNER_LABEL`) in the group (`ENGSYS_GITHUB_RUNNER_GROUP`) online and idle, and GitHub reports the branch as protected; `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` and `ENGSYS_RUNNER_OPERATORS` are required settings (while any is unset or empty the guard answers `hosted`), as are the variable `RUNNER_PROBE_CLIENT_ID`, the secret `RUNNER_PROBE_APP_KEY` and the environment `runner-probe` below; the number of shard workers, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (1 to 8), is optional and defaults to 8 (a value outside 1 to 8 fails the self-hosted job). Every other case, including an API error, no token or an offline runner, runs the hosted matrix. The guard's token comes from an organisation-owned GitHub App that has only the organisation permission "Self-hosted runners: read" and no repository access; its id is the variable `RUNNER_PROBE_CLIENT_ID` and its key the secret `RUNNER_PROBE_APP_KEY` of the environment `runner-probe`, whose deployment branches are limited to `main`, so a branch workflow can't read it. Pull requests don't use the runner in this phase. The boundary is who can merge to `main`: code merged there runs on the runner (its tests and mutation run, with the runner account's network limits), so the rules that protect `main` protect the runner | now |
 | Self-hosted runners | one per host, labelled `seriatim-ppe` or `seriatim-prod`. **Two organisation runner groups**, each limited to this repository: the PPE group only to `thurlow-research/seriatim/.github/workflows/deploy.yml@refs/heads/ppe`, the production group only to `…/deploy.yml@refs/heads/prod`. Labels route jobs; groups authorise them. One group for both refs would let a `ppe` promotion run a job on the production runner. The groups are created once `deploy.yml` exists on those refs. Each runner: a non-administrator service account with no access to unrelated credentials or clones; ephemeral or just-in-time where practical; registered only to its group | interim deploy |
 | Tag ruleset `tags-create` (`refs/tags/v*`) | restrict creations; the maintainer is the only bypass actor. A ruleset's bypass list covers all its rules, so this ruleset holds only this rule | S0a; applied |
 | Tag ruleset `tags-immutable` (`refs/tags/v*`) | restrict updates and deletions, block force pushes; an **empty** bypass list, so nobody, the maintainer included, can move or delete a published tag | S0a; applied |
@@ -3012,8 +3013,9 @@ command output, and never just says "tests pass".
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
     program's behaviour, and the test run noticed.
-  - **A whole-run timeout fails the job** (the shard job's `timeout-minutes`, 60 per shard).
-    It never counts as a pass.
+  - **A whole-run timeout fails the job** (the hosted shard job's `timeout-minutes`, 60 per shard;
+    the self-hosted job, which runs all of a plan's shards side by side, has one 45-minute
+    limit for all of them). It never counts as a pass on either route.
   - **The score must be ≥ 75 %.** The parser reads mutmut's CI statistics export. A missing,
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
@@ -3854,14 +3856,21 @@ command output, and never just says "tests pass".
   (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
-  **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
+  **Mutation's own jobs** (#239, #458). `mutation-plan` and the shard jobs feed
   `mutation`; `ci` doesn't list them, because `mutation` always runs and fails unless
-  `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
-  no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
+  `mutation-plan` succeeded and exactly one route's shards succeeded. There are two valid
+  routes for a plan with shards: the `mutation-shard` matrix on hosted runners (the self-hosted
+  job skipped), or, for a push to `main` by an operator when the runner is online and idle
+  (§7.9), the one `mutation-shard-selfhosted` job (the matrix skipped). Each route's counts
+  are an artifact of its own and are read only when that route succeeded. The one exception:
+  a plan with no mutants starts no shards, so both jobs are skipped and `mutation` passes with
   its notice.
 
   **The survivor report** (#324, report only). Each shard's score step writes its counts and
-  they are uploaded first, under the job's own 60 minutes as before. The shard then reads the
+  they are uploaded first, under the job's own 60 minutes as before (the self-hosted job runs
+  all shards and has a 45-minute budget for the job; it writes the counts and the reports in the
+  same way, as the artifacts `mutation-shards-selfhosted` and `mutation-survivors-selfhosted`,
+  and `mutation-report` reads only the selected route's survivor artifact). The shard then reads the
   clock: it keeps 5 minutes back for the upload and the job's closing steps and gives the
   report step what is left, at most 4 minutes, as its timeout; with less than a minute left
   the report and its upload are skipped. The report step lists and classifies the shard's
@@ -3871,8 +3880,13 @@ command output, and never just says "tests pass".
   reports from a directory of their own, and adds to the job summary a table of survivors by
   class and the diffs of the first behavioural ones, and writes all of them as the
   `mutation-survivors` JSON artifact. So nothing in the report can fail the score or take the
-  job past its 60 minutes; the shard report can hold the `mutation` job back by at most its
-  4 minutes and the upload's 2.
+  job past its limit (60 minutes for a hosted shard job, 45 for the self-hosted job); the
+  shard report can hold the `mutation` job back by at most its 4 minutes and the upload's 2.
+  The report's clock follows the selected route: a hosted shard job notes its end as now + 60
+  minutes, the self-hosted job as now + 45 minutes (2,700 seconds), and in both the budget
+  step keeps 5 minutes back, so the report ends no later than minute 55 (hosted) or
+  minute 40 (self-hosted); the report's upload has its own 2-minute allowance after that,
+  so it can run until about minute 57 or 42.
   A report is accepted only for the execution whose counts it read. The report's time budget
   decides whether it is published; the step's own timeout is what ends its work. The data can
   be incomplete: a shard whose report step failed, was skipped or ran out of time, or a

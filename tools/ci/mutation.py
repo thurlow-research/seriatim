@@ -704,6 +704,19 @@ def run_report(
     return 0
 
 
+def max_children() -> list[str]:
+    """`--max-children N` when MUTATION_MAX_CHILDREN is set (#458): mutmut starts one test
+    process per CPU by default, so shards run side by side in one job share the CPUs between
+    them. Unset (a hosted shard, which has its own VM), it adds nothing. A value that isn't an
+    integer from 1 to 64 is an error, never ignored."""
+    raw = os.environ.get("MUTATION_MAX_CHILDREN")
+    if raw is None:
+        return []
+    if not re.fullmatch(r"[1-9][0-9]?", raw) or int(raw) > 64:
+        raise GateError("MUTATION_MAX_CHILDREN must be an integer from 1 to 64")
+    return ["--max-children", raw]
+
+
 def shard_package(
     pkg: str,
     files: list[str],
@@ -721,7 +734,9 @@ def shard_package(
         print(f"mutating {len(names)} mutants in {pkg}/", flush=True)
         with staged(pdir):
             r = subprocess.run(
-                ["uv", "run", "--frozen", "mutmut", "run", *names], cwd=pdir, check=False
+                ["uv", "run", "--frozen", "mutmut", "run", *max_children(), *names],
+                cwd=pdir,
+                check=False,
             )
             if r.returncode:
                 raise GateError(f"`mutmut run` in {pkg}/ exited {r.returncode}")
@@ -1067,17 +1082,24 @@ def shard_survivors(
 
 
 def check_needs(needs: object, shards: int) -> None:
-    """The plan job succeeded; the shard job succeeded, or was skipped for an empty plan."""
-    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", "mutation-shard"}:
+    """The plan job succeeded. For a plan with shards, exactly one of the two shard jobs (the
+    hosted matrix or the self-hosted job, #458) succeeded and the other was skipped; for a
+    plan with none, both were skipped. Anything else (a failed, cancelled or doubly run job)
+    fails."""
+    hosted, own = "mutation-shard", "mutation-shard-selfhosted"
+    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", hosted, own}:
         raise GateError("NEEDS doesn't name the plan and shard jobs")
     results = {}
     for job, v in needs.items():
         results[job] = v.get("result") if isinstance(v, dict) else None
     if results["mutation-plan"] != "success":
         raise GateError(f"the plan job's result is {results['mutation-plan']}")
-    allowed = {"success"} if shards else {"skipped"}
-    if results["mutation-shard"] not in allowed:
-        raise GateError(f"the shard job's result is {results['mutation-shard']}")
+    got = (results[hosted], results[own])
+    allowed = (
+        {("success", "skipped"), ("skipped", "success")} if shards else {("skipped", "skipped")}
+    )
+    if got not in allowed:
+        raise GateError(f"the shard jobs' results are {got[0]} (hosted) and {got[1]} (self-hosted)")
 
 
 def same_run(planned: object, current: str) -> bool:
