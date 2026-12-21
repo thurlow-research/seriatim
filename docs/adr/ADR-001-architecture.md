@@ -872,12 +872,18 @@ dropping work.
 - **Any finding that does not block** is filed as a follow-up at its severity and does not
   cause another push.
 
-**Who files follow-ups.** The overseer does, before it approves. It files the issue, or
-reuses one, open or closed, that describes the same defect (it comments there instead of
-filing a second issue), with `needs-ai`, `follow-up`, the `priority:` label and, for medium and
-low, `parked`, and a one-line reason for the severity. It then links the issue on the
-review thread and resolves the thread. The author does not file the same finding again, so
-an auto-merging PR cannot approve without its follow-ups recorded, and none is duplicated.
+**Who files follow-ups.** The overseer does, before it approves. It files the issue with
+`needs-ai`, `follow-up`, the `priority:` label and, for medium and low, `parked`, and a
+one-line reason for the severity. It may reuse an issue only if that issue is open and
+describes the same defect found in the same PR under review: it comments there instead of
+filing a second one. A closed issue, or one from an earlier PR, is never reused. A
+recurrence gets a new open follow-up that links the older issue, so it stays in the queue.
+The overseer links the issue in the approval note, which is the place for a finding with
+no review thread (a pre-existing defect in a file outside the diff, or a new finding
+deferred after round five). Where a finding does have a review thread, it also replies
+there with the link and resolves the thread. The author does not file the same finding
+again, so an auto-merging PR cannot approve without its follow-ups recorded, and none is
+duplicated.
 
 **At the end of a slice and the start of the next**, in this order:
 1. **The outgoing slice's closing issue**, which comes before bucketed and backlog work.
