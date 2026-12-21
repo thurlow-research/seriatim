@@ -1104,3 +1104,16 @@ def test_a_changed_decorator_line_alone_keeps_its_method(repo, monkeypatch):
     commit(root, {"node/seriatim_node/k.py": STATIC.replace("@staticmethod", "@staticmethod  # x")})
     fake_mutmut(monkeypatch)
     assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {f"x{SEP}K{SEP}s"}
+
+
+def test_max_children_is_added_only_when_set_and_only_when_valid(monkeypatch):
+    monkeypatch.delenv("MUTATION_MAX_CHILDREN", raising=False)
+    assert mutation.max_children() == []  # a hosted shard: as before
+    monkeypatch.setenv("MUTATION_MAX_CHILDREN", "2")
+    assert mutation.max_children() == ["--max-children", "2"]
+    monkeypatch.setenv("MUTATION_MAX_CHILDREN", "64")
+    assert mutation.max_children() == ["--max-children", "64"]
+    for bad in ("", "0", "65", "-1", "2.5", "two", "02", "1 2", "999"):
+        monkeypatch.setenv("MUTATION_MAX_CHILDREN", bad)
+        with pytest.raises(mutation.GateError):
+            mutation.max_children()

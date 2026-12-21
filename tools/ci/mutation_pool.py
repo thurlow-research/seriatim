@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -70,8 +71,11 @@ def create_workspace(source: Path, work_dir: Path, index: int, runner: Runner) -
     return rc or runner(["uv", "sync", "--locked"], path, log)
 
 
-def shard_command(index: int, plan_file: Path, out: Path) -> list[str]:
+def shard_command(index: int, plan_file: Path, out: Path, children: int) -> list[str]:
+    """The hosted job's command, with the CPUs split between the workers (MUTATION_MAX_CHILDREN,
+    read by mutation.py): mutmut would start one test process per CPU in each of them."""
     return [
+        "env", f"MUTATION_MAX_CHILDREN={children}",
         "uv", "run", "--frozen", "python", "-I", "tools/ci/mutation.py",
         "--shard", str(index), "--plan-file", str(plan_file), "--out", str(out),
     ]  # fmt: skip
@@ -98,6 +102,8 @@ def run_shards(
     plan_file: Path, out_dir: Path, work_dir: Path, workers: int, source: Path, runner: Runner = run
 ) -> int:
     n = shard_count(plan_file)
+    active = workers_for(workers, n)
+    children = max(1, (os.cpu_count() or 1) // active)
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     runner(["git", "-C", str(source), "worktree", "prune"], source, work_dir / "prune.log")
@@ -108,7 +114,7 @@ def run_shards(
         rc = create_workspace(source, work_dir, index, runner)
         if rc == 0:
             rc = runner(
-                shard_command(index, plan_file.resolve(), out.resolve()),
+                shard_command(index, plan_file.resolve(), out.resolve(), children),
                 workspace(work_dir, index),
                 log,
             )
@@ -118,7 +124,7 @@ def run_shards(
         show(log, f"shard {index}", rc)
         return rc
 
-    with ThreadPoolExecutor(max_workers=workers_for(workers, n)) as pool:
+    with ThreadPoolExecutor(max_workers=active) as pool:
         codes = list(pool.map(one, range(n)))
     bad = [i for i, rc in enumerate(codes) if rc]
     if bad:

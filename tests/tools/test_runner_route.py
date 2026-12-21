@@ -20,6 +20,8 @@ LABEL, GROUP, ORG = "engsys-example", "engsys-example", "example-org"
 ENV = {
     "EVENT_NAME": "push",
     "REF": "refs/heads/main",
+    "PROTECTED": "true",
+    "ATTEMPT": "1",
     "DEFAULT_BRANCH": "main",
     "ACTOR": "Maintainer",
     "TRIGGERING_ACTOR": "maintainer",
@@ -91,6 +93,16 @@ def test_one_ready_runner_among_others_is_enough():
     )
 
 
+def test_a_protocol_error_in_the_reply_routes_to_hosted_and_cancels_nothing():
+    import http.client
+
+    def fetch(path):
+        raise http.client.IncompleteRead(b"")
+
+    assert route.decide(ENV, fetch)[0] == "hosted"
+    assert watch([http.client.BadStatusLine("x")])[:2] == (0, False)
+
+
 @pytest.mark.parametrize("code", [400, 401, 403, 404, 422, 500, 502, 503])
 def test_an_api_error_status_routes_to_hosted(code):
     def fetch(path):
@@ -138,6 +150,9 @@ def test_a_missing_or_empty_token_routes_to_hosted_and_asks_nothing():
         {"REF": "refs/pull/1/merge"},
         {"REF": "refs/tags/main"},
         {"REF": "refs/heads/main2"},
+        {"PROTECTED": "false"},  # GitHub says the branch is not protected
+        {"PROTECTED": ""},
+        {"PROTECTED": "True"},
         {"DEFAULT_BRANCH": ""},
         {"DEFAULT_BRANCH": "trunk"},
         {"LABEL": ""},
@@ -212,11 +227,16 @@ def test_the_guard_writes_its_outputs_and_never_echoes_input(tmp_path, capsys):
     assert route.route(env, api([runner()])) == 0
     got = outputs(out)
     assert got["target"] == "self-hosted"
-    assert json.loads(got["runs-on"]) == ["self-hosted", LABEL]
+    # the group and the label, no default `self-hosted` label (the runner has none)
+    assert json.loads(got["runs-on"]) == {"group": GROUP, "labels": [LABEL]}
+    assert got["attempt"] == "1"
     out.write_text("")
     assert route.route({**env, "OPERATORS": "nobody"}, api([runner()])) == 0
     got = outputs(out)
     assert got["target"] == "hosted" and json.loads(got["runs-on"]) == ["ubuntu-latest"]
+    out.write_text("")
+    route.route({**env, "ATTEMPT": "1; evil"}, api([runner()]))  # never copied unchecked
+    assert outputs(out)["attempt"] == ""
     assert route.route({k: v for k, v in env.items() if k != "GITHUB_OUTPUT"}) == 1
     assert "Maintainer" not in capsys.readouterr().out
 
@@ -266,6 +286,13 @@ def watch(statuses, env=WATCH):
 
     rc = route.watch(env, fetch, lambda: cancelled.append(1), clock.sleep, clock.now)
     return rc, bool(cancelled), len(polls)
+
+
+def test_a_job_in_any_waiting_state_is_still_waiting_and_an_unknown_one_is_not_cancelled():
+    for state in ("pending", "waiting", "requested"):
+        assert watch([state]) == (1, True, 6)
+    assert watch(["somethingnew"]) == (0, False, 1)  # a state we don't know: no cancel
+    assert watch(["queued", "somethingnew"])[:2] == (0, False)
 
 
 def test_the_watchdog_ends_quietly_when_the_job_starts():
@@ -333,3 +360,136 @@ def test_the_api_client_sends_the_token_to_an_https_base_only(monkeypatch):
     assert sent == [("https://api.example.invalid/x", "Bearer tok", route.API_TIMEOUT)]
     route.post("https://api.example.invalid", "tok", "/cancel")
     assert sent[-1][0] == "https://api.example.invalid/cancel"
+
+
+# -- the workflow's conditions, which the routing guarantees rest on
+
+import itertools  # noqa: E402
+
+import yaml  # noqa: E402
+
+JOBS = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+
+
+def condition(
+    name, plan="success", guard="success", target="", attempt="1", run_attempt=1, shards="[1]"
+):
+    """The job's `if:`, evaluated over the results and outputs it would see. The GitHub
+    expression is read as Python: && and ||, `!cancelled()` true (nothing was cancelled),
+    format('{0}', x) as str(x), and a needs lookup as a dictionary one."""
+    needs = {
+        "mutation-plan": {"result": plan, "outputs": {"shards": shards}},
+        "runner-guard": {
+            "result": guard,
+            "outputs": {"target": target, "attempt": attempt},
+        },
+    }
+    text = str(JOBS[name]["if"])
+    text = re.sub(r"needs\.([\w-]+)\.result", r"N['\1']['result']", text)
+    text = re.sub(r"needs\.([\w-]+)\.outputs\.(\w+)", r"N['\1']['outputs']['\2']", text)
+    text = text.replace("&&", " and ").replace("||", " or ").replace("!cancelled()", "True")
+    text = re.sub(r"!(?!=)", " not ", text)
+    text = text.replace("github.run_attempt", "RUN_ATTEMPT")
+    text = re.sub(r"format\('\{0\}', (\w+)\)", r"str(\1)", text)
+    return bool(
+        eval(text, {"__builtins__": {}}, {"N": needs, "RUN_ATTEMPT": run_attempt, "str": str})
+    )  # noqa: S307
+
+
+import re  # noqa: E402
+
+GUARD_STATES = [
+    {"guard": g, "target": t, "attempt": a, "plan": p, "shards": sh}
+    for g, t, a, p, sh in itertools.product(
+        ("success", "failure", "cancelled", "skipped"),
+        ("", "hosted", "self-hosted", "junk"),
+        ("", "1", "2", "x"),
+        ("success", "failure", "skipped"),
+        ("[1]", "[]"),
+    )
+]
+
+
+def test_the_two_shard_jobs_never_both_run_and_the_hosted_one_is_the_default():
+    for st in GUARD_STATES:
+        hosted = condition("mutation-shard", run_attempt=2, **st)
+        own = condition("mutation-shard-selfhosted", run_attempt=2, **st)
+        watch_ = condition("mutation-shard-watchdog", run_attempt=2, **st)
+        assert not (hosted and own), st
+        assert watch_ == own, st  # the watchdog watches exactly when the self-hosted job runs
+        runs = st["plan"] == "success" and st["shards"] != "[]"
+        if runs:  # a plan with shards: one of the two runs, whatever the guard did
+            assert hosted != own, st
+        else:
+            assert not hosted and not own, st
+
+
+def test_only_a_successful_guard_answer_for_this_attempt_runs_the_self_hosted_job():
+    for st in GUARD_STATES:
+        own = condition("mutation-shard-selfhosted", run_attempt=2, **st)
+        answered = (
+            st["guard"] == "success" and st["target"] == "self-hosted" and st["attempt"] == "2"
+        )
+        assert own == (answered and st["plan"] == "success" and st["shards"] != "[]"), st
+    # a re-run keeps an earlier attempt's answer: it must not send the job to the runner
+    assert condition("mutation-shard-selfhosted", target="self-hosted", attempt="1", run_attempt=1)
+    assert not condition(
+        "mutation-shard-selfhosted", target="self-hosted", attempt="1", run_attempt=2
+    )
+    assert condition("mutation-shard", target="self-hosted", attempt="1", run_attempt=2)
+
+
+def test_a_failed_guard_job_runs_the_hosted_matrix_even_with_an_output_left_behind():
+    for guard in ("failure", "cancelled", "skipped"):
+        for target, attempt in (("", ""), ("self-hosted", "1")):
+            assert condition("mutation-shard", guard=guard, target=target, attempt=attempt)
+            assert not condition("mutation-shard-selfhosted", guard=guard, target=target)
+
+
+def test_the_jobs_wire_the_guard_and_the_merge_together():
+    assert JOBS["mutation-shard-selfhosted"]["needs"] == ["mutation-plan", "runner-guard"]
+    assert JOBS["mutation-shard-watchdog"]["needs"] == ["mutation-plan", "runner-guard"]
+    assert JOBS["mutation-shard"]["needs"] == ["mutation-plan", "runner-guard"]
+    both = ["mutation-plan", "mutation-shard", "mutation-shard-selfhosted"]
+    assert JOBS["mutation"]["needs"] == JOBS["mutation-report"]["needs"] == both
+    assert JOBS["mutation"]["if"] == "always()"
+    assert "runner-guard" not in JOBS["ci"]["needs"]
+    assert JOBS["mutation-shard-selfhosted"]["timeout-minutes"] == 45
+    assert JOBS["mutation-shard-watchdog"]["permissions"] == {
+        "contents": "read",
+        "actions": "write",
+    }
+    assert JOBS["runner-guard"]["runs-on"] == "ubuntu-latest"  # hosted: nothing runs unguarded
+
+
+def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap():
+    import fnmatch
+
+    for name in ("mutation", "mutation-report"):
+        steps = JOBS[name]["steps"]
+        by_name = {st.get("with", {}).get("name"): st for st in steps if "with" in st}
+        by_pattern = {st["with"].get("pattern"): st for st in steps if "with" in st}
+        assert "mutation-shards-selfhosted" in by_name
+        assert "mutation-shard-*" in by_pattern
+        assert "mutation-shard-selfhosted" in by_name["mutation-shards-selfhosted"]["if"]
+        assert "needs.mutation-shard.result" in by_pattern["mutation-shard-*"]["if"]
+        assert "selfhosted" not in by_pattern["mutation-shard-*"]["if"]
+    uploads = [
+        st["with"]["name"]
+        for st in JOBS["mutation-shard-selfhosted"]["steps"]
+        if st.get("uses", "").startswith("actions/upload-artifact")
+    ]
+    assert uploads[0] == "mutation-shards-selfhosted"
+    assert not fnmatch.fnmatch(uploads[0], "mutation-shard-*")
+
+
+def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission():
+    steps = {st.get("id"): st for st in JOBS["runner-guard"]["steps"]}
+    assert steps["app"]["if"].endswith("== 'push'") and "pull_request" not in steps["app"]["if"]
+    assert steps["app"]["continue-on-error"] is True  # no secret: the hosted matrix
+    perms = {k: v for k, v in steps["app"]["with"].items() if k.startswith("permission-")}
+    assert perms == {"permission-organization-self-hosted-runners": "read"}
+    env = steps["route"]["env"]
+    assert env["PROTECTED"].endswith("github.ref_protected }}")
+    assert env["TRIGGERING_ACTOR"].endswith("github.triggering_actor }}")
+    assert env["ACTOR"].endswith("github.actor }}")

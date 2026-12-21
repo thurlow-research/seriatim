@@ -73,7 +73,8 @@ def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(t
     adds = [c for c, _ in fake.calls if c[:5] == ["git", "-C", str(tmp_path), "worktree", "add"]]
     assert len(sync) == len(adds) == 4 and all("--locked" in c for c in sync)
     for cmd, _ in shard_calls(fake):  # the hosted job's command, in the same form
-        assert cmd[:7] == [
+        assert cmd[0] == "env" and cmd[1].startswith("MUTATION_MAX_CHILDREN=")
+        assert cmd[2:9] == [
             "uv",
             "run",
             "--frozen",
@@ -204,7 +205,7 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, m
     monkeypatch.setattr(
         pool,
         "shard_command",
-        lambda i, plan, out: [sys.executable, "-c", code, str(i), str(out)],
+        lambda i, plan, out, children: [sys.executable, "-c", code, str(i), str(out)],
     )
 
     def runner(cmd, cwd, log):
@@ -216,3 +217,19 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, m
     for i in range(3):
         assert (tmp_path / "out" / f"shard-{i}.json").read_text() == f"trackedshard-{i}"
         assert not (tmp_path / "w" / f"shard-{i}" / "untracked.txt").exists()
+
+
+def test_the_cpus_are_split_between_the_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(pool.os, "cpu_count", lambda: 16)
+    for workers, shards, children in ((8, 8, 2), (4, 8, 4), (8, 2, 8), (8, 1, 16)):
+        fake = Fake()
+        fake.gate = threading.Barrier(1)
+        plan = plan_file(tmp_path, shards)
+        pool.run_shards(plan, tmp_path / "o", tmp_path / "w", workers, tmp_path, fake)
+        for cmd, _ in shard_calls(fake):
+            assert cmd[1] == f"MUTATION_MAX_CHILDREN={children}"
+    monkeypatch.setattr(pool.os, "cpu_count", lambda: None)
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
+    assert shard_calls(fake)[0][0][1] == "MUTATION_MAX_CHILDREN=1"  # never zero

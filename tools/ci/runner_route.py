@@ -9,7 +9,8 @@ The guard runs on a GitHub-hosted runner, so no self-hosted job starts without i
 `self-hosted` only when every condition below holds, and `hosted` in every other case,
 including any error: it never routes to a runner that may not take the job.
 
-- the event is a push to the repository's default branch (pull requests: phase 2);
+- the event is a push to the repository's default branch, and GitHub says that branch is
+  protected (pull requests: phase 2);
 - the runner label and the runner group are set, and well formed;
 - the actor and the actor who triggered this run (a re-run changes it) are both operators;
 - there is an App token (a fork or Dependabot run has none: its secrets are empty);
@@ -27,6 +28,7 @@ error never cancels.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -43,6 +45,16 @@ GROUP_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
 OWNER_RE = LABEL_RE
 HOSTED = ["ubuntu-latest"]
+NET_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+)
+STARTED = frozenset({"in_progress", "completed"})
+WAITING = frozenset({"queued", "pending", "waiting", "requested"})
 PAGE = 100
 MAX_PAGES = 5
 API_TIMEOUT = 15
@@ -118,8 +130,8 @@ def decide(env: Mapping[str, str], fetch: Fetch | None = None) -> tuple[str, str
     if get("EVENT_NAME") not in EVENTS:
         return "hosted", "the event is not a push"
     default = get("DEFAULT_BRANCH", "")
-    if not default or get("REF") != f"refs/heads/{default}":
-        return "hosted", "not the default branch"
+    if not default or get("REF") != f"refs/heads/{default}" or get("PROTECTED") != "true":
+        return "hosted", "not the protected default branch"
     label, group, org = get("LABEL", ""), get("GROUP", ""), get("ORG", "")
     if not (LABEL_RE.fullmatch(label) and GROUP_RE.fullmatch(group) and OWNER_RE.fullmatch(org)):
         return "hosted", "the runner label or group is unset or malformed"
@@ -135,17 +147,21 @@ def decide(env: Mapping[str, str], fetch: Fetch | None = None) -> tuple[str, str
         return "hosted", "the API URL is not https"
     try:
         ready = runner_ready(fetch or api_fetch(base, token), org, group, label)
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+    except NET_ERRORS as e:
         return "hosted", f"the runner API failed ({type(e).__name__})"
     if not ready:
         return "hosted", "no online, idle runner with the label in the group"
     return "self-hosted", "an online, idle runner with the label is in the group"
 
 
-def write_outputs(target: str, label: str, path: Path) -> None:
-    runs_on = ["self-hosted", label] if target == "self-hosted" else HOSTED
+def write_outputs(target: str, group: str, label: str, attempt: str, path: Path) -> None:
+    """`runs-on` names the runner group and the label, as the runner group authorises jobs and
+    a runner registered without the default labels has no `self-hosted` one. `attempt` is the
+    run attempt this answer is for: "re-run failed jobs" keeps this job's old answer, so the
+    jobs that use it run only in the attempt that was routed."""
+    runs_on = {"group": group, "labels": [label]} if target == "self-hosted" else HOSTED
     with path.open("a", encoding="utf-8") as f:
-        f.write(f"target={target}\nruns-on={json.dumps(runs_on)}\n")
+        f.write(f"target={target}\nruns-on={json.dumps(runs_on)}\nattempt={attempt}\n")
 
 
 def route(env: Mapping[str, str], fetch: Fetch | None = None) -> int:
@@ -155,7 +171,14 @@ def route(env: Mapping[str, str], fetch: Fetch | None = None) -> int:
     if not out:
         print("::error::GITHUB_OUTPUT is not set")
         return 1
-    write_outputs(target, env.get("LABEL", "") if target == "self-hosted" else "", Path(out))
+    attempt = env.get("ATTEMPT", "")
+    write_outputs(
+        target,
+        env.get("GROUP", ""),
+        env.get("LABEL", ""),
+        attempt if attempt.isdigit() else "",
+        Path(out),
+    )
     return 0
 
 
@@ -198,11 +221,12 @@ def watch(
         try:
             jobs = pages(get, f"/repos/{repo}/actions/runs/{run}/jobs", "jobs")
             mine = [j for j in jobs if j.get("name") == job]
-            queued = bool(mine) and all(j.get("status") == "queued" for j in mine)
+            states = [j.get("status") for j in mine]
+            queued = bool(mine) and all(x in WAITING for x in states)
             if mine and not queued:
                 print(f"::notice::{job} left the queue")
                 return 0
-        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+        except NET_ERRORS as e:
             queued = False  # cancel only on seeing it queued
             print(f"::warning::the jobs API failed ({type(e).__name__})")
         if now() >= deadline:
