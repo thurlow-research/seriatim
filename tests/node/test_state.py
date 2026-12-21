@@ -353,7 +353,9 @@ def test_state_survives_an_emptied_lock_directory(tmp_path, sdir):
 @pytest.mark.td("AS13")
 @pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs a non-root caller on POSIX")
 @pytest.mark.parametrize("existing", [False, True])
-def test_init_state_checks_the_parent_chain_before_it_creates_anything(tmp_path, existing):
+def test_init_state_checks_the_parent_chain_before_it_creates_anything(
+    tmp_path: Path, existing: bool
+) -> None:
     """Production mode judges the parents first: pytest's temporary directories sit under
     the caller's own, which is not root's (#260 F12-B)."""
     d = tmp_path / "new"
@@ -368,7 +370,9 @@ def test_init_state_checks_the_parent_chain_before_it_creates_anything(tmp_path,
 
 @pytest.mark.td("AS13")
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
-def test_init_state_reports_a_parent_it_cannot_look_up_and_creates_nothing(tmp_path):
+def test_init_state_reports_a_parent_it_cannot_look_up_and_creates_nothing(
+    tmp_path: Path,
+) -> None:
     d = tmp_path / "gone" / "state"
     result = state.init_state(d, test_mode=False)
     assert result.outcome == "failed"
@@ -379,8 +383,8 @@ def test_init_state_reports_a_parent_it_cannot_look_up_and_creates_nothing(tmp_p
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
 @pytest.mark.parametrize("test_mode", [False, True])
 def test_init_state_refuses_another_accounts_directory_before_it_writes(
-    tmp_path, monkeypatch, test_mode
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_mode: bool
+) -> None:
     d = tmp_path / "theirs"
     d.mkdir(mode=0o700)
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
