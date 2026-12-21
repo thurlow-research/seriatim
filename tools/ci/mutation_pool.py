@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Run the mutation shards of one plan side by side in one job (#458). Standard library only.
+
+    mutation_pool.py shards --plan-file P --out-dir D --work-dir W --workers N
+    mutation_pool.py reports --plan-file P --counts-dir D --out-dir R --work-dir W --workers N
+                             --job-end EPOCH
+
+The hosted gate runs each shard in a job of its own. A self-hosted runner takes one job at a
+time, so the same shards run here as N workers in one job. `mutation.py --shard` edits the
+package's `pyproject.toml` and stages `tests/` and `mutants/` inside the checkout, so no two
+shards may share one. Each shard gets its own `git worktree` of the checked-out commit, with
+its own locked environment, and runs exactly the command the hosted job runs. The reports are
+the ones the hosted shards write, so the merge job needs no change to read them.
+
+`shards` fails if any shard fails or leaves no report; the others still run. `reports` is the
+optional survivor report (#324): it never fails the job.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+MAX_WORKERS = 8
+
+Runner = Callable[[list[str], Path, Path], int]
+
+
+def run(cmd: list[str], cwd: Path, log: Path) -> int:
+    """Run cmd in cwd with its output in log; the exit code."""
+    with log.open("ab") as out:
+        return subprocess.run(
+            cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, check=False
+        ).returncode
+
+
+def shard_count(plan_file: Path) -> int:
+    try:
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        n = len(plan["shards"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"::error::the plan can't be read ({type(e).__name__})") from None
+    if not 0 < n <= MAX_WORKERS:
+        raise SystemExit(f"::error::the plan has {n} shards, not 1 to {MAX_WORKERS}")
+    return n
+
+
+def workers_for(requested: int, shards: int) -> int:
+    if not 1 <= requested <= MAX_WORKERS:
+        raise SystemExit(f"::error::workers must be 1 to {MAX_WORKERS}, not {requested}")
+    return min(requested, shards)
+
+
+def workspace(work_dir: Path, index: int) -> Path:
+    return work_dir / f"shard-{index}"
+
+
+def create_workspace(source: Path, work_dir: Path, index: int, runner: Runner) -> int:
+    """A detached worktree of the checked-out commit, with its own locked environment."""
+    path = workspace(work_dir, index)
+    log = work_dir / f"shard-{index}.log"
+    rc = runner(
+        ["git", "-C", str(source), "worktree", "add", "--detach", str(path), "HEAD"], source, log
+    )
+    return rc or runner(["uv", "sync", "--locked"], path, log)
+
+
+def shard_command(index: int, plan_file: Path, out: Path) -> list[str]:
+    return [
+        "uv", "run", "--frozen", "python", "-I", "tools/ci/mutation.py",
+        "--shard", str(index), "--plan-file", str(plan_file), "--out", str(out),
+    ]  # fmt: skip
+
+
+def report_command(
+    index: int, plan_file: Path, counts: Path, out: Path, job_end: float
+) -> list[str]:
+    return [
+        "uv", "run", "--frozen", "python", "-I", "tools/ci/mutation.py",
+        "--shard-report", str(index), "--plan-file", str(plan_file),
+        "--counts-file", str(counts), "--out", str(out), "--job-end", str(job_end),
+    ]  # fmt: skip
+
+
+def show(log: Path, title: str, rc: int) -> None:
+    print(f"::group::{title} (exit {rc})")
+    if log.exists():
+        sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
+    print("::endgroup::", flush=True)
+
+
+def run_shards(
+    plan_file: Path, out_dir: Path, work_dir: Path, workers: int, source: Path, runner: Runner = run
+) -> int:
+    n = shard_count(plan_file)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    runner(["git", "-C", str(source), "worktree", "prune"], source, work_dir / "prune.log")
+
+    def one(index: int) -> int:
+        log = work_dir / f"shard-{index}.log"
+        out = out_dir / f"shard-{index}.json"
+        rc = create_workspace(source, work_dir, index, runner)
+        if rc == 0:
+            rc = runner(
+                shard_command(index, plan_file.resolve(), out.resolve()),
+                workspace(work_dir, index),
+                log,
+            )
+        if rc == 0 and not out.is_file():
+            print(f"::error::shard {index} exited 0 but wrote no report")
+            rc = 1
+        show(log, f"shard {index}", rc)
+        return rc
+
+    with ThreadPoolExecutor(max_workers=workers_for(workers, n)) as pool:
+        codes = list(pool.map(one, range(n)))
+    bad = [i for i, rc in enumerate(codes) if rc]
+    if bad:
+        print(f"::error::shard(s) {bad} failed")
+        return 1
+    return 0
+
+
+def run_reports(
+    plan_file: Path,
+    counts_dir: Path,
+    out_dir: Path,
+    work_dir: Path,
+    workers: int,
+    job_end: float,
+    runner: Runner = run,
+) -> int:
+    """The survivor report of each shard, in the workspace its counts came from. Report only:
+    a failure is a warning, never the job's result."""
+    n = shard_count(plan_file)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def one(index: int) -> None:
+        log = work_dir / f"report-{index}.log"
+        counts = counts_dir / f"shard-{index}.json"
+        out = out_dir / f"survivors-{index}.json"
+        cmd = report_command(index, plan_file.resolve(), counts.resolve(), out.resolve(), job_end)
+        rc = runner(cmd, workspace(work_dir, index), log)
+        if rc:
+            print(f"::warning::the survivor report of shard {index} failed (exit {rc})")
+        show(log, f"survivors {index}", rc)
+
+    with ThreadPoolExecutor(max_workers=workers_for(workers, n)) as pool:
+        list(pool.map(one, range(n)))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("mode", choices=("shards", "reports"))
+    ap.add_argument("--plan-file", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--work-dir", type=Path, required=True)
+    ap.add_argument("--counts-dir", type=Path)
+    ap.add_argument("--workers", type=int, required=True)
+    ap.add_argument("--job-end", type=float)
+    a = ap.parse_args(argv)
+    if a.mode == "shards":
+        return run_shards(a.plan_file, a.out_dir, a.work_dir, a.workers, Path.cwd())
+    if a.counts_dir is None or a.job_end is None:
+        print("::error::reports needs --counts-dir and --job-end")
+        return 2
+    return run_reports(a.plan_file, a.counts_dir, a.out_dir, a.work_dir, a.workers, a.job_end)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

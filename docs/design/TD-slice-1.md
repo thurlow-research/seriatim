@@ -1834,6 +1834,28 @@ A log line, one per request:
         counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
+      - **Where the shards run (#458).** `runner-guard`, a job on a GitHub-hosted runner,
+        decides. For a push to the default branch by an operator (the actor and the re-run
+        actor both named in `ENGSYS_RUNNER_OPERATORS`), with `ENGSYS_RUNNER_LABEL` and
+        `ENGSYS_GITHUB_RUNNER_GROUP` set, it asks the API (a GitHub App token with only the
+        organisation permission "Self-hosted runners: read") for the group's runners; if one
+        with the label is online and idle, it answers `self-hosted`. Every other case answers
+        `hosted`: any other event (pull requests, until a later phase), a missing token (a fork
+        or Dependabot run has no secrets), an API error, a malformed answer, or no online idle
+        runner. `mutation-shard` (the matrix above) runs unless the answer is `self-hosted`, so
+        a failed guard job also runs it. `mutation-shard-selfhosted` runs every shard of the
+        same plan in one job, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (default 8, at most 8)
+        workers at a time, each in a `git worktree` of its own with its own locked
+        environment, since `--shard` edits the package's `pyproject.toml` and stages `tests/`
+        and `mutants/` in place. It writes the same shard reports, so the plan, the merge, the
+        75 % threshold and every check above are unchanged, and the same commit gets the same
+        score on either path. `mutation` fails unless exactly one of the two shard jobs
+        succeeded and the other was skipped (neither, for a plan with no shards). A
+        `mutation-shard-watchdog` job cancels the run if `mutation-shard-selfhosted` is still
+        queued after 10 minutes (the runner left after the guard looked); a re-run goes
+        through the guard again. The self-hosted job's limit is 45 minutes, which also covers
+        a wait for a host job slot. The survivor report runs in it on the same clock as in the
+        hosted shards.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped

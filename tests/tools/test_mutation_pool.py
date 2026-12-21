@@ -1,0 +1,218 @@
+"""Tests for running the mutation shards side by side in one job (#458; TD-slice-1 Appendix B)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("mutation_pool", ROOT / "tools/ci/mutation_pool.py")
+pool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pool)
+
+
+def plan_file(tmp_path, n):
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps({"shards": [{} for _ in range(n)]}))
+    return p
+
+
+class Fake:
+    """A runner that records each command, how many ran at once, and writes shard reports."""
+
+    def __init__(self, fail=(), silent=()):
+        self.fail, self.silent = set(fail), set(silent)
+        self.calls: list[tuple[list[str], Path]] = []
+        self.live = self.peak = 0
+        self.lock = threading.Lock()
+        self.gate = threading.Barrier(2, timeout=0.2)
+
+    def __call__(self, cmd, cwd, log):
+        with self.lock:
+            self.calls.append((cmd, cwd))
+            self.live += 1
+            self.peak = max(self.peak, self.live)
+        try:
+            log.write_text(f"log of {cmd[0]}\n")
+            if "--shard" in cmd:
+                index = int(cmd[cmd.index("--shard") + 1])
+                try:
+                    self.gate.wait()  # two shards must be inside at the same time
+                except threading.BrokenBarrierError:
+                    pass
+                if index in self.fail:
+                    return 3
+                if index not in self.silent:
+                    Path(cmd[cmd.index("--out") + 1]).write_text("{}")
+            return 0
+        finally:
+            with self.lock:
+                self.live -= 1
+
+
+def shard_calls(fake):
+    return [(c, d) for c, d in fake.calls if "--shard" in c]
+
+
+def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(tmp_path):
+    fake = Fake()
+    rc = pool.run_shards(
+        plan_file(tmp_path, 4), tmp_path / "out", tmp_path / "w", 4, tmp_path, fake
+    )
+    assert rc == 0
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        f"shard-{i}.json" for i in range(4)
+    ]
+    dirs = sorted(d.name for _, d in shard_calls(fake))
+    assert dirs == [f"shard-{i}" for i in range(4)]  # one workspace each, none shared
+    sync = [c for c, _ in fake.calls if c[:2] == ["uv", "sync"]]
+    adds = [c for c, _ in fake.calls if c[:5] == ["git", "-C", str(tmp_path), "worktree", "add"]]
+    assert len(sync) == len(adds) == 4 and all("--locked" in c for c in sync)
+    for cmd, _ in shard_calls(fake):  # the hosted job's command, in the same form
+        assert cmd[:7] == [
+            "uv",
+            "run",
+            "--frozen",
+            "python",
+            "-I",
+            "tools/ci/mutation.py",
+            "--shard",
+        ]
+        assert Path(cmd[cmd.index("--plan-file") + 1]).is_absolute()
+
+
+def test_no_more_than_the_requested_workers_run_at_once(tmp_path):
+    fake = Fake()
+    fake.gate = threading.Barrier(3, timeout=0.2)
+    pool.run_shards(plan_file(tmp_path, 8), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake)
+    assert 1 < fake.peak <= 3
+    assert len(shard_calls(fake)) == 8
+
+
+def test_a_failed_shard_fails_the_job_but_the_others_still_run(tmp_path, capsys):
+    fake = Fake(fail={1})
+    rc = pool.run_shards(
+        plan_file(tmp_path, 3), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake
+    )
+    assert rc == 1
+    assert len(shard_calls(fake)) == 3
+    out = capsys.readouterr().out
+    assert "::error::" in out and "[1]" in out and "(exit 3)" in out
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["shard-0.json", "shard-2.json"]
+
+
+def test_a_shard_that_writes_no_report_fails_even_with_exit_zero(tmp_path, capsys):
+    rc = pool.run_shards(
+        plan_file(tmp_path, 2), tmp_path / "out", tmp_path / "w", 2, tmp_path, Fake(silent={0})
+    )
+    out = capsys.readouterr().out
+    assert rc == 1 and "::error::" in out and "shard 0" in out
+
+
+def test_a_workspace_that_cannot_be_made_fails_its_shard_and_runs_nothing_in_it(tmp_path):
+    def runner(cmd, cwd, log):
+        return 9 if cmd[:2] == ["uv", "sync"] else 0
+
+    rc = pool.run_shards(
+        plan_file(tmp_path, 2), tmp_path / "out", tmp_path / "w", 2, tmp_path, runner
+    )
+    assert rc == 1 and not list((tmp_path / "out").iterdir())
+
+
+@pytest.mark.parametrize("n", [0, 9])
+def test_a_plan_with_no_or_too_many_shards_is_refused(tmp_path, n):
+    with pytest.raises(SystemExit) as e:
+        pool.shard_count(plan_file(tmp_path, n))
+    assert str(e.value).startswith("::error::")
+
+
+@pytest.mark.parametrize("text", ["", "[", "{}", '{"shards": 3}', '{"shards": null}'])
+def test_an_unreadable_plan_is_refused(tmp_path, text):
+    p = tmp_path / "plan.json"
+    p.write_text(text)
+    for path in (p, tmp_path / "missing.json"):
+        with pytest.raises(SystemExit) as e:
+            pool.shard_count(path)
+        assert str(e.value).startswith("::error::")
+
+
+def test_the_worker_count_is_checked_and_capped_by_the_shards():
+    assert pool.workers_for(8, 3) == 3 and pool.workers_for(2, 8) == 2
+    for bad in (0, -1, 9):
+        with pytest.raises(SystemExit) as e:
+            pool.workers_for(bad, 4)
+        assert str(e.value).startswith("::error::")
+
+
+def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_job(tmp_path, capsys):
+    counts = tmp_path / "counts"
+    counts.mkdir()
+    seen = []
+
+    def runner(cmd, cwd, log):
+        seen.append((cmd, cwd))
+        return 5 if "1" == cmd[cmd.index("--shard-report") + 1] else 0
+
+    rc = pool.run_reports(
+        plan_file(tmp_path, 3), counts, tmp_path / "r", tmp_path / "w", 2, 1234.5, runner
+    )
+    assert rc == 0
+    assert sorted(d.name for _, d in seen) == ["shard-0", "shard-1", "shard-2"]
+    for cmd, _ in seen:
+        assert cmd[cmd.index("--job-end") + 1] == "1234.5"
+        assert cmd[cmd.index("--counts-file") + 1].endswith(
+            f"shard-{cmd[cmd.index('--shard-report') + 1]}.json"
+        )
+    out = capsys.readouterr().out
+    assert out.count("::warning::") == 1 and "(exit 5)" in out
+
+
+def test_main_runs_the_two_modes(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pool, "run_shards", lambda *a: calls.append(("shards", a)) or 0)
+    monkeypatch.setattr(pool, "run_reports", lambda *a: calls.append(("reports", a)) or 0)
+    base = ["--plan-file", "p", "--out-dir", "o", "--work-dir", "w", "--workers", "2"]
+    assert pool.main(["shards", *base]) == 0
+    assert pool.main(["reports", *base]) == 2  # needs --counts-dir and --job-end
+    assert pool.main(["reports", *base, "--counts-dir", "c", "--job-end", "9"]) == 0
+    assert [c[0] for c in calls] == ["shards", "reports"]
+    assert calls[1][1][5] == 9.0
+
+
+def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, monkeypatch):
+    """git itself makes each workspace; only the locked sync and the gate are stood in for."""
+    import subprocess
+    import sys
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q", str(repo)], check=True)
+    (repo / "marker.txt").write_text("tracked")
+    subprocess.run([*git, "-C", str(repo), "add", "."], check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "-qm", "c"], check=True)
+    (repo / "untracked.txt").write_text("not in a worktree")
+
+    code = (
+        "import pathlib, sys; out = pathlib.Path(sys.argv[2]);"
+        "out.write_text(pathlib.Path('marker.txt').read_text() + pathlib.Path.cwd().name)"
+    )
+    monkeypatch.setattr(
+        pool,
+        "shard_command",
+        lambda i, plan, out: [sys.executable, "-c", code, str(i), str(out)],
+    )
+
+    def runner(cmd, cwd, log):
+        return 0 if cmd[:2] == ["uv", "sync"] else pool.run(cmd, cwd, log)
+
+    plan = plan_file(tmp_path, 3)
+    rc = pool.run_shards(plan, tmp_path / "out", tmp_path / "w", 3, repo, runner)
+    assert rc == 0
+    for i in range(3):
+        assert (tmp_path / "out" / f"shard-{i}.json").read_text() == f"trackedshard-{i}"
+        assert not (tmp_path / "w" / f"shard-{i}" / "untracked.txt").exists()

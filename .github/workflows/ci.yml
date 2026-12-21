@@ -312,6 +312,48 @@ jobs:
               sys.exit("::error::node branch coverage below 80 % (SPEC REQ-60)")
           PY
 
+  # Where the mutation shards run (#458). The guard runs on a GitHub-hosted runner, so no
+  # self-hosted job starts without it. It routes a push to main to the self-hosted runner only
+  # when the actor and the re-run actor are operators and GitHub's API says a runner with the
+  # label is online and idle in the runner group; anything else (a pull request, an API error,
+  # no token, an offline or busy runner) is the hosted matrix, as before. The token is a
+  # GitHub App's, with only the organisation permission "Self-hosted runners: read".
+  runner-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.route.outputs.target }}
+      runs-on: ${{ steps.route.outputs.runs-on }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Token for the runner list
+        id: app
+        if: github.event_name == 'push'
+        continue-on-error: true  # no secret (a fork, Dependabot) or no App: the hosted matrix
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
+        with:
+          client-id: ${{ vars.RUNNER_PROBE_CLIENT_ID }}
+          private-key: ${{ secrets.RUNNER_PROBE_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-organization-self-hosted-runners: read
+      - name: Choose where the shards run
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATORS: ${{ vars.ENGSYS_RUNNER_OPERATORS }}
+          LABEL: ${{ vars.ENGSYS_RUNNER_LABEL }}
+          GROUP: ${{ vars.ENGSYS_GITHUB_RUNNER_GROUP }}
+          ORG: ${{ github.repository_owner }}
+          TOKEN: ${{ steps.app.outputs.token }}
+          API_URL: ${{ github.api_url }}
+        run: python3 -I tools/ci/runner_route.py route
+
   # The mutation gate, sharded (#239; TD-slice-1 Appendix B): mutation-plan lists the changed
   # files' mutants, keeps those in scope (#240: a PR's changed functions; on main, all of
   # them) and deals them into at most 8 shards, mutation-shard runs each shard on its
@@ -358,8 +400,13 @@ jobs:
           retention-days: 7
 
   mutation-shard:
-    needs: mutation-plan
-    if: needs.mutation-plan.outputs.shards != '[]'
+    needs: [mutation-plan, runner-guard]
+    # The default is here: only the guard's explicit answer sends the shards elsewhere, so a
+    # failed guard job runs the hosted matrix, as before #458.
+    if: >-
+      !cancelled() && needs.mutation-plan.result == 'success'
+      && needs.mutation-plan.outputs.shards != '[]'
+      && needs.runner-guard.outputs.target != 'self-hosted'
     strategy:
       fail-fast: false
       matrix:
@@ -439,13 +486,132 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # The same shards, all in one job on the self-hosted runner (#458): it takes one job at a
+  # time, so the shards run as parallel workers, each in a checkout of its own, in place of
+  # an 8-job matrix that would queue one job after another. The reports are the hosted
+  # shards' own, so the merge below is the same. The job's limit is 45 minutes, which also
+  # covers a wait for a host job slot.
+  mutation-shard-selfhosted:
+    needs: [mutation-plan, runner-guard]
+    if: >-
+      needs.mutation-plan.result == 'success' && needs.runner-guard.result == 'success'
+      && needs.mutation-plan.outputs.shards != '[]'
+      && needs.runner-guard.outputs.target == 'self-hosted'
+    runs-on: ${{ fromJSON(needs.runner-guard.outputs.runs-on) }}
+    timeout-minutes: 45
+    steps:
+      - name: Note when this job's limit falls
+        id: clock
+        run: echo "end=$(( $(date +%s) + 2700 ))" >> "$GITHUB_OUTPUT"
+      - name: Create a clean job home
+        run: |
+          python3 -I - <<'PYTHON'
+          import os
+          import tempfile
+
+          home = tempfile.mkdtemp(prefix="job-home-", dir=os.environ["RUNNER_TEMP"])
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"HOME={home}", file=env)
+          PYTHON
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: mutation-plan
+          path: ${{ runner.temp }}/plan
+      - name: Mutate every shard, side by side
+        env:
+          WORKERS: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '8' }}
+        run: >-
+          python3 -I tools/ci/mutation_pool.py shards
+          --plan-file "$RUNNER_TEMP/plan/mutation-plan.json"
+          --out-dir "$RUNNER_TEMP/shard" --work-dir "$RUNNER_TEMP/work" --workers "$WORKERS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mutation-shard-selfhosted
+          path: ${{ runner.temp }}/shard
+          overwrite: true  # a rerun uploads under the same run id
+          if-no-files-found: error
+          retention-days: 7
+
+      # The survivor report (#324), on the clock as in the hosted shards: only in the time the
+      # job's limit leaves after the counts are uploaded, and never the job's result.
+      - name: Time left for the survivor report
+        id: budget
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          END: ${{ steps.clock.outputs.end }}
+        run: |
+          left=$(( (END - $(date +%s)) / 60 - 5 ))
+          if [ "$left" -gt 4 ]; then left=4; fi
+          if [ "$left" -ge 1 ]; then
+            echo "minutes=$left" >> "$GITHUB_OUTPUT"
+            echo "job-end=$(( END - 300 ))" >> "$GITHUB_OUTPUT"
+          fi
+      - name: List and classify each shard's survivors (report only)
+        if: steps.budget.outputs.minutes != ''
+        continue-on-error: true
+        timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes || '1') }}
+        env:
+          WORKERS: ${{ vars.ENGSYS_MUTATION_SHARDS_PER_RUNNER || '8' }}
+          JOB_END: ${{ steps.budget.outputs.job-end }}
+        run: >-
+          python3 -I tools/ci/mutation_pool.py reports
+          --plan-file "$RUNNER_TEMP/plan/mutation-plan.json"
+          --counts-dir "$RUNNER_TEMP/shard" --out-dir "$RUNNER_TEMP/survivors"
+          --work-dir "$RUNNER_TEMP/work" --workers "$WORKERS" --job-end "$JOB_END"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always() && steps.budget.outputs.minutes != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: mutation-survivors-selfhosted
+          path: ${{ runner.temp }}/survivors
+          overwrite: true  # a rerun uploads under the same run id
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Cancels the run when the self-hosted job is still queued after 10 minutes: the runner
+  # went away after the guard looked. The re-run is then routed by the guard again, to the
+  # hosted matrix if the runner is still gone. It cancels only on seeing the job queued.
+  mutation-shard-watchdog:
+    needs: [mutation-plan, runner-guard]
+    if: >-
+      needs.mutation-plan.result == 'success' && needs.runner-guard.result == 'success'
+      && needs.mutation-plan.outputs.shards != '[]'
+      && needs.runner-guard.outputs.target == 'self-hosted'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write  # to cancel this run, and nothing else
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cancel the run if the self-hosted job is never picked up
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_NAME: mutation-shard-selfhosted
+          TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          WAIT_SECONDS: "600"
+        run: python3 -I tools/ci/runner_route.py watch
+
   # The gate's own check (ci needs it), as it was before the report: it always runs, so a
   # failed plan (which skips the shards) can't pass as skipped, and it fails closed on any
   # job result but success, and on a missing, failed, duplicated or foreign shard report. In a
   # run the concurrency group cancelled (a newer push) it still runs, on the superseded head.
   mutation:
     if: always()
-    needs: [mutation-plan, mutation-shard]
+    needs: [mutation-plan, mutation-shard, mutation-shard-selfhosted]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -458,7 +624,7 @@ jobs:
           name: mutation-plan
           path: ${{ runner.temp }}/plan
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        if: needs.mutation-shard.result == 'success'
+        if: needs.mutation-shard.result == 'success' || needs.mutation-shard-selfhosted.result == 'success'
         with:
           pattern: mutation-shard-*
           path: ${{ runner.temp }}/shards
@@ -477,8 +643,10 @@ jobs:
   # with the same merge, then reads the shards' reports and writes the summary and the
   # `mutation-survivors` artifact.
   mutation-report:
-    if: always() && needs.mutation-shard.result == 'success'
-    needs: [mutation-plan, mutation-shard]
+    if: >-
+      always() && (needs.mutation-shard.result == 'success'
+      || needs.mutation-shard-selfhosted.result == 'success')
+    needs: [mutation-plan, mutation-shard, mutation-shard-selfhosted]
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 10

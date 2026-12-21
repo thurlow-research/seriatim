@@ -24,7 +24,11 @@ mutation = load("mutation")
 helper = load("mutmut_shard")
 
 RUN = "123.1"
-OK_NEEDS = {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "success"}}
+OK_NEEDS = {
+    "mutation-plan": {"result": "success"},
+    "mutation-shard": {"result": "success"},
+    "mutation-shard-selfhosted": {"result": "skipped"},
+}
 
 
 def counts(**kw):
@@ -562,37 +566,42 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
         mutation.merge(frags, write(pf, lying), RUN, OK_NEEDS, "files")
 
 
+def needs_of(plan="success", hosted="skipped", own="skipped"):
+    return {
+        "mutation-plan": {"result": plan},
+        "mutation-shard": {"result": hosted},
+        "mutation-shard-selfhosted": {"result": own},
+    }
+
+
 @pytest.mark.parametrize(
     ("needs", "shards", "match"),
     [
-        (
-            {"mutation-plan": {"result": "failure"}, "mutation-shard": {"result": "skipped"}},
-            2,
-            "plan job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "skipped"}},
-            2,
-            "shard job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "failure"}},
-            2,
-            "shard job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "cancelled"}},
-            2,
-            "shard job",
-        ),
+        (needs_of(plan="failure", hosted="success"), 2, "plan job"),
+        (needs_of(plan="skipped"), 2, "plan job"),
+        (needs_of(plan="success", hosted="success") | {"mutation-plan": "x"}, 2, "plan job"),
+        # with shards, exactly one of the two shard jobs succeeded and the other was skipped
+        (needs_of(), 2, "shard jobs"),  # neither ran
+        (needs_of(hosted="success", own="success"), 2, "shard jobs"),  # both ran
+        (needs_of(hosted="failure"), 2, "shard jobs"),
+        (needs_of(hosted="cancelled"), 2, "shard jobs"),
+        (needs_of(own="failure"), 2, "shard jobs"),
+        (needs_of(own="cancelled"), 2, "shard jobs"),
+        (needs_of(hosted="success", own="failure"), 2, "shard jobs"),  # one failed beside a pass
+        (needs_of(hosted="failure", own="success"), 2, "shard jobs"),
+        # with no shards, neither ran
+        (needs_of(hosted="success"), 0, "shard jobs"),
+        (needs_of(own="success"), 0, "shard jobs"),
+        (needs_of(hosted="failure"), 0, "shard jobs"),
+        # the names themselves
+        ({"mutation-plan": {"result": "success"}}, 2, "doesn't name"),
         (
             {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "success"}},
-            0,
-            "shard job",
+            2,
+            "doesn't name",
         ),
-        ({"mutation-plan": {"result": "success"}}, 2, "doesn't name"),
+        ({**needs_of(hosted="success"), "extra": {"result": "success"}}, 2, "doesn't name"),
         ([], 2, "doesn't name"),
-        ({"mutation-plan": "x", "mutation-shard": {"result": "success"}}, 2, "plan job"),
     ],
 )
 def test_check_needs_fails_closed(needs, shards, match):
@@ -601,9 +610,9 @@ def test_check_needs_fails_closed(needs, shards, match):
 
 
 def test_check_needs_passes():
-    mutation.check_needs(OK_NEEDS, 3)
-    skipped = {**OK_NEEDS, "mutation-shard": {"result": "skipped"}}
-    mutation.check_needs(skipped, 0)
+    mutation.check_needs(needs_of(hosted="success"), 3)  # the hosted matrix ran
+    mutation.check_needs(needs_of(own="success"), 3)  # the self-hosted job ran
+    mutation.check_needs(needs_of(), 0)  # an empty plan: neither
 
 
 def test_main_merge(two_shards, monkeypatch, capsys):
