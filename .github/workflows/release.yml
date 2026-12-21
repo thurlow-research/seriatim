@@ -109,8 +109,8 @@ jobs:
         working-directory: ${{ runner.temp }}/assets
         run: |
           sha256sum --check --strict SHA256SUMS
-          listed="$({ sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort)"
-          present="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          listed="$({ sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort | tr '\n' ' ')"
+          present="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ')"
           if [ "$listed" != "$present" ]; then
             echo "::error::assets are '$present', SHA256SUMS lists '$listed'"
             exit 1

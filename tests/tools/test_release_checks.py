@@ -22,6 +22,12 @@ sys.modules["release_checks"] = rc  # dataclasses look the module up
 spec.loader.exec_module(rc)
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+# The publish job's asset check is a bash step that only ever runs on ubuntu-latest (GNU find).
+needs_asset_check = pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("bash") is None or shutil.which("sha256sum") is None,
+    reason="the publish job's asset check runs on Linux with bash and GNU coreutils",
+)
+Repo = tuple[Path, dict[str, str]]
 
 
 # --- tag names -----------------------------------------------------------------------------
@@ -220,7 +226,7 @@ def test_unresolvable_refs_fail_closed(repo, tag, sha_key, main_ref, why):
 
 
 @needs_git
-def test_the_checkout_must_be_the_tagged_commit(repo):
+def test_the_checkout_must_be_the_tagged_commit(repo: Repo) -> None:
     """#264 F34-A: a same-version descendant of the tagged commit is not what the tag names."""
     r, shas = repo
     rc.check_checkout(shas["on_main"], r)  # HEAD is on main's tip
@@ -230,7 +236,12 @@ def test_the_checkout_must_be_the_tagged_commit(repo):
 
 
 @needs_git
-def test_cli_source_rejects_a_different_checkout(repo, tmp_path, monkeypatch, capsys):
+def test_cli_source_rejects_a_different_checkout(
+    repo: Repo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     r, shas = repo
     init = tmp_path / "init.py"
     init.write_text('__version__ = "1.0.1"\n', encoding="utf-8")  # the version is right
@@ -359,7 +370,7 @@ def test_metadata_must_carry_the_version(tmp_path):
 
 
 @pytest.mark.parametrize("which", ["wheel", "sdist"])
-def test_metadata_for_another_distribution_fails(tmp_path, which):
+def test_metadata_for_another_distribution_fails(tmp_path: Path, which: str) -> None:
     """#264 F34-B: right file names and version, metadata Name of a different distribution."""
     dist = good_dist(tmp_path)
     if which == "wheel":
@@ -375,7 +386,7 @@ def test_metadata_for_another_distribution_fails(tmp_path, which):
 
 
 @pytest.mark.parametrize("spelling", ["seriatim_node", "Seriatim.Node", "SERIATIM-NODE"])
-def test_a_normalized_equal_distribution_name_passes(tmp_path, spelling):
+def test_a_normalized_equal_distribution_name_passes(tmp_path: Path, spelling: str) -> None:
     dist = good_dist(tmp_path)
     name = "seriatim_node-0.0.1rc1-py3-none-any.whl"
     member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
@@ -383,7 +394,7 @@ def test_a_normalized_equal_distribution_name_passes(tmp_path, spelling):
     assert len(rc.check_dist(TAG, dist)) == 2
 
 
-def test_metadata_without_a_name_fails(tmp_path):
+def test_metadata_without_a_name_fails() -> None:
     with pytest.raises(rc.CheckFailed) as exc:
         rc.metadata_version(b"Version: 1.0.0\n", "x")
     assert "None" in str(exc.value)
@@ -651,9 +662,9 @@ def test_release_workflow_shape():
 
 
 def publish_order_violation(names: list[str]) -> str | None:  # "missing", "misordered" or None
-    """Why the publish steps are out of order: attest, create, upload, publish (#264 F55-A)."""
-    wanted = ["actions/attest", "Create", "Upload", "Publish it"]
-    at = []
+    """Why the publish steps are out of order: check, attest, create, upload, publish (#264)."""
+    wanted = ["The assets", "actions/attest", "Create", "Upload", "Publish it"]
+    at: list[int] = []
     for prefix in wanted:
         hits = [i for i, n in enumerate(names) if n.startswith(prefix)]
         if len(hits) != 1:
@@ -664,14 +675,30 @@ def publish_order_violation(names: list[str]) -> str | None:  # "missing", "miso
     return None
 
 
-def test_publish_order_check_rejects_swapped_steps():
-    ok = ["download", "check", "actions/attest@x", "Create a draft", "Upload all", "Publish it"]
+def test_publish_order_check_rejects_swapped_steps() -> None:
+    ok = ["The assets match", "actions/attest@x", "Create a draft", "Upload all", "Publish it"]
     assert publish_order_violation(ok) is None
-    swapped = ["check", "actions/attest@x", "Upload all", "Create a draft", "Publish it"]
+    swapped = ["The assets match", "actions/attest@x", "Upload all", "Create a draft", "Publish it"]
     assert publish_order_violation(swapped) == "misordered"
-    late_attest = ["Create a draft", "actions/attest@x", "Upload all", "Publish it"]
+    late_attest = [
+        "The assets match",
+        "Create a draft",
+        "actions/attest@x",
+        "Upload all",
+        "Publish it",
+    ]
+    late_check = [
+        "actions/attest@x",
+        "Create a draft",
+        "Upload all",
+        "The assets match",
+        "Publish it",
+    ]
+    assert publish_order_violation(late_check) == "misordered"
     assert publish_order_violation(late_attest) == "misordered"
-    assert publish_order_violation(["actions/attest@x", "Create", "Upload"]) == "missing"
+    assert (
+        publish_order_violation(["The assets", "actions/attest@x", "Create", "Upload"]) == "missing"
+    )
 
 
 def asset_check_script() -> str:
@@ -680,12 +707,12 @@ def asset_check_script() -> str:
     (step,) = [
         s for s in wf["jobs"]["publish"]["steps"] if s.get("name", "").startswith("The assets")
     ]
-    return step["run"]
+    return str(step["run"])
 
 
 def run_asset_check(assets: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", asset_check_script()],
+        ["bash", "-e", "-c", asset_check_script()],
         cwd=assets,
         capture_output=True,
         text=True,
@@ -694,21 +721,22 @@ def run_asset_check(assets: Path) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def assets(tmp_path):
+def assets(tmp_path: Path) -> Path:
     d = good_dist(tmp_path)
-    (d / "SHA256SUMS").write_text(rc.sha256sums(rc.check_dist(TAG, d)), encoding="utf-8")
+    sums = rc.sha256sums(rc.check_dist(TAG, d))
+    (d / "SHA256SUMS").write_bytes(sums.encode("utf-8"))  # LF, as sha256sum writes it
     return d
 
 
-@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
-def test_assets_exactly_matching_sha256sums_pass(assets):
+@needs_asset_check
+def test_assets_exactly_matching_sha256sums_pass(assets: Path) -> None:
     r = run_asset_check(assets)
     assert r.returncode == 0, r.stdout + r.stderr
 
 
-@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
+@needs_asset_check
 @pytest.mark.parametrize("extra", ["notes.txt", ".hidden", "sub"])
-def test_an_asset_absent_from_sha256sums_stops_the_publish(assets, extra):
+def test_an_asset_absent_from_sha256sums_stops_the_publish(assets: Path, extra: str) -> None:
     """#264 F25-A: attest and upload take assets/*, so an unlisted file must stop the job."""
     if extra == "sub":
         (assets / extra).mkdir()
@@ -719,8 +747,8 @@ def test_an_asset_absent_from_sha256sums_stops_the_publish(assets, extra):
     assert any(ln.startswith("::error::") for ln in r.stdout.splitlines())
 
 
-@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
-def test_a_listed_asset_that_is_missing_stops_the_publish(assets):
+@needs_asset_check
+def test_a_listed_asset_that_is_missing_stops_the_publish(assets: Path) -> None:
     (assets / "seriatim_node-0.0.1rc1.tar.gz").unlink()
     assert run_asset_check(assets).returncode == 1
 
