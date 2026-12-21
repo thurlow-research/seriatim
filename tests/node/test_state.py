@@ -7,6 +7,7 @@ half (the node starts offline in a new epoch, the `ERROR`) to the same tests (§
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -371,15 +372,15 @@ def test_init_state_checks_the_parent_chain_before_it_creates_anything(
 @pytest.mark.td("AS13")
 @pytest.mark.skipif(not POSIX, reason="POSIX ownership")
 def test_init_state_reports_a_parent_it_cannot_look_up_and_never_initialises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    entered: list[Path] = []
-    monkeypatch.setattr(state, "_init_state", lambda d, **kw: entered.append(d))
     d = tmp_path / "gone" / "state"
     result = state.init_state(d, test_mode=False)
     assert result.outcome == "failed"
-    assert "cannot check" in result.detail
-    assert entered == []
+    gone = str(tmp_path / "gone")
+    assert gone in result.detail
+    assert os.strerror(errno.ENOENT) in result.detail
+    # nothing was initialised: neither the missing parent nor the directory exists
     assert not (tmp_path / "gone").exists()
 
 
@@ -395,13 +396,12 @@ def test_init_state_refuses_another_accounts_directory_before_it_writes(
     d.mkdir(mode=0o700)
     monkeypatch.setattr(state, "parents_problem", lambda *a, **kw: None)
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
-    entered: list[Path] = []
-    monkeypatch.setattr(state, "_init_state", lambda dd, **kw: entered.append(dd))
     result = state.init_state(d, test_mode=test_mode)
     assert result.outcome == "failed"
-    assert "owned by uid" in result.detail
-    assert entered == []
+    assert str(d) in result.detail
+    assert str(os.stat(d).st_uid) in result.detail
     assert not (d / state.FILE_NAME).exists()
+    assert list(d.iterdir()) == []
 
 
 @pytest.mark.td("AS13")
