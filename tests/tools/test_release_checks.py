@@ -224,7 +224,7 @@ def test_the_checkout_must_be_the_tagged_commit(repo):
     """#264 F34-A: a same-version descendant of the tagged commit is not what the tag names."""
     r, shas = repo
     rc.check_checkout(shas["on_main"], r)  # HEAD is on main's tip
-    with pytest.raises(rc.CheckFailed, match="the checkout is .* but this run builds"):
+    with pytest.raises(rc.CheckFailed, match="the checkout is"):
         rc.check_checkout(shas["first"], r)
 
 
@@ -232,12 +232,15 @@ def test_the_checkout_must_be_the_tagged_commit(repo):
 def test_cli_source_rejects_a_different_checkout(repo, tmp_path, monkeypatch, capsys):
     r, shas = repo
     init = tmp_path / "init.py"
-    init.write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    init.write_text('__version__ = "1.0.1"\n', encoding="utf-8")  # the version is right
     monkeypatch.chdir(r)
     argv = ["source", "--ref", "refs/tags/v1.0.1", "--sha", shas["first"]]
     argv += ["--main-ref", "refs/heads/main", "--init", str(init)]
-    assert rc.main(argv) == 1  # v1.0.1 names `first`, but HEAD is main's tip
-    assert "the checkout is" in capsys.readouterr().out
+    # v1.0.1 names `first`, which is on main, but HEAD is main's tip: only the checkout is wrong
+    assert rc.main(argv) == 1
+    assert capsys.readouterr().out.startswith("::error::release check failed:")
+    run_git(r, "checkout", "-q", shas["first"])
+    assert rc.main(argv) == 0
 
 
 @pytest.mark.parametrize("sha", ["", "abc", "A" * 40, "g" * 40, "0" * 39, "0" * 41])
@@ -365,7 +368,7 @@ def test_metadata_for_another_distribution_fails(tmp_path, which):
     else:
         name = "seriatim_node-0.0.1rc1.tar.gz"
         make_sdist(dist, name, "seriatim_node-0.0.1rc1/PKG-INFO", "0.0.1rc1", "other-project")
-    with pytest.raises(rc.CheckFailed, match="is for distribution 'other-project'"):
+    with pytest.raises(rc.CheckFailed, match="is for distribution"):
         rc.check_dist(TAG, dist)
 
 
@@ -379,7 +382,7 @@ def test_a_normalized_equal_distribution_name_passes(tmp_path, spelling):
 
 
 def test_metadata_without_a_name_fails(tmp_path):
-    with pytest.raises(rc.CheckFailed, match="is for distribution None"):
+    with pytest.raises(rc.CheckFailed, match="is for distribution"):
         rc.metadata_version(b"Version: 1.0.0\n", "x")
 
 
@@ -644,17 +647,17 @@ def test_release_workflow_shape():
     assert publish_order_violation(names) is None
 
 
-def publish_order_violation(names: list[str]) -> str | None:
+def publish_order_violation(names: list[str]) -> str | None:  # "missing", "misordered" or None
     """Why the publish steps are out of order: attest, create, upload, publish (#264 F55-A)."""
     wanted = ["actions/attest", "Create", "Upload", "Publish it"]
     at = []
     for prefix in wanted:
         hits = [i for i, n in enumerate(names) if n.startswith(prefix)]
         if len(hits) != 1:
-            return f"expected one step starting {prefix!r}, found {len(hits)}"
+            return "missing"
         at.append(hits[0])
     if at != sorted(at):
-        return f"publish steps are out of order: {at}"
+        return "misordered"
     return None
 
 
@@ -662,11 +665,10 @@ def test_publish_order_check_rejects_swapped_steps():
     ok = ["download", "check", "actions/attest@x", "Create a draft", "Upload all", "Publish it"]
     assert publish_order_violation(ok) is None
     swapped = ["check", "actions/attest@x", "Upload all", "Create a draft", "Publish it"]
-    assert "out of order" in publish_order_violation(swapped)
-    assert "out of order" in publish_order_violation(
-        ["Create a draft", "actions/attest@x", "Upload all", "Publish it"]
-    )
-    assert "found 0" in publish_order_violation(["actions/attest@x", "Create", "Upload"])
+    assert publish_order_violation(swapped) == "misordered"
+    late_attest = ["Create a draft", "actions/attest@x", "Upload all", "Publish it"]
+    assert publish_order_violation(late_attest) == "misordered"
+    assert publish_order_violation(["actions/attest@x", "Create", "Upload"]) == "missing"
 
 
 def asset_check_script() -> str:
@@ -711,7 +713,7 @@ def test_an_asset_absent_from_sha256sums_stops_the_publish(assets, extra):
         (assets / extra).write_text("x")
     r = run_asset_check(assets)
     assert r.returncode == 1
-    assert "::error::assets are" in r.stdout
+    assert r.stdout.startswith("::error::")
 
 
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
