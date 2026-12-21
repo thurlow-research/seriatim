@@ -1860,7 +1860,17 @@ A log line, one per request:
           edits the package's `pyproject.toml` and stages `tests/` and `mutants/` in place.
           The CPUs are split between the workers (`MUTATION_MAX_CHILDREN`, which gives
           `mutmut run` `--max-children`), so a worker doesn't start one test process per CPU
-          of the host and push a slow mutant into a timeout, which counts as killed. It runs
+          of the host and push a slow mutant into a timeout, which counts as killed. Each shard
+          and each survivor report runs under `engsys-loopback --` (#467): the runner's
+          firewall gives the account no loopback, which the node tests need, and the launcher
+          gives that one command a private IPv4 and IPv6 loopback and no other network, so the
+          workers may reuse the same ports. The command therefore runs on the environment
+          `uv sync --locked` made (`--no-sync`), and the sync, the worktree and the artifact
+          steps stay outside the launcher. The pool fails at once, saying so, if the launcher
+          is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The two
+          exposure tests (X8) read the host's non-loopback addresses, which that namespace
+          lacks: until the runner toolkit gives it a private one they fail there, which is why
+          routing stays off. It runs
           on the runner group and label alone (the runner has no default labels). It writes
           the same shard reports, so the plan, the merge, the 75 % threshold and every check
           above are unchanged. That the same commit gets the same score on either path is
