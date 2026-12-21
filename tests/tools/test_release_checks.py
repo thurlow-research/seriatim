@@ -411,8 +411,9 @@ def test_a_normalized_equal_distribution_name_passes(tmp_path: Path, spelling: s
 
 def test_metadata_with_a_repeated_name_fails() -> None:
     raw = b"Name: seriatim-node\nName: seriatim-node\nVersion: 1.0.0\n"
-    with pytest.raises(rc.CheckFailed, match="repeats the Name"):
+    with pytest.raises(rc.CheckFailed) as exc:
         rc.metadata_version(raw, "x")
+    assert "(2 times)" in str(exc.value)
 
 
 def test_metadata_without_a_name_fails() -> None:
