@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
+import re
 import urllib.error
+from email.message import Message
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("runner_route", ROOT / "tools/ci/runner_route.py")
+assert spec is not None and spec.loader is not None
 route = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(route)
 
@@ -33,17 +38,27 @@ ENV = {
 }
 
 
-def runner(status="online", busy=False, labels=(LABEL,)):
+def runner(status: Any = "online", busy: Any = False, labels: Any = (LABEL,)) -> Any:
     return {"status": status, "busy": busy, "labels": [{"name": n} for n in labels]}
 
 
-def api(runners, groups=None, *, group_id=7):
+class Api:
+    """The fake API: callable like the guard's fetch, and it keeps the paths it was asked."""
+
+    def __init__(self, fetch: Any, seen: list[str]) -> None:
+        self.fetch, self.seen = fetch, seen
+
+    def __call__(self, path: str) -> Any:
+        return self.fetch(path)
+
+
+def api(runners: Any, groups: Any = None, *, group_id: Any = 7) -> Any:
     """A fake of the two endpoints the guard reads."""
     if groups is None:
         groups = [{"id": group_id, "name": GROUP}]
     seen: list[str] = []
 
-    def fetch(path):
+    def fetch(path: Any) -> Any:
         seen.append(path)
         if path.startswith(f"/orgs/{ORG}/actions/runner-groups?"):
             return {"runner_groups": groups}
@@ -51,20 +66,19 @@ def api(runners, groups=None, *, group_id=7):
             return {"runners": runners}
         raise AssertionError(path)
 
-    fetch.seen = seen
-    return fetch
+    return Api(fetch, seen)
 
 
-def http_error(code):
-    return urllib.error.HTTPError("https://x", code, "boom", {}, io.BytesIO(b""))
+def http_error(code: Any) -> Any:
+    return urllib.error.HTTPError("https://x", code, "boom", Message(), io.BytesIO(b""))
 
 
-def target(env=ENV, fetch=None, **change):
+def target(env: Any = ENV, fetch: Any = None, **change: Any) -> Any:
     e = {**env, **change}
     return route.decide(e, fetch or api([runner()]))[0]
 
 
-def test_an_online_idle_runner_in_the_group_routes_to_self_hosted():
+def test_an_online_idle_runner_in_the_group_routes_to_self_hosted() -> None:
     fetch = api([runner()])
     assert route.decide(ENV, fetch)[0] == "self-hosted"
     assert fetch.seen[0].startswith(f"/orgs/{ORG}/actions/runner-groups?")
@@ -83,20 +97,20 @@ def test_an_online_idle_runner_in_the_group_routes_to_self_hosted():
         [{"status": "online", "busy": None, "labels": [{"name": LABEL}]}],  # busy unknown
     ],
 )
-def test_no_online_idle_runner_with_the_label_routes_to_hosted(runners):
+def test_no_online_idle_runner_with_the_label_routes_to_hosted(runners: Any) -> None:
     assert target(fetch=api(runners)) == "hosted"
 
 
-def test_one_ready_runner_among_others_is_enough():
+def test_one_ready_runner_among_others_is_enough() -> None:
     assert (
         target(fetch=api([runner(busy=True), runner(status="offline"), runner()])) == "self-hosted"
     )
 
 
-def test_a_protocol_error_in_the_reply_routes_to_hosted_and_cancels_nothing():
+def test_a_protocol_error_in_the_reply_routes_to_hosted_and_cancels_nothing() -> None:
     import http.client
 
-    def fetch(path):
+    def fetch(path: Any) -> None:
         raise http.client.IncompleteRead(b"")
 
     assert route.decide(ENV, fetch)[0] == "hosted"
@@ -104,8 +118,8 @@ def test_a_protocol_error_in_the_reply_routes_to_hosted_and_cancels_nothing():
 
 
 @pytest.mark.parametrize("code", [400, 401, 403, 404, 422, 500, 502, 503])
-def test_an_api_error_status_routes_to_hosted(code):
-    def fetch(path):
+def test_an_api_error_status_routes_to_hosted(code: Any) -> None:
+    def fetch(path: Any) -> None:
         raise http_error(code)
 
     target_, why = route.decide(ENV, fetch)
@@ -116,8 +130,8 @@ def test_an_api_error_status_routes_to_hosted(code):
 @pytest.mark.parametrize(
     "boom", [urllib.error.URLError("down"), TimeoutError("slow"), ConnectionResetError()]
 )
-def test_a_network_failure_routes_to_hosted(boom):
-    def fetch(path):
+def test_a_network_failure_routes_to_hosted(boom: Any) -> None:
+    def fetch(path: Any) -> None:
         raise boom
 
     assert route.decide(ENV, fetch)[0] == "hosted"
@@ -127,12 +141,12 @@ def test_a_network_failure_routes_to_hosted(boom):
     "answer",
     [None, [], "x", {}, {"runner_groups": None}, {"runner_groups": [1]}, {"runner_groups": "x"}],
 )
-def test_a_malformed_answer_routes_to_hosted(answer):
+def test_a_malformed_answer_routes_to_hosted(answer: Any) -> None:
     assert route.decide(ENV, lambda path: answer)[0] == "hosted"
 
 
-def test_a_missing_or_empty_token_routes_to_hosted_and_asks_nothing():
-    def fetch(path):
+def test_a_missing_or_empty_token_routes_to_hosted_and_asks_nothing() -> None:
+    def fetch(path: Any) -> None:
         raise AssertionError("the API must not be asked without a token")
 
     for env in ({k: v for k, v in ENV.items() if k != "TOKEN"}, {**ENV, "TOKEN": ""}):
@@ -171,24 +185,24 @@ def test_a_missing_or_empty_token_routes_to_hosted_and_asks_nothing():
         {"API_URL": "http://api.example.invalid"},
     ],
 )
-def test_every_other_case_routes_to_hosted_and_asks_nothing(change):
-    def fetch(path):
+def test_every_other_case_routes_to_hosted_and_asks_nothing(change: Any) -> None:
+    def fetch(path: Any) -> None:
         raise AssertionError("the API must not be asked")
 
     assert route.decide({**ENV, **change}, fetch)[0] == "hosted"
 
 
-def test_only_a_push_may_route_to_self_hosted_in_phase_1():
+def test_only_a_push_may_route_to_self_hosted_in_phase_1() -> None:
     assert target(EVENT_NAME="push") == "self-hosted"
     assert target(EVENT_NAME="workflow_dispatch") == "hosted"
 
 
-def test_operator_names_are_case_insensitive_and_a_bad_entry_only_shrinks_the_set():
+def test_operator_names_are_case_insensitive_and_a_bad_entry_only_shrinks_the_set() -> None:
     assert route.operators("A, b[bot] ,c d,,e/f,-g") == {"a", "b[bot]"}
     assert target(ACTOR="MAINTAINER", TRIGGERING_ACTOR="Worker-App[bot]") == "self-hosted"
 
 
-def test_the_group_must_exist_exactly_once_and_have_an_integer_id():
+def test_the_group_must_exist_exactly_once_and_have_an_integer_id() -> None:
     runners = [runner()]
     assert target(fetch=api(runners, groups=[])) == "hosted"
     two = [{"id": 7, "name": GROUP}, {"id": 8, "name": GROUP}]
@@ -198,10 +212,10 @@ def test_the_group_must_exist_exactly_once_and_have_an_integer_id():
     assert target(fetch=api(runners, groups=elsewhere)) == "self-hosted"
 
 
-def test_the_runner_list_is_read_in_pages_and_too_many_pages_is_an_error():
+def test_the_runner_list_is_read_in_pages_and_too_many_pages_is_an_error() -> Any:
     full = [runner(busy=True)] * route.PAGE
 
-    def paged(path):
+    def paged(path: Any) -> Any:
         if "runner-groups?" in path:
             return {"runner_groups": [{"id": 7, "name": GROUP}]}
         page = int(path.rsplit("page=", 1)[1])
@@ -209,7 +223,7 @@ def test_the_runner_list_is_read_in_pages_and_too_many_pages_is_an_error():
 
     assert route.decide(ENV, paged)[0] == "self-hosted"  # ready runner on page 2
 
-    def endless(path):
+    def endless(path: Any) -> Any:
         if "runner-groups?" in path:
             return {"runner_groups": [{"id": 7, "name": GROUP}]}
         return {"runners": full}
@@ -217,11 +231,13 @@ def test_the_runner_list_is_read_in_pages_and_too_many_pages_is_an_error():
     assert route.decide(ENV, endless)[0] == "hosted"
 
 
-def outputs(path):
+def outputs(path: Any) -> Any:
     return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
-def test_the_guard_writes_its_outputs_and_never_echoes_input(tmp_path, capsys):
+def test_the_guard_writes_its_outputs_and_never_echoes_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     out = tmp_path / "out"
     env = {**ENV, "GITHUB_OUTPUT": str(out)}
     assert route.route(env, api([runner()])) == 0
@@ -245,14 +261,14 @@ def test_the_guard_writes_its_outputs_and_never_echoes_input(tmp_path, capsys):
 
 
 class Clock:
-    def __init__(self):
+    def __init__(self) -> None:
         self.t = 0.0
         self.sleeps = 0
 
-    def now(self):
+    def now(self) -> Any:
         return self.t
 
-    def sleep(self, s):
+    def sleep(self, s: Any) -> None:
         self.t += s
         self.sleeps += 1
 
@@ -267,12 +283,14 @@ WATCH = {
 }
 
 
-def watch(statuses, env=WATCH):
+def watch(statuses: Any, env: Any = WATCH) -> Any:
     """statuses: what the jobs API says on each poll (a status, None for no such job, or an
     exception to raise). Returns (exit code, cancelled?, polls)."""
-    clock, polls, cancelled = Clock(), [], []
+    clock = Clock()
+    polls: list[Any] = []
+    cancelled: list[int] = []
 
-    def fetch(path):
+    def fetch(path: Any) -> Any:
         assert path.startswith("/repos/example-org/example/actions/runs/42/jobs?")
         i = min(len(polls), len(statuses) - 1)
         polls.append(statuses[i])
@@ -288,26 +306,26 @@ def watch(statuses, env=WATCH):
     return rc, bool(cancelled), len(polls)
 
 
-def test_a_job_in_any_waiting_state_is_still_waiting_and_an_unknown_one_is_not_cancelled():
+def test_a_job_in_any_waiting_state_is_still_waiting_and_an_unknown_one_is_not_cancelled() -> None:
     for state in ("pending", "waiting", "requested"):
         assert watch([state]) == (1, True, 6)
     assert watch(["somethingnew"]) == (0, False, 1)  # a state we don't know: no cancel
     assert watch(["queued", "somethingnew"])[:2] == (0, False)
 
 
-def test_the_watchdog_ends_quietly_when_the_job_starts():
+def test_the_watchdog_ends_quietly_when_the_job_starts() -> None:
     assert watch(["queued", "queued", "in_progress"]) == (0, False, 3)
     assert watch(["in_progress"]) == (0, False, 1)
     assert watch(["completed"]) == (0, False, 1)
 
 
-def test_the_watchdog_cancels_the_run_when_the_job_stays_queued():
+def test_the_watchdog_cancels_the_run_when_the_job_stays_queued() -> None:
     rc, cancelled, polls = watch(["queued"])
     assert (rc, cancelled) == (1, True)
     assert polls == 6  # at 0, 20, 40, 60, 80 and 100 seconds
 
 
-def test_the_watchdog_cancels_only_on_seeing_the_job_queued():
+def test_the_watchdog_cancels_only_on_seeing_the_job_queued() -> None:
     assert watch([None]) == (0, False, 6)  # no such job yet: nothing to judge
     assert watch([urllib.error.URLError("down")])[:2] == (0, False)
     assert watch([http_error(500)])[:2] == (0, False)
@@ -327,12 +345,12 @@ def test_the_watchdog_cancels_only_on_seeing_the_job_queued():
         {"API_URL": "http://api.example.invalid"},
     ],
 )
-def test_the_watchdog_refuses_bad_inputs_and_cancels_nothing(change):
+def test_the_watchdog_refuses_bad_inputs_and_cancels_nothing(change: Any) -> None:
     rc, cancelled, polls = watch(["queued"], {**WATCH, **change})
     assert (rc, cancelled, polls) == (1, False, 0)
 
 
-def test_main_takes_one_known_command(monkeypatch):
+def test_main_takes_one_known_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert route.main(["nonsense"]) == 2
     assert route.main([]) == 2
     monkeypatch.setattr(route, "route", lambda env: 17)
@@ -341,39 +359,86 @@ def test_main_takes_one_known_command(monkeypatch):
     assert route.main(["watch"]) == 23
 
 
-def test_the_api_client_sends_the_token_to_an_https_base_only(monkeypatch):
-    sent = []
+class Reply:
+    def __init__(self, status: int) -> None:
+        self.status = status
 
-    class Reply(io.BytesIO):
-        def __enter__(self):
-            return self
+    def read(self, limit: int) -> bytes:
+        return b'{"ok": true}'
 
-        def __exit__(self, *a):
-            return False
 
-    def fake_open(req, timeout):
-        sent.append((req.full_url, req.get_header("Authorization"), timeout))
-        return Reply(b'{"ok": true}')
+class FakeConn:
+    """Stands in for http.client.HTTPSConnection: records the request, answers with a status."""
 
-    monkeypatch.setattr(route.urllib.request, "urlopen", fake_open)
+    seen: list[tuple[object, ...]] = []
+    status = 200
+
+    def __init__(self, host: str, port: int | None = None, timeout: float | None = None) -> None:
+        self.target = (host, port, timeout)
+
+    def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+        self.seen.append((*self.target, method, path, headers["Authorization"]))
+
+    def getresponse(self) -> Reply:
+        return Reply(FakeConn.status)
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_api_client_sends_the_token_to_an_https_host_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeConn.seen = []
+    FakeConn.status = 200
+    monkeypatch.setattr(route.http.client, "HTTPSConnection", FakeConn)
     assert route.api_fetch("https://api.example.invalid", "tok")("/x") == {"ok": True}
-    assert sent == [("https://api.example.invalid/x", "Bearer tok", route.API_TIMEOUT)]
-    route.post("https://api.example.invalid", "tok", "/cancel")
-    assert sent[-1][0] == "https://api.example.invalid/cancel"
+    route.post("https://api.example.invalid/base/", "tok", "/cancel")
+    assert FakeConn.seen[0] == (
+        "api.example.invalid",
+        None,
+        route.API_TIMEOUT,
+        "GET",
+        "/x",
+        "Bearer tok",
+    )
+    assert FakeConn.seen[1][3:5] == ("POST", "/base/cancel")
+    for bad in ("http://api.example.invalid", "api.example.invalid", "https://", "file:///x"):
+        with pytest.raises(ValueError):
+            route.api_fetch(bad, "tok")("/x")
+    assert len(FakeConn.seen) == 2  # a refused URL opens no connection
+
+
+@pytest.mark.parametrize("status", [199, 301, 401, 404, 500])
+def test_a_status_that_is_not_a_success_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    FakeConn.seen = []
+    FakeConn.status = status
+    monkeypatch.setattr(route.http.client, "HTTPSConnection", FakeConn)
+    with pytest.raises(route.ApiError):
+        route.api_fetch("https://api.example.invalid", "tok")("/x")
+    assert route.decide(ENV, route.api_fetch("https://api.example.invalid", "tok"))[0] == "hosted"
 
 
 # -- the workflow's conditions, which the routing guarantees rest on
 
 import itertools  # noqa: E402
 
-import yaml  # noqa: E402
+import yaml  # type: ignore[import-untyped]  # noqa: E402
 
 JOBS = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
 
 
 def condition(
-    name, plan="success", guard="success", target="", attempt="1", run_attempt=1, shards="[1]"
-):
+    name: Any,
+    plan: Any = "success",
+    guard: Any = "success",
+    target: Any = "",
+    attempt: Any = "1",
+    run_attempt: Any = 1,
+    shards: Any = "[1]",
+) -> Any:
     """The job's `if:`, evaluated over the results and outputs it would see. The GitHub
     expression is read as Python: && and ||, `!cancelled()` true (nothing was cancelled),
     format('{0}', x) as str(x), and a needs lookup as a dictionary one."""
@@ -392,11 +457,36 @@ def condition(
     text = text.replace("github.run_attempt", "RUN_ATTEMPT")
     text = re.sub(r"format\('\{0\}', (\w+)\)", r"str(\1)", text)
     return bool(
-        eval(text, {"__builtins__": {}}, {"N": needs, "RUN_ATTEMPT": run_attempt, "str": str})
-    )  # noqa: S307
+        walk(ast.parse(text.strip(), mode="eval").body, {"N": needs, "RUN_ATTEMPT": run_attempt})
+    )
 
 
-import re  # noqa: E402
+def walk(node: ast.AST, names: dict[str, object]) -> object:
+    """Evaluate the small subset of Python the workflow's conditions translate to: and, or,
+    not, ==, !=, subscripts, constants, names and str(). Anything else is an error."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id == "True":
+            return True
+        return names[node.id]
+    if isinstance(node, ast.Subscript):
+        return walk(node.value, names)[walk(node.slice, names)]  # type: ignore[index]
+    if isinstance(node, ast.BoolOp):
+        values = [walk(v, names) for v in node.values]
+        return all(values) if isinstance(node.op, ast.And) else any(values)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not walk(node.operand, names)
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left, right = walk(node.left, names), walk(node.comparators[0], names)
+        if isinstance(node.ops[0], ast.Eq):
+            return left == right
+        if isinstance(node.ops[0], ast.NotEq):
+            return left != right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "str":
+        return str(walk(node.args[0], names))
+    raise AssertionError(ast.dump(node))
+
 
 GUARD_STATES = [
     {"guard": g, "target": t, "attempt": a, "plan": p, "shards": sh}
@@ -410,7 +500,7 @@ GUARD_STATES = [
 ]
 
 
-def test_the_two_shard_jobs_never_both_run_and_the_hosted_one_is_the_default():
+def test_the_two_shard_jobs_never_both_run_and_the_hosted_one_is_the_default() -> None:
     for st in GUARD_STATES:
         hosted = condition("mutation-shard", run_attempt=2, **st)
         own = condition("mutation-shard-selfhosted", run_attempt=2, **st)
@@ -424,7 +514,7 @@ def test_the_two_shard_jobs_never_both_run_and_the_hosted_one_is_the_default():
             assert not hosted and not own, st
 
 
-def test_only_a_successful_guard_answer_for_this_attempt_runs_the_self_hosted_job():
+def test_only_a_successful_guard_answer_for_this_attempt_runs_the_self_hosted_job() -> None:
     for st in GUARD_STATES:
         own = condition("mutation-shard-selfhosted", run_attempt=2, **st)
         answered = (
@@ -439,14 +529,14 @@ def test_only_a_successful_guard_answer_for_this_attempt_runs_the_self_hosted_jo
     assert condition("mutation-shard", target="self-hosted", attempt="1", run_attempt=2)
 
 
-def test_a_failed_guard_job_runs_the_hosted_matrix_even_with_an_output_left_behind():
+def test_a_failed_guard_job_runs_the_hosted_matrix_even_with_an_output_left_behind() -> None:
     for guard in ("failure", "cancelled", "skipped"):
         for target, attempt in (("", ""), ("self-hosted", "1")):
             assert condition("mutation-shard", guard=guard, target=target, attempt=attempt)
             assert not condition("mutation-shard-selfhosted", guard=guard, target=target)
 
 
-def test_the_jobs_wire_the_guard_and_the_merge_together():
+def test_the_jobs_wire_the_guard_and_the_merge_together() -> None:
     assert JOBS["mutation-shard-selfhosted"]["needs"] == ["mutation-plan", "runner-guard"]
     assert JOBS["mutation-shard-watchdog"]["needs"] == ["mutation-plan", "runner-guard"]
     assert JOBS["mutation-shard"]["needs"] == ["mutation-plan", "runner-guard"]
@@ -462,7 +552,7 @@ def test_the_jobs_wire_the_guard_and_the_merge_together():
     assert JOBS["runner-guard"]["runs-on"] == "ubuntu-latest"  # hosted: nothing runs unguarded
 
 
-def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap():
+def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap() -> None:
     import fnmatch
 
     for name in ("mutation", "mutation-report"):
@@ -483,7 +573,7 @@ def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap():
     assert not fnmatch.fnmatch(uploads[0], "mutation-shard-*")
 
 
-def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission():
+def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission() -> None:
     steps = {st.get("id"): st for st in JOBS["runner-guard"]["steps"]}
     assert steps["app"]["if"].endswith("== 'push'") and "pull_request" not in steps["app"]["if"]
     assert steps["app"]["continue-on-error"] is True  # no secret: the hosted matrix

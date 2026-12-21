@@ -566,7 +566,9 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
         mutation.merge(frags, write(pf, lying), RUN, OK_NEEDS, "files")
 
 
-def needs_of(plan="success", hosted="skipped", own="skipped"):
+def needs_of(
+    plan: str = "success", hosted: str = "skipped", own: str = "skipped"
+) -> dict[str, dict[str, str]]:
     return {
         "mutation-plan": {"result": plan},
         "mutation-shard": {"result": hosted},
@@ -604,12 +606,12 @@ def needs_of(plan="success", hosted="skipped", own="skipped"):
         ([], 2, "doesn't name"),
     ],
 )
-def test_check_needs_fails_closed(needs, shards, match):
+def test_check_needs_fails_closed(needs: object, shards: int, match: str) -> None:
     with pytest.raises(mutation.GateError, match=match):
         mutation.check_needs(needs, shards)
 
 
-def test_check_needs_passes():
+def test_check_needs_passes() -> None:
     mutation.check_needs(needs_of(hosted="success"), 3)  # the hosted matrix ran
     mutation.check_needs(needs_of(own="success"), 3)  # the self-hosted job ran
     mutation.check_needs(needs_of(), 0)  # an empty plan: neither
@@ -1106,7 +1108,9 @@ def test_a_changed_decorator_line_alone_keeps_its_method(repo, monkeypatch):
     assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {f"x{SEP}K{SEP}s"}
 
 
-def test_max_children_is_added_only_when_set_and_only_when_valid(monkeypatch):
+def test_max_children_is_added_only_when_set_and_only_when_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("MUTATION_MAX_CHILDREN", raising=False)
     assert mutation.max_children() == []  # a hosted shard: as before
     monkeypatch.setenv("MUTATION_MAX_CHILDREN", "2")

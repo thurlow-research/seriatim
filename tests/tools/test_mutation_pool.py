@@ -6,16 +6,18 @@ import importlib.util
 import json
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("mutation_pool", ROOT / "tools/ci/mutation_pool.py")
+assert spec is not None and spec.loader is not None
 pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 
 
-def plan_file(tmp_path, n):
+def plan_file(tmp_path: Path, n: Any) -> Any:
     p = tmp_path / "plan.json"
     p.write_text(json.dumps({"shards": [{} for _ in range(n)]}))
     return p
@@ -24,14 +26,14 @@ def plan_file(tmp_path, n):
 class Fake:
     """A runner that records each command, how many ran at once, and writes shard reports."""
 
-    def __init__(self, fail=(), silent=()):
+    def __init__(self, fail: Any = (), silent: Any = ()) -> None:
         self.fail, self.silent = set(fail), set(silent)
         self.calls: list[tuple[list[str], Path]] = []
         self.live = self.peak = 0
         self.lock = threading.Lock()
         self.gate = threading.Barrier(2, timeout=0.2)
 
-    def __call__(self, cmd, cwd, log):
+    def __call__(self, cmd: Any, cwd: Any, log: Any) -> Any:
         with self.lock:
             self.calls.append((cmd, cwd))
             self.live += 1
@@ -54,11 +56,13 @@ class Fake:
                 self.live -= 1
 
 
-def shard_calls(fake):
+def shard_calls(fake: Any) -> Any:
     return [(c, d) for c, d in fake.calls if "--shard" in c]
 
 
-def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(tmp_path):
+def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(
+    tmp_path: Path,
+) -> None:
     fake = Fake()
     rc = pool.run_shards(
         plan_file(tmp_path, 4), tmp_path / "out", tmp_path / "w", 4, tmp_path, fake
@@ -86,7 +90,7 @@ def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(t
         assert Path(cmd[cmd.index("--plan-file") + 1]).is_absolute()
 
 
-def test_no_more_than_the_requested_workers_run_at_once(tmp_path):
+def test_no_more_than_the_requested_workers_run_at_once(tmp_path: Path) -> None:
     fake = Fake()
     fake.gate = threading.Barrier(3, timeout=0.2)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake)
@@ -94,7 +98,9 @@ def test_no_more_than_the_requested_workers_run_at_once(tmp_path):
     assert len(shard_calls(fake)) == 8
 
 
-def test_a_failed_shard_fails_the_job_but_the_others_still_run(tmp_path, capsys):
+def test_a_failed_shard_fails_the_job_but_the_others_still_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     fake = Fake(fail={1})
     rc = pool.run_shards(
         plan_file(tmp_path, 3), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake
@@ -106,7 +112,9 @@ def test_a_failed_shard_fails_the_job_but_the_others_still_run(tmp_path, capsys)
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["shard-0.json", "shard-2.json"]
 
 
-def test_a_shard_that_writes_no_report_fails_even_with_exit_zero(tmp_path, capsys):
+def test_a_shard_that_writes_no_report_fails_even_with_exit_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     rc = pool.run_shards(
         plan_file(tmp_path, 2), tmp_path / "out", tmp_path / "w", 2, tmp_path, Fake(silent={0})
     )
@@ -114,8 +122,10 @@ def test_a_shard_that_writes_no_report_fails_even_with_exit_zero(tmp_path, capsy
     assert rc == 1 and "::error::" in out and "shard 0" in out
 
 
-def test_a_workspace_that_cannot_be_made_fails_its_shard_and_runs_nothing_in_it(tmp_path):
-    def runner(cmd, cwd, log):
+def test_a_workspace_that_cannot_be_made_fails_its_shard_and_runs_nothing_in_it(
+    tmp_path: Path,
+) -> Any:
+    def runner(cmd: Any, cwd: Any, log: Any) -> Any:
         return 9 if cmd[:2] == ["uv", "sync"] else 0
 
     rc = pool.run_shards(
@@ -125,14 +135,14 @@ def test_a_workspace_that_cannot_be_made_fails_its_shard_and_runs_nothing_in_it(
 
 
 @pytest.mark.parametrize("n", [0, 9])
-def test_a_plan_with_no_or_too_many_shards_is_refused(tmp_path, n):
+def test_a_plan_with_no_or_too_many_shards_is_refused(tmp_path: Path, n: Any) -> None:
     with pytest.raises(SystemExit) as e:
         pool.shard_count(plan_file(tmp_path, n))
     assert str(e.value).startswith("::error::")
 
 
 @pytest.mark.parametrize("text", ["", "[", "{}", '{"shards": 3}', '{"shards": null}'])
-def test_an_unreadable_plan_is_refused(tmp_path, text):
+def test_an_unreadable_plan_is_refused(tmp_path: Path, text: Any) -> None:
     p = tmp_path / "plan.json"
     p.write_text(text)
     for path in (p, tmp_path / "missing.json"):
@@ -141,7 +151,7 @@ def test_an_unreadable_plan_is_refused(tmp_path, text):
         assert str(e.value).startswith("::error::")
 
 
-def test_the_worker_count_is_checked_and_capped_by_the_shards():
+def test_the_worker_count_is_checked_and_capped_by_the_shards() -> None:
     assert pool.workers_for(8, 3) == 3 and pool.workers_for(2, 8) == 2
     for bad in (0, -1, 9):
         with pytest.raises(SystemExit) as e:
@@ -149,12 +159,14 @@ def test_the_worker_count_is_checked_and_capped_by_the_shards():
         assert str(e.value).startswith("::error::")
 
 
-def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_job(tmp_path, capsys):
+def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_job(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> Any:
     counts = tmp_path / "counts"
     counts.mkdir()
     seen = []
 
-    def runner(cmd, cwd, log):
+    def runner(cmd: Any, cwd: Any, log: Any) -> Any:
         seen.append((cmd, cwd))
         return 5 if "1" == cmd[cmd.index("--shard-report") + 1] else 0
 
@@ -172,10 +184,19 @@ def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_jo
     assert out.count("::warning::") == 1 and "(exit 5)" in out
 
 
-def test_main_runs_the_two_modes(tmp_path, monkeypatch):
-    calls = []
-    monkeypatch.setattr(pool, "run_shards", lambda *a: calls.append(("shards", a)) or 0)
-    monkeypatch.setattr(pool, "run_reports", lambda *a: calls.append(("reports", a)) or 0)
+def test_main_runs_the_two_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, Any]] = []
+
+    def shards(*a: Any) -> int:
+        calls.append(("shards", a))
+        return 0
+
+    def reports(*a: Any) -> int:
+        calls.append(("reports", a))
+        return 0
+
+    monkeypatch.setattr(pool, "run_shards", shards)
+    monkeypatch.setattr(pool, "run_reports", reports)
     base = ["--plan-file", "p", "--out-dir", "o", "--work-dir", "w", "--workers", "2"]
     assert pool.main(["shards", *base]) == 0
     assert pool.main(["reports", *base]) == 2  # needs --counts-dir and --job-end
@@ -184,7 +205,9 @@ def test_main_runs_the_two_modes(tmp_path, monkeypatch):
     assert calls[1][1][5] == 9.0
 
 
-def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, monkeypatch):
+def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
     """git itself makes each workspace; only the locked sync and the gate are stood in for."""
     import subprocess
     import sys
@@ -208,7 +231,7 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, m
         lambda i, plan, out, children: [sys.executable, "-c", code, str(i), str(out)],
     )
 
-    def runner(cmd, cwd, log):
+    def runner(cmd: Any, cwd: Any, log: Any) -> Any:
         return 0 if cmd[:2] == ["uv", "sync"] else pool.run(cmd, cwd, log)
 
     plan = plan_file(tmp_path, 3)
@@ -219,7 +242,9 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(tmp_path, m
         assert not (tmp_path / "w" / f"shard-{i}" / "untracked.txt").exists()
 
 
-def test_the_cpus_are_split_between_the_workers(tmp_path, monkeypatch):
+def test_the_cpus_are_split_between_the_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(pool.os, "cpu_count", lambda: 16)
     for workers, shards, children in ((8, 8, 2), (4, 8, 4), (8, 2, 8), (8, 1, 16)):
         fake = Fake()

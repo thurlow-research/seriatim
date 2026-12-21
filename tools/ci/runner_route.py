@@ -34,8 +34,7 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -46,7 +45,6 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
 OWNER_RE = LABEL_RE
 HOSTED = ["ubuntu-latest"]
 NET_ERRORS = (
-    urllib.error.URLError,
     http.client.HTTPException,
     OSError,
     ValueError,
@@ -58,6 +56,7 @@ WAITING = frozenset({"queued", "pending", "waiting", "requested"})
 PAGE = 100
 MAX_PAGES = 5
 API_TIMEOUT = 15
+MAX_BODY = 4_000_000
 
 Fetch = Callable[[str], object]
 
@@ -69,18 +68,40 @@ def operators(raw: str) -> frozenset[str]:
     return frozenset(x.lower() for x in names if LOGIN_RE.fullmatch(x))
 
 
-def api_fetch(base: str, token: str) -> Fetch:
-    def fetch(path: str) -> object:
-        req = urllib.request.Request(  # noqa: S310 - base is checked to be https
-            base + path,
+class ApiError(OSError):
+    """The API answered with a status that is not a success."""
+
+
+def request(base: str, token: str, method: str, path: str) -> bytes:
+    """One HTTPS request to the API, the body of a 2xx answer. `base` must be an https URL
+    with a host; the connection is made to that host alone."""
+    url = urllib.parse.urlsplit(base)
+    if url.scheme != "https" or not url.hostname:
+        raise ValueError("the API URL is not https")
+    conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=API_TIMEOUT)
+    try:
+        conn.request(
+            method,
+            url.path.rstrip("/") + path,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "seriatim-ci",
             },
         )
-        with urllib.request.urlopen(req, timeout=API_TIMEOUT) as r:  # noqa: S310
-            return json.load(r)
+        reply = conn.getresponse()
+        body = reply.read(MAX_BODY)
+        if not 200 <= reply.status < 300:
+            raise ApiError(f"the API answered {reply.status}")
+        return body
+    finally:
+        conn.close()
+
+
+def api_fetch(base: str, token: str) -> Fetch:
+    def fetch(path: str) -> object:
+        return json.loads(request(base, token, "GET", path))
 
     return fetch
 
@@ -183,16 +204,7 @@ def route(env: Mapping[str, str], fetch: Fetch | None = None) -> int:
 
 
 def post(base: str, token: str, path: str) -> None:
-    req = urllib.request.Request(  # noqa: S310
-        base + path,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    urllib.request.urlopen(req, timeout=API_TIMEOUT).close()  # noqa: S310
+    request(base, token, "POST", path)
 
 
 def watch(
