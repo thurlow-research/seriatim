@@ -1865,8 +1865,11 @@ A log line, one per request:
           firewall gives the account no loopback, which the node tests need, and the launcher
           gives that one command a private IPv4 and IPv6 loopback and no other network, so the
           workers may reuse the same ports. The command therefore runs on the environment
-          `uv sync --locked` made (`--no-sync`), and the sync, the worktree and the artifact
-          steps stay outside the launcher. The pool fails at once, saying so, if the launcher
+          `uv sync --locked` made: `--no-sync` on the outer `uv run`, and `UV_NO_SYNC=1` and
+          `UV_OFFLINE=1` in its environment, since `mutation.py` rewrites `pyproject.toml`
+          and then runs `uv run` itself, which would otherwise rebuild the package and ask the
+          package index. The sync, the worktree and the artifact steps stay outside the
+          launcher. The pool fails at once, saying so, if the launcher
           is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The two
           exposure tests (X8) read the host's non-loopback addresses, which that namespace
           lacks: until the runner toolkit gives it a private one they fail there, which is why

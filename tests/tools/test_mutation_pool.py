@@ -94,8 +94,9 @@ def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(
     assert len(sync) == len(adds) == 4 and all("--locked" in c for c in sync)
     for cmd, _ in shard_calls(fake):  # the hosted job's command, in the same form
         assert cmd[:2] == [pool.LAUNCHER, "--"]  # the launcher, then the hosted job's command
-        assert cmd[2] == "env" and cmd[3].startswith("MUTATION_MAX_CHILDREN=")
-        assert cmd[4:12] == [
+        assert cmd[2:5] == ["env", "UV_NO_SYNC=1", "UV_OFFLINE=1"]
+        assert cmd[5].startswith("MUTATION_MAX_CHILDREN=")
+        assert cmd[6:14] == [
             "uv",
             "run",
             "--frozen",
@@ -139,7 +140,7 @@ def test_the_active_shards_never_exceed_the_cpus(
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o2", tmp_path / "w2", 8, tmp_path, fake)
     assert limits == [1, 3] and fake.shards_peak <= 3
-    assert all(c[3] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
+    assert all(c[5] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
 
 
 def test_a_process_that_cannot_start_fails_that_shard_by_name_and_the_others_run(
@@ -356,12 +357,12 @@ def test_the_cpus_are_split_between_the_workers(
         plan = plan_file(tmp_path, shards)
         pool.run_shards(plan, tmp_path / "o", tmp_path / "w", workers, tmp_path, fake)
         for cmd, _ in shard_calls(fake):
-            assert cmd[3] == f"MUTATION_MAX_CHILDREN={children}"
+            assert cmd[5] == f"MUTATION_MAX_CHILDREN={children}"
     monkeypatch.setattr(pool, "available_cpus", lambda: 1)
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
-    assert shard_calls(fake)[0][0][3] == "MUTATION_MAX_CHILDREN=1"  # never zero
+    assert shard_calls(fake)[0][0][5] == "MUTATION_MAX_CHILDREN=1"  # never zero
 
 
 def test_a_report_left_by_an_earlier_job_is_removed_before_the_shards_run(tmp_path: Path) -> None:
@@ -420,7 +421,7 @@ def test_the_child_count_never_exceeds_what_the_gate_accepts(
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 1), tmp_path / "o", tmp_path / "w", 1, tmp_path, fake)
-    value = shard_calls(fake)[0][0][3].split("=")[1]
+    value = shard_calls(fake)[0][0][5].split("=")[1]
     assert int(value) == pool.MAX_CHILDREN
     mutation = importlib.util.spec_from_file_location("m", ROOT / "tools/ci/mutation.py")
     assert mutation is not None and mutation.loader is not None
@@ -557,6 +558,10 @@ def test_a_wrapped_command_needs_no_network_to_start(tmp_path: Path) -> None:
     for cmd in (shard, report):
         assert "--frozen" in cmd and "--no-sync" in cmd  # no lock update, no sync, no download
         assert "sync" not in cmd
+        # mutation.py runs `uv run` itself, after it rewrites pyproject.toml: those calls must
+        # not rebuild the package or ask the package index, so the environment says so
+        env_part = cmd[cmd.index("env") + 1 : cmd.index("uv")]
+        assert {"UV_NO_SYNC=1", "UV_OFFLINE=1"} <= set(env_part)
 
 
 def test_the_launcher_is_looked_up_on_the_path() -> None:
@@ -624,3 +629,10 @@ def test_a_start_failure_of_the_launcher_itself_fails_that_shard(tmp_path: Path)
         plan_file(tmp_path, 2), tmp_path / "o", tmp_path / "w", 2, tmp_path, runner
     )
     assert rc == 1
+
+
+def test_the_usage_error_of_the_report_mode_comes_before_the_launcher_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool.shutil, "which", lambda name: None)
+    assert pool.main(argv(tmp_path, "reports")[:-4]) == 2  # no --counts-dir, no --job-end

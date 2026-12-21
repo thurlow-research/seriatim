@@ -15,9 +15,12 @@ the ones the hosted shards write, so the merge job needs no change to read them.
 The runner's firewall gives a job no loopback, which the node tests need, so each shard and each
 survivor report runs under `engsys-loopback --` (#467): a private IPv4 and IPv6 loopback for that
 command alone, so the shards may reuse the same ports without meeting each other or the host.
-The wrapped command has no other network, so it runs on the environment `uv sync --locked` made
-(`--no-sync`). The worktree, the sync, the checkout and the artifact steps stay outside it. The
-listener needs ENGSYS_PRIVATE_LOOPBACK=true; `main` checks that the launcher is on the PATH.
+The wrapped command has no other network, so it runs on the environment `uv sync --locked` made:
+UV_NO_SYNC=1 and UV_OFFLINE=1 are in its environment, so the `uv run` calls that mutation.py makes
+itself, after it rewrites `pyproject.toml` (which would make uv rebuild the package and ask the
+package index), neither sync nor reach out. The worktree, the sync, the checkout and the artifact
+steps stay outside it. The listener needs ENGSYS_PRIVATE_LOOPBACK=true; `main` checks that the
+launcher is on the PATH.
 
 `shards` fails if any shard fails or leaves no report; the others still run. `reports` is the
 optional survivor report (#324): it never fails the job.
@@ -39,6 +42,7 @@ from pathlib import Path
 MAX_WORKERS = 8
 MAX_CHILDREN = 64  # the most mutation.py accepts for MUTATION_MAX_CHILDREN
 LAUNCHER = "engsys-loopback"  # the runner toolkit's private-loopback launcher
+NO_NETWORK_ENV = ["UV_NO_SYNC=1", "UV_OFFLINE=1"]  # inherited by every nested `uv run`
 
 Runner = Callable[[list[str], Path, Path], int]
 
@@ -109,7 +113,7 @@ def shard_command(index: int, plan_file: Path, out: Path, children: int) -> list
     """The hosted job's command, with the CPUs split between the workers (MUTATION_MAX_CHILDREN,
     read by mutation.py): mutmut would start one test process per CPU in each of them."""
     return private_loopback([
-        "env", f"MUTATION_MAX_CHILDREN={children}",
+        "env", *NO_NETWORK_ENV, f"MUTATION_MAX_CHILDREN={children}",
         "uv", "run", "--frozen", "--no-sync", "python", "-I", "tools/ci/mutation.py",
         "--shard", str(index), "--plan-file", str(plan_file), "--out", str(out),
     ])  # fmt: skip
@@ -119,6 +123,7 @@ def report_command(
     index: int, plan_file: Path, counts: Path, out: Path, job_end: float
 ) -> list[str]:
     return private_loopback([
+        "env", *NO_NETWORK_ENV,
         "uv", "run", "--frozen", "--no-sync", "python", "-I", "tools/ci/mutation.py",
         "--shard-report", str(index), "--plan-file", str(plan_file),
         "--counts-file", str(counts), "--out", str(out), "--job-end", str(job_end),
@@ -231,6 +236,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, required=True)
     ap.add_argument("--job-end", type=float)
     a = ap.parse_args(argv)
+    if a.mode == "reports" and (a.counts_dir is None or a.job_end is None):
+        print("::error::reports needs --counts-dir and --job-end")
+        return 2
     if launcher_missing():
         missing = (
             f"{LAUNCHER} is not on the PATH: the runner's listener needs "
