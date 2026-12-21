@@ -119,16 +119,24 @@ def test_no_more_than_the_requested_workers_run_at_once(tmp_path: Path) -> None:
 def test_the_active_shards_never_exceed_the_cpus(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    limits: list[int] = []
+    real = pool.ThreadPoolExecutor
+
+    def recording(max_workers: int) -> Any:
+        limits.append(max_workers)  # the executor's own limit, not a timing observation
+        return real(max_workers=max_workers)
+
+    monkeypatch.setattr(pool, "ThreadPoolExecutor", recording)
     monkeypatch.setattr(pool, "available_cpus", lambda: 1)
     fake = Fake()
     fake.gate = threading.Barrier(1)
     rc = pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
-    assert rc == 0 and fake.shards_peak == 1 and len(shard_calls(fake)) == 8
+    assert rc == 0 and limits == [1] and len(shard_calls(fake)) == 8
     monkeypatch.setattr(pool, "available_cpus", lambda: 3)
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o2", tmp_path / "w2", 8, tmp_path, fake)
-    assert fake.shards_peak <= 3
+    assert limits == [1, 3] and fake.shards_peak <= 3
     assert all(c[1] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
 
 
@@ -235,9 +243,8 @@ def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_jo
     assert sorted(d.name for _, d in seen) == ["shard-0", "shard-1", "shard-2"]
     for cmd, _ in seen:
         assert cmd[cmd.index("--job-end") + 1] == "1234.5"
-        assert cmd[cmd.index("--counts-file") + 1].endswith(
-            f"shard-{cmd[cmd.index('--shard-report') + 1]}.json"
-        )
+        k = cmd[cmd.index("--shard-report") + 1]
+        assert cmd[cmd.index("--counts-file") + 1] == str(counts / f"shard-{k}.json")
     out = capsys.readouterr().out
     assert out.count("::warning::") == 1 and "(exit 5)" in out
 

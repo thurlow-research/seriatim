@@ -248,9 +248,15 @@ def watch(
         print("::warning::the watchdog could not see the job's state; it cancels nothing")
         return 0
     print(f"::error::{job} was not picked up within {wait} s; cancelling the run.")
-    print("::error::Use 'Re-run all jobs': the guard then looks again, and sends the shards to")
-    print("::error::the hosted runners while the self-hosted one is gone or busy.")
-    stop()
+    try:
+        stop()
+    except NET_ERRORS as e:
+        print(f"::error::the cancel request failed ({type(e).__name__}); the job may be queued.")
+        print("::error::Check the run's state and cancel it by hand before you re-run it.")
+        return 1
+    print("::error::The cancel request was accepted. Use 'Re-run all jobs': the guard then looks")
+    print("::error::again, and sends the shards to the hosted runners while the self-hosted one")
+    print("::error::is gone or busy.")
     return 1
 
 

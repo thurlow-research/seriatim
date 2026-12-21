@@ -3880,8 +3880,12 @@ command output, and never just says "tests pass".
   reports from a directory of their own, and adds to the job summary a table of survivors by
   class and the diffs of the first behavioural ones, and writes all of them as the
   `mutation-survivors` JSON artifact. So nothing in the report can fail the score or take the
-  job past its 60 minutes; the shard report can hold the `mutation` job back by at most its
-  4 minutes and the upload's 2.
+  job past its limit (60 minutes for a hosted shard job, 45 for the self-hosted job); the
+  shard report can hold the `mutation` job back by at most its 4 minutes and the upload's 2.
+  The report's clock follows the selected route: a hosted shard job notes its end as now + 60
+  minutes, the self-hosted job as now + 45 minutes (2,700 seconds), and in both the budget
+  step keeps 5 minutes back, so optional work ends no later than minute 55 (hosted) or
+  minute 40 (self-hosted).
   A report is accepted only for the execution whose counts it read. The report's time budget
   decides whether it is published; the step's own timeout is what ends its work. The data can
   be incomplete: a shard whose report step failed, was skipped or ran out of time, or a

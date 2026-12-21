@@ -325,6 +325,29 @@ def test_the_watchdog_cancels_the_run_when_the_job_stays_queued() -> None:
     assert polls == 6  # at 0, 20, 40, 60, 80 and 100 seconds
 
 
+def test_a_failed_cancel_request_says_so_and_does_not_promise_a_clean_rerun(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = dict(WATCH)
+
+    def fetch(path: str) -> object:
+        return {"jobs": [{"name": WATCH["JOB_NAME"], "status": "queued"}]}
+
+    def refuse() -> None:
+        raise route.ApiError("HTTP 503")
+
+    clock = Clock()
+    rc = route.watch(env, fetch, refuse, clock.sleep, clock.now)
+    refused = capsys.readouterr().out.splitlines()
+    clock = Clock()
+    assert route.watch(env, fetch, lambda: None, clock.sleep, clock.now) == 1
+    accepted = capsys.readouterr().out.splitlines()
+    assert rc == 1
+    # the shared opening line, then a different instruction: check and cancel by hand, not rerun
+    assert refused[0] == accepted[0]
+    assert refused[1:] != accepted[1:] and len(refused) == 3 and len(accepted) == 4
+
+
 def test_the_watchdog_cancels_only_on_seeing_the_job_queued() -> None:
     assert watch([None]) == (0, False, 6)  # no such job yet: nothing to judge
     assert watch([urllib.error.URLError("down")])[:2] == (0, False)

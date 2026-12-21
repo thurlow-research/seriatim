@@ -2000,13 +2000,14 @@ A log line, one per request:
           its own, as before: the required deadline is unchanged there. On the self-hosted route
           (#458) all shards share the one job's 45-minute limit; a shard that overruns it fails
           the job, and the rule stays fail-closed: a timeout is never a pass. The report fits the time the
-          job leaves: a first step notes the job's end (now + 60 min), a budget step after the
+          job leaves: a first step notes the job's end (now + 60 min on the hosted route, now + 45 min, 2,700 s, on the self-hosted one), a budget step after the
           counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and
           outputs the rest, at most 4, which is the report step's `timeout-minutes` and, as an
           epoch time, its `--job-end`; with under a minute the report and its upload are
           skipped. The upload's limit is 2 minutes, so the optional steps end about 3
           minutes before the job's limit (the job's own clock starts a little before the first
-          step's). They can hold the `mutation` job back by at most 6 minutes, never past the 60. The `mutation` job is as before the report (10
+          step's). They can hold the `mutation` job back by at most 6 minutes, never past the
+          route's limit (60 hosted, 45 self-hosted); the optional work ends by minute 55 or 40. The `mutation` job is as before the report (10
           minutes, `--merge` with no report arguments). A separate job, `mutation-report`
           (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
           merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,
