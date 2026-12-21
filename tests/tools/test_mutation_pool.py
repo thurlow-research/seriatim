@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,19 @@ spec = importlib.util.spec_from_file_location("mutation_pool", ROOT / "tools/ci/
 assert spec is not None and spec.loader is not None
 pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
+REAL_CPUS = pool.available_cpus
 
 
 def plan_file(tmp_path: Path, n: Any) -> Any:
     p = tmp_path / "plan.json"
     p.write_text(json.dumps({"shards": [{} for _ in range(n)]}))
     return p
+
+
+@pytest.fixture(autouse=True)
+def _sixteen_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pool caps its workers at the CPUs; the tests must not depend on the test host's."""
+    monkeypatch.setattr(pool, "available_cpus", lambda: 16)
 
 
 class Fake:
@@ -100,10 +108,47 @@ def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(
 
 def test_no_more_than_the_requested_workers_run_at_once(tmp_path: Path) -> None:
     fake = Fake()
-    fake.gate = threading.Barrier(3, timeout=0.2)
-    pool.run_shards(plan_file(tmp_path, 8), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake)
-    assert 1 < fake.peak <= 3
+    fake.gate = threading.Barrier(1)  # no rendezvous: the upper bound doesn't depend on timing
+    rc = pool.run_shards(
+        plan_file(tmp_path, 8), tmp_path / "out", tmp_path / "w", 3, tmp_path, fake
+    )
+    assert rc == 0 and fake.peak <= 3
     assert len(shard_calls(fake)) == 8
+
+
+def test_the_active_shards_never_exceed_the_cpus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool, "available_cpus", lambda: 1)
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    rc = pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
+    assert rc == 0 and fake.shards_peak == 1 and len(shard_calls(fake)) == 8
+    monkeypatch.setattr(pool, "available_cpus", lambda: 3)
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o2", tmp_path / "w2", 8, tmp_path, fake)
+    assert fake.shards_peak <= 3
+    assert all(c[1] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
+
+
+def test_a_process_that_cannot_start_fails_that_shard_by_name_and_the_others_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+
+    def runner(cmd: Any, cwd: Any, log: Any) -> Any:
+        if cmd[:2] == ["uv", "sync"] and cwd.name == "shard-1":
+            raise FileNotFoundError("uv")
+        return fake(cmd, cwd, log)
+
+    rc = pool.run_shards(
+        plan_file(tmp_path, 3), tmp_path / "out", tmp_path / "w", 3, tmp_path, runner
+    )
+    out = capsys.readouterr().out
+    assert rc == 1 and re.search(r"::error::shard 1\b.*start", out) and "[1]" in out
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["shard-0.json", "shard-2.json"]
 
 
 def test_a_failed_shard_fails_the_job_but_the_others_still_run(
@@ -252,7 +297,10 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    git = [
+        "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+    ]  # fmt: skip
     subprocess.run([*git, "init", "-q", str(repo)], check=True)
     (repo / "marker.txt").write_text("tracked")
     subprocess.run([*git, "-C", str(repo), "add", "."], check=True)
@@ -365,6 +413,7 @@ def test_the_child_count_never_exceeds_what_the_gate_accepts(
 
 
 def test_the_cpus_are_the_ones_the_process_may_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool, "available_cpus", REAL_CPUS)
     monkeypatch.setattr(pool.os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
     assert pool.available_cpus() == 3
     monkeypatch.delattr(pool.os, "sched_getaffinity", raising=False)
@@ -397,3 +446,17 @@ def test_each_shards_log_is_printed_as_one_unbroken_group(
         block = lines[start : start + 52]
         assert block[0].startswith("::group::shard ") and block[-1] == "::endgroup::"
         assert len(set(block[1:-1])) == 1
+
+
+def test_the_group_is_closed_on_its_own_line_after_a_cut_off_last_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "cut.log"
+    log.write_text("complete\npartial")
+    pool.show(log, "shard 0", 1)
+    pool.show(tmp_path / "missing.log", "shard 1", 0)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1:4] == ["complete", "partial", "::endgroup::"]
+    assert lines[0].startswith("::group::shard 0") and lines[0].endswith("(exit 1)")
+    assert lines[5] == "::endgroup::" and len(lines) == 6
+    assert lines[4].startswith("::group::shard 1")

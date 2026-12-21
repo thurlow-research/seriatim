@@ -114,6 +114,8 @@ def show(log: Path, title: str, rc: int) -> None:
     """Print one shard's log as one group: workers call this at once, and groups don't nest."""
     body = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     with _SHOW_LOCK:
+        if body and not body.endswith("\n"):  # a cut-off last line must not swallow the marker
+            body += "\n"
         sys.stdout.write(f"::group::{title} (exit {rc})\n{body}")
         sys.stdout.write("::endgroup::\n")
         sys.stdout.flush()
@@ -123,8 +125,9 @@ def run_shards(
     plan_file: Path, out_dir: Path, work_dir: Path, workers: int, source: Path, runner: Runner = run
 ) -> int:
     n = shard_count(plan_file)
-    active = workers_for(workers, n)
-    children = min(MAX_CHILDREN, max(1, available_cpus() // active))
+    cpus = available_cpus()
+    active = min(workers_for(workers, n), cpus)  # never more shard commands than CPUs
+    children = min(MAX_CHILDREN, max(1, cpus // active))
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     for stale in out_dir.glob("shard-*.json"):  # a report left by an earlier job isn't this run's
@@ -134,13 +137,17 @@ def run_shards(
     def one(index: int) -> int:
         log = work_dir / f"shard-{index}.log"
         out = out_dir / f"shard-{index}.json"
-        rc = create_workspace(source, work_dir, index, runner)
-        if rc == 0:
-            rc = runner(
-                shard_command(index, plan_file.resolve(), out.resolve(), children),
-                workspace(work_dir, index),
-                log,
-            )
+        try:
+            rc = create_workspace(source, work_dir, index, runner)
+            if rc == 0:
+                rc = runner(
+                    shard_command(index, plan_file.resolve(), out.resolve(), children),
+                    workspace(work_dir, index),
+                    log,
+                )
+        except OSError as exc:  # a process that did not start fails this shard, not the pool
+            print(f"::error::shard {index} could not start a process ({exc})")
+            rc = 1
         if rc == 0 and not out.is_file():
             print(f"::error::shard {index} exited 0 but wrote no report")
             rc = 1

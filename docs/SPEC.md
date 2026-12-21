@@ -3013,8 +3013,9 @@ command output, and never just says "tests pass".
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
     program's behaviour, and the test run noticed.
-  - **A whole-run timeout fails the job** (the shard job's `timeout-minutes`, 60 per shard).
-    It never counts as a pass.
+  - **A whole-run timeout fails the job** (the hosted shard job's `timeout-minutes`, 60 per shard;
+    the self-hosted job, which runs all of a plan's shards side by side, has one 45-minute
+    limit for all of them). It never counts as a pass on either route.
   - **The score must be ≥ 75 %.** The parser reads mutmut's CI statistics export. A missing,
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
