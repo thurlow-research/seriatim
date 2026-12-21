@@ -22,10 +22,25 @@ sys.modules["release_checks"] = rc  # dataclasses look the module up
 spec.loader.exec_module(rc)
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+
+
+def _has_gnu_find() -> bool:
+    """The asset check uses `find -printf`, which BusyBox and BSD find reject."""
+    if shutil.which("find") is None:
+        return False
+    r = subprocess.run(
+        ["find", ".", "-maxdepth", "0", "-printf", "%f"], capture_output=True, check=False
+    )
+    return r.returncode == 0
+
+
 # The publish job's asset check is a bash step that only ever runs on ubuntu-latest (GNU find).
 needs_asset_check = pytest.mark.skipif(
-    sys.platform != "linux" or shutil.which("bash") is None or shutil.which("sha256sum") is None,
-    reason="the publish job's asset check runs on Linux with bash and GNU coreutils",
+    sys.platform != "linux"
+    or shutil.which("bash") is None
+    or shutil.which("sha256sum") is None
+    or not _has_gnu_find(),
+    reason="the publish job's asset check runs on Linux with bash, sha256sum and GNU find",
 )
 Repo = tuple[Path, dict[str, str]]
 
@@ -392,6 +407,12 @@ def test_a_normalized_equal_distribution_name_passes(tmp_path: Path, spelling: s
     member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
     make_wheel(dist, name, member, "0.0.1rc1", dist_name=spelling)
     assert len(rc.check_dist(TAG, dist)) == 2
+
+
+def test_metadata_with_a_repeated_name_fails() -> None:
+    raw = b"Name: seriatim-node\nName: seriatim-node\nVersion: 1.0.0\n"
+    with pytest.raises(rc.CheckFailed, match="repeats the Name"):
+        rc.metadata_version(raw, "x")
 
 
 def test_metadata_without_a_name_fails() -> None:

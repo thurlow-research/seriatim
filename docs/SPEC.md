@@ -2609,8 +2609,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
       or a personal access token.
     - **Publishing order,** because immutable releases can't take assets once published:
       `release.yml` first checks that the downloaded assets are exactly the files
-      `SHA256SUMS` lists plus `SHA256SUMS` itself, each matching its checksum (an unlisted
-      file stops the job before anything is attested or uploaded). It then attests every
+      `SHA256SUMS` lists plus `SHA256SUMS` itself, that each listed file matches its
+      checksum, and that `SHA256SUMS` is present alongside them (an unlisted file stops
+      the job before anything is attested or uploaded). It then attests every
       asset and the checksum list, creates the release as a
       draft, uploads them, and only then publishes it (as a pre-release for an rc), then
       checks that it is published on the right channel with every asset. If a step fails

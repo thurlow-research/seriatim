@@ -142,7 +142,10 @@ def check_checkout(sha: str, cwd: Path | None = None) -> None:
 
 def metadata_version(raw: bytes, what: str) -> str:
     headers = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
-    name = headers.get("Name")
+    names = headers.get_all("Name") or []
+    if len(names) > 1:
+        raise CheckFailed(f"{what} repeats the Name field ({len(names)} times)")
+    name = names[0] if names else None
     if name is None or normalize(name.strip()) != normalize(DIST_NAME):
         raise CheckFailed(f"{what} is for distribution {name!r}, not seriatim-node")
     version = headers.get("Version")
