@@ -478,7 +478,7 @@ def test_the_group_is_closed_on_its_own_line_after_a_cut_off_last_line(
 
 
 def test_a_workers_annotations_stay_inside_its_own_group(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#458 F3: shard 1's error lands in shard 1's group, with shard 0's group held open."""
     plan = tmp_path / "plan.json"
@@ -499,18 +499,15 @@ def test_a_workers_annotations_stay_inside_its_own_group(
             Path(cmd[cmd.index("--out") + 1]).write_text("{}")
         return 0  # shard 1 exits 0 and writes nothing
 
-    pool.show = slow_show  # type: ignore[assignment]
-    try:
-        t = threading.Thread(
-            target=pool.run_shards,
-            args=(plan, tmp_path / "out", tmp_path / "work", 2, tmp_path, runner),
-        )
-        t.start()
-        paused.wait(5)
-        release.set()
-        t.join()
-    finally:
-        pool.show = real_show  # type: ignore[assignment]
+    monkeypatch.setattr(pool, "show", slow_show)
+    t = threading.Thread(
+        target=pool.run_shards,
+        args=(plan, tmp_path / "out", tmp_path / "work", 2, tmp_path, runner),
+    )
+    t.start()
+    paused.wait(5)
+    release.set()
+    t.join()
     lines = capsys.readouterr().out.splitlines()
     start = lines.index("::group::shard 1 (exit 1)")
     end = lines.index("::endgroup::", start)
