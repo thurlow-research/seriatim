@@ -1,0 +1,151 @@
+# The PPE: one Ollama node with real CPU-only micro-models and the sidecar in front of it
+# (SPEC §8.3; TD-slice-1 §6, §8.6 and App. B, S0b).
+# Start it only through `ppe/ppe up`, which checks this file's effective configuration first,
+# after staging node-a's code with `python3 -I tools/ppe_stage_node.py`.
+#
+# Images are pinned by digest (multi-arch index) and pulled from the PPE's GHCR mirror,
+# ghcr.io/thurlow-research/<name>, public, so the `ppe` job needs no Docker Hub pull (#333,
+# #327). Each is a byte-identical copy of the Docker Hub image pinned, with the same tag and
+# digest, in ppe/upstream/compose.yaml, which Dependabot watches; a test fails if the two
+# files differ or if an image here is not a mirror name. A bump: SPEC §7.9's Dependabot row.
+# The sources:
+#   ollama/ollama:0.40.21  https://hub.docker.com/r/ollama/ollama
+#   nicolaka/netshoot:v0.17 https://github.com/nicolaka/netshoot (ships tcpdump and socat)
+#   python:3.12.16-slim-trixie https://hub.docker.com/_/python (runs the sidecar, node-a)
+#
+# Ports on the host, all on 127.0.0.1: 11434 is plain Ollama (the debug helper, dbg-a), 11436
+# is the sidecar (node-a). Inside ollama-a's namespace Ollama itself is on 127.0.0.1:11435, and
+# the sidecar listens on 0.0.0.0:11436 with keys and without test mode, as a node does
+# (TD-slice-4a §6, S4a-R16).
+#
+# Limits: ollama-a 3 CPUs / 5 GiB, cap-a 0.25 / 256 MiB, dbg-a 0.15 / 128 MiB,
+# node-a 0.5 / 384 MiB. Sum: 3.9 CPUs, 5,888 MiB (the guard refuses more than 4 CPUs or 6 GiB).
+name: seriatim-ppe
+
+services:
+  ollama-a:
+    image: ghcr.io/thurlow-research/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    environment:
+      # Bound to loopback inside its own network namespace, as in production.
+      OLLAMA_HOST: "127.0.0.1:11435"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_CONTEXT_LENGTH: "2048"
+    volumes:
+      # Models live under ppe/, so CI can cache them between runs (gitignored).
+      - type: bind
+        source: ./data/ollama
+        target: /root/.ollama
+    # dbg-a and node-a share this namespace, so their ports are published here, on the host's
+    # loopback only: 11434 for direct comparison with plain Ollama, 11436 for the sidecar.
+    ports:
+      - "127.0.0.1:11434:11434"
+      - "127.0.0.1:11436:11436"
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+          memory: 5G
+
+  # Packet capture of the raw bytes Ollama receives.
+  cap-a:
+    image: ghcr.io/thurlow-research/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+    network_mode: "service:ollama-a"
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, NET_ADMIN]
+    command: ["tcpdump", "-i", "lo", "-U", "-w", "/capture/ollama-a.pcap", "tcp dst port 11435"]
+    volumes:
+      - type: bind
+        source: ./data/capture
+        target: /capture
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+
+  # Loopback debug port: forwards 0.0.0.0:11434 in ollama-a's namespace to Ollama on
+  # 127.0.0.1:11435. Published only on the host's 127.0.0.1 (see ollama-a's ports).
+  dbg-a:
+    image: ghcr.io/thurlow-research/netshoot:v0.17@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a
+    network_mode: "service:ollama-a"
+    cap_drop: [ALL]
+    command: ["socat", "TCP-LISTEN:11434,fork,reuseaddr", "TCP:127.0.0.1:11435"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 128M
+
+  # The sidecar (TD-slice-1 §6, S1-14), in ollama-a's network namespace, as on a node: it
+  # forwards to Ollama on 127.0.0.1:11435. It runs from ppe/data/node, mounted read-only,
+  # which `python3 -I tools/ppe_stage_node.py` fills before `ppe/ppe up`, in CI and locally
+  # (the package and its hash-pinned dependencies from uv.lock). No image is built, so the
+  # guard's allowlist needs no `build` key. Its config file is ppe/data/config/node.toml,
+  # which `ppe/ppe up` writes: ppe/node.toml's num_ctx limits, which P8 and P9 test
+  # (TD-slice-3 §6), and the [[keys]] tables of the infer and admin keys it generates
+  # (TD-slice-4a §6). drain_s is 10, so P7's NODE_STARTING window is wide. It runs as root
+  # with every capability dropped: `user`, `read_only` and `security_opt` are not on the
+  # guard's allowlist.
+  node-a:
+    image: ghcr.io/thurlow-research/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    network_mode: "service:ollama-a"
+    cap_drop: [ALL]
+    command: ["python", "-m", "seriatim_node"]
+    # The lock directory, apart from the state directory below. The `tmpfs` key, not a
+    # `volumes` entry: `ppe/ppe up` runs the first-init step with `--volumes-from` node-a's
+    # container, which cannot copy a tmpfs mount (#284; the guard refuses one in `volumes`).
+    tmpfs:
+      - /run/seriatim
+    environment:
+      PYTHONPATH: /opt/seriatim
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      # Every address of the namespace, as a node listens (TD-slice-4a §6, S4a-R16): allowed
+      # because keys are configured and test mode is off (SPEC REQ-15). The exposure check
+      # runs for real: Ollama's port on the namespace's own address must refuse (REQ-19).
+      SERIATIM_NODE_LISTEN_HOST: 0.0.0.0
+      SERIATIM_NODE_LISTEN_PORT: "11436"
+      SERIATIM_NODE_OLLAMA_URL: http://127.0.0.1:11435
+      SERIATIM_NODE_ID: node-a
+      SERIATIM_NODE_DRAIN_S: "10"
+      # P4 holds a gated request in its body read while a model downloads; the default 30 s
+      # would make a slow registry look like a sidecar failure.
+      SERIATIM_NODE_BODY_TIMEOUT_S: "300"
+      # Linux's default, the only lock directory allowed outside test mode (REQ-12b).
+      SERIATIM_NODE_LOCK_DIR: /run/seriatim
+      # The keys and the num_ctx limits, which are set in this file only, never in the
+      # environment (TD-slice-3 §6, Q13; SPEC REQ-23): mounted read-only below.
+      SERIATIM_NODE_CONFIG: /opt/seriatim-config/node.toml
+      # The sidecar's copy of ollama-a's OLLAMA_CONTEXT_LENGTH, reported in status as
+      # capacity's default_num_ctx (SPEC REQ-16, REQ-23). P12 checks it end to end. The
+      # capacity probe is the real `auto`: this container has no nvidia-smi, so it reports
+      # source none, as a CPU-only host does (TD-slice-4b §6, S4b-R1).
+      SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH: "2048"
+    volumes:
+      - type: bind
+        source: ./data/node
+        target: /opt/seriatim
+        read_only: true
+      - type: bind
+        source: ./data/config/node.toml
+        target: /opt/seriatim-config/node.toml
+        read_only: true
+      # The persistent state directory, Linux's default (SPEC REQ-19a; TD-slice-4c §9,
+      # S4c-1), apart from the tmpfs lock directory above. A named volume, so it outlives
+      # `down` and a recreate; `ppe/ppe up` creates it, labelled, with a pending mark, and,
+      # before node-a starts (#284), runs `seriatim-node init-state` in it, in a one-off
+      # container with node-a's mounts, when it finds no `.ppe-initialised` in it and
+      # either the mark (a new volume, or an interrupted first `up`) or a state file, which
+      # init-state only rechecks; with neither, `up` stops and the state stays offline
+      # (SPEC REQ-19a, §8.3). `ppe/ppe purge` deletes it.
+      - type: volume
+        source: state-a
+        target: /var/lib/seriatim
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384M
+
+volumes:
+  state-a: {}

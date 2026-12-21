@@ -1,0 +1,24 @@
+{"schema": 1,
+ "cases": {
+  "no-nvidia-smi-linux": {
+   "derived": {"from": "capacity-linux-20261209T213852Z-4242.json", "edit": "none: the recording as the tool wrote it; its file name was given on the command line (--out), not by the recording script, and its process-id part (4242) was chosen, not a process's"},
+   "attempts_used": 0, "trimmed": false,
+   "recorded": {"platform": "linux", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": null}},
+    "attempts": []},
+   "expected": {"source":"none","usable_bytes":null,"basis":null,"devices":[]}},
+  "no-nvidia-smi-win32": {
+   "derived": {"from": "capacity-linux-20261209T213852Z-4242.json", "edit": "platform win32"},
+   "attempts_used": 0, "trimmed": false,
+   "recorded": {"platform": "win32", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": null}},
+    "attempts": []},
+   "expected": {"source":"none","usable_bytes":null,"basis":null,"devices":[]}},
+  "apple-reads-failing-linux": {
+   "derived": {"from": "capacity-linux-20261209T213852Z-4242.json", "edit": "the Apple reads added as the real host answers them off macOS: Metal unreadable (null), each sysctl failed"},
+   "attempts_used": 0, "trimmed": false,
+   "recorded": {"platform": "linux", "settings": {"cuda_visible_devices": null, "cuda_device_order": null, "ollama_service": "ollama-service"},
+    "once": {"which": {"nvidia-smi": null}, "metal": null, "sysctl": {"hw.optional.arm64": {"failed": true}, "hw.memsize": {"failed": true}, "iogpu.wired_limit_mb": {"failed": true}, "kern.memorystatus_vm_pressure_level": {"failed": true}}},
+    "attempts": []},
+   "expected": {"source":"none","usable_bytes":null,"basis":null,"devices":[]}}
+ }}

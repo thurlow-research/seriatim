@@ -14,6 +14,9 @@ Thank you for your interest.
   Install the pre-commit hook once with `pre-commit install`; it runs gitleaks before each
   commit.
 - Small, focused pull requests are easier to review.
+- **Review findings are handled by severity.** The rule, the follow-up labels and the
+  slice-start steps are in
+  [ADR-001 §10.1](docs/adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start).
 
 By contributing, you agree that your contributions are licensed under the MIT licence of this
 repository.

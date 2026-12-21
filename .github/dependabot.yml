@@ -1,0 +1,35 @@
+# Dependabot (SPEC §7.9). Weekly, one grouped PR per ecosystem. Dependabot PRs are never
+# auto-merged: they go through the same checks and review as any other PR.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      uv:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+  # The PPE's image digests, pinned at their Docker Hub names in ppe/upstream/compose.yaml, the
+  # GHCR mirror's source (#333). ppe/compose.yaml pins the same digests at the mirror's names,
+  # so it is not watched: a bump's PR is completed by dispatching ppe-mirror for the PR's head
+  # and then rewriting ppe/compose.yaml to match (SPEC §7.9; tools/ci/ppe_mirror.py check).
+  - package-ecosystem: docker-compose
+    directories: ["/ppe/upstream"]
+    schedule:
+      interval: weekly
+    groups:
+      docker-compose:
+        patterns: ["*"]
+    # node-a's python image tracks UV_PYTHON in the workflows (3.12), so it takes only patch
+    # and digest bumps. A new Python is a migration, done in one PR across CI, the release and
+    # the PPE, not a Dependabot merge (#112). Ollama and the other images are not ignored.
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
