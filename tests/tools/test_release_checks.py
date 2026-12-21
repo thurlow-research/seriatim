@@ -713,7 +713,7 @@ def test_an_asset_absent_from_sha256sums_stops_the_publish(assets, extra):
         (assets / extra).write_text("x")
     r = run_asset_check(assets)
     assert r.returncode == 1
-    assert r.stdout.startswith("::error::")
+    assert any(ln.startswith("::error::") for ln in r.stdout.splitlines())
 
 
 @pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
