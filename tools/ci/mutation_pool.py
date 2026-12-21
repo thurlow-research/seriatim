@@ -23,11 +23,13 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MAX_WORKERS = 8
+MAX_CHILDREN = 64  # the most mutation.py accepts for MUTATION_MAX_CHILDREN
 
 Runner = Callable[[list[str], Path, Path], int]
 
@@ -51,6 +53,14 @@ def shard_count(plan_file: Path) -> int:
     return n
 
 
+def available_cpus() -> int:
+    """The CPUs this process may run on (a cpuset or taskset counts), else the host's."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
 def workers_for(requested: int, shards: int) -> int:
     if not 1 <= requested <= MAX_WORKERS:
         raise SystemExit(f"::error::workers must be 1 to {MAX_WORKERS}, not {requested}")
@@ -61,13 +71,19 @@ def workspace(work_dir: Path, index: int) -> Path:
     return work_dir / f"shard-{index}"
 
 
+WORKTREE_LOCK = threading.Lock()  # one `git worktree add` at a time: they share one .git
+
+
 def create_workspace(source: Path, work_dir: Path, index: int, runner: Runner) -> int:
     """A detached worktree of the checked-out commit, with its own locked environment."""
     path = workspace(work_dir, index)
     log = work_dir / f"shard-{index}.log"
-    rc = runner(
-        ["git", "-C", str(source), "worktree", "add", "--detach", str(path), "HEAD"], source, log
-    )
+    with WORKTREE_LOCK:
+        rc = runner(
+            ["git", "-C", str(source), "worktree", "add", "--detach", str(path), "HEAD"],
+            source,
+            log,
+        )
     return rc or runner(["uv", "sync", "--locked"], path, log)
 
 
@@ -103,9 +119,11 @@ def run_shards(
 ) -> int:
     n = shard_count(plan_file)
     active = workers_for(workers, n)
-    children = max(1, (os.cpu_count() or 1) // active)
+    children = min(MAX_CHILDREN, max(1, available_cpus() // active))
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("shard-*.json"):  # a report left by an earlier job isn't this run's
+        stale.unlink()
     runner(["git", "-C", str(source), "worktree", "prune"], source, work_dir / "prune.log")
 
     def one(index: int) -> int:

@@ -30,8 +30,10 @@ class Fake:
         self.fail, self.silent = set(fail), set(silent)
         self.calls: list[tuple[list[str], Path]] = []
         self.live = self.peak = 0
+        self.shards_live = self.shards_peak = 0  # inside the shard command only, not setup
+        self.met = True  # every shard that waited at the gate met another one there
         self.lock = threading.Lock()
-        self.gate = threading.Barrier(2, timeout=0.2)
+        self.gate = threading.Barrier(2, timeout=0.5)
 
     def __call__(self, cmd: Any, cwd: Any, log: Any) -> Any:
         with self.lock:
@@ -42,10 +44,16 @@ class Fake:
             log.write_text(f"log of {cmd[0]}\n")
             if "--shard" in cmd:
                 index = int(cmd[cmd.index("--shard") + 1])
+                with self.lock:
+                    self.shards_live += 1
+                    self.shards_peak = max(self.shards_peak, self.shards_live)
                 try:
                     self.gate.wait()  # two shards must be inside at the same time
                 except threading.BrokenBarrierError:
-                    pass
+                    self.met = False
+                finally:
+                    with self.lock:
+                        self.shards_live -= 1
                 if index in self.fail:
                     return 3
                 if index not in self.silent:
@@ -245,7 +253,7 @@ def test_the_workspaces_are_real_worktrees_of_the_checked_out_commit(
 def test_the_cpus_are_split_between_the_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pool.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(pool, "available_cpus", lambda: 16)
     for workers, shards, children in ((8, 8, 2), (4, 8, 4), (8, 2, 8), (8, 1, 16)):
         fake = Fake()
         fake.gate = threading.Barrier(1)
@@ -253,8 +261,81 @@ def test_the_cpus_are_split_between_the_workers(
         pool.run_shards(plan, tmp_path / "o", tmp_path / "w", workers, tmp_path, fake)
         for cmd, _ in shard_calls(fake):
             assert cmd[1] == f"MUTATION_MAX_CHILDREN={children}"
-    monkeypatch.setattr(pool.os, "cpu_count", lambda: None)
+    monkeypatch.setattr(pool, "available_cpus", lambda: 1)
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
     assert shard_calls(fake)[0][0][1] == "MUTATION_MAX_CHILDREN=1"  # never zero
+
+
+def test_a_report_left_by_an_earlier_job_is_removed_before_the_shards_run(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "shard-0.json").write_text("{}")
+    (out / "other.txt").write_text("kept")
+    # shard 0 writes no report this time: the old file must not stand in for one
+    rc = pool.run_shards(plan_file(tmp_path, 1), out, tmp_path / "w", 1, tmp_path, Fake(silent={0}))
+    assert rc == 1
+    assert not (out / "shard-0.json").exists() and (out / "other.txt").exists()
+
+
+def test_the_worktrees_are_added_one_at_a_time(tmp_path: Path) -> None:
+    live = peak = 0
+    lock = threading.Lock()
+
+    def runner(cmd: list[str], cwd: Path, log: Path) -> int:
+        nonlocal live, peak
+        if cmd[3:5] == ["worktree", "add"]:
+            with lock:
+                live += 1
+                peak = max(peak, live)
+            threading.Event().wait(0.02)
+            with lock:
+                live -= 1
+        elif "--shard" in cmd:
+            Path(cmd[cmd.index("--out") + 1]).write_text("{}")
+        return 0
+
+    plan = plan_file(tmp_path, 6)
+    assert pool.run_shards(plan, tmp_path / "o", tmp_path / "w", 6, tmp_path, runner) == 0
+    assert peak == 1
+
+
+def test_two_shards_really_run_at_the_same_time(tmp_path: Path) -> None:
+    fake = Fake()
+    rc = pool.run_shards(plan_file(tmp_path, 4), tmp_path / "o", tmp_path / "w", 2, tmp_path, fake)
+    assert rc == 0 and fake.met and fake.shards_peak == 2
+
+
+def test_one_worker_runs_the_shards_one_after_the_other(tmp_path: Path) -> None:
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    rc = pool.run_shards(plan_file(tmp_path, 3), tmp_path / "o", tmp_path / "w", 1, tmp_path, fake)
+    assert rc == 0 and fake.shards_peak == 1 and len(shard_calls(fake)) == 3
+
+
+def test_the_child_count_never_exceeds_what_the_gate_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool, "available_cpus", lambda: 256)
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    pool.run_shards(plan_file(tmp_path, 1), tmp_path / "o", tmp_path / "w", 1, tmp_path, fake)
+    value = shard_calls(fake)[0][0][1].split("=")[1]
+    assert int(value) == pool.MAX_CHILDREN
+    mutation = importlib.util.spec_from_file_location("m", ROOT / "tools/ci/mutation.py")
+    assert mutation is not None and mutation.loader is not None
+    module = importlib.util.module_from_spec(mutation)
+    mutation.loader.exec_module(module)
+    monkeypatch.setenv("MUTATION_MAX_CHILDREN", value)
+    assert module.max_children() == ["--max-children", value]  # the consumer takes it
+
+
+def test_the_cpus_are_the_ones_the_process_may_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool.os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
+    assert pool.available_cpus() == 3
+    monkeypatch.delattr(pool.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(pool.os, "cpu_count", lambda: 6)
+    assert pool.available_cpus() == 6
+    monkeypatch.setattr(pool.os, "cpu_count", lambda: None)
+    assert pool.available_cpus() == 1

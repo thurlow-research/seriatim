@@ -438,6 +438,7 @@ def condition(
     attempt: Any = "1",
     run_attempt: Any = 1,
     shards: Any = "[1]",
+    event: Any = "push",
 ) -> Any:
     """The job's `if:`, evaluated over the results and outputs it would see. The GitHub
     expression is read as Python: && and ||, `!cancelled()` true (nothing was cancelled),
@@ -454,10 +455,13 @@ def condition(
     text = re.sub(r"needs\.([\w-]+)\.outputs\.(\w+)", r"N['\1']['outputs']['\2']", text)
     text = text.replace("&&", " and ").replace("||", " or ").replace("!cancelled()", "True")
     text = re.sub(r"!(?!=)", " not ", text)
-    text = text.replace("github.run_attempt", "RUN_ATTEMPT")
+    text = text.replace("github.run_attempt", "RUN_ATTEMPT").replace("github.event_name", "EVENT")
     text = re.sub(r"format\('\{0\}', (\w+)\)", r"str(\1)", text)
     return bool(
-        walk(ast.parse(text.strip(), mode="eval").body, {"N": needs, "RUN_ATTEMPT": run_attempt})
+        walk(
+            ast.parse(text.strip(), mode="eval").body,
+            {"N": needs, "RUN_ATTEMPT": run_attempt, "EVENT": event},
+        )
     )
 
 
@@ -575,7 +579,9 @@ def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap() -> None
 
 def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission() -> None:
     steps = {st.get("id"): st for st in JOBS["runner-guard"]["steps"]}
-    assert steps["app"]["if"].endswith("== 'push'") and "pull_request" not in steps["app"]["if"]
+    assert "if" not in steps["app"]  # the whole job is push-only, below
+    assert JOBS["runner-guard"]["if"].endswith("== 'push'")
+    assert JOBS["runner-guard"]["environment"] == "runner-probe"  # holds the key, `main` only
     assert steps["app"]["continue-on-error"] is True  # no secret: the hosted matrix
     perms = {k: v for k, v in steps["app"]["with"].items() if k.startswith("permission-")}
     assert perms == {"permission-organization-self-hosted-runners": "read"}
@@ -583,3 +589,17 @@ def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission() 
     assert env["PROTECTED"].endswith("github.ref_protected }}")
     assert env["TRIGGERING_ACTOR"].endswith("github.triggering_actor }}")
     assert env["ACTOR"].endswith("github.actor }}")
+
+
+def test_a_pull_request_never_reaches_the_runner_or_the_watchdog() -> None:
+    for st in GUARD_STATES:
+        assert not condition("mutation-shard-selfhosted", run_attempt=2, event="pull_request", **st)
+        assert not condition("mutation-shard-watchdog", run_attempt=2, event="pull_request", **st)
+        runs = st["plan"] == "success" and st["shards"] != "[]"
+        assert condition("mutation-shard", run_attempt=2, event="pull_request", **st) == runs
+
+
+def test_the_hosted_matrix_keeps_its_status_function() -> None:
+    """Without it a skipped guard (a pull request) would skip the matrix with it: GitHub
+    applies success() to every needed job when an `if:` names no status function."""
+    assert "!cancelled()" in str(JOBS["mutation-shard"]["if"])

@@ -1835,7 +1835,9 @@ A log line, one per request:
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
       - **Where the shards run (#458).** `runner-guard`, a job on a GitHub-hosted runner,
-        decides. For a push to the default branch, which GitHub reports as protected, by an
+        decides, and runs for a push only (a pull request's own copy of the workflow can't reach
+        the App key, which sits in an environment that allows `main` alone, or the runner). For a
+        push to the default branch, which GitHub reports as protected, by an
         operator (the actor and the re-run actor both named in `ENGSYS_RUNNER_OPERATORS`),
         with `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` set, it asks the API (a
         GitHub App token with only the organisation permission "Self-hosted runners: read")
@@ -1869,10 +1871,15 @@ A log line, one per request:
           nothing. The cause is a runner that left after the guard looked, or a second push
           that the guard also sent to the runner while the first one's job held it (the guard
           looks while the plan job runs, so two pushes close together can both see it idle).
-          A re-run of the whole run goes through the guard again, which sends it to the hosted
-          matrix while the runner is gone or busy. The self-hosted job's limit is 45 minutes,
-          which also covers a wait for a host job slot. The survivor report runs in it on the
-          same clock as in the hosted shards.
+          "Re-run all jobs" goes through the guard again, which sends the shards to the hosted
+          matrix while the runner is gone or busy. "Re-run failed jobs" keeps the guard's
+          earlier answer, so it never reaches the runner, but it doesn't re-schedule the
+          skipped hosted matrix either: after a self-hosted failure the merge fails closed
+          until "Re-run all jobs". The watchdog is a best-effort safeguard for a job that
+          nobody picks up (GitHub itself would keep it queued for up to 24 hours); the 45
+          minutes is the job's own execution limit, which also covers a wait for a host job
+          slot once the job is assigned. The survivor report runs in it on the same clock as
+          in the hosted shards.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped
@@ -2073,7 +2080,8 @@ A log line, one per request:
         from the API when it runs, so after a waiver edit, re-running the head's failed jobs
         re-checks it. The `concurrency` group is one per pull request, with
         `cancel-in-progress`, so a newer push cancels the older head's run. Each push to
-        main has a group of its own and is never cancelled. A cancelled run's `always()`
+        main has a group of its own and no newer push cancels it (only the self-hosted
+        shards' watchdog can, below). A cancelled run's `always()`
         jobs still run, on the superseded head: `td-test-ids` and `mutation` fail unless the
         jobs they need had already finished (then they check them as usual), and `ci` fails.
       - **A retarget starts no run either** (GitHub sends it as `edited`). The head keeps

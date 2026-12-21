@@ -319,6 +319,10 @@ jobs:
   # no token, an offline or busy runner) is the hosted matrix, as before. The token is a
   # GitHub App's, with only the organisation permission "Self-hosted runners: read".
   runner-guard:
+    # A push only: a pull request's own copy of this workflow can't reach the App key or
+    # the runner. The environment holds the key and allows `main` alone (SPEC §7.9).
+    if: github.event_name == 'push'
+    environment: runner-probe
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -331,7 +335,6 @@ jobs:
           persist-credentials: false
       - name: Token for the runner list
         id: app
-        if: github.event_name == 'push'
         continue-on-error: true  # no secret (a fork, Dependabot) or no App: the hosted matrix
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
         with:
@@ -414,7 +417,8 @@ jobs:
       && needs.mutation-plan.outputs.shards != '[]'
       && !(needs.runner-guard.result == 'success'
       && needs.runner-guard.outputs.target == 'self-hosted'
-      && needs.runner-guard.outputs.attempt == format('{0}', github.run_attempt))
+      && needs.runner-guard.outputs.attempt == format('{0}', github.run_attempt)
+      && github.event_name == 'push')
     strategy:
       fail-fast: false
       matrix:
@@ -506,6 +510,7 @@ jobs:
       && needs.mutation-plan.outputs.shards != '[]'
       && needs.runner-guard.outputs.target == 'self-hosted'
       && needs.runner-guard.outputs.attempt == format('{0}', github.run_attempt)
+      && github.event_name == 'push'
     runs-on: ${{ fromJSON(needs.runner-guard.outputs.runs-on) }}
     timeout-minutes: 45
     steps:
@@ -581,7 +586,7 @@ jobs:
         timeout-minutes: 2
         with:
           name: mutation-survivors-selfhosted
-          path: ${{ runner.temp }}/survivors
+          path: ${{ runner.temp }}/survivors/survivors-*.json  # not a .part
           overwrite: true  # a rerun uploads under the same run id
           if-no-files-found: ignore
           retention-days: 7
@@ -596,6 +601,7 @@ jobs:
       && needs.mutation-plan.outputs.shards != '[]'
       && needs.runner-guard.outputs.target == 'self-hosted'
       && needs.runner-guard.outputs.attempt == format('{0}', github.run_attempt)
+      && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

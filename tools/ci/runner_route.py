@@ -247,8 +247,9 @@ def watch(
     if not queued:
         print("::warning::the watchdog could not see the job's state; it cancels nothing")
         return 0
-    print(f"::error::{job} was not picked up within {wait} s; cancelling the run. Re-run it:")
-    print("::error::the guard sends it to the hosted runners when the self-hosted one is gone.")
+    print(f"::error::{job} was not picked up within {wait} s; cancelling the run.")
+    print("::error::Use 'Re-run all jobs': the guard then looks again, and sends the shards to")
+    print("::error::the hosted runners while the self-hosted one is gone or busy.")
     stop()
     return 1
 
