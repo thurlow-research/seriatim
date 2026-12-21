@@ -351,6 +351,22 @@ def test_state_survives_an_emptied_lock_directory(tmp_path, sdir):
 
 
 @pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs a non-root caller on POSIX")
+@pytest.mark.parametrize("existing", [False, True])
+def test_init_state_checks_the_parent_chain_before_it_creates_anything(tmp_path, existing):
+    """Production mode judges the parents first: pytest's temporary directories sit under
+    the caller's own, which is not root's (#260 F12-B)."""
+    d = tmp_path / "new"
+    if existing:
+        d.mkdir(mode=0o700)
+    result = state.init_state(d, test_mode=False)
+    assert result.outcome == "failed"
+    assert "would refuse" in result.detail
+    assert not (d / state.FILE_NAME).exists()
+    assert d.exists() is existing
+
+
+@pytest.mark.td("AS13")
 def test_init_state_creates_an_online_state(tmp_path):
     d = tmp_path / "new"
     result = state.init_state(d, test_mode=True)

@@ -429,6 +429,18 @@ def check_ownership(
         return f"{directory} has group or other permission bits ({stat.filemode(st.st_mode)})"
     if test_mode:
         return None
+    return parents_problem(directory, lstat=lstat, realpath=realpath)
+
+
+def parents_problem(
+    directory: Path,
+    *,
+    lstat: Callable[[Path], os.stat_result] = os.lstat,
+    realpath: Callable[[str], str] = os.path.realpath,
+) -> str | None:
+    """None if every parent of `directory`, along its real path, is root's and not group or
+    other writable (a sticky bit excepted), else what is wrong. `directory` itself need not
+    exist: `init_state` runs this before it creates anything (#260 F12-B)."""
     real = Path(realpath(str(directory.parent)))
     for parent in (real, *real.parents):
         st = lstat(parent)
@@ -629,6 +641,15 @@ def init_state(
     On POSIX it then runs the startup's ownership check, so it never reports success on a
     directory the sidecar would refuse. It is an install step: run it while the sidecar is
     stopped, since a write the sidecar makes between its check and its write is replaced."""
+    if platform != "win32" and not test_mode:
+        # Judge the parent chain before anything is created, so an invalid installation
+        # leaves no online state behind for a rerun to inherit (#260 F12-B).
+        try:
+            parent_problem = parents_problem(directory)
+        except OSError as e:
+            parent_problem = f"cannot check {directory}: {e}"
+        if parent_problem:
+            return InitResult("failed", f"the sidecar would refuse it: {parent_problem}")
     result = _init_state(directory, fs=fs, platform=platform)
     if result.outcome in ("created", "already") and platform != "win32":
         try:
