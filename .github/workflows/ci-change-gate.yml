@@ -1,0 +1,42 @@
+# CI change gate (#469). Fails a pull request into main that changes `.github/` or `tools/ci/`,
+# so a change to the CI definition reaches main, where the self-hosted host runner runs it,
+# only after an explicit maintainer review and ruleset bypass. Required on main as
+# `ci-change-gate`.
+#
+# pull_request_target runs this file, and the script it checks out, from main (GITHUB_SHA),
+# never from the pull request, so a pull request can't edit the gate to pass. The pull
+# request is read only through the REST API (pull-requests: read): its file list, and the trees
+# of its test-merge commit against its base; it is never checked out and none of its code runs. Event values reach steps only through env:, never
+# inside run:.
+name: ci-change-gate
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  ci-change-gate:
+    name: ci-change-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the gate from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: List the changed files and fail on a CI change
+        env:
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tools/ci/ci_change_gate.py
