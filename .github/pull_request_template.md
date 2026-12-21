@@ -29,4 +29,4 @@ TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>
 
 ## Review
 
-<!-- Every real finding fixed and listed; every rejected one given with its reason (TD §8.7). -->
+<!-- Every blocking finding this PR introduces fixed and listed, as ADR-001 §10.1 scopes it (https://github.com/thurlow-research/seriatim/blob/main/docs/adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start); each non-blocking finding left unfixed (the overseer files its follow-up and links it in its approval note or on the thread, so the author need not supply the link); every rejected one given with its reason. -->

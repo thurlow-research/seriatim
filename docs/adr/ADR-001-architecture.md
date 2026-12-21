@@ -793,8 +793,10 @@ The evidence is in [EVALUATION.md](../EVALUATION.md). In short:
   changes never sit in the implementation PR.
 - **Gates.** CI is green, which includes coverage, mutation and the PPE. The PR quotes the
   coverage and mutation numbers.
-- **Review and approval.** An independent reviewer reviews the slice, every real finding is
-  fixed, and the maintainer approves.
+- **Review and approval.** An independent reviewer reviews the slice, and the maintainer
+  approves. Findings are handled as [§10.1](#101-finding-severity-follow-ups-and-the-slice-start) says.
+- **Slice start.** Before a slice's first issue (usually its TD PR), run the start-of-slice
+  steps in [§10.1](#101-finding-severity-follow-ups-and-the-slice-start).
 - **Order.** Each slice leaves `main` releasable. A sidecar is useful on its own (S1 to S6)
   before the gateway exists (S7 to S10).
 
@@ -826,6 +828,89 @@ The evidence is in [EVALUATION.md](../EVALUATION.md). In short:
 | **Interim deploy** (now, a small PR after this one) | `.github/workflows/deploy.yml`, `.github/workflows/promotion-source.yml` and `deploy/promote-ppe.py` (SPEC §7.8): the promotion flow; the source rules (`ppe` only from `promote/ppe-*` built from a branch of this repository, `prod` from `main` only, never a fork); the `.github/`-equals-`main` rule; the merge-commit, tree, base and pull-request lookup checks (with retry); the clean wipe of the PPE project; a no-op deploy step until there is a service; the settings in §7.9 | each fail-closed check shown on a deliberate bad pull request or push, recorded in the PR; a wipe that leaves another project's containers and volumes untouched | none |
 | **S12** Release candidate 0.1.0-rc.1 | operator guide, supported Ollama versions, changelog; the first rc, `v0.1.0-rc.1`, through `release.yml` (`v0.1.0` follows in the release-follower slice, once the rc has passed PPE) | a full PPE run in CI, plus each node's local-only output; checksum and attestation verified by the installers | none |
 | **Release follower** (right after S12) | `deploy/` follower for the sidecar (Windows, macOS) and the gateway container (SPEC §7.7, REQ-69): channel polling, verification, side-by-side install, health and local-only checks, automatic rollback with the failed version held; PPE on the pre-release channel; ends with the maintainer publishing `v0.1.0` once the PPE follower has run the rc; retires the interim deployment host by host | verification failures, a failed health check rolling back, a held failed version, downgrade refused, GitHub unavailable (T18–T20) | its own TD |
+
+
+### 10.1 Finding severity, follow-ups and the slice start
+
+This is the one place the rule is written. Other documents link here and do not copy it.
+The maintainer decided it on 2026-12-19 (#381).
+
+**Severity.** The reviewer gives every finding a severity, applying the floor below.
+Severity says how urgent a finding is. Whether it blocks the PR under review is a separate
+question, answered by the disposition rules after the table.
+
+| Severity | Urgency |
+|---|---|
+| **High or critical** | Fixed as soon as possible, and never parked. A follow-up at this severity is active (`needs-ai`, with `priority:high` or `priority:critical`) and goes ahead of other work. |
+| **Medium** | Bucketed: a follow-up with `parked` and `priority:medium`, for the fix pass at the start of the next slice. |
+| **Low** | Backlog: a follow-up with `parked` and `priority:low`. |
+
+**Severity floor.** A finding that can fail in the unsafe direction is never low. Rate it
+at least medium, and high when the unsafe outcome is likely or serious. Judge the
+direction by what the wrong signal lets someone do, not by its colour or name. Examples: a
+gate or check that passes when it should fail; reporting a GPU as free or released when it
+is not (in S4c a false `red` is the unsafe direction, because `red` means the GPU may be
+handed over); losing or destroying data; exposing a secret or an endpoint; silently
+dropping work.
+
+**Disposition: what blocks the PR under review.** The overseer's review policy (rules 5 and
+6) decides this, not the severity alone:
+- **A defect the PR introduces** (it is in the diff, or the diff caused it), verified:
+  - Rounds 1 to 5: it goes back to the author at any severity.
+  - Round 6 and later, it blocks only if it is a **confirmed high or critical**. A high is
+    confirmed when a second model (agy) rates it critical or high. It also blocks when
+    the check is unavailable (a verified high blocks, as in rounds 1 to 5), or when the
+    second model calls it "not a defect" and the reviewer's recheck upholds it as a high.
+  - If the second model rates a high as medium or low, or the recheck upholds the finding
+    only below high, it does not block: it is a follow-up at the severity that stands,
+    with the floor applied. An unsafe-direction defect rated medium can therefore be
+    deferred, but never rated low.
+  - Anything else the PR introduces, at medium or low in any round after the fifth, is a
+    follow-up.
+- **A defect already in `main`** is never fixed in this PR. It becomes a follow-up at its
+  own severity, and a high or critical one is picked up at once as its own work.
+- **Any finding that does not block** is filed as a follow-up at its severity and does not
+  cause another push.
+
+**Who files follow-ups.** The overseer does, before it approves. It files the issue with
+`needs-ai`, `follow-up`, the `priority:` label and, for medium and low, `parked`, and a
+one-line reason for the severity. It reuses an issue that
+describes the same defect found in the same PR under review, open or closed (a low closed
+at the end of a deliverable counts): it comments there instead of filing a second one. An
+issue from an earlier PR is never reused. A recurrence in a later PR gets a new open
+follow-up that links the older issue, so it stays in the queue.
+The overseer links the issue in the approval note, which is the place for a finding with
+no review thread (a pre-existing defect in a file outside the diff, or a new finding
+deferred after round five). Where a finding does have a review thread, it also replies
+there with the link and resolves the thread. The author does not file the same finding
+again, so an auto-merging PR cannot approve without its follow-ups recorded, and none is
+duplicated.
+
+**At the end of a slice and the start of the next**, in this order:
+1. **The outgoing slice's closing issue**, which comes before bucketed and backlog work.
+2. **Pattern check over the lows.** A pattern is three or more lows in one module, or lows
+   that share a root cause. Each pattern becomes one issue labelled `needs-ai`,
+   `follow-up`, `priority:medium` and `parked`, which links the lows and closes them as
+   duplicates. It is made before the batch list below is frozen, so it is in this pass.
+3. **Fix pass over the bucketed mediums,** including any new pattern medium. Freeze the
+   batch list, then work it. The pass is time-boxed to at most one working day.
+   Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
+   same PR where time allows. Anything left over waits for the next slice's pass.
+   The pass's own PRs are reviewed under the disposition rules above, like any other PR:
+   a verified defect a fix-pass PR introduces blocks that PR when those rules say so, at
+   any severity in rounds 1 to 5. A finding that does not block is filed as a follow-up: a
+   new medium carries forward to the next pass, a new low stays in the backlog (for pattern
+   triage or release cleanup), a high or critical goes to the urgent queue, and the batch
+   list does not change.
+4. **The incoming slice's first issue** (usually its TD PR), only after the pass.
+
+**At release** (the end of each deliverable, D1 to D4), close every low that is still open
+and was created before the deliverable's last slice closed, as not planned, with a one-line
+reason. Record that cutoff time in the closing comment: a low filed after it stays in the
+backlog for the next deliverable.
+
+**Log** each disposition with its reason, so the pattern check can see that no unsafe
+finding was parked as low.
 
 ---
 
