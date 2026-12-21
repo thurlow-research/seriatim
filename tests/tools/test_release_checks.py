@@ -219,6 +219,27 @@ def test_unresolvable_refs_fail_closed(repo, tag, sha_key, main_ref, why):
         rc.check_reachable(rc.parse_tag(tag), shas[sha_key], main_ref, r)
 
 
+@needs_git
+def test_the_checkout_must_be_the_tagged_commit(repo):
+    """#264 F34-A: a same-version descendant of the tagged commit is not what the tag names."""
+    r, shas = repo
+    rc.check_checkout(shas["on_main"], r)  # HEAD is on main's tip
+    with pytest.raises(rc.CheckFailed, match="the checkout is .* but this run builds"):
+        rc.check_checkout(shas["first"], r)
+
+
+@needs_git
+def test_cli_source_rejects_a_different_checkout(repo, tmp_path, monkeypatch, capsys):
+    r, shas = repo
+    init = tmp_path / "init.py"
+    init.write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    monkeypatch.chdir(r)
+    argv = ["source", "--ref", "refs/tags/v1.0.1", "--sha", shas["first"]]
+    argv += ["--main-ref", "refs/heads/main", "--init", str(init)]
+    assert rc.main(argv) == 1  # v1.0.1 names `first`, but HEAD is main's tip
+    assert "the checkout is" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("sha", ["", "abc", "A" * 40, "g" * 40, "0" * 39, "0" * 41])
 def test_sha_must_be_a_full_sha(sha):
     with pytest.raises(rc.CheckFailed, match="full commit SHA"):
@@ -243,19 +264,23 @@ def test_a_merge_base_error_fails_closed(repo, monkeypatch):
 # --- the built distributions ----------------------------------------------------------------
 
 
-def make_wheel(dist: Path, name: str, member: str, version: str | None) -> Path:
+def make_wheel(
+    dist: Path, name: str, member: str, version: str | None, dist_name: str = "seriatim-node"
+) -> Path:
     p = dist / name
     with zipfile.ZipFile(p, "w") as zf:
-        meta = "Metadata-Version: 2.4\nName: seriatim-node\n"
+        meta = f"Metadata-Version: 2.4\nName: {dist_name}\n"
         if version is not None:
             meta += f"Version: {version}\n"
         zf.writestr(member, meta + "\nlong description\nVersion: 6.6.6\n")
     return p
 
 
-def make_sdist(dist: Path, name: str, member: str, version: str) -> Path:
+def make_sdist(
+    dist: Path, name: str, member: str, version: str, dist_name: str = "seriatim-node"
+) -> Path:
     p = dist / name
-    data = f"Metadata-Version: 2.4\nName: seriatim-node\nVersion: {version}\n".encode()
+    data = f"Metadata-Version: 2.4\nName: {dist_name}\nVersion: {version}\n".encode()
     with tarfile.open(p, "w:gz") as tf:
         info = tarfile.TarInfo(member)
         info.size = len(data)
@@ -327,6 +352,35 @@ def test_metadata_must_carry_the_version(tmp_path):
     make_wheel(dist, whl.name, "seriatim_node-0.0.1rc1.dist-info/METADATA", None)
     with pytest.raises(rc.CheckFailed, match="has no Version"):
         rc.check_dist(TAG, dist)
+
+
+@pytest.mark.parametrize("which", ["wheel", "sdist"])
+def test_metadata_for_another_distribution_fails(tmp_path, which):
+    """#264 F34-B: right file names and version, metadata Name of a different distribution."""
+    dist = good_dist(tmp_path)
+    if which == "wheel":
+        name = "seriatim_node-0.0.1rc1-py3-none-any.whl"
+        member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
+        make_wheel(dist, name, member, "0.0.1rc1", dist_name="other-project")
+    else:
+        name = "seriatim_node-0.0.1rc1.tar.gz"
+        make_sdist(dist, name, "seriatim_node-0.0.1rc1/PKG-INFO", "0.0.1rc1", "other-project")
+    with pytest.raises(rc.CheckFailed, match="is for distribution 'other-project'"):
+        rc.check_dist(TAG, dist)
+
+
+@pytest.mark.parametrize("spelling", ["seriatim_node", "Seriatim.Node", "SERIATIM-NODE"])
+def test_a_normalized_equal_distribution_name_passes(tmp_path, spelling):
+    dist = good_dist(tmp_path)
+    name = "seriatim_node-0.0.1rc1-py3-none-any.whl"
+    member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
+    make_wheel(dist, name, member, "0.0.1rc1", dist_name=spelling)
+    assert len(rc.check_dist(TAG, dist)) == 2
+
+
+def test_metadata_without_a_name_fails(tmp_path):
+    with pytest.raises(rc.CheckFailed, match="is for distribution None"):
+        rc.metadata_version(b"Version: 1.0.0\n", "x")
 
 
 def test_sdist_metadata_mismatch_fails(tmp_path):
@@ -587,9 +641,83 @@ def test_release_workflow_shape():
     (check,) = [i for i, r in enumerate(runs) if "release_checks.py build-constraints" in r]
     assert check < build
     names = [s.get("name", s.get("uses", "")) for s in publish["steps"]]
-    order = [i for i, n in enumerate(names) if n.startswith(("actions/attest", "Create", "Upload"))]
-    assert order == sorted(order) and len(order) == 3
-    assert names.index("Publish it") > max(order)
+    assert publish_order_violation(names) is None
+
+
+def publish_order_violation(names: list[str]) -> str | None:
+    """Why the publish steps are out of order: attest, create, upload, publish (#264 F55-A)."""
+    wanted = ["actions/attest", "Create", "Upload", "Publish it"]
+    at = []
+    for prefix in wanted:
+        hits = [i for i, n in enumerate(names) if n.startswith(prefix)]
+        if len(hits) != 1:
+            return f"expected one step starting {prefix!r}, found {len(hits)}"
+        at.append(hits[0])
+    if at != sorted(at):
+        return f"publish steps are out of order: {at}"
+    return None
+
+
+def test_publish_order_check_rejects_swapped_steps():
+    ok = ["download", "check", "actions/attest@x", "Create a draft", "Upload all", "Publish it"]
+    assert publish_order_violation(ok) is None
+    swapped = ["check", "actions/attest@x", "Upload all", "Create a draft", "Publish it"]
+    assert "out of order" in publish_order_violation(swapped)
+    assert "out of order" in publish_order_violation(
+        ["Create a draft", "actions/attest@x", "Upload all", "Publish it"]
+    )
+    assert "found 0" in publish_order_violation(["actions/attest@x", "Create", "Upload"])
+
+
+def asset_check_script() -> str:
+    yaml = pytest.importorskip("yaml")
+    wf = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    (step,) = [
+        s for s in wf["jobs"]["publish"]["steps"] if s.get("name", "").startswith("The assets")
+    ]
+    return step["run"]
+
+
+def run_asset_check(assets: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", asset_check_script()],
+        cwd=assets,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def assets(tmp_path):
+    d = good_dist(tmp_path)
+    (d / "SHA256SUMS").write_text(rc.sha256sums(rc.check_dist(TAG, d)), encoding="utf-8")
+    return d
+
+
+@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
+def test_assets_exactly_matching_sha256sums_pass(assets):
+    r = run_asset_check(assets)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
+@pytest.mark.parametrize("extra", ["notes.txt", ".hidden", "sub"])
+def test_an_asset_absent_from_sha256sums_stops_the_publish(assets, extra):
+    """#264 F25-A: attest and upload take assets/*, so an unlisted file must stop the job."""
+    if extra == "sub":
+        (assets / extra).mkdir()
+    else:
+        (assets / extra).write_text("x")
+    r = run_asset_check(assets)
+    assert r.returncode == 1
+    assert "::error::assets are" in r.stdout
+
+
+@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="needs coreutils")
+def test_a_listed_asset_that_is_missing_stops_the_publish(assets):
+    (assets / "seriatim_node-0.0.1rc1.tar.gz").unlink()
+    assert run_asset_check(assets).returncode == 1
 
 
 def test_script_runs_isolated_and_fails_closed():

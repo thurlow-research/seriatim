@@ -2545,7 +2545,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     in `node/seriatim_node/__init__.py`, bumped by a normal pull request before the tag is
     pushed. The build fails unless it, and the built wheel's and sdist's names and metadata,
     are the tag's version: `X.Y.Z`, or the PEP 440 form `X.Y.ZrcN` for an rc. Nothing is
-    rewritten at build time.
+    rewritten at build time. The build also fails unless the checkout's `HEAD` is the commit
+    the tag names, and unless both archives' metadata name the distribution `seriatim-node`.
   - **What it builds:** the sdist and wheels, and from S10 the gateway container image.
   - **The build backend is hash-pinned.** `uv build` runs with `--build-constraints
     node/build-constraints.txt --require-hashes`, so the build backend and each of its
@@ -2607,7 +2608,10 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
       design work, because GHCR documents publishing from Actions only with `GITHUB_TOKEN`
       or a personal access token.
     - **Publishing order,** because immutable releases can't take assets once published:
-      `release.yml` attests every asset and the checksum list, creates the release as a
+      `release.yml` first checks that the downloaded assets are exactly the files
+      `SHA256SUMS` lists plus `SHA256SUMS` itself, each matching its checksum (an unlisted
+      file stops the job before anything is attested or uploaded). It then attests every
+      asset and the checksum list, creates the release as a
       draft, uploads them, and only then publishes it (as a pre-release for an rc), then
       checks that it is published on the right channel with every asset. If a step fails
       after the draft exists, the run stops there; the maintainer deletes the draft and
