@@ -175,7 +175,11 @@ def run_reports(
         counts = counts_dir / f"shard-{index}.json"
         out = out_dir / f"survivors-{index}.json"
         cmd = report_command(index, plan_file.resolve(), counts.resolve(), out.resolve(), job_end)
-        rc = runner(cmd, workspace(work_dir, index), log)
+        try:
+            rc = runner(cmd, workspace(work_dir, index), log)
+        except OSError as exc:  # a process that did not start is this shard's failure only
+            print(f"::warning::the survivor report of shard {index} did not start ({exc})")
+            return
         if rc:
             print(f"::warning::the survivor report of shard {index} failed (exit {rc})")
         show(log, f"survivors {index}", rc)

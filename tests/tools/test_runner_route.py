@@ -577,6 +577,26 @@ def test_each_path_reads_its_own_artifact_and_the_names_do_not_overlap() -> None
     assert not fnmatch.fnmatch(uploads[0], "mutation-shard-*")
 
 
+def test_the_survivor_report_reads_only_the_selected_routes_artifact() -> None:
+    import fnmatch
+
+    steps = [
+        st
+        for st in JOBS["mutation-report"]["steps"]
+        if "survivors" in str(st.get("with", {}).get("pattern", st.get("with", {}).get("name")))
+        and st["with"].get("path", "").endswith("/survivors")
+    ]
+    by_route = {st["with"].get("pattern") or st["with"].get("name"): st for st in steps}
+    assert set(by_route) == {"mutation-survivors-[0-9]*", "mutation-survivors-selfhosted"}
+    # a rerun that left both routes' artifacts in the run: each pattern keeps to its own
+    assert not fnmatch.fnmatch("mutation-survivors-selfhosted", "mutation-survivors-[0-9]*")
+    assert fnmatch.fnmatch("mutation-survivors-3", "mutation-survivors-[0-9]*")
+    assert "needs.mutation-shard.result" in by_route["mutation-survivors-[0-9]*"]["if"]
+    assert (
+        "needs.mutation-shard-selfhosted.result" in by_route["mutation-survivors-selfhosted"]["if"]
+    )
+
+
 def test_the_guard_asks_for_a_token_on_a_push_only_and_for_the_one_permission() -> None:
     steps = {st.get("id"): st for st in JOBS["runner-guard"]["steps"]}
     assert "if" not in steps["app"]  # the whole job is push-only, below

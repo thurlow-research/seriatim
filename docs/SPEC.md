@@ -3855,14 +3855,21 @@ command output, and never just says "tests pass".
   (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
-  **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
+  **Mutation's own jobs** (#239, #458). `mutation-plan` and the shard jobs feed
   `mutation`; `ci` doesn't list them, because `mutation` always runs and fails unless
-  `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
-  no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
+  `mutation-plan` succeeded and exactly one route's shards succeeded. There are two valid
+  routes for a plan with shards: the `mutation-shard` matrix on hosted runners (the self-hosted
+  job skipped), or, for a push to `main` by an operator when the runner is online and idle
+  (§7.9), the one `mutation-shard-selfhosted` job (the matrix skipped). Each route's counts
+  are an artifact of its own and are read only when that route succeeded. The one exception:
+  a plan with no mutants starts no shards, so both jobs are skipped and `mutation` passes with
   its notice.
 
   **The survivor report** (#324, report only). Each shard's score step writes its counts and
-  they are uploaded first, under the job's own 60 minutes as before. The shard then reads the
+  they are uploaded first, under the job's own 60 minutes as before (the self-hosted job runs
+  all shards and has a 45-minute budget for the job; it writes the counts and the reports in the
+  same way, as the artifacts `mutation-shards-selfhosted` and `mutation-survivors-selfhosted`,
+  and `mutation-report` reads only the selected route's survivor artifact). The shard then reads the
   clock: it keeps 5 minutes back for the upload and the job's closing steps and gives the
   report step what is left, at most 4 minutes, as its timeout; with less than a minute left
   the report and its upload are skipped. The report step lists and classifies the shard's

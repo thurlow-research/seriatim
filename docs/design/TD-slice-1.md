@@ -1869,11 +1869,15 @@ A log line, one per request:
           **Phase-1 verification (#458), by a maintainer, with the triggers this workflow
           has (a push to `main`, and "Re-run all jobs"; it has no dispatch):**
           1. Merge a commit that changes production Python, so the plan has shards, with the
-             runner idle. The guard answers `self-hosted`. Record the score and the killed,
-             timeout and survived counts from the merge job's summary.
+             runner idle. The guard answers `self-hosted`. The `mutation` job prints only the
+             aggregate score and denominator, so take the counts from the artifact: download
+             `mutation-shards-selfhosted` (one `shard-<k>.json` per shard) and record each
+             shard's killed, timeout and survived counts **before** the rerun.
           2. On that same SHA, take the runner offline (or keep it busy) and use "Re-run all
              jobs". The guard answers `hosted` and the matrix runs: this is the offline
-             fallback. Record the same counts.
+             fallback. Download the `mutation-shard-<k>` artifacts of the rerun and record
+             the same counts. The first attempt's `mutation-shards-selfhosted` artifact stays
+             in the run under its own name.
           3. Compare the two sets of counts, not the aggregate alone. A difference in timeout
              or survived counts that leaves the score on the same side of 75 % is noted on
              #458; a score difference is a finding for the self-hosted path's limits.

@@ -691,9 +691,16 @@ jobs:
           name: mutation-shards-selfhosted
           path: ${{ runner.temp }}/shards
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: needs.mutation-shard.result == 'success'
         continue-on-error: true
         with:
-          pattern: mutation-survivors-*
+          pattern: mutation-survivors-[0-9]*  # numbered: not the self-hosted route's artifact
+          path: ${{ runner.temp }}/survivors  # apart from the counts (F2)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: needs.mutation-shard-selfhosted.result == 'success'
+        continue-on-error: true
+        with:
+          name: mutation-survivors-selfhosted
           path: ${{ runner.temp }}/survivors  # apart from the counts (F2)
       - name: Survivors by class (report only)
         env:

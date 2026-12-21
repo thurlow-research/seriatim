@@ -197,6 +197,31 @@ def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_jo
     assert out.count("::warning::") == 1 and "(exit 5)" in out
 
 
+def test_a_report_process_that_does_not_start_is_that_shards_warning_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    counts = tmp_path / "counts"
+    counts.mkdir()
+    seen: list[str] = []
+
+    def runner(cmd: Any, cwd: Any, log: Any) -> Any:
+        shard = cmd[cmd.index("--shard-report") + 1]
+        if shard == "1":
+            raise OSError("cannot start")
+        seen.append(shard)
+        return 0
+
+    rc = pool.run_reports(
+        plan_file(tmp_path, 3), counts, tmp_path / "r", tmp_path / "w", 2, 1.0, runner
+    )
+    assert rc == 0
+    assert sorted(seen) == ["0", "2"]
+    out = capsys.readouterr().out
+    flagged = [ln for ln in out.splitlines() if ln.startswith("::warning::")]
+    assert len(flagged) == 1
+    assert "shard 1" in flagged[0]
+
+
 def test_main_runs_the_two_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, Any]] = []
 
