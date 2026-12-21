@@ -881,10 +881,10 @@ an auto-merging PR cannot approve without its follow-ups recorded, and none is d
 
 **At the end of a slice and the start of the next**, in this order:
 1. **The outgoing slice's closing issue**, which comes before bucketed and backlog work.
-2. **Pattern check over the lows.** Look for lows that share a module or a root cause. A
-   pattern of related lows becomes one medium (`parked`, `priority:medium`), which links
-   the lows and closes them as duplicates. It is made before the batch list below is
-   frozen, so it is in this pass.
+2. **Pattern check over the lows.** A pattern is three or more lows in one module, or lows
+   that share a root cause. Each pattern becomes one issue labelled `needs-ai`,
+   `follow-up`, `priority:medium` and `parked`, which links the lows and closes them as
+   duplicates. It is made before the batch list below is frozen, so it is in this pass.
 3. **Fix pass over the bucketed mediums,** including any new pattern medium. Freeze the
    batch list, then work it. The pass is time-boxed to at most one working day.
    Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
@@ -892,12 +892,15 @@ an auto-merging PR cannot approve without its follow-ups recorded, and none is d
    The pass's own PRs are reviewed under the disposition rules above, like any other PR:
    a verified defect a fix-pass PR introduces blocks that PR when those rules say so, at
    any severity in rounds 1 to 5. A finding that does not block is filed as a follow-up: a
-   new medium or low waits for the next pass, a high or critical goes to the urgent queue,
-   and the batch list does not change.
+   new medium carries forward to the next pass, a new low stays in the backlog (for pattern
+   triage or release cleanup), a high or critical goes to the urgent queue, and the batch
+   list does not change.
 4. **The incoming slice's first issue** (usually its TD PR), only after the pass.
 
 **At release** (the end of each deliverable, D1 to D4), close every low that is still open
-as not planned, with a one-line reason.
+and was created before the deliverable's last slice closed, as not planned, with a one-line
+reason. Record that cutoff time in the closing comment: a low filed after it stays in the
+backlog for the next deliverable.
 
 **Log** each disposition with its reason, so the pattern check can see that no unsafe
 finding was parked as low.

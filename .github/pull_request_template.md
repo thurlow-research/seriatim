@@ -29,4 +29,4 @@ TD-ENFORCEMENT-OFF: TD-slice-<N> - <reason>
 
 ## Review
 
-<!-- Every verified finding this PR introduces fixed and listed, as ADR-001 §10.1 scopes it (https://github.com/thurlow-research/seriatim/blob/main/docs/adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start); each non-blocking finding linked to the follow-up the overseer filed; every rejected one given with its reason. -->
+<!-- Every blocking finding this PR introduces fixed and listed, as ADR-001 §10.1 scopes it (https://github.com/thurlow-research/seriatim/blob/main/docs/adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start); each non-blocking finding left unfixed and linked to the follow-up the overseer filed; every rejected one given with its reason. -->
