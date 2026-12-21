@@ -110,13 +110,17 @@ def report_command(
 _SHOW_LOCK = threading.Lock()
 
 
-def show(log: Path, title: str, rc: int) -> None:
-    """Print one shard's log as one group: workers call this at once, and groups don't nest."""
+def show(log: Path, title: str, rc: int, notes: tuple[str, ...] = ()) -> None:
+    """Print one shard's log as one group: workers call this at once, and groups don't nest.
+    The worker's own annotations (`notes`) go inside its group, so a failure is never
+    attached to another shard's group (#458 F3)."""
     body = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     with _SHOW_LOCK:
         if body and not body.endswith("\n"):  # a cut-off last line must not swallow the marker
             body += "\n"
         sys.stdout.write(f"::group::{title} (exit {rc})\n{body}")
+        for note in notes:
+            sys.stdout.write(f"{note}\n")
         sys.stdout.write("::endgroup::\n")
         sys.stdout.flush()
 
@@ -137,6 +141,7 @@ def run_shards(
     def one(index: int) -> int:
         log = work_dir / f"shard-{index}.log"
         out = out_dir / f"shard-{index}.json"
+        notes: list[str] = []
         try:
             rc = create_workspace(source, work_dir, index, runner)
             if rc == 0:
@@ -146,12 +151,12 @@ def run_shards(
                     log,
                 )
         except OSError as exc:  # a process that did not start fails this shard, not the pool
-            print(f"::error::shard {index} could not start a process ({exc})")
+            notes.append(f"::error::shard {index} could not start a process ({exc})")
             rc = 1
         if rc == 0 and not out.is_file():
-            print(f"::error::shard {index} exited 0 but wrote no report")
+            notes.append(f"::error::shard {index} exited 0 but wrote no report")
             rc = 1
-        show(log, f"shard {index}", rc)
+        show(log, f"shard {index}", rc, tuple(notes))
         return rc
 
     with ThreadPoolExecutor(max_workers=active) as pool:
@@ -182,14 +187,16 @@ def run_reports(
         counts = counts_dir / f"shard-{index}.json"
         out = out_dir / f"survivors-{index}.json"
         cmd = report_command(index, plan_file.resolve(), counts.resolve(), out.resolve(), job_end)
+        notes: list[str] = []
         try:
             rc = runner(cmd, workspace(work_dir, index), log)
         except OSError as exc:  # a process that did not start is this shard's failure only
-            print(f"::warning::the survivor report of shard {index} did not start ({exc})")
-            return
-        if rc:
-            print(f"::warning::the survivor report of shard {index} failed (exit {rc})")
-        show(log, f"survivors {index}", rc)
+            rc = 1
+            notes.append(f"::warning::the survivor report of shard {index} did not start ({exc})")
+        else:
+            if rc:
+                notes.append(f"::warning::the survivor report of shard {index} failed (exit {rc})")
+        show(log, f"survivors {index}", rc, tuple(notes))
 
     with ThreadPoolExecutor(max_workers=workers_for(workers, n)) as pool:
         list(pool.map(one, range(n)))

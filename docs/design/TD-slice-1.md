@@ -1827,8 +1827,9 @@ A log line, one per request:
         (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
         hash, the run and the shard.
       - `mutation`, the gate's own check (the name `ci` needs, unchanged), runs with `if: always()`. It fails unless the plan
-        job succeeded and the shard job succeeded (or was skipped for a plan with no
-        shards). It also fails on a missing, duplicated, malformed or foreign report (another
+        job succeeded and, for a plan with shards, exactly one of the two shard routes
+        succeeded (the hosted `mutation-shard` matrix, or `mutation-shard-selfhosted`) and
+        the other was skipped; for a plan with no shards both shard jobs must be skipped. It also fails on a missing, duplicated, malformed or foreign report (another
         plan or run), on a shard whose counts don't cover its planned mutants, and on
         package totals that don't add up to the plan. It then scores each package's summed
         counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
@@ -2007,7 +2008,9 @@ A log line, one per request:
           skipped. The upload's limit is 2 minutes, so the optional steps end about 3
           minutes before the job's limit (the job's own clock starts a little before the first
           step's). They can hold the `mutation` job back by at most 6 minutes, never past the
-          route's limit (60 hosted, 45 self-hosted); the optional work ends by minute 55 or 40. The `mutation` job is as before the report (10
+          route's limit (60 hosted, 45 self-hosted). The report step's deadline is minute 55
+          (hosted) or minute 40 (self-hosted); the upload that follows it has its own
+          2 minutes, so it can still run until about minute 57 or 42. The `mutation` job is as before the report (10
           minutes, `--merge` with no report arguments). A separate job, `mutation-report`
           (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
           merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,

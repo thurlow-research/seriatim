@@ -157,6 +157,10 @@ def test_a_process_that_cannot_start_fails_that_shard_by_name_and_the_others_run
     out = capsys.readouterr().out
     assert rc == 1 and re.search(r"::error::shard 1\b.*start", out) and "[1]" in out
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["shard-0.json", "shard-2.json"]
+    out_lines = out.splitlines()
+    g1 = next(i for i, ln in enumerate(out_lines) if ln.startswith("::group::shard 1"))
+    inside = out_lines[g1 : out_lines.index("::endgroup::", g1)]
+    assert len([ln for ln in inside if ln.startswith("::error::shard 1 could not")]) == 1
 
 
 def test_a_failed_shard_fails_the_job_but_the_others_still_run(
@@ -247,6 +251,10 @@ def test_the_survivor_reports_run_in_the_shards_workspaces_and_never_fail_the_jo
         assert cmd[cmd.index("--counts-file") + 1] == str(counts / f"shard-{k}.json")
     out = capsys.readouterr().out
     assert out.count("::warning::") == 1 and "(exit 5)" in out
+    out_lines = out.splitlines()
+    g1 = next(i for i, ln in enumerate(out_lines) if ln.startswith("::group::survivors 1"))
+    inside = out_lines[g1 : out_lines.index("::endgroup::", g1)]
+    assert len([ln for ln in inside if ln.startswith("::warning::")]) == 1
 
 
 def test_a_report_process_that_does_not_start_is_that_shards_warning_only(
@@ -467,3 +475,64 @@ def test_the_group_is_closed_on_its_own_line_after_a_cut_off_last_line(
     assert lines[0].startswith("::group::shard 0") and lines[0].endswith("(exit 1)")
     assert lines[5] == "::endgroup::" and len(lines) == 6
     assert lines[4].startswith("::group::shard 1")
+
+
+def test_a_workers_annotations_stay_inside_its_own_group(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#458 F3: shard 1's error lands in shard 1's group, with shard 0's group held open."""
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"shards": [["a"], ["b"]]}))
+    paused = threading.Event()
+    release = threading.Event()
+    real_show = pool.show
+
+    def slow_show(log: Path, title: str, rc: int, notes: tuple[str, ...] = ()) -> None:
+        if title == "shard 0":
+            paused.set()
+            release.wait(5)
+        real_show(log, title, rc, notes)
+
+    def runner(cmd: list[str], cwd: Path, log: Path) -> int:
+        log.write_text("body\n")
+        if "--shard" in cmd and cmd[cmd.index("--shard") + 1] == "0":
+            Path(cmd[cmd.index("--out") + 1]).write_text("{}")
+        return 0  # shard 1 exits 0 and writes nothing
+
+    pool.show = slow_show  # type: ignore[assignment]
+    try:
+        t = threading.Thread(
+            target=pool.run_shards,
+            args=(plan, tmp_path / "out", tmp_path / "work", 2, tmp_path, runner),
+        )
+        t.start()
+        paused.wait(5)
+        release.set()
+        t.join()
+    finally:
+        pool.show = real_show  # type: ignore[assignment]
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index("::group::shard 1 (exit 1)")
+    end = lines.index("::endgroup::", start)
+    inside = lines[start + 1 : end]
+    assert len(inside) == 2
+    assert inside[1].startswith("::error::shard 1 exited 0")
+    g0 = next(i for i, ln in enumerate(lines) if ln.startswith("::group::shard 0"))
+    assert len(lines[g0 + 1 : lines.index("::endgroup::", g0)]) == 1
+
+
+def test_the_survivor_report_warning_is_inside_its_group(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"shards": [["a"]]}))
+    (tmp_path / "w").mkdir()
+
+    def runner(cmd: list[str], cwd: Path, log: Path) -> int:
+        log.write_text("body\n")
+        return 5
+
+    pool.run_reports(plan, tmp_path / "c", tmp_path / "o", tmp_path / "w", 1, 0.0, runner)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("::group::survivors 0") and lines[-1] == "::endgroup::"
+    assert lines[-2].startswith("::warning::") and "(exit 5)" in lines[-2]
