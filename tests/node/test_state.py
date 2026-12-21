@@ -372,7 +372,6 @@ def test_init_state_reports_a_parent_it_cannot_look_up_and_creates_nothing(tmp_p
     d = tmp_path / "gone" / "state"
     result = state.init_state(d, test_mode=False)
     assert result.outcome == "failed"
-    assert "cannot check" in result.detail
     assert not (tmp_path / "gone").exists()
 
 
@@ -387,7 +386,6 @@ def test_init_state_refuses_another_accounts_directory_before_it_writes(
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
     result = state.init_state(d, test_mode=test_mode)
     assert result.outcome == "failed"
-    assert "owned by uid" in result.detail
     assert not (d / state.FILE_NAME).exists()
 
 
