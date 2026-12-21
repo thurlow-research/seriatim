@@ -12,6 +12,16 @@ shards may share one. Each shard gets its own `git worktree` of the checked-out 
 its own locked environment, and runs exactly the command the hosted job runs. The reports are
 the ones the hosted shards write, so the merge job needs no change to read them.
 
+The runner's firewall gives a job no loopback, which the node tests need, so each shard and each
+survivor report runs under `engsys-loopback --` (#467): a private IPv4 and IPv6 loopback for that
+command alone, so the shards may reuse the same ports without meeting each other or the host.
+The wrapped command has no other network, so it runs on the environment `uv sync --locked` made:
+UV_NO_SYNC=1 and UV_OFFLINE=1 are in its environment, so the `uv run` calls that mutation.py makes
+itself, after it rewrites `pyproject.toml` (which would make uv rebuild the package and ask the
+package index), neither sync nor reach out. The worktree, the sync, the checkout and the artifact
+steps stay outside it. The listener needs ENGSYS_PRIVATE_LOOPBACK=true; `main` checks that the
+launcher is on the PATH.
+
 `shards` fails if any shard fails or leaves no report; the others still run. `reports` is the
 optional survivor report (#324): it never fails the job.
 """
@@ -21,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,6 +41,8 @@ from pathlib import Path
 
 MAX_WORKERS = 8
 MAX_CHILDREN = 64  # the most mutation.py accepts for MUTATION_MAX_CHILDREN
+LAUNCHER = "engsys-loopback"  # the runner toolkit's private-loopback launcher
+NO_NETWORK_ENV = ["UV_NO_SYNC=1", "UV_OFFLINE=1"]  # inherited by every nested `uv run`
 
 Runner = Callable[[list[str], Path, Path], int]
 
@@ -87,24 +100,34 @@ def create_workspace(source: Path, work_dir: Path, index: int, runner: Runner) -
     return rc or runner(["uv", "sync", "--locked"], path, log)
 
 
+def private_loopback(cmd: list[str]) -> list[str]:
+    """cmd under the launcher: its own loopback, and no network beyond it."""
+    return [LAUNCHER, "--", *cmd]
+
+
+def launcher_missing(which: Callable[[str], str | None] | None = None) -> bool:
+    return (which or shutil.which)(LAUNCHER) is None
+
+
 def shard_command(index: int, plan_file: Path, out: Path, children: int) -> list[str]:
     """The hosted job's command, with the CPUs split between the workers (MUTATION_MAX_CHILDREN,
     read by mutation.py): mutmut would start one test process per CPU in each of them."""
-    return [
-        "env", f"MUTATION_MAX_CHILDREN={children}",
-        "uv", "run", "--frozen", "python", "-I", "tools/ci/mutation.py",
+    return private_loopback([
+        "env", *NO_NETWORK_ENV, f"MUTATION_MAX_CHILDREN={children}",
+        "uv", "run", "--frozen", "--no-sync", "python", "-I", "tools/ci/mutation.py",
         "--shard", str(index), "--plan-file", str(plan_file), "--out", str(out),
-    ]  # fmt: skip
+    ])  # fmt: skip
 
 
 def report_command(
     index: int, plan_file: Path, counts: Path, out: Path, job_end: float
 ) -> list[str]:
-    return [
-        "uv", "run", "--frozen", "python", "-I", "tools/ci/mutation.py",
+    return private_loopback([
+        "env", *NO_NETWORK_ENV,
+        "uv", "run", "--frozen", "--no-sync", "python", "-I", "tools/ci/mutation.py",
         "--shard-report", str(index), "--plan-file", str(plan_file),
         "--counts-file", str(counts), "--out", str(out), "--job-end", str(job_end),
-    ]  # fmt: skip
+    ])  # fmt: skip
 
 
 _SHOW_LOCK = threading.Lock()
@@ -213,6 +236,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, required=True)
     ap.add_argument("--job-end", type=float)
     a = ap.parse_args(argv)
+    if a.mode == "reports" and (a.counts_dir is None or a.job_end is None):
+        print("::error::reports needs --counts-dir and --job-end")
+        return 2
+    if launcher_missing():
+        missing = (
+            f"{LAUNCHER} is not on the PATH: the runner's listener needs "
+            "ENGSYS_PRIVATE_LOOPBACK=true (the installer's --configure-loopback)"
+        )
+        if a.mode == "reports":  # report only: never the job's result
+            print(f"::warning::no survivor report: {missing}")
+            return 0
+        print(f"::error::{missing}")
+        return 1
     if a.mode == "shards":
         return run_shards(a.plan_file, a.out_dir, a.work_dir, a.workers, Path.cwd())
     if a.counts_dir is None or a.job_end is None:

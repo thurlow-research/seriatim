@@ -93,11 +93,14 @@ def test_every_shard_runs_in_a_workspace_of_its_own_and_their_reports_are_kept(
     adds = [c for c, _ in fake.calls if c[:5] == ["git", "-C", str(tmp_path), "worktree", "add"]]
     assert len(sync) == len(adds) == 4 and all("--locked" in c for c in sync)
     for cmd, _ in shard_calls(fake):  # the hosted job's command, in the same form
-        assert cmd[0] == "env" and cmd[1].startswith("MUTATION_MAX_CHILDREN=")
-        assert cmd[2:9] == [
+        assert cmd[:2] == [pool.LAUNCHER, "--"]  # the launcher, then the hosted job's command
+        assert cmd[2:5] == ["env", "UV_NO_SYNC=1", "UV_OFFLINE=1"]
+        assert cmd[5].startswith("MUTATION_MAX_CHILDREN=")
+        assert cmd[6:14] == [
             "uv",
             "run",
             "--frozen",
+            "--no-sync",
             "python",
             "-I",
             "tools/ci/mutation.py",
@@ -137,7 +140,7 @@ def test_the_active_shards_never_exceed_the_cpus(
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o2", tmp_path / "w2", 8, tmp_path, fake)
     assert limits == [1, 3] and fake.shards_peak <= 3
-    assert all(c[1] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
+    assert all(c[5] == "MUTATION_MAX_CHILDREN=1" for c, _ in shard_calls(fake))
 
 
 def test_a_process_that_cannot_start_fails_that_shard_by_name_and_the_others_run(
@@ -293,6 +296,7 @@ def test_main_runs_the_two_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         calls.append(("reports", a))
         return 0
 
+    monkeypatch.setattr(pool.shutil, "which", lambda name: "/bin/" + name)
     monkeypatch.setattr(pool, "run_shards", shards)
     monkeypatch.setattr(pool, "run_reports", reports)
     base = ["--plan-file", "p", "--out-dir", "o", "--work-dir", "w", "--workers", "2"]
@@ -353,12 +357,12 @@ def test_the_cpus_are_split_between_the_workers(
         plan = plan_file(tmp_path, shards)
         pool.run_shards(plan, tmp_path / "o", tmp_path / "w", workers, tmp_path, fake)
         for cmd, _ in shard_calls(fake):
-            assert cmd[1] == f"MUTATION_MAX_CHILDREN={children}"
+            assert cmd[5] == f"MUTATION_MAX_CHILDREN={children}"
     monkeypatch.setattr(pool, "available_cpus", lambda: 1)
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 8), tmp_path / "o", tmp_path / "w", 8, tmp_path, fake)
-    assert shard_calls(fake)[0][0][1] == "MUTATION_MAX_CHILDREN=1"  # never zero
+    assert shard_calls(fake)[0][0][5] == "MUTATION_MAX_CHILDREN=1"  # never zero
 
 
 def test_a_report_left_by_an_earlier_job_is_removed_before_the_shards_run(tmp_path: Path) -> None:
@@ -417,7 +421,7 @@ def test_the_child_count_never_exceeds_what_the_gate_accepts(
     fake = Fake()
     fake.gate = threading.Barrier(1)
     pool.run_shards(plan_file(tmp_path, 1), tmp_path / "o", tmp_path / "w", 1, tmp_path, fake)
-    value = shard_calls(fake)[0][0][1].split("=")[1]
+    value = shard_calls(fake)[0][0][5].split("=")[1]
     assert int(value) == pool.MAX_CHILDREN
     mutation = importlib.util.spec_from_file_location("m", ROOT / "tools/ci/mutation.py")
     assert mutation is not None and mutation.loader is not None
@@ -533,3 +537,102 @@ def test_the_survivor_report_warning_is_inside_its_group(
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith("::group::survivors 0") and lines[-1] == "::endgroup::"
     assert lines[-2].startswith("::warning::") and "(exit 5)" in lines[-2]
+
+
+def test_only_the_shard_and_report_commands_run_under_the_launcher(tmp_path: Path) -> None:
+    fake = Fake()
+    fake.gate = threading.Barrier(1)
+    plan = plan_file(tmp_path, 2)
+    pool.run_shards(plan, tmp_path / "o", tmp_path / "w", 2, tmp_path, fake)
+    for cmd, _ in fake.calls:
+        wrapped = cmd[:2] == [pool.LAUNCHER, "--"]
+        assert wrapped == ("--shard" in cmd)  # git and `uv sync` keep the regular network
+    assert any(c[:2] == ["uv", "sync"] for c, _ in fake.calls)
+    reports = pool.report_command(0, plan, tmp_path / "c.json", tmp_path / "s.json", 1.0)
+    assert reports[:2] == [pool.LAUNCHER, "--"] and "--shard-report" in reports
+
+
+def test_a_wrapped_command_needs_no_network_to_start(tmp_path: Path) -> None:
+    shard = pool.shard_command(0, tmp_path / "p.json", tmp_path / "o.json", 2)
+    report = pool.report_command(0, tmp_path / "p.json", tmp_path / "c", tmp_path / "s", 1.0)
+    for cmd in (shard, report):
+        assert "--frozen" in cmd and "--no-sync" in cmd  # no lock update, no sync, no download
+        assert "sync" not in cmd
+        # mutation.py runs `uv run` itself, after it rewrites pyproject.toml: those calls must
+        # not rebuild the package or ask the package index, so the environment says so
+        env_part = cmd[cmd.index("env") + 1 : cmd.index("uv")]
+        assert {"UV_NO_SYNC=1", "UV_OFFLINE=1"} <= set(env_part)
+
+
+def test_the_launcher_is_looked_up_on_the_path() -> None:
+    assert not pool.launcher_missing(lambda name: "/bin/" + name)
+    assert pool.launcher_missing(lambda name: None)
+    seen: list[str] = []
+
+    def look(name: str) -> str | None:
+        seen.append(name)
+        return None
+
+    pool.launcher_missing(look)
+    assert seen == [pool.LAUNCHER]
+
+
+def argv(tmp_path: Path, mode: str) -> list[str]:
+    base = ["--plan-file", str(plan_file(tmp_path, 1)), "--out-dir", str(tmp_path / "o")]
+    base += ["--work-dir", str(tmp_path / "w"), "--workers", "1"]
+    if mode == "reports":
+        base += ["--counts-dir", str(tmp_path / "c"), "--job-end", "1.0"]
+    return [mode, *base]
+
+
+def test_a_runner_without_the_launcher_fails_the_shards_before_any_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pool.shutil, "which", lambda name: None)
+    called: list[str] = []
+
+    def stub(*a: Any, **k: Any) -> int:
+        called.append("shards")
+        return 0
+
+    monkeypatch.setattr(pool, "run_shards", stub)
+    assert pool.main(argv(tmp_path, "shards")) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("::error::") and pool.LAUNCHER in out
+    assert "ENGSYS_PRIVATE_LOOPBACK" in out and called == []
+    assert not (tmp_path / "w").exists()  # nothing was created
+
+
+def test_a_runner_without_the_launcher_only_warns_for_the_survivor_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(pool.shutil, "which", lambda name: None)
+    called: list[str] = []
+
+    def stub(*a: Any, **k: Any) -> int:
+        called.append("reports")
+        return 0
+
+    monkeypatch.setattr(pool, "run_reports", stub)
+    assert pool.main(argv(tmp_path, "reports")) == 0  # report only: never the job's result
+    out = capsys.readouterr().out
+    assert out.startswith("::warning::") and pool.LAUNCHER in out and called == []
+
+
+def test_a_start_failure_of_the_launcher_itself_fails_that_shard(tmp_path: Path) -> None:
+    def runner(cmd: list[str], cwd: Path, log: Path) -> int:
+        if cmd[0] == pool.LAUNCHER:
+            raise FileNotFoundError(pool.LAUNCHER)
+        return 0
+
+    rc = pool.run_shards(
+        plan_file(tmp_path, 2), tmp_path / "o", tmp_path / "w", 2, tmp_path, runner
+    )
+    assert rc == 1
+
+
+def test_the_usage_error_of_the_report_mode_comes_before_the_launcher_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool.shutil, "which", lambda name: None)
+    assert pool.main(argv(tmp_path, "reports")[:-4]) == 2  # no --counts-dir, no --job-end
