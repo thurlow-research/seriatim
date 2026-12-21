@@ -1870,10 +1870,10 @@ A log line, one per request:
           and then runs `uv run` itself, which would otherwise rebuild the package and ask the
           package index. The sync, the worktree and the artifact steps stay outside the
           launcher. The pool fails at once, saying so, if the launcher
-          is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The two
-          exposure tests (X8) read the host's non-loopback addresses, which that namespace
-          lacks: until the runner toolkit gives it a private one they fail there, which is why
-          routing stays off. It runs
+          is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The
+          launcher's namespace also holds a private non-loopback address with no route out, so
+          the two exposure tests (X8), which read the host's real addresses, run unchanged
+          there and need no skip logic. It runs
           on the runner group and label alone (the runner has no default labels). It writes
           the same shard reports, so the plan, the merge, the 75 % threshold and every check
           above are unchanged. That the same commit gets the same score on either path is
