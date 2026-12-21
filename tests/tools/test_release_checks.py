@@ -224,7 +224,9 @@ def test_the_checkout_must_be_the_tagged_commit(repo):
     """#264 F34-A: a same-version descendant of the tagged commit is not what the tag names."""
     r, shas = repo
     rc.check_checkout(shas["on_main"], r)  # HEAD is on main's tip
-    with pytest.raises(rc.CheckFailed, match="the checkout is"):
+    with pytest.raises(
+        rc.CheckFailed, match="the checkout is"
+    ):  # quality-ok: module loaded by path, so the screen cannot see its code; names the check #264
         rc.check_checkout(shas["first"], r)
 
 
@@ -368,7 +370,9 @@ def test_metadata_for_another_distribution_fails(tmp_path, which):
     else:
         name = "seriatim_node-0.0.1rc1.tar.gz"
         make_sdist(dist, name, "seriatim_node-0.0.1rc1/PKG-INFO", "0.0.1rc1", "other-project")
-    with pytest.raises(rc.CheckFailed, match="is for distribution"):
+    with pytest.raises(
+        rc.CheckFailed, match="is for distribution"
+    ):  # quality-ok: module loaded by path, so the screen cannot see its code; names the check #264
         rc.check_dist(TAG, dist)
 
 
@@ -382,7 +386,9 @@ def test_a_normalized_equal_distribution_name_passes(tmp_path, spelling):
 
 
 def test_metadata_without_a_name_fails(tmp_path):
-    with pytest.raises(rc.CheckFailed, match="is for distribution"):
+    with pytest.raises(
+        rc.CheckFailed, match="is for distribution"
+    ):  # quality-ok: module loaded by path, so the screen cannot see its code; names the check #264
         rc.metadata_version(b"Version: 1.0.0\n", "x")
 
 
