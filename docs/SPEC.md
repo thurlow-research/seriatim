@@ -1110,9 +1110,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       online state with a new epoch.
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
-      - **Invalid parent chain:** on POSIX in production mode it checks the directory's
-        parents (root-owned, not group or other writable) before it creates anything, so a
-        refused installation leaves no state file for a rerun to inherit (#260).
+      - **Refused installation:** on POSIX it checks what it cannot repair itself before it
+        creates anything: an existing directory owned by another account, and in production
+        mode the directory's parents (root-owned, not group or other writable). A refusal
+        leaves no state file for a rerun to inherit (#260).
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
         volume with no record of a finished first initialisation that still has its pending
         mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service

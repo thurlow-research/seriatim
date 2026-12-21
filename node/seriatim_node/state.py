@@ -641,15 +641,20 @@ def init_state(
     On POSIX it then runs the startup's ownership check, so it never reports success on a
     directory the sidecar would refuse. It is an install step: run it while the sidecar is
     stopped, since a write the sidecar makes between its check and its write is replaced."""
-    if platform != "win32" and not test_mode:
-        # Judge the parent chain before anything is created, so an invalid installation
-        # leaves no online state behind for a rerun to inherit (#260 F12-B).
+    if platform != "win32":
+        # Judge what init-state cannot repair itself (the parent chain, another account's
+        # directory) before anything is created, so a refused installation leaves no online
+        # state behind for a rerun to inherit (#260 F12-B).
         try:
-            parent_problem = parents_problem(directory)
+            early = None if test_mode else parents_problem(directory)
+            if early is None and fs.exists(directory):
+                st = os.lstat(directory)
+                if stat.S_ISDIR(st.st_mode) and st.st_uid != os.geteuid():  # type: ignore[attr-defined,unused-ignore]
+                    early = f"{directory} is owned by uid {st.st_uid}, not the sidecar's"
         except OSError as e:
-            parent_problem = f"cannot check {directory}: {e}"
-        if parent_problem:
-            return InitResult("failed", f"the sidecar would refuse it: {parent_problem}")
+            early = f"cannot check {directory}: {e}"
+        if early:
+            return InitResult("failed", f"the sidecar would refuse it: {early}")
     result = _init_state(directory, fs=fs, platform=platform)
     if result.outcome in ("created", "already") and platform != "win32":
         try:

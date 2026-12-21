@@ -361,9 +361,34 @@ def test_init_state_checks_the_parent_chain_before_it_creates_anything(tmp_path,
         d.mkdir(mode=0o700)
     result = state.init_state(d, test_mode=False)
     assert result.outcome == "failed"
-    assert "would refuse" in result.detail
+    assert "not root" in result.detail
     assert not (d / state.FILE_NAME).exists()
     assert d.exists() is existing
+
+
+@pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_init_state_reports_a_parent_it_cannot_look_up_and_creates_nothing(tmp_path):
+    d = tmp_path / "gone" / "state"
+    result = state.init_state(d, test_mode=False)
+    assert result.outcome == "failed"
+    assert "cannot check" in result.detail
+    assert not (tmp_path / "gone").exists()
+
+
+@pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("test_mode", [False, True])
+def test_init_state_refuses_another_accounts_directory_before_it_writes(
+    tmp_path, monkeypatch, test_mode
+):
+    d = tmp_path / "theirs"
+    d.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
+    result = state.init_state(d, test_mode=test_mode)
+    assert result.outcome == "failed"
+    assert "owned by uid" in result.detail
+    assert not (d / state.FILE_NAME).exists()
 
 
 @pytest.mark.td("AS13")
