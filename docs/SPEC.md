@@ -1112,8 +1112,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Refused installation:** on POSIX it checks what it cannot repair itself before it
         creates anything: an existing directory owned by another account, and in production
-        mode the directory's parents (root-owned, not group or other writable). A refusal
-        leaves no state file for a rerun to inherit (#260).
+        mode the directory's parents (the same rule as the startup check: root-owned, not group or
+        other writable unless sticky). A refusal creates no new state file for a rerun to
+        inherit (#260); a file already present is left as it was.
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
         volume with no record of a finished first initialisation that still has its pending
         mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service

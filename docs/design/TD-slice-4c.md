@@ -155,8 +155,9 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   as Windows has no ownership check here (the installer's ACL is REQ-57's); a junction
   there is the installer's to prevent.
 - **`init-state` checks what it cannot repair before it creates anything** (POSIX: an existing directory owned by another account, and in production mode the parent chain, the
-  same root-owned, not group or other writable rule as the startup check), so a refused
-  installation leaves no online state file behind for a rerun to inherit (#260 F12-B).
+  same rule as the startup check: root-owned, not group or other writable unless sticky),
+  so a refused installation creates no new state file for a rerun to inherit (#260 F12-B);
+  a file already present is left as it was.
   The directory's own mode is still checked after, since `init-state` may set it first. The invalid-`since` case (F12-A) was already refused by
   `decode`; the `since-words` case of the unreadable-file test pins it.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
