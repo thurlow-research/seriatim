@@ -855,16 +855,26 @@ dropping work.
 
 **Disposition: what blocks the PR under review.** The overseer's review policy (rules 5 and
 6) decides this, not the severity alone:
-- **A defect the PR introduces**, verified, goes back to the author at any severity in
-  review rounds 1 to 5. From round 6 on, the reviewer's confirmation rules apply, and an
-  unsafe-direction defect rated medium can still be deferred as a follow-up.
+- **A defect the PR introduces** (it is in the diff, or the diff caused it), verified:
+  - Rounds 1 to 5: it goes back to the author at any severity.
+  - Round 6 and later, it blocks only if it is a **confirmed high or critical**. A high is
+    confirmed when a second model (agy) rates it critical or high. It also blocks when
+    the check is unavailable (a verified high blocks, as in rounds 1 to 5), or when the
+    second model calls it "not a defect" and the reviewer's recheck upholds it as a high.
+  - If the second model rates a high as medium or low, or the recheck upholds the finding
+    only below high, it does not block: it is a follow-up at the severity that stands,
+    with the floor applied. An unsafe-direction defect rated medium can therefore be
+    deferred, but never rated low.
+  - Anything else the PR introduces, at medium or low in any round after the fifth, is a
+    follow-up.
 - **A defect already in `main`** is never fixed in this PR. It becomes a follow-up at its
   own severity, and a high or critical one is picked up at once as its own work.
 - **Any finding that does not block** is filed as a follow-up at its severity and does not
   cause another push.
 
 **Who files follow-ups.** The overseer does, before it approves. It files the issue, or
-reuses an open one, with `needs-ai`, `follow-up`, the `priority:` label and, for medium and
+reuses one, open or closed, that describes the same defect (it comments there instead of
+filing a second issue), with `needs-ai`, `follow-up`, the `priority:` label and, for medium and
 low, `parked`, and a one-line reason for the severity. It then links the issue on the
 review thread and resolves the thread. The author does not file the same finding again, so
 an auto-merging PR cannot approve without its follow-ups recorded, and none is duplicated.
@@ -879,8 +889,11 @@ an auto-merging PR cannot approve without its follow-ups recorded, and none is d
    batch list, then work it. The pass is time-boxed to at most one working day.
    Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
    same PR where time allows. Anything left over waits for the next slice's pass.
-   Findings from the pass's own reviews follow the disposition rules above: a new medium
-   or low is filed and waits, and the batch list does not change.
+   The pass's own PRs are reviewed under the disposition rules above, like any other PR:
+   a verified defect a fix-pass PR introduces blocks that PR when those rules say so, at
+   any severity in rounds 1 to 5. A finding that does not block is filed as a follow-up: a
+   new medium or low waits for the next pass, a high or critical goes to the urgent queue,
+   and the batch list does not change.
 4. **The incoming slice's first issue** (usually its TD PR), only after the pass.
 
 **At release** (the end of each deliverable, D1 to D4), close every low that is still open
