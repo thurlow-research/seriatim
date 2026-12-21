@@ -156,9 +156,10 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   there is the installer's to prevent.
 - **`init-state` checks what it cannot repair before it creates anything** (POSIX: an existing directory owned by another account, and in production mode the parent chain, the
   same rule as the startup check: root-owned, not group or other writable unless sticky),
-  so a refused installation creates no new state file for a rerun to inherit (#260 F12-B);
-  a file already present is left as it was.
-  The directory's own mode is still checked after, since `init-state` may set it first. The invalid-`since` case (F12-A) was already refused by
+  so a refusal by these pre-write checks creates no new state file for a rerun to inherit
+  (#260 F12-B); a file already present is left as it was.
+  The directory's own mode is still checked after, since `init-state` may set it first; a
+  refusal there can leave the newly written file in place. The invalid-`since` case (F12-A) was already refused by
   `decode`; the `since-words` case of the unreadable-file test pins it.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
   removed at startup, after the file is read, and only when it was read: a directory that
