@@ -108,9 +108,14 @@ jobs:
       - name: The assets still match SHA256SUMS, and are exactly what it lists
         working-directory: ${{ runner.temp }}/assets
         run: |
+          # `shell` is unset, so Actions runs bash -e without pipefail: set it, and take each
+          # producer's status in its own assignment, so an enumeration error stops the step.
+          set -eo pipefail
           sha256sum --check --strict SHA256SUMS
-          listed="$({ sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS; echo SHA256SUMS; } | LC_ALL=C sort | tr '\n' ' ')"
-          present="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ')"
+          names="$(sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS)"
+          found="$(find . -mindepth 1 -maxdepth 1 -printf '%f\n')"
+          listed="$(printf '%s\nSHA256SUMS\n' "$names" | LC_ALL=C sort | tr '\n' ' ')"
+          present="$(printf '%s\n' "$found" | LC_ALL=C sort | tr '\n' ' ')"
           if [ "$listed" != "$present" ]; then
             echo "::error::assets are '$present', SHA256SUMS lists '$listed'"
             exit 1
@@ -132,6 +137,7 @@ jobs:
       - name: It is published, on the right channel, with every asset
         working-directory: ${{ runner.temp }}/assets
         run: |
+          set -eo pipefail
           files="$(find . -maxdepth 1 -type f ! -name '.*' -printf '%f\n' | LC_ALL=C sort | tr '\n' ' ')"
           want="false $PRERELEASE $files"
           got="$(gh release view "$TAG" --json isDraft,isPrerelease,assets \

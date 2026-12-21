@@ -732,10 +732,13 @@ def asset_check_script() -> str:
     return str(step["run"])
 
 
-def run_asset_check(assets: Path) -> subprocess.CompletedProcess[str]:
+def run_asset_check(
+    assets: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", "-e", "-c", asset_check_script()],
         cwd=assets,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -773,6 +776,22 @@ def test_an_asset_absent_from_sha256sums_stops_the_publish(assets: Path, extra: 
 def test_a_listed_asset_that_is_missing_stops_the_publish(assets: Path) -> None:
     (assets / "seriatim_node-0.0.1rc1.tar.gz").unlink()
     assert run_asset_check(assets).returncode == 1
+
+
+@needs_asset_check
+def test_an_inventory_error_stops_the_publish_even_with_matching_assets(
+    assets: Path, tmp_path: Path
+) -> None:
+    """#264 F1: a find that lists every entry and then fails must not let the step pass."""
+    real_find = shutil.which("find")
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "find"
+    shim.write_text(f'#!/bin/sh\n{real_find} "$@"\nexit 3\n', encoding="utf-8")
+    shim.chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}"}
+    assert run_asset_check(assets).returncode == 0
+    assert run_asset_check(assets, env).returncode != 0
 
 
 def test_script_runs_isolated_and_fails_closed():
