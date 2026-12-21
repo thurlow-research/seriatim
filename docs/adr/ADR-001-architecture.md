@@ -874,10 +874,11 @@ dropping work.
 
 **Who files follow-ups.** The overseer does, before it approves. It files the issue with
 `needs-ai`, `follow-up`, the `priority:` label and, for medium and low, `parked`, and a
-one-line reason for the severity. It may reuse an issue only if that issue is open and
-describes the same defect found in the same PR under review: it comments there instead of
-filing a second one. A closed issue, or one from an earlier PR, is never reused. A
-recurrence gets a new open follow-up that links the older issue, so it stays in the queue.
+one-line reason for the severity. It reuses an issue that
+describes the same defect found in the same PR under review, open or closed (a low closed
+at the end of a deliverable counts): it comments there instead of filing a second one. An
+issue from an earlier PR is never reused. A recurrence in a later PR gets a new open
+follow-up that links the older issue, so it stays in the queue.
 The overseer links the issue in the approval note, which is the place for a finding with
 no review thread (a pre-existing defect in a file outside the diff, or a new finding
 deferred after round five). Where a finding does have a review thread, it also replies
