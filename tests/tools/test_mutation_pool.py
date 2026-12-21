@@ -133,13 +133,18 @@ def test_a_shard_that_writes_no_report_fails_even_with_exit_zero(
 def test_a_workspace_that_cannot_be_made_fails_its_shard_and_runs_nothing_in_it(
     tmp_path: Path,
 ) -> Any:
+    calls: list[Any] = []
+
     def runner(cmd: Any, cwd: Any, log: Any) -> Any:
+        calls.append(cmd)
         return 9 if cmd[:2] == ["uv", "sync"] else 0
 
     rc = pool.run_shards(
         plan_file(tmp_path, 2), tmp_path / "out", tmp_path / "w", 2, tmp_path, runner
     )
     assert rc == 1 and not list((tmp_path / "out").iterdir())
+    assert any(c[:2] == ["uv", "sync"] for c in calls)
+    assert not [c for c in calls if "--shard" in c]
 
 
 @pytest.mark.parametrize("n", [0, 9])
@@ -303,6 +308,9 @@ def test_the_worktrees_are_added_one_at_a_time(tmp_path: Path) -> None:
 
 def test_two_shards_really_run_at_the_same_time(tmp_path: Path) -> None:
     fake = Fake()
+    # A generous deadlock bound, not a scheduling assumption: a slow peer still arrives, and
+    # only workers that never overlap would leave the barrier waiting.
+    fake.gate = threading.Barrier(2, timeout=30)
     rc = pool.run_shards(plan_file(tmp_path, 4), tmp_path / "o", tmp_path / "w", 2, tmp_path, fake)
     assert rc == 0 and fake.met and fake.shards_peak == 2
 
@@ -339,3 +347,28 @@ def test_the_cpus_are_the_ones_the_process_may_use(monkeypatch: pytest.MonkeyPat
     assert pool.available_cpus() == 6
     monkeypatch.setattr(pool.os, "cpu_count", lambda: None)
     assert pool.available_cpus() == 1
+
+
+def test_each_shards_log_is_printed_as_one_unbroken_group(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F5: groups from concurrent workers must not interleave their markers and bodies."""
+    logs = []
+    for i in range(6):
+        log = tmp_path / f"{i}.log"
+        log.write_text(f"body {i}\n" * 50)
+        logs.append(log)
+    threads = [
+        threading.Thread(target=pool.show, args=(log, f"shard {i}", 0))
+        for i, log in enumerate(logs)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 6 * 52
+    for start in range(0, len(lines), 52):
+        block = lines[start : start + 52]
+        assert block[0].startswith("::group::shard ") and block[-1] == "::endgroup::"
+        assert len(set(block[1:-1])) == 1

@@ -410,8 +410,9 @@ jobs:
     # The default is here: it runs whenever the self-hosted job below does not, which is the
     # exact complement of that job's condition. Only the guard's explicit answer, given in this
     # attempt by a guard job that succeeded, sends the shards elsewhere. A failed guard job
-    # runs the hosted matrix, as before #458, and so does "re-run failed jobs", which keeps
-    # the guard's answer from an earlier attempt.
+    # runs the hosted matrix, as before #458. "Re-run failed jobs" keeps the guard's answer
+    # from an earlier attempt, so it never reaches the runner, and it does not re-schedule
+    # this skipped job either: after a self-hosted failure, use "Re-run all jobs".
     if: >-
       !cancelled() && needs.mutation-plan.result == 'success'
       && needs.mutation-plan.outputs.shards != '[]'

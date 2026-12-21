@@ -1848,9 +1848,11 @@ A log line, one per request:
         attempt it answered for.
         - `mutation-shard-selfhosted` runs only if the guard job succeeded, answered
           `self-hosted` and answered in this attempt. `mutation-shard` (the matrix above) runs
-          whenever that job does not, so a failed guard job, and "re-run failed jobs" (which
-          keeps the guard's answer from an earlier attempt and so never reaches the runner),
-          get the hosted matrix. For a plan with shards, exactly one of the two runs.
+          whenever that job does not, so a failed guard job gets the hosted matrix. "Re-run
+          failed jobs" keeps the guard's answer from an earlier attempt, so it never reaches
+          the runner, and it leaves the skipped hosted matrix skipped: after a self-hosted
+          failure, the instruction is "Re-run all jobs" (see the watchdog paragraph below).
+          For a plan with shards in one attempt, exactly one of the two runs.
         - The self-hosted job runs every shard of the same plan,
           `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (default 8, at most 8) workers at a time, each
           in a `git worktree` of its own with its own locked environment, since `--shard`
@@ -1860,7 +1862,21 @@ A log line, one per request:
           of the host and push a slow mutant into a timeout, which counts as killed. It runs
           on the runner group and label alone (the runner has no default labels). It writes
           the same shard reports, so the plan, the merge, the 75 % threshold and every check
-          above are unchanged, and the same commit gets the same score on either path.
+          above are unchanged. That the same commit gets the same score on either path is
+          a verification target, not a guarantee: `mutmut` 3.10.0 limits each mutant by
+          wall-clock time, and `mutation.py` scores `killed + timeout`, so a mutant that
+          survives on one runner can time out under load on the other and raise its score.
+          **Phase-1 verification (#458), by a maintainer, with the triggers this workflow
+          has (a push to `main`, and "Re-run all jobs"; it has no dispatch):**
+          1. Merge a commit that changes production Python, so the plan has shards, with the
+             runner idle. The guard answers `self-hosted`. Record the score and the killed,
+             timeout and survived counts from the merge job's summary.
+          2. On that same SHA, take the runner offline (or keep it busy) and use "Re-run all
+             jobs". The guard answers `hosted` and the matrix runs: this is the offline
+             fallback. Record the same counts.
+          3. Compare the two sets of counts, not the aggregate alone. A difference in timeout
+             or survived counts that leaves the score on the same side of 75 % is noted on
+             #458; a score difference is a finding for the self-hosted path's limits.
         - `mutation` fails unless exactly one of the two shard jobs succeeded and the other
           was skipped (both skipped, for a plan with no shards). Each path's reports are an
           artifact of its own (`mutation-shard-<k>` for the matrix,

@@ -107,11 +107,16 @@ def report_command(
     ]  # fmt: skip
 
 
+_SHOW_LOCK = threading.Lock()
+
+
 def show(log: Path, title: str, rc: int) -> None:
-    print(f"::group::{title} (exit {rc})")
-    if log.exists():
-        sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
-    print("::endgroup::", flush=True)
+    """Print one shard's log as one group: workers call this at once, and groups don't nest."""
+    body = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    with _SHOW_LOCK:
+        sys.stdout.write(f"::group::{title} (exit {rc})\n{body}")
+        sys.stdout.write("::endgroup::\n")
+        sys.stdout.flush()
 
 
 def run_shards(
