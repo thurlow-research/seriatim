@@ -3129,7 +3129,9 @@ command output, and never just says "tests pass".
     `ubuntu-latest` is a required check** (ruling Q9).
   - When the job fails or is cancelled (a timeout included), it uploads every container's
     whole timestamped log as the artifact `ppe-logs`, kept 30 days, before it stops the
-    PPE (#163). It is for diagnosis only: no test or gate reads it.
+    PPE (#163). Beside the logs it holds each container's status and Docker state (never its
+    environment) and Docker's container events, since a container that does not come back may
+    log nothing (#480). It is for diagnosis only: no test or gate reads it.
   - Local runs are pre-checks on a designated CPU-only development host. A local run refuses to
     start unless the hostname matches the gitignored `ppe/.allowed-host`.
   - CI declares itself explicitly with `--ci` (`ppe/ppe up --ci`, `down --ci`,

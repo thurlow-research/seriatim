@@ -196,6 +196,9 @@ jobs:
       # failing test's window, so it can't show what Ollama or the sidecar were doing then.
       # Taken before "Stop the PPE" removes the containers. Kept 30 days, like ppe-capture,
       # because the flake it is for is rare. Diagnostics only: no test or gate reads it.
+      # Beside the logs (#480): a container that does not come back may log nothing, so also
+      # keep each container's status, its State only (exit code, OOM kill, start and finish
+      # times; never its environment) and Docker's container events.
       - name: Keep the full container logs
         if: failure() || cancelled()
         run: |
@@ -204,6 +207,16 @@ jobs:
             docker compose -p seriatim-ppe -f ppe/compose.yaml logs --no-color --timestamps \
               "$svc" > "$RUNNER_TEMP/ppe-logs/$svc.log" 2>&1 || true
           done
+          docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a \
+            > "$RUNNER_TEMP/ppe-logs/containers.txt" 2>&1 || true
+          for id in $(docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q); do
+            docker inspect --format '{{.Name}} {{json .State}}' "$id" || true
+          done > "$RUNNER_TEMP/ppe-logs/state.txt" 2>&1
+          docker events --since 30m --until "$(date +%s)" \
+            --filter type=container --filter label=com.docker.compose.project=seriatim-ppe \
+            --filter event=create --filter event=start --filter event=kill \
+            --filter event=die --filter event=oom --filter event=stop --filter event=destroy \
+            > "$RUNNER_TEMP/ppe-logs/events.txt" 2>&1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: failure() || cancelled()
         with:
