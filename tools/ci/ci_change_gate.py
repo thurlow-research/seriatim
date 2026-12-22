@@ -139,6 +139,15 @@ def changed_trees(
     raise ValueError("no up-to-date test-merge commit")
 
 
+USER_AGENT = "seriatim-ci-change-gate"
+
+
+def reason(exc: Exception) -> str:
+    """What to print of a failure: the status of our own ApiError, else only the type, so no
+    text from an answer or a path reaches the log."""
+    return str(exc) if isinstance(exc, ApiError) else type(exc).__name__
+
+
 def request(url: str, token: str) -> object:
     """GET url (https, no redirects) as JSON."""
     parts = urllib.parse.urlsplit(url)
@@ -153,6 +162,7 @@ def request(url: str, token: str) -> object:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,  # the API refuses a request without one (403)
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
@@ -194,13 +204,13 @@ def gate(
             if not isinstance(files, list) or len(files) < PER_PAGE:
                 break
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return 1, [f"::error::the file list can't be read ({type(exc).__name__}); failing closed"]
+        return 1, [f"::error::the file list can't be read ({reason(exc)}); failing closed"]
     if seen < int(count):  # a short list may hide a CI file
         return 1, ["::error::the file list is shorter than the pull request's; failing closed"]
     try:
         trees = changed_trees(fetch, f"{api}/repos/{repo}", number, env["HEAD_SHA"], sleep)
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return 1, [f"::error::the merge can't be checked ({type(exc).__name__}); failing closed"]
+        return 1, [f"::error::the merge can't be checked ({reason(exc)}); failing closed"]
     if not found and not trees:
         return 0, ["no CI file is changed"]
     lines = [f"::error::this pull request changes {len(found) or len(trees)} CI path(s)"]
