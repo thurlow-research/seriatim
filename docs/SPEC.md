@@ -2545,7 +2545,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     in `node/seriatim_node/__init__.py`, bumped by a normal pull request before the tag is
     pushed. The build fails unless it, and the built wheel's and sdist's names and metadata,
     are the tag's version: `X.Y.Z`, or the PEP 440 form `X.Y.ZrcN` for an rc. Nothing is
-    rewritten at build time.
+    rewritten at build time. The build also fails unless the checkout's `HEAD` is the commit
+    the tag names, and unless both archives' metadata name the distribution `seriatim-node`.
   - **What it builds:** the sdist and wheels, and from S10 the gateway container image.
   - **The build backend is hash-pinned.** `uv build` runs with `--build-constraints
     node/build-constraints.txt --require-hashes`, so the build backend and each of its
@@ -2607,7 +2608,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
       design work, because GHCR documents publishing from Actions only with `GITHUB_TOKEN`
       or a personal access token.
     - **Publishing order,** because immutable releases can't take assets once published:
-      `release.yml` attests every asset and the checksum list, creates the release as a
+      `release.yml` first checks that the downloaded assets are exactly the files
+      `SHA256SUMS` lists plus `SHA256SUMS` itself, that each listed file matches its
+      checksum, and that `SHA256SUMS` is present alongside them (an unlisted file stops
+      the job before anything is attested or uploaded). It then attests every
+      asset and the checksum list, creates the release as a
       draft, uploads them, and only then publishes it (as a pre-release for an rc), then
       checks that it is published on the right channel with every asset. If a step fails
       after the draft exists, the run stops there; the maintainer deletes the draft and
@@ -2823,6 +2828,19 @@ before S12. It is temporary.
       environment `ppe` or `prod`, and runs on `[self-hosted, seriatim-ppe]` or
       `[self-hosted, seriatim-prod]`.
     - **It checks out the pushed SHA,** and fails closed unless all of these hold:
+      - the pushed commit is still the pushed branch's current tip, as fetched when the job
+        checked out (read by exact ref, so a missing tracking ref fails closed). An older
+        promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
+        instead of removing the project the newer one deployed. The check is a snapshot: the
+        branch can still advance while this run is active, when another promotion merges after
+        the fetch. The deployment that merge triggers can't overlap this one, because
+        deployments on one branch never run at the same time. The
+        group keeps a single pending run, so a run still waiting when a further one enters the
+        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
+        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
+        of an older promotion enters later, keeps its original ref and SHA, and can replace a
+        newer one, so it then fails this check and the newer promotion stays undeployed (the
+        queue setting predates this guard: #444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
