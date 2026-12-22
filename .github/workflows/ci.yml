@@ -213,13 +213,13 @@ jobs:
           collect() {
             local file="$RUNNER_TEMP/ppe-logs/$1" status=0
             shift
-            timeout 30 "$@" >> "$file" 2>&1 || status=$?
+            timeout -k 5 30 "$@" >> "$file" 2>&1 || status=$?
             [ "$status" -eq 0 ] || echo "collection failed (exit $status): $*" >> "$file"
           }
           collect containers.txt docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a
           : > "$RUNNER_TEMP/ppe-logs/state.txt"
           : > "$RUNNER_TEMP/ppe-logs/processes.txt"
-          ids=$(timeout 30 docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q \
+          ids=$(timeout -k 5 30 docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q \
             2>> "$RUNNER_TEMP/ppe-logs/state.txt") || {
             failed="collection failed (exit $?): docker compose ps -a -q"
             echo "$failed" >> "$RUNNER_TEMP/ppe-logs/state.txt"
@@ -232,6 +232,7 @@ jobs:
             collect processes.txt docker top "$id"
           done
           # Subseconds: a whole-second end would drop an event from the second now running.
+          # The daemon keeps only its newest events, so events.txt may be partial.
           collect events.txt docker events --since 2h --until "$(date +%s.%N)" \
             --filter type=container --filter label=com.docker.compose.project=seriatim-ppe \
             --filter event=create --filter event=start --filter event=kill \

@@ -20,7 +20,11 @@ pytestmark = pytest.mark.skipif(
 # Functions stand in for the commands, so no daemon or coreutils `timeout` is needed. FAIL names
 # the query that times out silently (exit 124); STOPPED names a container that has stopped.
 STUB = r"""
-timeout() { shift; "$@"; }
+timeout() {
+  [ "$1 $2 $3" = "-k 5 30" ] || return 99  # TERM, then KILL for a client that ignores it
+  shift 3
+  "$@"
+}
 docker() {
   local query="$*"
   case "$query" in
@@ -34,7 +38,7 @@ docker() {
   [ "$query" != "$FAIL" ] || return 124
   case "$query" in
     ids) printf '%s' "$IDS" ;;
-    inspect) echo "state of ${!#}" ;;
+    inspect) echo "${!#} shown as $3" ;;
     top)
       [ "$2" != "$STOPPED" ] || { echo "container is not running"; return 1; }
       echo "rows of $2" ;;
@@ -103,3 +107,10 @@ def test_the_events_end_has_subseconds(tmp_path: Path) -> None:
     until = words[words.index("--until") + 1]
     if sys.platform == "linux":  # BSD `date` has no %N; the job runs on Ubuntu
         assert until.partition(".")[2].isdigit()
+
+
+def test_inspect_keeps_the_state_and_never_the_environment(tmp_path: Path) -> None:
+    lines = run(tmp_path, ids="a\n")["state.txt"]
+    assert (
+        lines == "a shown as {{.Name}} {{.Id}} {{json .State}}\n"  # quality-ok: the format #480
+    )
