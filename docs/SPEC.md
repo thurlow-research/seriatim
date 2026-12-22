@@ -2021,13 +2021,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       serving.
   - **What the file must not contain:** keys, key hashes, prompts, request bodies or
     addresses. Labels may carry only configured node ids, the gateway instance name, device
-    indices, error codes, the Seriatim version, and the fixed values listed below for each
-    label.
+    indices, error codes, the Seriatim version, model names bounded as below, and the fixed
+    values listed below for each label.
     - **A retired gateway instance's file** stays in the directory until removed. The
       install notes say to remove it, and alerts on `metrics_timestamp_seconds` catch one
       that was forgotten.
-    - **No model names in labels.** They are unbounded and partly user-controlled.
-    - **No client key ids in labels.** The request log (REQ-22) answers "who".
+    - **Model names** may be the `model` label, on the families where the model matters
+      (maintainer, 2026-12-09). A client can't create series: a name is used only once
+      Ollama has shown it to be real (listed as loaded, or answered with a 2xx), and every
+      other value is `other`. The values are normalised as `num_ctx` matching does, and are
+      at most 256.
+    - **No client, key id or principal in any label,** configured client names included. The
+      request log (REQ-22) answers "who".
   - **Sidecar metrics** (prefix `seriatim_node_`):
     - **Every family** has `# HELP` and `# TYPE` lines. Info and state metrics, such as
       `build_info`, `capacity_source` and `exposure`, are gauges with the value 1 for the
@@ -2053,8 +2058,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `acquired`. A gated request turned away before the admission check (a bad path, or a
       413 on its `Content-Length`) is not an admission, and is counted only in
       `requests_total` and `errors_total`;
-    - `requests_total{kind, status}`: `kind` is `gated`, `ungated` or `seriatim`;
-      `status` is the HTTP status class (`2xx`, `4xx`, `5xx`);
+    - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
+      `unclassified` for a request refused before it was classified; `status` is the HTTP
+      status class (`1xx` to `5xx`), or `none` when no response was started;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
@@ -2076,6 +2082,17 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **capacity, from REQ-16:** `capacity_usable_bytes`, `capacity_source{source}` and
       `device_memory_bytes{index, kind}`, where `kind` is `total`, `free` or `usable`. A
       figure that is `null` in the report is left out of the file, never written as 0.
+      `capacity_measured_timestamp_seconds` shows the report's age;
+    - **latency:** histograms `request_duration_seconds{kind, model}` and
+      `time_to_first_byte_seconds{kind, model}`, for the gated and ungated requests sent to
+      Ollama, with buckets 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 900 and 3600 s;
+    - **per model:** `model_requests_total{model, status}`,
+      `model_tokens_total{model, direction}` (`prompt` or `completion`, read from Ollama's
+      final record and never altered, REQ-7), `model_loads_total{model}` and
+      `model_load_seconds{model}` (a `load_duration` of 0.5 s or more), and from `/api/ps`
+      `model_resident{model}`, `model_resident_bytes{model}` (`size_vram`),
+      `model_size_bytes{model}` and `model_context_length{model}`. TD-slice-4d §2 gives the
+      exact cases.
   - **Gateway metrics** (prefix `seriatim_gw_`):
     - `up`, `build_info{version}`, `metrics_timestamp_seconds`;
     - **per node:** `node_healthy{node}` and `node_offline{node}`. Per-node series exist only
@@ -2108,7 +2125,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - the write is atomic under concurrent reads;
   - a failed write doesn't affect serving;
   - a `null` capacity figure is left out;
-  - no key, address or model name appears in the file;
+  - no key, key id, client name or address appears in the file, and an invented model name
+    creates no series;
   - an unset directory writes nothing;
   - the gateway's per-node series follow config reloads.
 
