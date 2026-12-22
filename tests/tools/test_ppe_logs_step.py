@@ -1,4 +1,4 @@
-"""The `ppe` job's log collection, run with a stubbed Docker (#480)."""
+"""The `ppe` job's container state collection, run with a stubbed Docker (#480)."""
 
 import contextlib
 import os
@@ -14,7 +14,8 @@ import yaml  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).parents[2]
 JOBS = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
-STEP = next(s for s in JOBS["ppe"]["steps"] if s.get("name") == "Keep the full container logs")
+STEPS = JOBS["ppe"]["steps"]
+STEP = next(s for s in STEPS if s.get("name") == "Keep the container state")
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash"), reason="the step is a Linux bash step"
@@ -76,7 +77,7 @@ def run(
         check=True,
         timeout=60,
     )
-    return {p.name: p.read_text() for p in (tmp_path / "ppe-logs").iterdir()}
+    return {p.name: p.read_text() for p in (tmp_path / "ppe-state").iterdir()}
 
 
 def test_no_containers_leaves_no_failure_note(tmp_path: Path) -> None:
@@ -187,3 +188,21 @@ def test_inspect_keeps_the_state_and_never_the_environment(tmp_path: Path) -> No
     assert (
         lines == "a shown as {{.Name}} {{.Id}} {{json .State}}\n"  # quality-ok: the format #480
     )
+
+
+def test_the_logs_and_the_report_upload_before_the_state_queries() -> None:
+    # A cancelled job has one cutoff for all its last steps: whatever runs first gets the time.
+    names = [s.get("with", {}).get("name") or s.get("name") for s in STEPS]
+    order = [
+        "Keep the full container logs",
+        "ppe-logs",
+        "junit-ppe",
+        "Keep the container state",
+        "ppe-state",
+        "Stop the PPE",
+    ]
+    assert [n for n in names if n in order] == order
+    logs = next(s for s in STEPS if s.get("name") == "Keep the full container logs")
+    assert "ppe-state" not in logs["run"]
+    for query in ("docker inspect", "docker top", "docker events"):
+        assert query not in logs["run"]
