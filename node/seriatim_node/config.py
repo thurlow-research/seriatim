@@ -22,6 +22,7 @@ probe and its timeout, the Ollama service's name, the sidecar's copies of the se
 `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER` and context settings, and the probe fixture,
 in test mode only (Q1).
 """
+# CI: a push to main that changes this file mutates all of it (SPEC REQ-61; TD-slice-1 Appendix B).
 
 from __future__ import annotations
 

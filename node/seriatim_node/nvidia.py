@@ -11,6 +11,7 @@ counted. The first attempt whose inventories agree and whose checks pass (`ollam
 min(used_A, used_B)`, and on one visible device the cross-check against `/api/ps`) is
 reported; if none does, the last complete one decides (Q19, Q18).
 """
+# CI: a push to main that changes this file mutates all of it (SPEC REQ-61; TD-slice-1 Appendix B).
 
 from __future__ import annotations
 

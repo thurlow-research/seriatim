@@ -18,6 +18,7 @@ The `psutil` module, the `/proc` and `/sys/fs/cgroup` roots and the platform are
 arguments, so CP7 runs every platform's lookup on any OS. `which` and the lookups follow the
 given platform; `run`, `sysctl` and `metal` are the real OS's, whatever platform is given.
 """
+# CI: a push to main that changes this file mutates all of it (SPEC REQ-61; TD-slice-1 Appendix B).
 
 from __future__ import annotations
 
