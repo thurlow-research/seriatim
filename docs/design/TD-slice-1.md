@@ -2134,7 +2134,7 @@ A log line, one per request:
 - **S0b**:
   - **`ppe/compose.yaml`**, with these services (each image pulled from the PPE's GHCR mirror,
     `ghcr.io/thurlow-research/<name>`, at the Docker Hub image's tag and digest, #333):
-    - `ollama-a`: `ollama/ollama:0.40.21` (0.40.16 when this TD was written; moved by #118
+    - `ollama-a`: `ollama/ollama:0.40.22` (0.40.16 when this TD was written; moved by #118
       and #198), with env `OLLAMA_HOST=127.0.0.1:11435`, `OLLAMA_NUM_PARALLEL=1` and
       `OLLAMA_CONTEXT_LENGTH=2048`, and a debug port published
       on loopback only, through a small `socat` helper, for direct comparison;
@@ -2178,7 +2178,7 @@ A log line, one per request:
       proves the route exists. A `HEAD` answer has no body to tell the two apart, so for
       `HEAD` any 404 means the route is absent (the blob is created first, so a 404 there
       means the route has gone). The script removes anything machine-specific (no IPs, no host names) and writes
-    `tests/fixtures/ollama-<pin>.json` (now `ollama-0.40.21.json`).
+    `tests/fixtures/ollama-<pin>.json` (now `ollama-0.40.22.json`).
 
 ## Appendix C — The #15 scenarios: where each one is tested
 

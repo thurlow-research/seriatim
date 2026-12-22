@@ -225,7 +225,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     liveness signal: a stalled transfer can keep emitting records with unchanged `digest`
     and `completed` values (ADR-001 D4), so a client must not reset a stall deadline on a
     record alone. Embeddings do not stream
-    (Ollama 0.40.21): a `POST /api/embed` batch returns one JSON body when it completes,
+    (Ollama 0.40.22): a `POST /api/embed` batch returns one JSON body when it completes,
     whatever `stream` says, so a caller treats it like `stream: false`. A healthy stream can still be silent, before its first chunk
     and while Ollama holds back a tool call until it is complete; the sidecar adds nothing
     to fill the gap. A heartbeat
@@ -2947,8 +2947,8 @@ command output, and never just says "tests pass".
 - **Component tests** start the real sidecar (uvicorn on an ephemeral loopback port) in front
   of a scriptable fake Ollama that is also a real HTTP server. Process-level tests (restart and
   duplicate start) run the sidecar as a subprocess.
-- **Real data over synthetic data.** The fake Ollama replays **captured real Ollama 0.40.21
-  responses** (`tests/fixtures/ollama-0.40.21.json`, recorded in the PPE). Hand-written
+- **Real data over synthetic data.** The fake Ollama replays **captured real Ollama 0.40.22
+  responses** (`tests/fixtures/ollama-0.40.22.json`, recorded in the PPE). Hand-written
   fixtures are used only for faults that cannot be captured: resets, stalls and malformed
   chunks.
   - **How the file is made and kept true.** `tools/capture_fixtures.py` records it against

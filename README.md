@@ -275,7 +275,7 @@ Supported Ollama versions. The PPE run in CI verifies only the current pin, on e
 request; earlier versions were verified while they were pinned:
 - 0.40.16, the first one targeted, verified by the PPE until #118 moved the pin;
 - 0.40.19, verified by the PPE until #198 moved the pin;
-- 0.40.21, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#198).
+- 0.40.22, the current pin in `ppe/compose.yaml`, which the fixtures are captured from (#198).
 
 ## Long requests: how to wait
 
@@ -286,9 +286,9 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   stream progress records, which are not the same signal: see the
   pull bullet below.) A healthy stream can still go
   quiet: before its first chunk, while the model loads and the prompt is read, and later
-  while the model writes a tool call, which Ollama (0.40.21, the current pin) holds back
+  while the model writes a tool call, which Ollama (0.40.22, the current pin) holds back
   until the call is complete.
-- **Embeddings do not stream.** With Ollama 0.40.21, `/api/embed` returns one JSON body
+- **Embeddings do not stream.** With Ollama 0.40.22, `/api/embed` returns one JSON body
   after the whole batch completes, even if the request says `stream: true`. Treat the
   embeddings endpoints like `stream: false` (see the single-response bullet below).
 - **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
