@@ -24,6 +24,27 @@ spec.loader.exec_module(rc)
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 
+def _has_gnu_find() -> bool:
+    """The asset check uses `find -printf`, which BusyBox and BSD find reject."""
+    if shutil.which("find") is None:
+        return False
+    r = subprocess.run(
+        ["find", ".", "-maxdepth", "0", "-printf", "%f"], capture_output=True, check=False
+    )
+    return r.returncode == 0
+
+
+# The publish job's asset check is a bash step that only ever runs on ubuntu-latest (GNU find).
+needs_asset_check = pytest.mark.skipif(
+    sys.platform != "linux"
+    or shutil.which("bash") is None
+    or shutil.which("sha256sum") is None
+    or not _has_gnu_find(),
+    reason="the publish job's asset check runs on Linux with bash, sha256sum and GNU find",
+)
+Repo = tuple[Path, dict[str, str]]
+
+
 # --- tag names -----------------------------------------------------------------------------
 
 
@@ -219,6 +240,36 @@ def test_unresolvable_refs_fail_closed(repo, tag, sha_key, main_ref, why):
         rc.check_reachable(rc.parse_tag(tag), shas[sha_key], main_ref, r)
 
 
+@needs_git
+def test_the_checkout_must_be_the_tagged_commit(repo: Repo) -> None:
+    """#264 F34-A: a same-version descendant of the tagged commit is not what the tag names."""
+    r, shas = repo
+    rc.check_checkout(shas["on_main"], r)  # HEAD is on main's tip
+    with pytest.raises(rc.CheckFailed) as exc:
+        rc.check_checkout(shas["first"], r)
+    assert shas["on_main"] in str(exc.value) and shas["first"] in str(exc.value)
+
+
+@needs_git
+def test_cli_source_rejects_a_different_checkout(
+    repo: Repo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    r, shas = repo
+    init = tmp_path / "init.py"
+    init.write_text('__version__ = "1.0.1"\n', encoding="utf-8")  # the version is right
+    monkeypatch.chdir(r)
+    argv = ["source", "--ref", "refs/tags/v1.0.1", "--sha", shas["first"]]
+    argv += ["--main-ref", "refs/heads/main", "--init", str(init)]
+    # v1.0.1 names `first`, which is on main, but HEAD is main's tip: only the checkout is wrong
+    assert rc.main(argv) == 1
+    assert capsys.readouterr().out.startswith("::error::release check failed:")
+    run_git(r, "checkout", "-q", shas["first"])
+    assert rc.main(argv) == 0
+
+
 @pytest.mark.parametrize("sha", ["", "abc", "A" * 40, "g" * 40, "0" * 39, "0" * 41])
 def test_sha_must_be_a_full_sha(sha):
     with pytest.raises(rc.CheckFailed, match="full commit SHA"):
@@ -243,19 +294,23 @@ def test_a_merge_base_error_fails_closed(repo, monkeypatch):
 # --- the built distributions ----------------------------------------------------------------
 
 
-def make_wheel(dist: Path, name: str, member: str, version: str | None) -> Path:
+def make_wheel(
+    dist: Path, name: str, member: str, version: str | None, dist_name: str = "seriatim-node"
+) -> Path:
     p = dist / name
     with zipfile.ZipFile(p, "w") as zf:
-        meta = "Metadata-Version: 2.4\nName: seriatim-node\n"
+        meta = f"Metadata-Version: 2.4\nName: {dist_name}\n"
         if version is not None:
             meta += f"Version: {version}\n"
         zf.writestr(member, meta + "\nlong description\nVersion: 6.6.6\n")
     return p
 
 
-def make_sdist(dist: Path, name: str, member: str, version: str) -> Path:
+def make_sdist(
+    dist: Path, name: str, member: str, version: str, dist_name: str = "seriatim-node"
+) -> Path:
     p = dist / name
-    data = f"Metadata-Version: 2.4\nName: seriatim-node\nVersion: {version}\n".encode()
+    data = f"Metadata-Version: 2.4\nName: {dist_name}\nVersion: {version}\n".encode()
     with tarfile.open(p, "w:gz") as tf:
         info = tarfile.TarInfo(member)
         info.size = len(data)
@@ -327,6 +382,44 @@ def test_metadata_must_carry_the_version(tmp_path):
     make_wheel(dist, whl.name, "seriatim_node-0.0.1rc1.dist-info/METADATA", None)
     with pytest.raises(rc.CheckFailed, match="has no Version"):
         rc.check_dist(TAG, dist)
+
+
+@pytest.mark.parametrize("which", ["wheel", "sdist"])
+def test_metadata_for_another_distribution_fails(tmp_path: Path, which: str) -> None:
+    """#264 F34-B: right file names and version, metadata Name of a different distribution."""
+    dist = good_dist(tmp_path)
+    if which == "wheel":
+        name = "seriatim_node-0.0.1rc1-py3-none-any.whl"
+        member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
+        make_wheel(dist, name, member, "0.0.1rc1", dist_name="other-project")
+    else:
+        name = "seriatim_node-0.0.1rc1.tar.gz"
+        make_sdist(dist, name, "seriatim_node-0.0.1rc1/PKG-INFO", "0.0.1rc1", "other-project")
+    with pytest.raises(rc.CheckFailed) as exc:
+        rc.check_dist(TAG, dist)
+    assert "other-project" in str(exc.value)
+
+
+@pytest.mark.parametrize("spelling", ["seriatim_node", "Seriatim.Node", "SERIATIM-NODE"])
+def test_a_normalized_equal_distribution_name_passes(tmp_path: Path, spelling: str) -> None:
+    dist = good_dist(tmp_path)
+    name = "seriatim_node-0.0.1rc1-py3-none-any.whl"
+    member = "seriatim_node-0.0.1rc1.dist-info/METADATA"
+    make_wheel(dist, name, member, "0.0.1rc1", dist_name=spelling)
+    assert len(rc.check_dist(TAG, dist)) == 2
+
+
+def test_metadata_with_a_repeated_name_fails() -> None:
+    raw = b"Name: seriatim-node\nName: seriatim-node\nVersion: 1.0.0\n"
+    with pytest.raises(rc.CheckFailed) as exc:
+        rc.metadata_version(raw, "x")
+    assert "(2 times)" in str(exc.value)
+
+
+def test_metadata_without_a_name_fails() -> None:
+    with pytest.raises(rc.CheckFailed) as exc:
+        rc.metadata_version(b"Version: 1.0.0\n", "x")
+    assert "None" in str(exc.value)
 
 
 def test_sdist_metadata_mismatch_fails(tmp_path):
@@ -587,9 +680,118 @@ def test_release_workflow_shape():
     (check,) = [i for i, r in enumerate(runs) if "release_checks.py build-constraints" in r]
     assert check < build
     names = [s.get("name", s.get("uses", "")) for s in publish["steps"]]
-    order = [i for i, n in enumerate(names) if n.startswith(("actions/attest", "Create", "Upload"))]
-    assert order == sorted(order) and len(order) == 3
-    assert names.index("Publish it") > max(order)
+    assert publish_order_violation(names) is None
+
+
+def publish_order_violation(names: list[str]) -> str | None:  # "missing", "misordered" or None
+    """Why the publish steps are out of order: check, attest, create, upload, publish (#264)."""
+    wanted = ["The assets", "actions/attest", "Create", "Upload", "Publish it"]
+    at: list[int] = []
+    for prefix in wanted:
+        hits = [i for i, n in enumerate(names) if n.startswith(prefix)]
+        if len(hits) != 1:
+            return "missing"
+        at.append(hits[0])
+    if at != sorted(at):
+        return "misordered"
+    return None
+
+
+def test_publish_order_check_rejects_swapped_steps() -> None:
+    ok = ["The assets match", "actions/attest@x", "Create a draft", "Upload all", "Publish it"]
+    assert publish_order_violation(ok) is None
+    swapped = ["The assets match", "actions/attest@x", "Upload all", "Create a draft", "Publish it"]
+    assert publish_order_violation(swapped) == "misordered"
+    late_attest = [
+        "The assets match",
+        "Create a draft",
+        "actions/attest@x",
+        "Upload all",
+        "Publish it",
+    ]
+    late_check = [
+        "actions/attest@x",
+        "Create a draft",
+        "Upload all",
+        "The assets match",
+        "Publish it",
+    ]
+    assert publish_order_violation(late_check) == "misordered"
+    assert publish_order_violation(late_attest) == "misordered"
+    assert (
+        publish_order_violation(["The assets", "actions/attest@x", "Create", "Upload"]) == "missing"
+    )
+
+
+def asset_check_script() -> str:
+    yaml = pytest.importorskip("yaml")
+    wf = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    (step,) = [
+        s for s in wf["jobs"]["publish"]["steps"] if s.get("name", "").startswith("The assets")
+    ]
+    return str(step["run"])
+
+
+def run_asset_check(
+    assets: Path, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "-e", "-c", asset_check_script()],
+        cwd=assets,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def assets(tmp_path: Path) -> Path:
+    d = good_dist(tmp_path)
+    sums = rc.sha256sums(rc.check_dist(TAG, d))
+    (d / "SHA256SUMS").write_bytes(sums.encode("utf-8"))  # LF, as sha256sum writes it
+    return d
+
+
+@needs_asset_check
+def test_assets_exactly_matching_sha256sums_pass(assets: Path) -> None:
+    r = run_asset_check(assets)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@needs_asset_check
+@pytest.mark.parametrize("extra", ["notes.txt", ".hidden", "sub"])
+def test_an_asset_absent_from_sha256sums_stops_the_publish(assets: Path, extra: str) -> None:
+    """#264 F25-A: attest and upload take assets/*, so an unlisted file must stop the job."""
+    if extra == "sub":
+        (assets / extra).mkdir()
+    else:
+        (assets / extra).write_text("x")
+    r = run_asset_check(assets)
+    assert r.returncode == 1
+    assert any(ln.startswith("::error::") for ln in r.stdout.splitlines())
+
+
+@needs_asset_check
+def test_a_listed_asset_that_is_missing_stops_the_publish(assets: Path) -> None:
+    (assets / "seriatim_node-0.0.1rc1.tar.gz").unlink()
+    assert run_asset_check(assets).returncode == 1
+
+
+@needs_asset_check
+def test_an_inventory_error_stops_the_publish_even_with_matching_assets(
+    assets: Path, tmp_path: Path
+) -> None:
+    """#264 F1: a find that lists every entry and then fails must not let the step pass."""
+    real_find = shutil.which("find")
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "find"
+    shim.write_text(f'#!/bin/sh\n{real_find} "$@"\nexit 3\n', encoding="utf-8")
+    shim.chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}"}
+    assert run_asset_check(assets).returncode == 0
+    assert run_asset_check(assets, env).returncode != 0
 
 
 def test_script_runs_isolated_and_fails_closed():

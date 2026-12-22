@@ -11,11 +11,13 @@ Every check fails closed: anything it can't confirm is a failure.
 - tag: the ref is a tag named exactly vX.Y.Z or vX.Y.Z-rc.N (ASCII digits, no leading zeros,
   N from 1). It writes tag, version (PEP 440: X.Y.Z or X.Y.ZrcN) and prerelease to the
   step's outputs.
-- source: the tag names the commit being built, that commit is reachable from main, and the
-  static __version__ in the package's __init__.py equals the tag's PEP 440 version. Nothing
-  is rewritten at build time (#10, answer 8(a)).
+- source: the tag names the commit being built, that commit is reachable from main, the
+  checkout's HEAD is that commit, and the static __version__ in the package's __init__.py
+  equals the tag's PEP 440 version. Nothing is rewritten at build time (#10, answer 8(a);
+  #264 F34-A).
 - dist: the build produced exactly one wheel and one sdist of seriatim-node, both carrying the
-  tag's version in their names and their metadata. It then writes SHA256SUMS for them.
+  tag's version in their names and their metadata, and the distribution name seriatim-node
+  in their metadata (#264 F34-B). It then writes SHA256SUMS for them.
 - build-constraints: every [build-system] requirement in pyproject.toml is an exact pin
   name==version, and the constraints file pins that same version with at least one sha256
   hash, as does every other entry in it. `uv build --build-constraints <file> --require-hashes`
@@ -131,8 +133,22 @@ def check_reachable(tag: Tag, sha: str, main_ref: str, cwd: Path | None = None) 
         raise CheckFailed(f"git merge-base failed: {r.stderr.strip()}")
 
 
+def check_checkout(sha: str, cwd: Path | None = None) -> None:
+    """The checkout being built is the commit the tag names (#264 F34-A)."""
+    head = resolve(cwd, "HEAD")
+    if head != sha:
+        raise CheckFailed(f"the checkout is {head}, but this run builds {sha}")
+
+
 def metadata_version(raw: bytes, what: str) -> str:
-    version = HeaderParser().parsestr(raw.decode("utf-8", errors="replace")).get("Version")
+    headers = HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
+    names = headers.get_all("Name") or []
+    if len(names) > 1:
+        raise CheckFailed(f"{what} repeats the Name field ({len(names)} times)")
+    name = names[0] if names else None
+    if name is None or normalize(name.strip()) != normalize(DIST_NAME):
+        raise CheckFailed(f"{what} is for distribution {name!r}, not seriatim-node")
+    version = headers.get("Version")
     if version is None:
         raise CheckFailed(f"{what} has no Version")
     return version.strip()
@@ -302,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
                     fh.write(outputs)
         elif args.cmd == "source":
             check_reachable(tag, args.sha, args.main_ref)
+            check_checkout(args.sha)
             check_version(tag, args.init)
             print(f"release: {tag.name} is {args.sha}, on {args.main_ref}, version {tag.pep440}")
         else:
