@@ -3,7 +3,7 @@
 
     security_ignore.py lint                     check the ignore file and every `# nosec`
     security_ignore.py exec <tool> -- <cmd...>  run a scanner with its ignore arguments added
-    security_ignore.py bandit-report <json>     pass or fail on Bandit's JSON output
+    security_ignore.py bandit-report <json> [<exit code>]     pass or fail on Bandit's JSON output
 
 **The ignore file** is `.security-ignore.toml`. Each exception is an `[[ignore]]` table:
 
@@ -193,8 +193,12 @@ def tool_args(tool: str, entries: list[dict], workdir: str) -> list[str]:
     return ["--ignorefile", path]
 
 
-def bandit_report(path: Path) -> list[str]:
-    """Bandit's JSON output: any result or any error fails. A missing file fails too."""
+def bandit_report(path: Path, exit_code: int | None = None) -> list[str]:
+    """Bandit's JSON output: any result or any error fails. A missing file fails too.
+
+    The report must also attest to a scan (a positive line count in its metrics), and an exit
+    code of 1 must be explained by a result or an error in it (#253).
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         results, errors = data["results"], data["errors"]
@@ -208,10 +212,27 @@ def bandit_report(path: Path) -> list[str]:
             f"{r.get('filename')}:{r.get('line_number')}: {r.get('test_id')} "
             f"{r.get('issue_severity')}: {r.get('issue_text')}"
         )
-    if not problems:
-        loc = data.get("metrics", {}).get("_totals", {}).get("loc", "?")
-        print(f"Bandit: no medium or high findings, no errors ({loc} lines scanned)")
+    if problems:
+        return problems
+    metrics = data.get("metrics")
+    totals = metrics.get("_totals") if isinstance(metrics, dict) else None
+    loc = totals.get("loc") if isinstance(totals, dict) else None
+    if not isinstance(loc, int) or isinstance(loc, bool) or loc < 1:
+        return [f"Bandit output {path} has no scan metrics: it does not show a scan happened"]
+    if exit_code not in (None, 0):
+        return [f"Bandit exited {exit_code} but its report lists no result and no error"]
+    print(f"Bandit: no medium or high findings, no errors ({loc} lines scanned)")
     return problems
+
+
+def parse_exit_code(text: str) -> int | None:
+    """A shell exit status as an int, or None when `text` is not a plain ASCII decimal."""
+    if not (text.isascii() and text.isdigit()):
+        return None
+    try:
+        return int(text)
+    except ValueError:  # beyond int()'s conversion limit
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,8 +240,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args == ["lint"]:
             problems = lint()
-        elif len(args) == 2 and args[0] == "bandit-report":
-            problems = bandit_report(Path(args[1]))
+        elif len(args) in (2, 3) and args[0] == "bandit-report":
+            code = parse_exit_code(args[2]) if len(args) == 3 else None
+            if len(args) == 3 and code is None:
+                problems = [
+                    f"bandit-report: the exit code must be an integer, got {args[2][:40]!r}"
+                ]
+            else:
+                problems = bandit_report(Path(args[1]), code)
         elif len(args) >= 4 and args[0] == "exec" and args[1] in TOOLS and args[2] == "--":
             entries = load()
             with tempfile.TemporaryDirectory() as tmp:

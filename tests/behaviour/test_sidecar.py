@@ -1,5 +1,6 @@
 """S1's PPE tests, P1-P7 (TD-slice-1 §8.6; SPEC §8.3), S3's, P8 and P9 (TD-slice-3 §8), and
-S4a's, P10 and P11 (TD-slice-4a §8), and S4b's, P12 (TD-slice-4b §8), run only by the `ppe` job
+S4a's, P10 and P11 (TD-slice-4a §8), S4b's, P12 (TD-slice-4b §8), and S4c's, P13 (TD-slice-4c §8),
+run only by the `ppe` job
 against a PPE started with `ppe/ppe up --ci`.
 
 Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
@@ -12,12 +13,12 @@ Black-box (REQ-62): nothing here imports `seriatim_node`. The tests use:
   the `admin` key on the admin routes (P4's pull and delete) and on the gate probe, an
   unknown gated pair, which needs `admin` (REQ-5);
 - the contract, `contract/openapi.yaml`, for P10's and P12's status documents;
-- for P7 and P11 only, `docker compose` on node-a (kill or stop, then start) and, for P11, `exec`
-  in dbg-a.
+- for P7, P11 and P13 only, `docker compose` on node-a (kill or stop, then start) and, for P11,
+  `exec` in dbg-a.
 
 node-a's drain_s is read from `ppe/compose.yaml`, and its num_ctx limit from `ppe/node.toml`,
 so the bounds follow the PPE's own settings. They run in this file's order, after S0b's
-checks: P11 and P7 restart the sidecar, so they are last.
+checks: P13, P11 and P7 restart the sidecar, so they are last.
 """
 
 from __future__ import annotations
@@ -1037,6 +1038,131 @@ def test_p12_status_reports_the_real_probe_s_none_on_the_cpu_only_node():
         f"{(answered - at) / 1000:.1f} s before the answer, second "
         f"{'cached' if at2 == at else 'remeasured'}"
     )
+
+
+def switch(action: str, body: dict | None = None) -> dict:
+    """`POST /seriatim/admin/<action>` with the `admin` key: the switch's answer, a 200."""
+    r = httpx.post(
+        f"{BASE_URL}/seriatim/admin/{action}", json=body, headers=admin(), timeout=WAIT_S
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def listed() -> list[str]:
+    """The names Ollama lists as loaded, read straight from it (the unloads are its)."""
+    r = httpx.get(f"{DIRECT_URL}/api/ps", timeout=30)
+    assert r.status_code == 200, r.text
+    return [m["name"] for m in r.json()["models"]]
+
+
+@pytest.mark.td("P13")
+def test_p13_offline_unloads_through_the_sidecar_and_stays_yellow_without_a_probe():
+    wait_free()
+    # Both model types loaded through the sidecar, so each holds a runner when it goes offline.
+    gen = httpx.post(
+        f"{BASE_URL}/api/chat",
+        json=chat("Hi", 1, stream=False) | {"keep_alive": "10m"},
+        headers=infer(),
+        timeout=GENERATION_TIMEOUT,
+    )
+    assert gen.status_code == 200, gen.text
+    # The chat's full reply reaches the client before the sidecar closes upstream and frees the
+    # sole slot (TD-slice-1 §8.6), so the embed could meet 429 GPU_BUSY: wait for the release.
+    wait_free()
+    emb = httpx.post(
+        f"{BASE_URL}/api/embed",
+        json={"model": EMBED_MODEL, "input": ["x"], "keep_alive": "10m"},
+        headers=infer(),
+        timeout=GENERATION_TIMEOUT,
+    )
+    assert emb.status_code == 200, emb.text
+    assert {MODEL, EMBED_MODEL} <= set(listed())
+    try:
+        wait_free()
+        state = switch("offline", {"reason": "P13"})
+        assert state["offline"] is True
+        # The switch's own answer must not claim the GPU is free either.
+        assert state.get("light") == "yellow", state
+        assert state.get("cleared_at") is None, state
+        # New gated work is refused first, before anything reaches Ollama.
+        refused = httpx.post(
+            f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
+        )
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["error_code"] == "NODE_OFFLINE"
+        assert refused.headers["x-seriatim-gate"] == "refused"
+        # A pull is ungated and still served (Ollama checks the registry's manifest for a
+        # model it already holds; no layers download).
+        pull = httpx.post(
+            f"{BASE_URL}/api/pull",
+            json={"model": EMBED_MODEL, "stream": False},
+            headers=admin(),
+            timeout=WAIT_S,
+        )
+        assert pull.status_code == 200, pull.text
+        assert pull.headers["x-seriatim-gate"] == "ungated"
+
+        def yellow_with_reason() -> dict | None:
+            doc = status(admin())["admin_state"]
+            # Green or red offline would tell the operator the GPU can be handed over: fail at once.
+            assert doc["light"] == "yellow", doc
+            assert doc["cleared_at"] is None, doc  # a clearance is confirmed only when red
+            return doc if doc["light_reason"] == NO_PROBE_REASON and not listed() else None
+
+        doc = wait_for("the unloads and the yellow light", yellow_with_reason)
+        assert isinstance(doc, dict)
+        assert listed() == []  # a generation model and an embedding model, both gone
+        last = status(admin())
+        assert last["admin_state"]["light"] == "yellow", last["admin_state"]
+        assert last["admin_state"]["cleared_at"] is None, last["admin_state"]
+        assert last["loaded_models"] == []
+        assert doc["light"] == "yellow" and doc["cleared_at"] is None, doc
+        # A restart keeps the switch offline, in the same epoch; gated work stays refused.
+        epoch = doc["epoch"]
+        restart_node()
+
+        def offline_again() -> dict | None:
+            try:
+                doc = status(admin())["admin_state"]
+            except (httpx.TransportError, AssertionError):
+                return None
+            assert doc["light"] == "yellow", doc
+            assert doc["cleared_at"] is None, doc
+            return doc
+
+        after = wait_for("node-a's status after the restart", offline_again)
+        assert isinstance(after, dict)
+        assert after["offline"] is True and after["epoch"] == epoch, after
+        again = httpx.post(
+            f"{BASE_URL}/api/chat", json=chat("Hi", 1, stream=False), headers=infer(), timeout=30
+        )
+        assert again.status_code == 503 and again.json()["error_code"] == "NODE_OFFLINE", again.text
+    finally:
+        # Whatever happened above, node-a is back online for the tests that follow.
+        online = wait_for("node-a to take `online`", _try_online, timeout=DRAIN_S + WAIT_S)
+        assert isinstance(online, dict)
+        assert online["offline"] is False and online["light"] == "green", online
+        assert online.get("cleared_at") is None, online
+    wait_for("node-a's health check", healthy, timeout=DRAIN_S + WAIT_S)
+    wait_free()
+    final = status(admin())["admin_state"]
+    assert final["light"] == "green" and final["cleared_at"] is None, final
+    summary(f"P13: offline refused NODE_OFFLINE, unloaded to empty, light {doc['light']}")
+
+
+NO_PROBE_REASON = (
+    "unload failed: GPU memory not confirmed free: no proof of release from 'none': "
+    "no GPU probe ran; on a node with no GPU set SERIATIM_NODE_CAPACITY_PROBE=cpu-only"
+)
+
+
+def _try_online() -> dict | None:
+    """One attempt at `online`; None while node-a is not yet answering."""
+    try:
+        return switch("online")
+    except (httpx.TransportError, AssertionError):
+        return None
 
 
 def namespace_address() -> str:

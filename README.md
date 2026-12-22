@@ -152,7 +152,11 @@ unload with a 4xx: then the next attempt measures again). Those cases show the f
 within the 15 s window; a later one is discarded), as does `no release measured`. A
 probe that fails to answer (`unavailable`), or a reading that shows the memory not yet
 back, `GPU memory changing`, Ollama holding memory again, or its share only estimated, is read again each second
-for up to 15 s. A reading can't tell whose memory came back: if another program frees as
+for up to 15 s. So is a reading that shows a device with more free and Ollama memory than its
+total (`device <i> reads more free and Ollama memory than its total`), on one GPU or several:
+before the unload it gets up to three attempts, and only then fails the baseline (restart, as
+above); after the empty list it sets no target on that device, and a later valid reading in the
+same window can still turn the light red. A reading can't tell whose memory came back: if another program frees as
 much on the same GPU while the driver still holds Ollama's, the light can turn red a few
 seconds early (#342 F18; option A, pending the maintainer's reply on #310).
 
@@ -276,11 +280,17 @@ request; earlier versions were verified while they were pinned:
 ## Long requests: how to wait
 
 Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #179).
-- **Send `stream: true` for anything that may run long.** Chunks then arrive as the
-  model produces text or thinking, so you see progress. A healthy stream can still go
+- **Send `stream: true` for anything that may run long and can stream.** Generation
+  does: `/api/generate`, `/api/chat`, `/v1/chat/completions` and `/v1/completions`. Chunks
+  then arrive as the model produces text or thinking, so you see progress. (Pull and push
+  stream progress records, which are not the same signal: see the
+  pull bullet below.) A healthy stream can still go
   quiet: before its first chunk, while the model loads and the prompt is read, and later
   while the model writes a tool call, which Ollama (0.40.21, the current pin) holds back
   until the call is complete.
+- **Embeddings do not stream.** With Ollama 0.40.21, `/api/embed` returns one JSON body
+  after the whole batch completes, even if the request says `stream: true`. Treat the
+  embeddings endpoints like `stream: false` (see the single-response bullet below).
 - **Use two timeouts:** a generous one to the first chunk, to cover a large model loading,
   and one between chunks after that. Size the second for the longest tool call you expect
   as well as for token gaps; a short one can cut off healthy work.
@@ -291,7 +301,8 @@ Seriatim sends no "still working" signal. Streaming is the signal (SPEC REQ-6, #
   once it has held its slot for `SERIATIM_NODE_MAX_HOLD_S` (default 1800 s, SPEC REQ-12),
   streamed or not; a stream that is still sending chunks then ends with an error record
   or is cut off (REQ-24).
-- **With `stream: false` on a gated request, budget for the limit's own error.** Nothing
+- **With `stream: false` on a gated request, or on an embeddings request, budget for the
+  limit's own error.** Nothing
   arrives until the whole answer is ready, so the whole wait is silence. When the limit
   expires, the node first closes its request to Ollama, which can take up to
   `SERIATIM_NODE_CLOSE_TIMEOUT_S` (default 5 s), and only then sends the error. So set

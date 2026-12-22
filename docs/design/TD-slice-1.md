@@ -254,7 +254,9 @@ the caller, not a background task (invariant 4).
 **Startup quarantine (REQ-12a).** `__init__` puts every slot in `DRAINING`, with
 `drain_until = clock() + drain_s`, and sets `starting_until` to the same time. While
 `clock() < starting_until`, `try_acquire` returns
-`Starting(retry_after_s=ceil(starting_until - clock()))`.
+`Starting(retry_after_s=min(ceil(starting_until - clock()), ceil(drain_s)))`. The header is a
+whole number of seconds, so a fractional `drain_s` (1.25) rounds up (2); the cap keeps float
+rounding on a coarse clock (Windows) from adding a second to a whole `drain_s` (600 → 601).
 
 **`try_acquire`** returns one of:
 - `Starting` while starting;
@@ -1342,7 +1344,7 @@ also run on `windows-latest` and `macos-latest`.
 | G5 | `finish` twice: first `True`, second `False`, and the slot is not freed twice. With slots 1, an old lease finished again after a new lease is taken does not free the new one. `stuck()` then `finish()` → still `STUCK` | 10, 11 |
 | G6 | `slots()` shows the state, holder and remaining drain, and from TD-slice-3's S3-3 the holder's `model`. `overdue()` lists a holder only once `max_hold_s + grace` has passed (injected clock). `any_stuck()` is true after `stuck()` | 17, 18 |
 | G7 | 1000 tasks call `try_acquire` concurrently with `asyncio.gather` (slots 1, after quarantine) → exactly one `Lease` | 2 |
-| G8 | A new `Gate` returns `Starting(retry_after_s=ceil(drain_s))` until `drain_s` passes; `starting()` is true until then | 12a |
+| G8 | Every `Starting` call, the first included, returns `retry_after_s = min(ceil(remaining), ceil(drain_s))`, where `remaining` is `starting_until - clock()`. No call is special-cased, and no call is promised the full `ceil(drain_s)`: a request that arrives partway through the quarantine gets the shorter remainder, and float rounding can also lower a first call (a drain of `1.0000000000000002` at `t = 15845.03494819458` gives 1). The fractional cases (2.5 → 3, then 1.5 s in → 1; 1.25 → 2) verify the round-up of a fractional remainder only, since they pass with the cap removed. The cap is verified by the integer-boundary case (`drain_s = 600` at `t = 15845.03494819458`, where `remaining` is 600.0000000000018 → 600, not 601). `starting()` is true until `drain_s` passes | 12a |
 | G9 | Hypothesis: random sequences of acquire, finish(clean), finish(drain), stuck and clock steps (slots 1–4) keep `held + draining + stuck ≤ slots`, and never return a `Lease` while no slot is `FREE` | 2, 10, 11 |
 | G10 | `Gate(slots=0)` and `Gate(drain_s=0)` raise `ValueError`, as do `retry_after_s < 1`, `max_hold_s ≤ 0`, and NaN for any of the four | 2, 10 |
 | G11 | Monotonic time only. With an injected monotonic clock and a separate wall clock, moving the wall clock by ±1 day changes nothing in `try_acquire`, the drain or `overdue()`. The overdue boundary is strict: a holder at exactly `max_hold_s + grace_s` is not overdue; one at that plus 1 ms is | 10, 18 |
@@ -1385,7 +1387,7 @@ also run on `windows-latest` and `macos-latest`.
 | B2 | Request 1 ends cleanly → a new request 2 gets 200 at once | 10 |
 | B3 | Raw socket: request 1 is held; request 2 sends only the headers, with `Content-Length: 10485760` → the 429 arrives without any body being sent | 3 |
 | B4 | slots 2: two held requests proceed and the third gets 429; after one finishes cleanly, a fourth gets 200 | 2 |
-| B5 | During startup quarantine: gated → 503 `NODE_STARTING` with `Retry-After ≤ drain_s` and `X-Seriatim-Gate: refused`, and the request body is never read; `GET /api/tags` → 200; health → 503 with `starting` | 12a, 18 |
+| B5 | During startup quarantine: gated → 503 `NODE_STARTING` with `Retry-After ≤ ceil(drain_s)` and `X-Seriatim-Gate: refused`, and the request body is never read; `GET /api/tags` → 200; health → 503 with `starting` | 12a, 18 |
 | B6 | Raw socket, `Expect: 100-continue` with `Content-Length: 10485760`: while busy → 429, and while starting → 503 `NODE_STARTING`. In both, no `100 Continue` is sent first, so the client never sends its body | 3, 12a |
 | B7 | The size check comes before admission: an honest `Content-Length` over `max_body_bytes` while every slot is `HELD` → 413, not 429; during the startup quarantine → 413, not 503 | 20, 3 |
 | E1 | `ollama_url` points at a closed port → 502 `UPSTREAM_UNAVAILABLE` with `replay_safe: true`; the next request also gets 502, not 429, because the slot was freed: nothing was sent | 26, 10 |
@@ -1657,7 +1659,7 @@ tests and `Enforced: yes`.
   touch the 13 files of §1.
 - **Per PR.** Each PR in §9 runs these gates on the files it changes: coverage, mutation on
   the modules it adds or changes, and the PPE once S1-14 adds the sidecar container.
-- **Review.** An independent review of the PR diff. Every real finding is fixed and listed,
+- **Review.** An independent review of the PR diff. Findings are handled by severity ([ADR-001 §10.1](../adr/ADR-001-architecture.md#101-finding-severity-follow-ups-and-the-slice-start)), and each is listed,
   and every rejected one is given with its reason.
 
 ## 9. Delivery: the S1 PR series
@@ -1767,6 +1769,10 @@ A log line, one per request:
     - `coverage` (ubuntu, `--cov-fail-under=80`);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
+    - `test-quality` (#325, #431): the test-file screen, pull requests only;
+    - `test-quality-types` (#325 part 2, #392): mypy (judged per diagnostic against a validated
+      baseline) and a 3-run flake guard over the changed tests, pull requests only; the `ppe`
+      job runs the same guard over the changed `tests/behaviour/` tests;
     - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
       `Enforced: no` it prints a notice. S1 is a PR series (§9): each PR marks the tests for
@@ -1821,13 +1827,93 @@ A log line, one per request:
         (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
         hash, the run and the shard.
       - `mutation`, the gate's own check (the name `ci` needs, unchanged), runs with `if: always()`. It fails unless the plan
-        job succeeded and the shard job succeeded (or was skipped for a plan with no
-        shards). It also fails on a missing, duplicated, malformed or foreign report (another
+        job succeeded and, for a plan with shards, exactly one of the two shard routes
+        succeeded (the hosted `mutation-shard` matrix, or `mutation-shard-selfhosted`) and
+        the other was skipped; for a plan with no shards both shard jobs must be skipped. It also fails on a missing, duplicated, malformed or foreign report (another
         plan or run), on a shard whose counts don't cover its planned mutants, and on
         package totals that don't add up to the plan. It then scores each package's summed
         counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
+      - **Where the shards run (#458).** `runner-guard`, a job on a GitHub-hosted runner,
+        decides, and runs for a push only (a pull request's own copy of the workflow can't reach
+        the App key, which sits in an environment that allows `main` alone, or the runner). For a
+        push to the default branch, which GitHub reports as protected, by an
+        operator (the actor and the re-run actor both named in `ENGSYS_RUNNER_OPERATORS`),
+        with `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` set, it asks the API (a
+        GitHub App token with only the organisation permission "Self-hosted runners: read")
+        for the group's runners; if one with the label is online and idle, it answers
+        `self-hosted`. Every other case answers `hosted`: any other event (pull requests,
+        until a later phase), a missing token (a fork or Dependabot run has no secrets), an
+        API error, a malformed answer, or no online idle runner. It also writes the run
+        attempt it answered for.
+        - `mutation-shard-selfhosted` runs only if the guard job succeeded, answered
+          `self-hosted` and answered in this attempt. `mutation-shard` (the matrix above) runs
+          whenever that job does not, so a failed guard job gets the hosted matrix. "Re-run
+          failed jobs" keeps the guard's answer from an earlier attempt, so it never reaches
+          the runner, and it leaves the skipped hosted matrix skipped: after a self-hosted
+          failure, the instruction is "Re-run all jobs" (see the watchdog paragraph below).
+          For a plan with shards in one attempt, exactly one of the two runs.
+        - The self-hosted job runs every shard of the same plan,
+          `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (default 8, at most 8) workers at a time, each
+          in a `git worktree` of its own with its own locked environment, since `--shard`
+          edits the package's `pyproject.toml` and stages `tests/` and `mutants/` in place.
+          The CPUs are split between the workers (`MUTATION_MAX_CHILDREN`, which gives
+          `mutmut run` `--max-children`), so a worker doesn't start one test process per CPU
+          of the host and push a slow mutant into a timeout, which counts as killed. Each shard
+          and each survivor report runs under `engsys-loopback --` (#467): the runner's
+          firewall gives the account no loopback, which the node tests need, and the launcher
+          gives that one command a private IPv4 and IPv6 loopback and no other network, so the
+          workers may reuse the same ports. The command therefore runs on the environment
+          `uv sync --locked` made: `--no-sync` on the outer `uv run`, and `UV_NO_SYNC=1` and
+          `UV_OFFLINE=1` in its environment, since `mutation.py` rewrites `pyproject.toml`
+          and then runs `uv run` itself, which would otherwise rebuild the package and ask the
+          package index. The sync, the worktree and the artifact steps stay outside the
+          launcher. The pool fails at once, saying so, if the launcher
+          is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The
+          launcher's namespace also holds a private non-loopback address with no route out, so
+          the two exposure tests (X8), which read the host's real addresses, run unchanged
+          there and need no skip logic. It runs
+          on the runner group and label alone (the runner has no default labels). It writes
+          the same shard reports, so the plan, the merge, the 75 % threshold and every check
+          above are unchanged. That the same commit gets the same score on either path is
+          a verification target, not a guarantee: `mutmut` 3.10.0 limits each mutant by
+          wall-clock time, and `mutation.py` scores `killed + timeout`, so a mutant that
+          survives on one runner can time out under load on the other and raise its score.
+          **Phase-1 verification (#458), by a maintainer, with the triggers this workflow
+          has (a push to `main`, and "Re-run all jobs"; it has no dispatch):**
+          1. Merge a commit that changes production Python, so the plan has shards, with the
+             runner idle. The guard answers `self-hosted`. The `mutation` job prints only the
+             aggregate score and denominator, so take the counts from the artifact: download
+             `mutation-shards-selfhosted` (one `shard-<k>.json` per shard) and record each
+             shard's killed, timeout and survived counts **before** the rerun.
+          2. On that same SHA, take the runner offline (or keep it busy) and use "Re-run all
+             jobs". The guard answers `hosted` and the matrix runs: this is the offline
+             fallback. Download the `mutation-shard-<k>` artifacts of the rerun and record
+             the same counts. The first attempt's `mutation-shards-selfhosted` artifact stays
+             in the run under its own name.
+          3. Compare the two sets of counts, not the aggregate alone. A difference in timeout
+             or survived counts that leaves the score on the same side of 75 % is noted on
+             #458; a score difference is a finding for the self-hosted path's limits.
+        - `mutation` fails unless exactly one of the two shard jobs succeeded and the other
+          was skipped (both skipped, for a plan with no shards). Each path's reports are an
+          artifact of its own (`mutation-shard-<k>` for the matrix,
+          `mutation-shards-selfhosted` for the job), downloaded only when that path
+          succeeded, so reports left by another attempt's path can't reach the merge.
+        - `mutation-shard-watchdog` cancels the run if the self-hosted job is still waiting
+          for a runner after 10 minutes, and only on seeing it wait: an API error cancels
+          nothing. The cause is a runner that left after the guard looked, or a second push
+          that the guard also sent to the runner while the first one's job held it (the guard
+          looks while the plan job runs, so two pushes close together can both see it idle).
+          "Re-run all jobs" goes through the guard again, which sends the shards to the hosted
+          matrix while the runner is gone or busy. "Re-run failed jobs" keeps the guard's
+          earlier answer, so it never reaches the runner, but it doesn't re-schedule the
+          skipped hosted matrix either: after a self-hosted failure the merge fails closed
+          until "Re-run all jobs". The watchdog is a best-effort safeguard for a job that
+          nobody picks up (GitHub itself would keep it queued for up to 24 hours); the 45
+          minutes is the job's own execution limit, which also covers a wait for a host job
+          slot once the job is assigned. The survivor report runs in it on the same clock as
+          in the hosted shards.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped
@@ -1868,6 +1954,149 @@ A log line, one per request:
         - The plan job prints, per package, how many of the generated mutants are in scope.
           None in scope (a constant-only change): no shards, and the "no mutants to score"
           notice.
+        - **Survivor classes (#324, report only).** `tools/ci/survivors.py` classifies one
+          survivor from its diff as `message-only` (one line that is a whole `raise`, `return`
+          or bare statement, in the source too when it was supplied (not one element of a
+          multi-line statement), whose call is a `raise` of an exception named `*Error`,
+          `*Exception` or `*Warning` with exactly one argument (so `SystemExit`,
+          `StopIteration` and any structured exception abstain, qualified or not), a
+          `.problem(` call, or a `log.<level>(` call on a logger, found in the parsed
+          statement and not by text, so a string holding `.problem(` is not one; its AST is
+          identical once a string or `None` given as the message, and the literal pieces of
+          an f-string given as it, are blanked. The message is a log call's first positional
+          argument, or a capture `.problem(where, what)` call's `what` (the keyword, or the
+          second positional), whose location stays. A string inside any expression (a key,
+          a comparison, a nested call), a keyword value, a later positional argument (a `%`
+          value, an `errno`, a `filename`) is behaviour. A change to a `%` conversion
+          (`%s` to `%S`, `%hd` to `%hx`, their order) is behaviour too, but only for a log
+          call that passes arguments to format; with none, `%` is literal text),
+          `platform-unreachable` (every source line with that text is in the branch of a
+          `sys.platform` or `os.name` test that this platform never takes, not a branch that
+          shares its line with the test, and counting a decorator on the branch's first
+          statement; found by text on the parser's own line numbering, because mutmut's
+          hunk numbers count from the function's start; and only when the tests' text was
+          supplied and none of it fakes the platform: a `setattr`, `patch`, `patch.object`,
+          `patch.dict` or `setitem` call that names `sys.platform` or `os.name` (one string,
+          or the module and the attribute, positionally or by keyword, across lines), the
+          module itself (`"sys"`, `"app.sys"`) or its `__dict__`, or an assignment to any
+          `.platform` (or `os.name`), unpacked or annotated, found in the parsed test, so a
+          type annotation or a read is not a fake; a test text that does not parse counts as
+          a fake. A faked branch can hold a real test gap; with no test
+          text the class abstains)
+          or `behavioural` (everything else, including any diff it can't read: more than one
+          line, a hunk that does not match its header's counts or has lines outside a hunk
+          (changed lines that look like `---` or `+++` are read by the counts, so they stay
+          content), a statement spanning lines, source that doesn't parse). A hunk marker
+          other than the exact `\ No newline at end of file`, a non-empty range starting at
+          line 0 and a range of more than nine digits are unreadable too. Further abstentions
+          (round 5): a `KeyError`, `StopIteration` or `SystemExit` (their argument is a
+          value) and a `.problem(` on a receiver other than the capture's (`c`, `cap`,
+          `capture`, `self`, `err`) are behaviour; a `%` template with a conversion the
+          reader can't parse (a nested mapping key) abstains; a change that leaves the
+          message equal (a comment) is not `message-only`; the platform class abstains when
+          the source rebinds `sys` or `os`, when the edit changes the line's indentation (it
+          can move the line out of the branch), and when a test sets any `.name` or
+          `.platform` attribute, passes `vars(...)` or `globals()` to a replacing call or
+          names the key `"platform"` or `"name"` (an alias of the module).
+          It also abstains on a replacing call whose target is built at run time (an
+          f-string, a concatenation, a variable given to `patch`) or that is handed `sys` or
+          `os`; when the source itself rebinds `sys`/`os` (an `except ... as`, a `match`
+          capture) or sets `.platform`/`os.name`; and a `message-only` edit that also changes
+          the indentation. `self` counts as a capture receiver because `capture.py` holds
+          the only `problem` method.
+          It changes no score and no threshold. #324 was delivered in two PRs: the classifier
+          (tests: `tests/tools/test_survivors.py`), and the report.
+        - **Survivor report (#324 part 2, report only).** The shard step (`--shard`) writes the
+          counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
+          step of the same job (`--shard-report <k>`, `continue-on-error`) lists
+          and classifies the survivors, so the report can never fail the score or its
+          upload (F1). The hosted shard job keeps its 60-minute limit and the score step has none of
+          its own, as before: the required deadline is unchanged there. On the self-hosted route
+          (#458) all shards share the one job's 45-minute limit; a shard that overruns it fails
+          the job, and the rule stays fail-closed: a timeout is never a pass. The report fits the time the
+          job leaves: a first step notes the job's end (now + 60 min on the hosted route, now + 45 min, 2,700 s, on the self-hosted one), a budget step after the
+          counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and
+          outputs the rest, at most 4, which is the report step's `timeout-minutes` and, as an
+          epoch time, its `--job-end`; with under a minute the report and its upload are
+          skipped. The upload's limit is 2 minutes, so the optional steps end about 3
+          minutes before the job's limit (the job's own clock starts a little before the first
+          step's). They can hold the `mutation` job back by at most 6 minutes, never past the
+          route's limit (60 hosted, 45 self-hosted). The report step's deadline is minute 55
+          (hosted) or minute 40 (self-hosted); the upload that follows it has its own
+          2 minutes, so it can still run until about minute 57 or 42. The `mutation` job is as before the report (10
+          minutes, `--merge` with no report arguments). A separate job, `mutation-report`
+          (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
+          merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,
+          like a malformed report, can't change the verdict (F1, F2). The
+          report has one deadline: `SURVIVORS_BUDGET` (120 s) from its own start, or
+          `--job-end` (epoch seconds) if sooner. The deadline covers every package, the
+          `mutmut_shard.py survivors` process and the whole classification, the last item
+          included (F4), and the writing of the report: one finished after it is dropped
+          before it is published (F5). The budget decides publication; a long classification
+          or scan is ended by the step's timeout, not by the budget (F6). The
+          process is started in its own session and its whole group is killed at the deadline
+          (`uv run` leaves a child that would outlive the wrapper). For each package whose
+          counts show survivors it runs `mutmut_shard.py survivors` (mutmut's own diff of
+          each surviving mutant, what `mutmut show` prints), classifies each one against the
+          file's source and the tests the package's mutation run selects (its
+          `pytest_add_cli_args_test_selection` paths and the conftest.py files they load, less the
+          test functions the `-m` expression excludes. The expression is read only as terms
+          `not <marker>` joined by `and` (any other form, or more than one `-m`, makes the
+          report abstain, F7; so does any other option that can change the selection (`-k`,
+          `--deselect`, `--ignore`, the last-failed and stepwise modes: F5). A function named `test*` is left out when it, its class or
+          its module marks it so (a decorator, or `pytestmark` in the class or module body,
+          each local to its scope: F6); helpers, fixtures and import-time code stay, marked or
+          not, since the tests that run call them (F3); a dropped test leaves a `pass`, so a
+          class that held only such tests stays valid source (F4); a deselected test whose
+          name a kept test mentions (it calls or imports it) makes the report abstain, since
+          it still runs; a body that assigns `pytestmark` more than once, or somewhere the
+          walk doesn't read, and a deselected test whose default values or decorator arguments
+          call something (its definition has effects that survive deselection) make it abstain
+          (F3); a marker applied any other way, or a marker option other than a
+          single standalone `-m <expr>` or `--markexpr <expr>` (`-mexpr`, `--markexpr=expr`),
+          makes the report abstain (F9); with
+          no usable selection, the classifier keeps its conservative fallback and a `::warning::` says so), and writes
+          `survivors-<k>.json` (`seriatim-mutation-survivors-shard/1`, bound to the plan hash,
+          run and shard, and to the digest of the counts and the random `execution` token the
+          counts fragment of that execution carries: a rerun writes a new token, so an earlier
+          attempt's report left in its artifact is refused, F2; a fragment with no token, or a
+          report naming a shard with none, is refused too, F10), written whole under a
+          `.part` name and then renamed (F8), uploaded as `mutation-survivors-<k>` (that
+          file only). Its failure leaves no file and never a failed job. The helper's input file is
+          removed even if writing it fails (F7). The merge reads the
+          counts only from the shard artifacts, strictly as before, and the optional reports
+          from a directory of their own (`--survivors-in`, the download of
+          `mutation-survivors-*`), so a file in one can't change the other's validation (F2).
+          It reads those files if they came
+          (an unreadable or foreign one is counted as malformed, never a failure). A record
+          that is not one of its own shard's planned mutants, or repeats one, is counted as
+          malformed and dropped, and a package with more records than its shard's validated
+          `survived` count is dropped whole (F6). It then collects the
+          well-formed records and compares, per package, the records with the validated
+          `survived` count: a package whose number differs is named **Incomplete** in the
+          summary and in the JSON (`incomplete`), never reported as zero; malformed records
+          are counted and named (`malformed`); a record with an unknown class is counted as
+          `unclassified`; an empty diff is counted (`diff_unavailable`) and classes as
+          behavioural. When given `--summary <file>` (CI passes `$GITHUB_STEP_SUMMARY`) it
+          appends a table of counts per class and the diffs of the first behavioural
+          survivors, at most 40 and at most 256 KiB of UTF-8 (less if the summary already
+          holds much). Only the examples shrink to fit their budget: the counts table is kept when
+          they alone do not fit. GitHub rejects a summary over 1 MiB, so when the summary is
+          nearly full the whole append, the table and a newline for an unterminated last line
+          included, is left out with a warning, and the JSON is then the source of the counts
+          (F9). The text says when diffs are left out. When given `--survivors-out <file>` it writes all
+          of them as JSON (`seriatim-mutation-survivors/1`: counts, then survivors with
+          behavioural first, written whole under `.part` and renamed: the upload names the
+          final file only, F8), which the `mutation-report` job uploads as the `mutation-survivors`
+          artifact. The two outputs are written independently: one failing leaves the other.
+          Nothing here can change the score or the exit code: a helper failure, an unreadable
+          source, a malformed record, an unwritable file or a helper that runs out of budget
+          prints a `::warning::` and the gate goes on; the artifact upload is
+          `continue-on-error`. A diff-less survivor is counted in `diff_unavailable` (all packages
+          together); `incomplete` compares record counts only, and missing platform evidence is
+          a warning in the shard's log (F4). The JSON is written outside the fragments directory, so the next
+          merge never reads it as a shard report. Tests:
+          `tests/tools/test_survivor_report.py`.
         - Tests (`tests/tools/test_mutation_shards.py`, in a scratch git repository): a
           changed function, method and decorator; module-level code and a class attribute
           only (nothing in scope); a renamed function; a deleted function; a function's
@@ -1890,7 +2119,8 @@ A log line, one per request:
         from the API when it runs, so after a waiver edit, re-running the head's failed jobs
         re-checks it. The `concurrency` group is one per pull request, with
         `cancel-in-progress`, so a newer push cancels the older head's run. Each push to
-        main has a group of its own and is never cancelled. A cancelled run's `always()`
+        main has a group of its own and no newer push cancels it (only the self-hosted
+        shards' watchdog can, below). A cancelled run's `always()`
         jobs still run, on the superseded head: `td-test-ids` and `mutation` fail unless the
         jobs they need had already finished (then they check them as usual), and `ci` fails.
       - **A retarget starts no run either** (GitHub sends it as `edited`). The head keeps

@@ -6,11 +6,11 @@ in: #131 (a `control` key scope, option a), #133 (always unload on offline; the 
 light) and #134 (report other programs' GPU memory on online, option b). #132 (offline
 holds) was closed with no change.
 
-Enforced: no
+Enforced: yes
 
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4c's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
-**last** one, S4c-4, sets this line to `yes`, so from then on every ID of §8 must have a
+**last** one, S4c-4, set this line to `yes`, so from then on every ID of §8 must have a
 passing test.)
 
 **How to read this draft.** SPEC REQ-19a already fixes the switch, its persistence and its
@@ -154,6 +154,13 @@ def new_epoch() -> str                              # secrets.token_hex(16), nev
   changes a mode or writes, and leaves it untouched. On Windows it does not check this,
   as Windows has no ownership check here (the installer's ACL is REQ-57's); a junction
   there is the installer's to prevent.
+- **`init-state` checks what it cannot repair before it creates anything** (POSIX: an existing directory owned by another account, and in production mode the parent chain, the
+  same rule as the startup check: root-owned, not group or other writable unless sticky),
+  so a refusal by these pre-write checks creates no new state file for a rerun to inherit
+  (#260 F12-B); a file already present is left as it was.
+  The directory's own mode is still checked after, since `init-state` may set it first; a
+  refusal there can leave the newly written file in place. The invalid-`since` case (F12-A) was already refused by
+  `decode`; the `since-words` case of the unreadable-file test pins it.
 - **Stale temporary files** (`node-state.json.*.tmp`, left by a kill mid-write) are
   removed at startup, after the file is read, and only when it was read: a directory that
   failed the ownership check is not the sidecar's to change, and a lost state's directory
@@ -450,8 +457,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   adds 80% of itself to that device's target; on two or more no reading can name its
   device, so the baseline fails (`<n> MiB listed with no process holding it, on no device
   the reading can name`). A reading that can't be judged (`unavailable`, a transition, a
-  device missing its index, `uuid`, free or total memory, or Ollama's share, or one of two
-  or more over its total, #342 F26) is taken again
+  device missing its index, `uuid`, free or total memory, or Ollama's share, or one over its total, whatever
+  the device count, #342 F26, #364) is taken again
   `QUIET_POLL_S` apart, up to `BASELINE_TRIES` (3) in all; one still failing, or a
   `size_vram` that isn't a count, is a failed baseline.
 - **When a baseline is kept.** The pass's own good baseline always is, since a refused
@@ -470,18 +477,77 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   it. A later baseline merges in, the higher target standing per device, unless its
   reading shows free memory alone at every pending target; only then is it replaced.
   Ollama's share doesn't count there, as another runner's memory is no sign a departed
-  one's came back, and a reload alone discharges nothing (F19). Where that reading can't
-  show a pending target met even with Ollama's share there freed, the two releases can't
-  be told apart, so the later one's rise (its target less the free memory read) adds to
-  the pending target, up to the most free plus Ollama memory measured there (#342 F22);
-  the same holds for an allocation the proof's reading shows.
+  one's came back, and a reload alone discharges nothing (F19). Where that reading's free
+  memory alone doesn't show a pending target met (Ollama's share there is no evidence,
+  even when free memory plus it reaches the target, #346), the two releases can't be told
+  apart, so the later one's rise (its target less the free memory read) adds to the
+  pending target, up to the most free plus Ollama memory measured there (#342 F22); the
+  same holds for an allocation the proof's reading shows. A listing is read again when
+  every (offline period, name, `size_vram`) in it was in the previous listing the pending
+  release covers, the first baseline's included: its rise isn't added again (#346, #373 F2),
+  so a retry after a 404 leaves the target alone. A listing with a runner not in the
+  previous one (a new name, a new size, a later offline period, or a runner that left a
+  listing, with others still listed or none with VRAM, or an empty list whose GPU probe proved
+  nothing, and is back: its departure was seen,
+  so its return is a new allocation, #373 F1; a listing the window reads but doesn't measure
+  still becomes the previous one) adds its whole rise, though
+  another runner's rise on the device is the same size (#373 F1); a reading with no listing,
+  a share seen after the empty list, is told only by its rise, and only of an earlier reading
+  with no listing that measured a share on the same device: the first one there after a listing
+  (a sample that measured nothing, over its total or unattributed, doesn't count) is a runner
+  loaded since that read, so it adds
+  its whole rise though a listed runner's was the same size, and the same share read again after
+  it adds nothing (#375). Such readings keep their own history, apart from the listed rises: a
+  reading whose rise the target already covered adds nothing and leaves the run's earlier credit as it was, so a larger share after it adds its
+  whole rise only when the run has added nothing yet, and otherwise its rise less the total added so far, not the difference from the covered reading (#375 F1, #380 F1). A reading that sets a device's first target counts
+  its whole rise as added, so the same share growing adds only the growth (#375 F1). The credit is cumulative over the
+  device's run: a larger reading adds its rise less the total already added during the run, not
+  less the preceding sample's addition alone. With rises of 240, 400 and 480 MiB (samples of 300,
+  500 and 600 MiB at 80%), AS23 checks additions of 240, 160 and 80 MiB; crediting only the
+  preceding 160 MiB would add 320 MiB for the third (#379). Worked example with a covered reading
+  between (not an AS23 case): rises of 240, 200 and 300 MiB add 240, 0 and 60 MiB, since the
+  covered 200 leaves the 240 already credited and the 300 adds its rise less that 240. This
+  holds when the 240 and 300 readings each leave free memory below the pending target (the 200
+  reading leaves it at or above), and at each of those two readings the cap (the most free plus
+  Ollama memory measured on the device) is at or above the pending target at that reading plus
+  its addition, so the cap trims neither; where it isn't, that reading adds only what fits under
+  the cap, and the run's credit is the amount actually added, so a later rise is measured from
+  that, not from the untrimmed figure (#380 F1). A nonempty
+  listing ends the run though no GPU source is measured with it (source `none`), so
+  the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
+  That listing also becomes the previous one, so a runner it lacks has left and its return adds
+  its own rise (#375 F1).
+  A reading after the
+  empty list that measures no Ollama share on a device ends this deduplication on that
+  device, keeping the targets: the runners read there are gone, so a later allocation, named or
+  not, adds its own rise though its name and size match (#373 F1, F2). It is per device: a
+  zero beside another device's share ends the zero device's only, and a device the reading
+  omits (like `gpu_recovered`'s missing uuid) is unmeasured, so it keeps its own. The latest
+  listing stays; a rise already ended on a device isn't subtracted again, so a name read again
+  there adds its rise. An estimated zero ends it too, which can only delay red. Decided: per
+  device, because a mixed sample can include a finished runner and an active one; reply to
+  overrule. Whatever is
+  added, the target never falls below the new reading's own (#373 F3), and the cap holds.
+  Decided: names over sizes alone, because equal-sized runners are common; the cost is that
+  a runner growing between listings stacks its whole rise (up to the cap), which only
+  delays red; likewise a runner whose share was read before it was listed, after such an
+  end, may add its rise again when it is listed, which can only delay red too (#373 self-review);
+  reply to overrule.
 - **The proof.** After the empty list a fresh reading must show Ollama's measured share at
   0 on every device (otherwise `Ollama holds <n> MiB on device <i>`, F18). Such a share is
   a runner loaded since the list was read, so free memory plus 80% of it joins the pending
   release on its device, with nothing pending too. Devices are read one by one: one whose
   share is unknown fails that pass at once, and only that pass (`Ollama's share of device
   <i> unknown`), and sets
-  nothing, as in a transition. Decided: no failure until a restart for it, because one
+  nothing, as in a transition. One reading free plus Ollama's share over its total, which
+  no device can hold (#344), is different: it adds no target for that device, but the pass
+  stays retryable, so a later valid sample in the same confirmation window can still prove
+  the release. On any device count, one device included, the invalid confirmation sample sets no
+  target there, and only a later valid reading can prove the release. A baseline reading over its
+  total is read again too (#364): it fails the baseline only once all three attempts have, and a valid
+  retry supplies the baseline. Decided: that device's share is dropped, not capped at
+  its total, because a target no reading can reach holds the light yellow until a restart;
+  reply to overrule. Decided: no failure until a restart for it, because one
   failed process query would otherwise end every later proof, which an equally blind
   transition does not; reply to overrule. An estimated share is read again (`device <i>'s
   Ollama share only estimated from /api/ps`). Every device must be at its target (`<n> MiB
@@ -803,7 +869,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS10 | unreadable file (bad JSON, a wrong type, the zero epoch, an extra key, a `since` that is not RFC 3339 UTC) → offline, `state file unreadable`, new epoch, revision 0, `ERROR` | 19a |
 | AS11 | missing file → offline, `state file missing`, new epoch; missing directory → the same | 19a |
 | AS12 | Linux: the state survives an emptied tmpfs lock directory between runs | 19a, 12b |
-| AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero) | 19a |
+| AS13 | `init-state`: creates an online state with a new epoch; a valid file is left unchanged (exit 0, says so); an unreadable one is never overwritten (non-zero); a refused parent chain (POSIX, production mode) fails before anything is created, leaving no state file (#260) | 19a |
 | AS14 | cancellation: the calling task is cancelled (by a cancel scope, and by repeated asyncio `Task.cancel()`) while a fake `Fs`'s fsync blocks during an `offline` call; once the fsync is released, the live process's published state equals the file (before any restart), and the admin lock is free, and was held until the publish | 19a |
 | AS15 | a crash between persisting and publishing → the next start reads the new state | 19a |
 | AS16 | recovery: after corruption, `online` reports revision 1 in a new epoch, and so does `offline`, staying offline; in test mode a missing directory is recreated (mode 0700); in production mode (a fake `Fs` whose parent refuses the create) a missing directory gives 500 naming the install step, and the node stays offline; a directory the ownership check refuses before the write is never written: `online` gives 500 and the node stays offline, `offline` gives 500 and takes effect in memory in a new epoch at revision 0, each re-send another, so an ordinary restart after the directory is put right reads a different epoch (#243 F9), and either succeeds once the directory is put right; the same refusal when the directory's mode changes during the write (the second check, #243 F1), though the file may then already hold the new state (#243 F11), including after test mode creates it, when another valid directory is swapped in at the path during the write (after the rename, or before the write with the original put back), and when it can no longer be found or looked up after the rename; a refused `online` after the write clears `persisted`, so re-sending `offline` writes; production answers a missing directory from one lookup, never writing a directory created after it; a directory that can't be looked up (a parent denying traversal) is refused, not missing: `offline` takes effect in memory, `online` changes nothing (#243 F2); a mode change while the written file is read back refuses `online` (#243 F1, round 4); a write that fails before the rename into a directory refused since the first check is that refusal, so `offline` takes effect in memory, while the same failure in a directory that passes changes nothing (#243 F4); a short read of an intact written file is no refusal (#243 F5); a state file restored, removed, or rewritten in place so its size or timestamps change, during the read-back refuses `online` (#243 F10; a same-size rewrite within one timestamp tick is REQ-19a's residual window, #243 F18); a directory gone at the pre-write check (at its existence lookup or its ownership lookup), during the write or after a failed write, though found by the first lookup, answers `NO_DIRECTORY` (keeping the write's error if it failed) and an online node stays online after `offline` (#243 F17); a late refusal after a failed directory fsync keeps the fsync's error (#243 F12) | 19a |
@@ -813,7 +879,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS20 | an `infer` key → 403; a reason of 201 characters, empty, with a control character, a line break, U+00A0, a format character (U+200B), a non-string reason, invalid JSON, an unknown key → 400; a reason of 200 characters, an accepted letter, accent and symbol, no body, `{}` and `{"reason": null}` → 200; a body on `online` → 400; a body over 4 KiB → 413; with the REQ-20 limit at 1024, a 2048-byte body, declared or chunked → 413 and the state unchanged | 19a |
 | AS21 | `control` scope: offline and online → 200; status → 200, redacted as `infer`; health → 200; every gated and ungated Ollama route and every `admin` route → 403 `FORBIDDEN_SCOPE` | 5, 14, #131 |
 | AS22 | `keygen --scope control` prints a key the keyring accepts as `control`; `[[keys]]` with `scope = "control"` loads; an unknown scope is still refused | 14, #131 |
-| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); on NVIDIA (#310) red only once a reading after the empty list proves a release measured in the period by §2.3's rule, with a test for each case it lists: yellow for a runner expired before the baseline, no release measured (an empty first list, a restart, a pending release from an earlier period, CPU-only models), a new allocation after the list empties, reloads and changed listings (measured again), models listed in the window or by the re-check (measured and kept), `online` cutting a measurement or an unload off, estimated shares, failed baselines (until a restart), unplaced memory, and one runner's share covering another's; red for a confirmed release, a reload whose reading shows the earlier target, and a measured unload after a failed baseline Ollama refused (4xx). A GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
+| AS23 | the light: green online; offline with a held slot → yellow `jobs finishing`; the slot ends → yellow `unloading models` → red with `cleared_at` once `/api/ps` reads empty and the GPU is confirmed free by §2.3's rule: the empty list suffices, with no reading taken, on macOS (so a failed Apple read can't hold it, #306 F21) and with `SERIATIM_NODE_CAPACITY_PROBE=cpu-only`, whatever a reading would say (#313); otherwise a GPU reading after it must show the memory free (`apple-metal`), and until one does the light stays yellow: `auto`'s `none` (no probe found, #313), a pinned `none` (#317 F2), NVIDIA's `none` hiding every GPU (the reason gives its warning, not a missing probe, #317 F1), an `unavailable` or failed probe, or another source → `unload failed: GPU memory not confirmed free: <why>`, never red (#306 F13); on NVIDIA (#310) red only once a reading after the empty list proves a release measured in the period by §2.3's rule, with a test for each case it lists: yellow for a runner expired before the baseline, no release measured (an empty first list, a restart, a pending release from an earlier period, CPU-only models), a new allocation after the list empties, reloads and changed listings (measured again), models listed in the window or by the re-check (measured and kept), `online` cutting a measurement or an unload off, estimated shares, failed baselines (until a restart), unplaced memory, one runner's share covering another's, a listing read again (nothing added), a runner that left a nonempty listing and came back (added again, also when the shrunken listing is not measured in the window, #373), against an equal-sized runner with another name (its rise added) or the same name after a reading with no share (its rise added too, #373), a share first seen after a listed runner (its rise added, though the same size) and read again (nothing added), growing after a share the target covered (its whole rise added, the run having added nothing before it, #380 F1), successive larger shares (each adds only its rise less the run's total added, #379), and a first share on one device after another device's (its rise added, #375), a zero on one device beside another's share, and a reading that omits a device (nothing ended there, #373), with the fresh target as a floor (#373), a baseline reading over its device's total (read again, any device count, #364: a valid retry within the three attempts supplies the baseline and the release is then measured; three invalid attempts fail the baseline, which keeps the light yellow until a restart), and a confirmation sample over its device's total (no target saved, #344); red for a confirmed release, a reload whose reading shows the earlier target, and a measured unload after a failed baseline Ollama refused (4xx). A GPU reading before a read ending past the window is not the reason; a model still listed for under 15 s stays `unloading models`; then online, a model loaded, and offline again → yellow at once, never the earlier red; a new offline period never inherits the last one's confirmation deadline, though that period's read is still unwinding (#306 F11) | 19a, #133 |
 | AS24 | unload requests: one `POST /api/generate` `keep_alive: 0` per model listed, no prompt, an embedding model too, never `/api/embed`; they never call `try_acquire` and never take a slot; no access line | 19a, 7, #133 |
 | AS25 | a failed unload or `/api/ps` read, and a model still listed after 15 s → yellow `unload failed: <error>`, one `WARNING` (not one per retry), retried with the delay doubling to the re-check interval, `INFO` when it clears; health unchanged; every listed model is tried though one fails; a `/api/ps` body §2.3 calls unreadable is never red; an encoded answer is refused unread; a read answered after the 15 s window is no confirmation; a failed red re-check waits the delay before its retry (#306) | 19a, 18, #133 |
 | AS26 | red, then a model appears in `/api/ps` → yellow and unloaded again at the re-check; before the re-check, a status read whose `/api/ps` read began under red listing it → yellow `unloading models`, and an immediate `offline` too, never red beside a nonempty `loaded_models`, and still yellow after the model goes until the re-check confirms again by §2.3's rule (a GPU reading; on macOS or with `cpu-only`, the empty read alone); the mark is taken as the `/api/ps` read begins, so a red reached after status starts but before that read is dropped (#316 F1); a red reached while the read was out → that answer yellow, the red kept, and the next empty read shows it with its original `cleared_at`; an empty or failed read → unchanged (#314) | 19a, #133 |
@@ -825,7 +891,7 @@ Each lands in the PR whose code it describes (docs with code):
 | AS32 | redaction: with an `infer` key and with a `control` key, status's `admin_state` carries `reason` and `changed_by` as null; with a `control` key, the switch's 200 carries them as null too (an `infer` key gets AS20's 403 on the switch); with an `admin` key, status and the switch's 200 show both | 5, 17, 19a, #131 |
 | AS33 | logging: each committed change logs one `WARNING` with the key id, the reason and the previous state; a no-op logs none; the switch's access line carries the request's method: 400, 408 and 413 are `rejected` and its 403 `forbidden`, at `INFO`; a 200 is `ok` at `INFO`; a 500 is `internal_error` at `ERROR`; a request whose task is cancelled directly (`Task.cancel()`) while its body arrives (nothing committed) or during the write (which may have committed) writes one `cancelled` line at `INFO`, `status: null`, with the bytes it received; a client that disconnects while its body arrives gets no answer, no change, and one `client_disconnect` line at `INFO`, `status: null`, with the bytes read so far (#237 F19); a request cancelled while its answer is sent keeps its status's outcome and marks `client_write_failed` (L2), and a cancel scope's cancellation during the write, which the shield holds until the write attempt finishes and whatever it publishes is published (nothing after `FailedBefore`, the new state otherwise, #237 F16): with a `send` that yields first the line is the answer's with `client_write_failed` and nothing sent, while with one that doesn't the answer is sent whole and logged as usual (#237 F13); an `online` that succeeds awaits its probe before its send: when `fresh()` awaits a measurement, a cancellation still pending lands there whatever `send` would do (one `cancelled` line, `status: null`, nothing sent, the node online), and when it returns at once (a thread still held, a measurement past its give-up instant, a thread that can't start) the send rules above apply (S4c-3b); a line that can't be written while a cancellation propagates (the `cancelled` line, or an answer's with `client_write_failed`) is dropped and the task still ends cancelled (#301 F3) (§2.6) | 19a, 22 |
 | AS34 | settings: `SERIATIM_NODE_STATE_DIR` outside test mode, a re-check of 4 or 3601, a share of -0.1 or 1.1 → startup exits 2; the ownership check: a parent with group write and no sticky bit, a directory with group bits, a directory that can't be looked up (a parent denying traversal; it was `state file missing` before #243 F2) → starts offline, `state file unreadable`, `ERROR` naming the path | 19a, 23 |
-| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`, with a model deleted while loaded answering the unload 404 and staying listed until its keep-alive ends (#306 F14); the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a generate, a pull served, `/api/ps` is empty (a generation model and an embedding model) and the light is yellow with `unload failed: GPU memory not confirmed free: no proof of release from 'none': …` (the PPE runs the real `auto`, S4b-R1, which finds no probe there; red on `cpu-only` is AS23 and AS26 over HTTP, #313. Decided: keep S4b-R1's `auto` rather than set `cpu-only` in compose, because the PPE then reports what an unconfigured CPU-only node does; reply to overrule); a restart stays offline; `online` → green | 19a, #133 |
+| P13 | PPE (the unload form's capture, straight to Ollama, runs from S4c-3c in `test_ppe_unload.py`, with a model deleted while loaded answering the unload 404 and staying listed until its keep-alive ends (#306 F14); the rest in S4c-4): offline through the sidecar with a model loaded → `NODE_OFFLINE` for a chat (a generate), a pull served, `/api/ps` is empty (a generation model and an embedding model) and the light is yellow with `unload failed: GPU memory not confirmed free: no proof of release from 'none': …` (the PPE runs the real `auto`, S4b-R1, which finds no probe there; red on `cpu-only` is AS23 and AS26 over HTTP, #313. Decided: keep S4b-R1's `auto` rather than set `cpu-only` in compose, because the PPE then reports what an unconfigured CPU-only node does; reply to overrule); a restart stays offline; `cleared_at` is null on every offline status read, on the switch's own `offline` and `online` answers and on the final green status (#385 round 5); the two model loads wait for the slot's release between them (§8.6 of TD-slice-1); `online` → green | 19a, #133 |
 
 AS16 also covers #237 F15 (and F18): two 500s say the saved state may not match,
 rather than that the node stays as it was. One is `online` refused after the rename,
@@ -858,7 +924,7 @@ Each PR branches from `main`; none is stacked.
 | S4c-3b | the `online` report (`OnlineResult`, its `gpu` from `fresh`), the warning and `SERIATIM_NODE_OTHER_USE_WARN_SHARE`, their SPEC text | completes AS29; AS34's share part |
 | S4c-3c | the light, the unloader (its re-check every 30 s, a constant), their SPEC text, README's maintenance section and ADR-001 §10's S4c scope; `OnlineResult` gains `light`, `light_reason` and `cleared_at` with `AdminState` (it repeats `AdminState`'s fields, `additionalProperties: false`) | AS23–AS28 |
 | S4c-3d | `SERIATIM_NODE_UNLOAD_RECHECK_S` (§6) in place of S4c-3c's constant, its REQ-23 row and `.env.example` line; split from S4c-3c (#306) to keep `pr-size`'s 15 files | completes AS34 (its re-check part) |
-| S4c-4 | the PPE's P13, ADR §10's row, `Enforced: yes` | P13 |
+| S4c-4 | the PPE's P13 in `test_sidecar.py` (after P12, before P11 and P7, which restart node-a), ADR §10's row, SPEC §8.3's suites line, `Enforced: yes`. **Done** | P13 |
 
 An ID split between PRs is marked by each PR that tests a part of it and completed only by
 the last: AS29 is marked by S4c-3a and completed by S4c-3b; AS34 is marked by S4c-1 (the

@@ -18,6 +18,7 @@ forwarding done elsewhere are outside it.
 
 S4a-1 added the module; S4a-3 wired it into `app.py`, which runs the monitor in every sidecar.
 """
+# CI: a push to main that changes this file mutates all of it (SPEC REQ-61; TD-slice-1 Appendix B).
 
 from __future__ import annotations
 

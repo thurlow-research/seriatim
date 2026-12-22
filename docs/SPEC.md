@@ -218,9 +218,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     removed. Seriatim serves no CORS (ruling S2-R7).
   - **No heartbeat.** Seriatim MUST NOT add a liveness line (a heartbeat, "still working" or
     acknowledgement) to a response. REQ-24's single final error record, followed by an
-    abort, is not one. Streaming is the liveness signal: with `stream: true` Ollama sends
-    chunks as the model produces text or thinking, and the sidecar forwards each chunk
-    incrementally (above). A healthy stream can still be silent, before its first chunk
+    abort, is not one. For generation, streaming is the liveness signal: with `stream: true`
+    a generation request gets chunks as the model produces text or thinking, and the
+    sidecar forwards each chunk incrementally (above). Pull and push send progress
+    records (status, byte counts), also forwarded incrementally, but a record is not a
+    liveness signal: a stalled transfer can keep emitting records with unchanged `digest`
+    and `completed` values (ADR-001 D4), so a client must not reset a stall deadline on a
+    record alone. Embeddings do not stream
+    (Ollama 0.40.21): a `POST /api/embed` batch returns one JSON body when it completes,
+    whatever `stream` says, so a caller treats it like `stream: false`. A healthy stream can still be silent, before its first chunk
     and while Ollama holds back a tool call until it is complete; the sidecar adds nothing
     to fill the gap. A heartbeat
     was considered and rejected (#179; ADR-001 D4): it would change the bytes, NDJSON has
@@ -916,10 +922,22 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       Ollama held on each device, `size_vram` no process held included (a reading can't
       tell whose memory came back, so another program's coincident release can give an
       early red: #342 F18, pending the maintainer on #310). Such memory that
-      can't be placed on one device fails the measurement, as does, on two or more, a
-      device that keeps reading more than its total (#342 F26). A pending release is kept across
+      can't be placed on one device fails the measurement, as does a
+      device that keeps reading more than its total (#342 F26, #364: on one device too). A reading after the empty list that shows one device over its total sets no target there (#344). A pending release is kept across
       passes and offline periods until free memory alone proves it, and a later release
-      on a device where it isn't shown adds to its target (#342 F22); a model listed
+      on a device where free memory alone doesn't show it adds to its target once: a share
+      read again from the previous listing, with the same names and sizes in the same offline
+      period, adds nothing; a runner not in the previous listing (new, or gone and back) adds the reading's whole rise, though
+      another's has the same size; a reading after the empty list with no share on a device ends that
+      device's deduplication (a device the reading omits keeps its own, and one that still
+      shows a share keeps its own), so a later allocation there adds its own rise whatever
+      its name and size; a share read with no listing, after a listed runner, is told apart
+      only by its rise from an earlier such share on the same device since that listing: the
+      first adds its whole rise though a listed runner's was the same size, the same share
+      read again adds nothing, a larger one adds its rise less the total already added to the
+      target during the run since that listing (cumulative, not just the preceding sample's addition: rises of 240,
+      400 and 480 MiB add 240, 160 and 80), and a listing ends the run (#375, #379); and
+      a stacked target never falls below the new reading's own (#342 F22, #346, #373); a model listed
       later (during the confirmation window, by the red re-check, or reloaded) is measured
       too. Red also needs a release measured in the current offline period since the GPU
       was last shown free: with none (an empty first list, a restart while offline, only
@@ -1092,6 +1110,13 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       online state with a new epoch.
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
+      - **Refused installation:** on POSIX it checks what it cannot repair itself before it
+        creates anything: an existing directory owned by another account, and in production
+        mode the directory's parents (the same rule as the startup check: root-owned, not group or
+        other writable unless sticky). A refusal by these checks, which run before the write,
+        creates no new state file for a rerun to inherit (#260); a file already present is left
+        as it was. A refusal by the checks that run after the write (the directory's own mode)
+        can leave the new file in place.
       - **Who runs it:** the install scripts (REQ-57, REQ-58), and `ppe/ppe up` on a state
         volume with no record of a finished first initialisation that still has its pending
         mark or its state file, which `init-state` only rechecks (§8.3). An ordinary service
@@ -1233,7 +1258,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     light yellow until the re-check confirms, while a red reached during the read stands
     (#314);
     `online` cancels the unload; a stuck slot stays yellow; a restart while offline is
-    yellow through the quarantine.
+    yellow through the quarantine;
+  - **P13** (#351): the PPE through the sidecar, with the real `auto`: a chat is refused
+    with `NODE_OFFLINE`, a pull is served, `/api/ps` empties, the light is yellow with its
+    no-probe reason, a restart stays offline in the same epoch, and `online` is green.
 
 ### 4.4 Sidecar: limits, process, errors and logging
 
@@ -2517,7 +2545,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     in `node/seriatim_node/__init__.py`, bumped by a normal pull request before the tag is
     pushed. The build fails unless it, and the built wheel's and sdist's names and metadata,
     are the tag's version: `X.Y.Z`, or the PEP 440 form `X.Y.ZrcN` for an rc. Nothing is
-    rewritten at build time.
+    rewritten at build time. The build also fails unless the checkout's `HEAD` is the commit
+    the tag names, and unless both archives' metadata name the distribution `seriatim-node`.
   - **What it builds:** the sdist and wheels, and from S10 the gateway container image.
   - **The build backend is hash-pinned.** `uv build` runs with `--build-constraints
     node/build-constraints.txt --require-hashes`, so the build backend and each of its
@@ -2579,7 +2608,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
       design work, because GHCR documents publishing from Actions only with `GITHUB_TOKEN`
       or a personal access token.
     - **Publishing order,** because immutable releases can't take assets once published:
-      `release.yml` attests every asset and the checksum list, creates the release as a
+      `release.yml` first checks that the downloaded assets are exactly the files
+      `SHA256SUMS` lists plus `SHA256SUMS` itself, that each listed file matches its
+      checksum, and that `SHA256SUMS` is present alongside them (an unlisted file stops
+      the job before anything is attested or uploaded). It then attests every
+      asset and the checksum list, creates the release as a
       draft, uploads them, and only then publishes it (as a pre-release for an rc), then
       checks that it is published on the right channel with every asset. If a step fails
       after the draft exists, the run stops there; the maintainer deletes the draft and
@@ -2795,6 +2828,19 @@ before S12. It is temporary.
       environment `ppe` or `prod`, and runs on `[self-hosted, seriatim-ppe]` or
       `[self-hosted, seriatim-prod]`.
     - **It checks out the pushed SHA,** and fails closed unless all of these hold:
+      - the pushed commit is still the pushed branch's current tip, as fetched when the job
+        checked out (read by exact ref, so a missing tracking ref fails closed). An older
+        promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
+        instead of removing the project the newer one deployed. The check is a snapshot: the
+        branch can still advance while this run is active, when another promotion merges after
+        the fetch. The deployment that merge triggers can't overlap this one, because
+        deployments on one branch never run at the same time. The
+        group keeps a single pending run, so a run still waiting when a further one enters the
+        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
+        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
+        of an older promotion enters later, keeps its original ref and SHA, and can replace a
+        newer one, so it then fails this check and the newer promotion stays undeployed (the
+        queue setting predates this guard: #444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
@@ -2857,7 +2903,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 
 | setting | value | from |
 |---|---|---|
-| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
+| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b and, from #431, `test-quality` and, from #392, `test-quality-types`, pull-request-only subchecks that a push to `main` may skip; the ruleset's contexts are unchanged), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires) and `ci-change-gate` (#469; the workflow of that name, below), each added by the PR that introduces it | now, extended per slice |
 | Default branch | `main`, and it stays `main`: `pull_request_target` workflows run from it, so changing it would change which `promotion-source` runs. `promotion-source` fails if the event reports another default branch | now |
 | Ruleset `deploy-branches` (targets `ppe`, `prod`; already active) | changes by pull request only, with the code owner's approval after the last push (CODEOWNERS has a catch-all `*` entry for the maintainer, so every promotion needs that approval); stale approvals dismissed; threads resolved; merge commits only; no force push, no deletion; an empty bypass list, so no App, `seriatim-worker` included, can bypass it | interim deploy |
 | Rulesets `deploy-checks-ppe` and `deploy-checks-prod` | require the check `promotion-source`, bound to the **GitHub Actions** app, so no other integration can report it. **"Require branches to be up to date before merging" is on for `ppe` only** (`deploy-checks-ppe`, strict), so a promotion built on an older `ppe` tip can't merge and is rebuilt instead. `deploy-checks-prod` is not strict: every merge adds a merge commit to `prod` that `main` never has, so a strict rule would leave every later `main` → `prod` pull request behind. Where the organisation supports it, also an organisation-required workflow pinned to `promotion-source.yml` on `main`, which no branch workflow can stand in for | interim deploy |
@@ -2865,6 +2911,8 @@ The maintainer applies these settings; each slice's pull request says which rows
 | Environments `ppe`, `prod` | the maintainer as required reviewer; deployment branches limited to `ppe` and `prod` respectively; no secrets | interim deploy |
 | `seriatim-worker` App | `contents: write` and `pull-requests: write`. GitHub can't limit an App to a branch prefix, so its reach is bounded by the rulesets: it can't push `main`, `ppe`, `prod` or a `v*` tag. It is a bypass actor only on `promote-branches`, so that it alone makes promotion branches. It pushes working branches and `promote/ppe-*`, and opens pull requests. Its key never sits in Actions secrets; tokens are minted per use, outside the repository | interim deploy |
 | Fork pull request workflows | "Require approval for all external contributors". It does not cover members of the repository or organisation, so it adds to the runner-group limits and does not replace them | now |
+| CI change gate (#469) | the workflow `ci-change-gate`, run by `pull_request_target` for pull requests into `main`, fails a pull request that changes `.github/` or `tools/ci/`, so a change to the CI definition reaches `main`, where the self-hosted host runner runs it, only after a maintainer has reviewed it and merged it with a bypass. GitHub runs that workflow from `main`, never from the pull request, so the pull request can't edit the workflow or the script; it checks out `main` only, reads the pull request through the REST API with `pull-requests: read`, and runs none of the pull request's code. It makes two checks, either of which fails it: the file list (a path, or the path a file was renamed from, under a protected prefix, case ignored), and the trees (the pull request's test-merge commit must have the event's head commit as its second parent, and its `.github` and `tools/ci` trees must equal its first parent's by SHA, which also catches a merge that undoes a CI change and leaves no file in the list). It fails closed: an API error, an answer of the wrong shape, a list shorter than the event's count or at GitHub's 3000-file cap, a count of 0, and a test-merge commit that is missing, stale or in conflict after six tries all fail it. **Setting** (the maintainer's): `ci-change-gate`, bound to **GitHub Actions**, as a required check on the `main` ruleset (auto-merge waits only on required checks), and a pull-request bypass for the administrator role there. That bypass is the ruleset's, so it lets the administrator merge past any required check, not this one alone; the gate adds a deliberate stop and a visible red check, not a second approval. **Limits:** (a) a same-repository branch can carry its own workflow that reports a passing check named `ci-change-gate` beside the real one, and whether GitHub then counts the real failure is not established (it needs a probe on a throwaway pull request); a check bound to the Actions app does not tell the two apart, so the control that holds is who can push a branch (write access) and the review of a maintainer; (b) it covers the CI definition only: other merged code (tests, the lockfile, the build backend) also runs on the host runner, which is the ordinary review boundary; (c) Dependabot's workflow updates need the bypass too, and a pull request open when the check becomes required has no result until its next event | now |
+| CI runner group (mutation shards, #458) | one organisation runner group, `engsys-seriatim`, limited to this repository, with public repositories allowed on this group alone, and its workflows limited to `thurlow-research/seriatim/.github/workflows/ci.yml@refs/heads/main`, so a workflow on any other ref can't use it. The runner is a non-login account of its own with an egress policy that allows only DNS to its resolver and HTTP/HTTPS to public addresses. Only the `mutation-shard-selfhosted` job runs on it (the plan and the merge stay hosted); that job has no secrets. A hosted `runner-guard` job routes there only for a push to `main` by an operator (`ENGSYS_RUNNER_OPERATORS`, checked for the actor and the re-run actor) and only when the API lists a runner with the label (`ENGSYS_RUNNER_LABEL`) in the group (`ENGSYS_GITHUB_RUNNER_GROUP`) online and idle, and GitHub reports the branch as protected; `ENGSYS_RUNNER_LABEL`, `ENGSYS_GITHUB_RUNNER_GROUP` and `ENGSYS_RUNNER_OPERATORS` are required settings (while any is unset or empty the guard answers `hosted`), as are the variable `RUNNER_PROBE_CLIENT_ID`, the secret `RUNNER_PROBE_APP_KEY` and the environment `runner-probe` below; the number of shard workers, `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (1 to 8), is optional and defaults to 8 (a value outside 1 to 8 fails the self-hosted job). Every other case, including an API error, no token or an offline runner, runs the hosted matrix. The guard's token comes from an organisation-owned GitHub App that has only the organisation permission "Self-hosted runners: read" and no repository access; its id is the variable `RUNNER_PROBE_CLIENT_ID` and its key the secret `RUNNER_PROBE_APP_KEY` of the environment `runner-probe`, whose deployment branches are limited to `main`, so a branch workflow can't read it. The firewall gives that account no loopback, so each shard runs under the toolkit's `engsys-loopback --` launcher, which gives that command a private IPv4 and IPv6 loopback and nothing else (so the command, and the `uv run` calls inside it, run with `UV_NO_SYNC=1` and `UV_OFFLINE=1`); the namespace also holds a private non-loopback address with no route out, so the two exposure tests (X8) run unchanged; the listener must have `ENGSYS_PRIVATE_LOOPBACK=true` (the job fails at once, saying so, if the launcher is not on its `PATH`). Pull requests don't use the runner in this phase. The boundary is who can merge to `main`: code merged there runs on the runner (its tests and mutation run, with the runner account's network limits), so the rules that protect `main` protect the runner | now |
 | Self-hosted runners | one per host, labelled `seriatim-ppe` or `seriatim-prod`. **Two organisation runner groups**, each limited to this repository: the PPE group only to `thurlow-research/seriatim/.github/workflows/deploy.yml@refs/heads/ppe`, the production group only to `…/deploy.yml@refs/heads/prod`. Labels route jobs; groups authorise them. One group for both refs would let a `ppe` promotion run a job on the production runner. The groups are created once `deploy.yml` exists on those refs. Each runner: a non-administrator service account with no access to unrelated credentials or clones; ephemeral or just-in-time where practical; registered only to its group | interim deploy |
 | Tag ruleset `tags-create` (`refs/tags/v*`) | restrict creations; the maintainer is the only bypass actor. A ruleset's bypass list covers all its rules, so this ruleset holds only this rule | S0a; applied |
 | Tag ruleset `tags-immutable` (`refs/tags/v*`) | restrict updates and deletions, block force pushes; an **empty** bypass list, so nobody, the maintainer included, can move or delete a published tag | S0a; applied |
@@ -2984,8 +3032,9 @@ command output, and never just says "tests pass".
     with no covering test and suspicious mutants count against the score.
   - **Per-mutant timeouts count as killed** (ruled): a mutant that hangs has changed the
     program's behaviour, and the test run noticed.
-  - **A whole-run timeout fails the job** (the job's `timeout-minutes`). It never counts as a
-    pass.
+  - **A whole-run timeout fails the job** (the hosted shard job's `timeout-minutes`, 60 per shard;
+    the self-hosted job, which runs all of a plan's shards side by side, has one 45-minute
+    limit for all of them). It never counts as a pass on either route.
   - **The score must be ≥ 75 %.** The parser reads mutmut's CI statistics export. A missing,
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
@@ -3111,7 +3160,24 @@ command output, and never just says "tests pass".
     (`type: none`, `o: bind`) of a device inside `ppe/data/`, which `purge` deletes:
     Docker's removal of a bind-backed volume leaves the device's files, so a device
     elsewhere would keep the volume's data past a `purge`
-    (`up` makes the device again); the device is a directory of its own there: not
+    (`up` makes the device again; `purge` names each such device it leaves, and names a
+    volume that has a device but is no proven local bind, by name alone. One rule
+    serves purge and recovery: driver `local`, a `bind` or `rbind` among the `o` values
+    and no `remount`, and a device that is a POSIX absolute path, as the Linux Docker
+    daemon reads it (a drive-shaped value, a UNC or `host:/path` share is not one). The PPE
+    runs on a Linux daemon, which reads the stored options; the guard's own operating
+    system does not change that, except that a guard run as a Windows CLI cannot tell the
+    daemon or probe its paths, so it proves no bind and names every volume that has a
+    device by name alone (#366). The driver and flags are read first, before any path is
+    probed. The
+    stored filesystem type is ignored, as Linux ignores it for a bind, with one exception:
+    a device with exactly two leading slashes, which Moby may rewrite for a CIFS or NFS
+    label, counts only with the `none` label (or none) and a directory that exists on the
+    host running the guard (a regular file does not). A share device, the `none`
+    placeholder and a remount-only option are no proof. The name-only line prints the
+    volume's name and nothing else: never its device or its options, which may hold a host
+    or a password); the device is a
+    directory of its own there: not
     `ppe/data/` itself, and overlapping neither `ollama`, `capture`, `config` or
     `keys.json` in it, any service's bind source (such as `ppe/data/node`), nor another
     volume's device; and any `driver_opts` on `state-a`, which uses Docker's own storage;
@@ -3122,7 +3188,7 @@ command output, and never just says "tests pass".
     Docker would follow when it mounts. The guard reports the volume and the names of the
     options that differ, never their values, which may hold a mount password, and removes
     nothing. The operator removes it, after `ppe/ppe down`, to have it made again. Removing
-    a bind-backed volume (driver `local`, a `bind` or `rbind` of a device, whatever filesystem type is stored, which Linux ignores for a bind) keeps the device's files;
+    a bind-backed volume (as defined above, the one rule that serves purge and recovery, two-slash exception included) keeps the device's files;
     removing any other, of Docker's own storage, another driver's or unknown, may delete
     what it holds, so the guard says so and the operator copies out anything to keep
     first, for example from a one-off container that mounts the volume (#285);
@@ -3299,8 +3365,10 @@ command output, and never just says "tests pass".
       initialises or removes the volume. The next `up`, `down` and `purge` refuse it, until
       it is removed by hand (`docker volume rm`); the `up` after that creates the volume
       afresh and initialises it. A `purge` from another checkout on the same daemon
-      deletes only its own `ppe/data/`, so it names any other volume's bind device it
-      keeps. `up` names the sidecar's container, created and not started, before it reads the
+      deletes only its own `ppe/data/`, so it names the bind device of any other volume it
+      keeps, where the stored options prove a bind (by the classification rule above; a
+      Windows CLI proves none and names only the volume). `up` names the sidecar's
+      container, created and not started, before it reads the
       label and takes the first-init step's mounts from that container, so if the volume is
       replaced after the read, the step fails, because Docker removes no volume a container
       uses, even one not started.
@@ -3350,7 +3418,11 @@ command output, and never just says "tests pass".
   S4a-R17). P12 checks capacity (from S4b): status with the `infer` key reports `source:
   none`, no figures and no devices, `default_num_ctx` as configured, and a `measured_at`
   inside REQ-16's 5 s cache, the same on a second request unless the cache aged out between
-  them (ruling S4b-R1).
+  them (ruling S4b-R1). P13 checks the offline switch through the sidecar (from S4c): with
+  a generation and an embedding model loaded, `offline` refuses a chat with `NODE_OFFLINE`
+  and still serves a pull, `/api/ps` empties, the light stays yellow because the real `auto`
+  finds no probe there, a restart stays offline in the same epoch, and `online` turns the
+  light green (REQ-19a).
   P-GW1–P-GW7 cover the gateway (from S10).
 
 ### 8.4 CI checks (rules as checks, not prose)
@@ -3417,7 +3489,8 @@ command output, and never just says "tests pass".
     that replaces it without naming it (a whole-tree or glob checkout, a reset, `cp uv.*`);
   - ruff (lint and format);
   - mypy `--strict` on the sidecar package (`node/seriatim_node`), job `typecheck`
-    (#124). Tests aren't type-checked yet;
+    (#124). The tests a pull request changes are type-checked by the separate
+    `test-quality-types` job (below), not by `typecheck`;
   - pytest with coverage;
   - mutmut;
   - the contract lint (`openapi-spec-validator`, OpenAPI 3.1 only) and the
@@ -3541,7 +3614,8 @@ command output, and never just says "tests pass".
       - **Bandit** (Python SAST, over `node/`, `tools/`, `deploy/` and `tests/`): fails on
         medium or high severity (`-ll`). Its JSON output is checked: any result fails, any
         file Bandit couldn't scan fails, and so does missing or unreadable output or an exit
-        code above 1.
+        code above 1. The report must also carry a positive scanned-line count in its metrics,
+        and an exit code of 1 with no result and no error in the report fails as contradictory.
       - **pip-audit**, on the locked third-party dependencies (`uv export --frozen
         --no-emit-workspace --format requirements-txt`, then `pip-audit --strict --no-deps
         --disable-pip -r` on that file): `--strict`, so a
@@ -3680,6 +3754,115 @@ command output, and never just says "tests pass".
     ≤ 150 KB (150,000 bytes: the text diff, plus the full size of every changed binary
     file, because git's binary patches are compressed), so
     that one reviewer can read the whole change.
+  - a test-quality screen (#325). The `test-quality` CI job runs it on pull requests only, and the
+    `ci` roll-up requires it (skipped on a push to `main`, where there is no change to judge).
+    Over the Python test files a pull request adds or edits, `tools/ci/test_quality.py` fails on a wording assert
+    (a `match=` keyword unless its literal pattern appears in a line the change adds to the
+    code under test, or an `assert` against a string literal of 12 or more characters with a
+    space), a patch of a private name (`setattr`, `monkeypatch.setattr`, `patch`,
+    `patch.object` on a name starting with `_`, dunders excepted), an object built with
+    `__new__`, and a helper stub that raises under an `is None` check in a function not
+    itself named `test_*`. A finding passes if its line carries `# quality-ok: <reason> #<issue>` (a bare
+    marker fails) or it is in the committed baseline `tools/ci/test_quality_baseline.json`,
+    which holds today's findings, keyed by file, rule, the test or helper that holds the finding
+    and its source line, so the existing tests aren't red, and a finding moved to another
+    test is new; a new finding fails. The baseline is read at the merge base of the change, so a
+    change can't add to its own allowance. A finding the change did not write (the base's file
+    has the same one, owner and line) and that the head's whole code excuses (comments
+    removed) passes too, so editing another test in the file doesn't fail a `match=` an earlier
+    change made valid. A file Git shows as renamed is judged under its
+    old path's entries, and the change's own baseline must carry them to the new path
+    (`--refresh-baseline --base <sha> --head <sha>` writes exactly that: each entry at its
+    count or lower, moved to the renamed path, nothing added, and only with `--head` checked out and `tests/` clean; `--write-baseline` is the
+    rollout that creates the file and refuses to run once it exists, and the check fails a
+    head baseline that gains an entry the base's does not allow): they may move, never grow. A rewrite Git shows as a delete and an
+    add has no old path, so its findings are new: fix them or mark them `quality-ok`. A
+    `match=` is excused only by a plain, non-empty literal (optional `^`/`$` anchors and
+    backslash-escaped punctuation; a dot, class, group, quantifier or an escape such as `\d`
+    makes it a regex, not a literal) that one line the change adds contains, with comments
+    (a whole line or the tail of one) removed, in a file the test refers to: a reference,
+    an import or a dotted string passed to a call such as a patch target, that starts with
+    the file's whole module path (its package directories and name, or its path from the
+    repository root). A partial path (`first.mod` for `second/first.py`), a mention of a
+    file's name in a comment or an unrelated import does not refer to it. A finding that spans lines (a wording assert, or a private patch written over several
+    lines) is keyed on all its lines. An alias of `pytest.raises`, `warns` or
+    `unittest.mock.patch` counts as the original, as a bare name, in the scope that imports
+    it, until the line where a function rebinds the name, never where a parameter or local of the
+    same name hides it (this holds for `pytest` and `patch` too); `patch` means that API
+    (`patch`, `mock.patch`, `unittest.mock.patch`), not an object's `.patch` method, and
+    `setattr` means the builtin or the method of a name that is `monkeypatch`, `mp`, `m` or `mpatch`, not another object's method (a differently named `MonkeyPatch` is a stated limit). With no
+    baseline file at the merge base (the rollout), the findings the base's tests already had
+    are the allowance, so touching an old test does not fail on its old findings. An
+    `is None` check, alone, joined by `and`, or in a chained comparison (`x is None is y`),
+    still guards a raise. The command reads each test file from the `--head`
+    commit, not from the checkout. The always-run baseline test requires every baseline
+    entry to match the tree exactly, and lets a finding stand outside the baseline only when
+    the code excuses it. A bare `quality-ok` marker is an error wherever it
+    stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
+    counts.
+  - a type check and a flake guard over changed tests (#325 part 2, #392). The
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
+    `ci` roll-up requires it (skipped on a push to `main`). Over the Python test files a pull
+    request adds, edits or renames, it runs mypy (the pinned version and the strict
+    `[tool.mypy]` config) with the sidecar package, the typed test helpers (`tests/node`) and the
+    file's own directory on `MYPYPATH`, that directory first as pytest puts it first on
+    `sys.path`, one run per directory, so a call into any of them is checked against its real
+    signature. A file fails when it has more errors than the committed baseline
+    `tools/ci/test_quality_types_baseline.json` holds. The baseline records today's errors by file
+    and message (not line) with a count (each distinct message is stored once, and a file's
+    entries refer to it by index), and each diagnostic is judged on its own: it passes only
+    if the baseline holds that message for the file (under the old path for a rename; an added
+    file has none) at that count or higher. A mypy upgrade that rewords an inherited error needs
+    the baseline re-keyed under a maintainer ruling (a stated limit). The baseline is read at the
+    merge base, so a change can't add to its own allowance. The head baseline is validated (a
+    `messages` list and a `files` object whose entries are known indexes with positive integer counts), may not be
+    deleted, may not exceed the base's entry for any diagnostic (a rename is measured against the
+    old path), and for each changed file holds exactly what mypy reports now, so a fixed error
+    leaves it and a renamed file's entries move. `--write-baseline` is the rollout; it refuses to
+    run once the file exists. Changed files come from NUL-delimited git output, so quotes, tabs
+    and non-ASCII names work; a git type change (symlink to file) counts as an addition. A mypy
+    error line that can't be attributed fails the check, and lines are attributed by the file's
+    own name, so a colon or U+2028 in a name can't hide one. A test file name with a CR or LF, or
+    with `[` or `::` if pytest collects it (it reads those as a node-id selector and exits before any test runs),
+    fails the check: a stated filename restriction. A file that doesn't parse fails before mypy.
+    The check then runs each test function the change adds or whose code it changes. The
+    comparison is a line-number-free AST dump against the base's function, read as Python source
+    (BOM and coding declaration honoured); only `test_*.py` and `*_test.py` under `tests/`; a
+    function in a `Test*` class without an `__init__`, in a `unittest.TestCase` subclass or at
+    module level, also under an `if`, `try`, `with` or `match`. Part of a test are the data its
+    decorators name (a parametrize table, with in-place updates such as `CASES.append(2)`, a
+    table in a class body, a module-level call to a helper that fills it, such as `fill(CASES)` or `fill()`, with the helper's
+    body; a helper in a class body) and the conditions
+    it sits under (an `if` test, a `with` item, a `match` subject, the exception a handler
+    catches). A renamed file from a path the suite did not collect has all its tests new. Limits:
+    a module-level `pytest.skip(..., allow_module_level=True)` under an `if` is not followed; a
+    change to a fixture, helper or conftest selects no test.
+    Selection also follows what pytest collects: a test with a case pytest collects at the head
+    and did not at the base (same file, old path for a rename; a flag, a branch move, a class table,
+    whatever the source form) is selected, and a class test the scan names but pytest skips is
+    left out. A test pytest collects that discovery does not know fails the check, naming it. A
+    test the marker expression deselects fails it, and so does an unfiltered collection that hangs
+    or fails (no answer is not "pytest skips it"). The base side is collected in a worktree of the
+    merge base with the head's installed package: a case that only a production table the change
+    extends adds is not seen (a stated limit).
+    Every subprocess answers to one `--budget` (900 s in the job, 1500 s in the `ppe` step), so the
+    check ends with its own message before Actions cancels it; blob reads obey it, and the
+    worktree cleanup, which must run after a spent budget, is outside it with each command capped
+    at 60 s and one timing out not skipping the rest. An operation reaching its own cap with no
+    budget spent says so. `--head` must name the checked-out commit with no tracked changes:
+    discovery reads its blobs while mypy and pytest read the working tree. The selected tests
+    run three times in a row with `CI=true` on the unmutated code, each run limited to 240 s. A
+    run fails if the process fails, if any collected case (each parameter set) has no PASSED
+    result, if it reports a case the first collection did not hold, if the collection the repeats
+    use lacks a case the first collection held, or if that collection exits nonzero. Results are
+    read from pytest's verbose lines by the last outcome word, so a parameter id holding `PASSED`
+    is no result. A skip, a deselected case or an uncollected case proves nothing, so a test
+    skipped on the CI platform can't pass (a stated limit). The `tests/behaviour/` tests get the
+    same three runs in the `ppe` job (`--behaviour`, after the behaviour tests, each run limited
+    to 600 s) and must pass alone and after the full suite: run 1 is the whole selection
+    together, runs 2 and 3 run each selected test alone. That job runs the pull request's merge
+    checkout, so the guard selects from and runs in that tree (`--head HEAD`): a file main renamed
+    is found at its new path.
   - **The contract lint until slice 1.** With no `contract/` directory, `contract-lint`
     passes with a visible notice. Once anything exists under `contract/`, `openapi.yaml`
     must exist, declare `openapi: 3.1.x`, and pass the **OpenAPI 3.1** validator, never one
@@ -3687,16 +3870,51 @@ command output, and never just says "tests pass".
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
   `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
-  `mutation`, `contract-lint`, `ip-literals` and `pr-size`, and its roll-up job **`ci`**
+  `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
-  (`pr-size` may be skipped on a push to `main`, where there's no pull request). The ruleset
+  (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
-  **Mutation's own jobs** (#239). `mutation-plan` and the `mutation-shard` matrix feed
+  **Mutation's own jobs** (#239, #458). `mutation-plan` and the shard jobs feed
   `mutation`; `ci` doesn't list them, because `mutation` always runs and fails unless
-  `mutation-plan` succeeded and `mutation-shard` succeeded. The one exception: a plan with
-  no mutants starts no shards, so `mutation-shard` is skipped and `mutation` passes with
+  `mutation-plan` succeeded and exactly one route's shards succeeded. There are two valid
+  routes for a plan with shards: the `mutation-shard` matrix on hosted runners (the self-hosted
+  job skipped), or, for a push to `main` by an operator when the runner is online and idle
+  (§7.9), the one `mutation-shard-selfhosted` job (the matrix skipped). Each route's counts
+  are an artifact of its own and are read only when that route succeeded. The one exception:
+  a plan with no mutants starts no shards, so both jobs are skipped and `mutation` passes with
   its notice.
+
+  **The survivor report** (#324, report only). Each shard's score step writes its counts and
+  they are uploaded first, under the job's own 60 minutes as before (the self-hosted job runs
+  all shards and has a 45-minute budget for the job; it writes the counts and the reports in the
+  same way, as the artifacts `mutation-shards-selfhosted` and `mutation-survivors-selfhosted`,
+  and `mutation-report` reads only the selected route's survivor artifact). The shard then reads the
+  clock: it keeps 5 minutes back for the upload and the job's closing steps and gives the
+  report step what is left, at most 4 minutes, as its timeout; with less than a minute left
+  the report and its upload are skipped. The report step lists and classifies the shard's
+  surviving mutants, may fail, and uploads them as a separate artifact. The `mutation` job
+  scores from the counts alone, as it did before the report. A separate job, `mutation-report`,
+  that the `ci` rollup does not need and that may fail, validates the counts again, reads the
+  reports from a directory of their own, and adds to the job summary a table of survivors by
+  class and the diffs of the first behavioural ones, and writes all of them as the
+  `mutation-survivors` JSON artifact. So nothing in the report can fail the score or take the
+  job past its limit (60 minutes for a hosted shard job, 45 for the self-hosted job); the
+  shard report can hold the `mutation` job back by at most its 4 minutes and the upload's 2.
+  The report's clock follows the selected route: a hosted shard job notes its end as now + 60
+  minutes, the self-hosted job as now + 45 minutes (2,700 seconds), and in both the budget
+  step keeps 5 minutes back, so the report ends no later than minute 55 (hosted) or
+  minute 40 (self-hosted); the report's upload has its own 2-minute allowance after that,
+  so it can run until about minute 57 or 42.
+  A report is accepted only for the execution whose counts it read. The report's time budget
+  decides whether it is published; the step's own timeout is what ends its work. The data can
+  be incomplete: a shard whose report step failed, was skipped or ran out of time, or a
+  survivor mutmut produced no diff for. A package whose records number fewer than its
+  validated survivors is named incomplete in the summary and the JSON; a survivor without a
+  diff is counted in `diff_unavailable`, for all packages together. Where a package's selected
+  tests give no usable platform evidence, the classifier keeps its conservative `behavioural`
+  class and the shard's log carries a warning; the summary does not name that package.
+  Scores use the validated shard counts only, never the report.
 
   CI runs on every pull request (`opened`, `synchronize`, `reopened`) and on every push to
   `main`, with one run per head: a newer push to the same pull request cancels its run in

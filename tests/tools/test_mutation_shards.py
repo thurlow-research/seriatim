@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -23,7 +24,11 @@ mutation = load("mutation")
 helper = load("mutmut_shard")
 
 RUN = "123.1"
-OK_NEEDS = {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "success"}}
+OK_NEEDS = {
+    "mutation-plan": {"result": "success"},
+    "mutation-shard": {"result": "success"},
+    "mutation-shard-selfhosted": {"result": "skipped"},
+}
 
 
 def counts(**kw):
@@ -66,6 +71,7 @@ def fragment(plan: dict, k: int, per_pkg=None, run: str = RUN) -> dict:
         "plan": mutation.plan_hash(plan),
         "run": run,
         "shard": k,
+        "execution": f"exec-{k}",
         "counts": c,
     }
 
@@ -225,24 +231,63 @@ def fake_completed(rc=0, out=b"", err=b""):
     return subprocess.CompletedProcess([], rc, stdout=out, stderr=err)
 
 
+class FakePopen:
+    """What _helper starts: answers communicate() with a canned (stdout, stderr), or times out
+    once, and records how it was started and killed."""
+
+    started: list = []
+
+    def __init__(self, argv, **kw):
+        FakePopen.started.append((argv, kw))
+        self.pid = 4242
+        self.returncode = FakePopen.rc
+        self.killed = False
+
+    rc = 0
+    out = b""
+    err = b""
+    hang = False
+
+    def communicate(self, timeout=None):
+        if FakePopen.hang and not self.killed:
+            self.killed = True
+            raise subprocess.TimeoutExpired("uv", timeout)
+        return FakePopen.out, FakePopen.err
+
+    def kill(self):
+        self.killed = True
+
+
+def fake_popen(monkeypatch, rc=0, out=b"", err=b"", hang=False):
+    FakePopen.started = []
+    FakePopen.rc, FakePopen.out, FakePopen.err, FakePopen.hang = rc, out, err, hang
+    monkeypatch.setattr(mutation.subprocess, "Popen", FakePopen)
+
+
 def test_helper_runs_in_the_package_directory_and_reads_json(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        mutation.subprocess,
-        "run",
-        lambda argv, **kw: calls.append((argv, kw)) or fake_completed(out=b"[1]"),
-    )
+    fake_popen(monkeypatch, out=b"[1]")
     assert mutation._helper(Path("node"), ["names", "a.py"]) == [1]
-    argv, kw = calls[0]
+    argv, kw = FakePopen.started[0]
     assert argv[-3:] == [str(mutation.HELPER), "names", "a.py"] and kw["cwd"] == Path("node")
-    monkeypatch.setattr(
-        mutation.subprocess, "run", lambda argv, **kw: fake_completed(2, err=b"x\nboom")
-    )
+    assert kw["start_new_session"] is False  # no timeout: no group to kill
+    fake_popen(monkeypatch, rc=2, err=b"x\nboom")
     with pytest.raises(mutation.GateError, match="exited 2.*boom"):
         mutation._helper(Path("node"), ["names"])
-    monkeypatch.setattr(mutation.subprocess, "run", lambda argv, **kw: fake_completed(out=b"no"))
+    fake_popen(monkeypatch, out=b"no")
     with pytest.raises(mutation.GateError, match="no JSON"):
         mutation._helper(Path("node"), ["names"])
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="process groups are POSIX")
+def test_a_helper_that_passes_its_timeout_is_killed_with_its_children(monkeypatch):
+    """#400 F1: `uv run` starts a child that outlives the wrapper, so the whole group goes."""
+    killed: list = []
+    monkeypatch.setattr(mutation.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    fake_popen(monkeypatch, hang=True)
+    with pytest.raises(subprocess.TimeoutExpired):
+        mutation._helper(Path("node"), ["survivors", "f"], timeout=5.0)
+    assert FakePopen.started[0][1]["start_new_session"] is True
+    assert killed == [(4242, mutation.signal.SIGKILL)]
 
 
 @pytest.mark.parametrize(
@@ -333,7 +378,7 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     pf = write(tmp_path / "plan.json", plan)
     seen = []
 
-    def fake_package(pkg, files, ns, generated):
+    def fake_package(pkg, files, ns, generated, found=None):
         assert generated == sorted(names("n.x_f", 6))
         seen.append((pkg, files, ns))
         return counts(killed=len(ns), total=len(ns))
@@ -342,7 +387,9 @@ def test_run_shard_reports_its_counts_bound_to_the_plan(tmp_path, monkeypatch):
     out = tmp_path / "o" / "shard-1.json"
     assert mutation.main(["--shard", "1", "--plan-file", str(pf), "--out", str(out)]) == 0
     assert seen == [("node", ["seriatim_node/x.py"], plan["shards"][1]["node"])]
-    assert json.loads(out.read_text()) == fragment(plan, 1)
+    got = json.loads(out.read_text())
+    assert got.pop("execution") not in ("", None)  # #400 F2: a token of this execution
+    assert got == {k: v for k, v in fragment(plan, 1).items() if k != "execution"}
     assert mutation.main(["--shard", "2", "--plan-file", str(pf), "--out", str(out)]) == 1
     assert mutation.main(["--shard", "0", "--plan-file", str(pf)]) == 1
 
@@ -519,48 +566,55 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
         mutation.merge(frags, write(pf, lying), RUN, OK_NEEDS, "files")
 
 
+def needs_of(
+    plan: str = "success", hosted: str = "skipped", own: str = "skipped"
+) -> dict[str, dict[str, str]]:
+    return {
+        "mutation-plan": {"result": plan},
+        "mutation-shard": {"result": hosted},
+        "mutation-shard-selfhosted": {"result": own},
+    }
+
+
 @pytest.mark.parametrize(
     ("needs", "shards", "match"),
     [
-        (
-            {"mutation-plan": {"result": "failure"}, "mutation-shard": {"result": "skipped"}},
-            2,
-            "plan job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "skipped"}},
-            2,
-            "shard job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "failure"}},
-            2,
-            "shard job",
-        ),
-        (
-            {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "cancelled"}},
-            2,
-            "shard job",
-        ),
+        (needs_of(plan="failure", hosted="success"), 2, "plan job"),
+        (needs_of(plan="skipped"), 2, "plan job"),
+        (needs_of(plan="success", hosted="success") | {"mutation-plan": "x"}, 2, "plan job"),
+        # with shards, exactly one of the two shard jobs succeeded and the other was skipped
+        (needs_of(), 2, "shard jobs"),  # neither ran
+        (needs_of(hosted="success", own="success"), 2, "shard jobs"),  # both ran
+        (needs_of(hosted="failure"), 2, "shard jobs"),
+        (needs_of(hosted="cancelled"), 2, "shard jobs"),
+        (needs_of(own="failure"), 2, "shard jobs"),
+        (needs_of(own="cancelled"), 2, "shard jobs"),
+        (needs_of(hosted="success", own="failure"), 2, "shard jobs"),  # one failed beside a pass
+        (needs_of(hosted="failure", own="success"), 2, "shard jobs"),
+        # with no shards, neither ran
+        (needs_of(hosted="success"), 0, "shard jobs"),
+        (needs_of(own="success"), 0, "shard jobs"),
+        (needs_of(hosted="failure"), 0, "shard jobs"),
+        # the names themselves
+        ({"mutation-plan": {"result": "success"}}, 2, "doesn't name"),
         (
             {"mutation-plan": {"result": "success"}, "mutation-shard": {"result": "success"}},
-            0,
-            "shard job",
+            2,
+            "doesn't name",
         ),
-        ({"mutation-plan": {"result": "success"}}, 2, "doesn't name"),
+        ({**needs_of(hosted="success"), "extra": {"result": "success"}}, 2, "doesn't name"),
         ([], 2, "doesn't name"),
-        ({"mutation-plan": "x", "mutation-shard": {"result": "success"}}, 2, "plan job"),
     ],
 )
-def test_check_needs_fails_closed(needs, shards, match):
+def test_check_needs_fails_closed(needs: object, shards: int, match: str) -> None:
     with pytest.raises(mutation.GateError, match=match):
         mutation.check_needs(needs, shards)
 
 
-def test_check_needs_passes():
-    mutation.check_needs(OK_NEEDS, 3)
-    skipped = {**OK_NEEDS, "mutation-shard": {"result": "skipped"}}
-    mutation.check_needs(skipped, 0)
+def test_check_needs_passes() -> None:
+    mutation.check_needs(needs_of(hosted="success"), 3)  # the hosted matrix ran
+    mutation.check_needs(needs_of(own="success"), 3)  # the self-hosted job ran
+    mutation.check_needs(needs_of(), 0)  # an empty plan: neither
 
 
 def test_main_merge(two_shards, monkeypatch, capsys):
@@ -1052,3 +1106,18 @@ def test_a_changed_decorator_line_alone_keeps_its_method(repo, monkeypatch):
     commit(root, {"node/seriatim_node/k.py": STATIC.replace("@staticmethod", "@staticmethod  # x")})
     fake_mutmut(monkeypatch)
     assert scoped_keys(mutation.make_plan(base, RUN, "functions")) == {f"x{SEP}K{SEP}s"}
+
+
+def test_max_children_is_added_only_when_set_and_only_when_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MUTATION_MAX_CHILDREN", raising=False)
+    assert mutation.max_children() == []  # a hosted shard: as before
+    monkeypatch.setenv("MUTATION_MAX_CHILDREN", "2")
+    assert mutation.max_children() == ["--max-children", "2"]
+    monkeypatch.setenv("MUTATION_MAX_CHILDREN", "64")
+    assert mutation.max_children() == ["--max-children", "64"]
+    for bad in ("", "0", "65", "-1", "2.5", "two", "02", "1 2", "999"):
+        monkeypatch.setenv("MUTATION_MAX_CHILDREN", bad)
+        with pytest.raises(mutation.GateError):
+            mutation.max_children()

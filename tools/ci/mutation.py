@@ -18,7 +18,11 @@ CI runs the same gate sharded (#239), in three modes:
         the changed files, the backstop.
     mutation.py --shard <k> --plan-file <plan> --out <fragment>
         run mutmut on shard k's mutants only and write their counts, bound to the plan
+    mutation.py --shard-report <k> --plan-file <plan> --counts-file <fragment> --out <file>
+        a step of its own after the counts are uploaded (#324): list and classify the shard's
+        survivors, within one time budget, for the report; it never fails and holds up no score
     mutation.py --merge <dir> --plan-file <plan> --run <id>.<attempt> --scope functions|files
+                [--summary <file>] [--survivors-in <dir>] [--survivors-out <file>]
         check that the plan has the scope the event needs, the jobs' results (NEEDS),
         that every shard reported exactly once for this plan and run, and that the counts
         add up to the plan; then score each package as below. A missing, failed,
@@ -46,14 +50,19 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -70,6 +79,11 @@ HELPER = Path(__file__).resolve().with_name("mutmut_shard.py")
 RUN_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 PACKAGES = ("node", "gateway")
 EXPORT = Path("mutants") / "mutmut-cicd-stats.json"
+SURVIVORS_BUDGET = 120.0  # seconds the report step may spend in all, from its own start (#324)
+SURVIVORS_SCHEMA = "seriatim-mutation-survivors-shard/1"
+SUMMARY_DIFFS = 40  # behavioural survivors shown in the job summary; the JSON holds them all
+SUMMARY_BYTES = 256 * 1024  # UTF-8 bytes of examples the report adds to the job summary
+SUMMARY_LIMIT = 1024 * 1024  # GitHub rejects a step summary over this many bytes
 EXPECTED_KEYS = frozenset(
     {
         "killed",
@@ -84,7 +98,7 @@ EXPECTED_KEYS = frozenset(
     }
 )
 OUTCOMES = ("killed", "survived", "no_tests", "skipped", "suspicious", "timeout", "segfault")
-ONLY_MUTATE_RE = re.compile(r"^only_mutate = \[.*\]$", re.M)
+ONLY_MUTATE_RE = re.compile(r"^only_mutate = \[.*\](?=\r?$)", re.M)  # a CRLF checkout keeps its \r
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NOTHING_CHANGED = "::notice::no changed Python files under node/ or gateway/; nothing to mutate"
 SCOPES = ("functions", "files")
@@ -399,19 +413,34 @@ def _mutate(pkg: str, pdir: Path, files: list[str]) -> tuple[float, int]:
 # --- sharded (#239) -------------------------------------------------------------------------
 
 
-def _helper(pdir: Path, args: list[str]) -> object:
-    """Run mutmut_shard.py in pdir's environment; return its JSON output."""
-    r = subprocess.run(
+def _helper(pdir: Path, args: list[str], timeout: float | None = None) -> object:
+    """Run mutmut_shard.py in pdir's environment; return its JSON output. With a timeout the
+    whole process group is killed when it passes: `uv run` starts a child that would
+    otherwise outlive the wrapper (#324, F1)."""
+    proc = subprocess.Popen(
         ["uv", "run", "--frozen", "python", "-I", str(HELPER), *args],
         cwd=pdir,
-        capture_output=True,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=timeout is not None,
     )
-    if r.returncode:
-        tail = r.stderr.decode(errors="replace").strip().splitlines()[-1:]
-        raise GateError(f"mutmut_shard.py {args[0]} in {pdir}/ exited {r.returncode}: {tail}")
     try:
-        return json.loads(r.stdout)
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if timeout is not None and hasattr(os, "killpg"):  # POSIX; CI runs the report there
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        proc.communicate()
+        raise
+    if proc.returncode:
+        tail = stderr.decode(errors="replace").strip().splitlines()[-1:]
+        raise GateError(f"mutmut_shard.py {args[0]} in {pdir}/ exited {proc.returncode}: {tail}")
+    try:
+        return json.loads(stdout)
     except ValueError:
         raise GateError(f"mutmut_shard.py {args[0]} in {pdir}/ printed no JSON") from None
 
@@ -598,6 +627,7 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
         "plan": plan_hash(plan),
         "run": plan["run"],
         "shard": index,
+        "execution": uuid.uuid4().hex,  # this execution's: a rerun's report can't pass for it
         "counts": counts,
     }
     out.write_text(json.dumps(fragment, sort_keys=True), encoding="utf-8")
@@ -607,8 +637,91 @@ def run_shard(index: int, plan_file: Path, out: Path) -> int:
     return 0
 
 
+def counts_digest(counts: object) -> str:
+    """Binds a survivor report to the exact counts of the attempt that it read."""
+    return hashlib.sha256(json.dumps(counts, sort_keys=True).encode()).hexdigest()
+
+
+def run_report(
+    index: int,
+    plan_file: Path,
+    counts_file: Path,
+    out: Path,
+    budget: float = SURVIVORS_BUDGET,
+    job_end: float | None = None,
+) -> int:
+    """The survivor report of one shard (#324), a step of its own after the shard's counts are
+    written and uploaded (F1): the workflow gives it its own timeout and lets it fail, so
+    nothing here can hold up the score. It lists and classifies the survivors of the packages
+    whose counts say some survived, within budget seconds from now (one deadline for the
+    helper processes and the classification), and writes them to out. Always returns 0."""
+    if job_end is not None:  # F1: the job's own limit, less time for its uploads (epoch seconds)
+        budget = min(budget, job_end - time.time())
+    deadline = time.monotonic() + budget
+    try:
+        if budget <= 0:
+            raise GateError("the job has no time left for the report")
+        out.unlink(missing_ok=True)  # a file of an earlier attempt is not this run's report
+        plan = load_plan(plan_file)
+        shards: list[dict[str, list[str]]] = plan["shards"]  # type: ignore[assignment]
+        fragment = json.loads(counts_file.read_text(encoding="utf-8"))
+        if (
+            not isinstance(fragment, dict)
+            or fragment.get("plan") != plan_hash(plan)
+            or fragment.get("shard") != index
+            or not 0 <= index < len(shards)
+        ):
+            raise GateError("the counts file is not this shard's for this plan")
+        records: list[dict[str, str]] = []
+        for pkg, names in sorted(shards[index].items()):
+            if not fragment["counts"][pkg]["survived"]:
+                continue
+            files: list[str] = plan["packages"][pkg]["files"]  # type: ignore[index]
+            records += shard_survivors(Path(pkg), pkg, files, names, deadline)
+        if time.monotonic() > deadline:  # F4: the last classification counts too
+            raise GateError("the report's time budget is used up")
+        if records:
+            doc = {
+                "schema": SURVIVORS_SCHEMA,
+                "counts": counts_digest(fragment["counts"]),
+                "execution": fragment.get("execution"),
+                "plan": fragment["plan"],
+                "run": fragment["run"],
+                "shard": index,
+                "survivors": records,
+            }
+            out.parent.mkdir(parents=True, exist_ok=True)
+            part = out.with_name(out.name + ".part")  # not *.json: the merge never reads it
+            try:
+                part.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+                if time.monotonic() > deadline:  # F5: and the writing, before publishing
+                    raise GateError("the report's time budget is used up")
+                os.replace(part, out)
+            finally:
+                part.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001 - report only
+        print(f"::warning::survivor report not stored ({type(e).__name__}: {e})")
+    return 0
+
+
+def max_children() -> list[str]:
+    """`--max-children N` when MUTATION_MAX_CHILDREN is set (#458): mutmut starts one test
+    process per CPU by default, so shards run side by side in one job share the CPUs between
+    them. Unset (a hosted shard, which has its own VM), it adds nothing. A value that isn't an
+    integer from 1 to 64 is an error, never ignored."""
+    raw = os.environ.get("MUTATION_MAX_CHILDREN")
+    if raw is None:
+        return []
+    if not re.fullmatch(r"[1-9][0-9]?", raw) or int(raw) > 64:
+        raise GateError("MUTATION_MAX_CHILDREN must be an integer from 1 to 64")
+    return ["--max-children", raw]
+
+
 def shard_package(
-    pkg: str, files: list[str], names: list[str], generated: list[str]
+    pkg: str,
+    files: list[str],
+    names: list[str],
+    generated: list[str],
 ) -> dict[str, int]:
     """Run mutmut on names (this shard's mutants of pkg) and count them. generated is every
     mutant the plan saw mutmut generate for files, in scope or not: mutmut's records must
@@ -621,16 +734,20 @@ def shard_package(
         print(f"mutating {len(names)} mutants in {pkg}/", flush=True)
         with staged(pdir):
             r = subprocess.run(
-                ["uv", "run", "--frozen", "mutmut", "run", *names], cwd=pdir, check=False
+                ["uv", "run", "--frozen", "mutmut", "run", *max_children(), *names],
+                cwd=pdir,
+                check=False,
             )
             if r.returncode:
                 raise GateError(f"`mutmut run` in {pkg}/ exited {r.returncode}")
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-                json.dump({"files": files, "generated": generated, "wanted": names}, f)
+                name = f.name
             try:
-                counts = _helper(pdir, ["stats", f.name])
+                with open(name, "w", encoding="utf-8") as w:
+                    json.dump({"files": files, "generated": generated, "wanted": names}, w)
+                counts = _helper(pdir, ["stats", name])
             finally:
-                os.unlink(f.name)
+                os.unlink(name)
     finally:
         pyproject.write_bytes(original)
     score(counts)  # the export's own checks: format, nothing unchecked
@@ -639,18 +756,350 @@ def shard_package(
     return counts  # type: ignore[return-value]
 
 
+def survivor_classifier() -> object:
+    """tools/ci/survivors.py, loaded by path: the gate runs isolated (`python -I`), so its own
+    directory is not on sys.path."""
+    spec = importlib.util.spec_from_file_location("ci_survivors", HELPER.with_name("survivors.py"))
+    if spec is None or spec.loader is None:
+        raise GateError("tools/ci/survivors.py can't be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _excluded_marks(expression: str) -> set[str] | None:
+    """The markers a `-m` expression leaves out. Only the form the nodes use is read: terms
+    `not <marker>` joined by `and`. Any other expression gives None (F7): which tests run
+    can't then be read from the text, and the report abstains."""
+    if not expression.strip():
+        return set()
+    marks: set[str] = set()
+    for term in re.split(r"\s+and\s+", expression.strip()):
+        m = re.fullmatch(r"not\s+(\w+)", term.strip())
+        if not m:
+            return None
+        marks.add(m.group(1))
+    return marks
+
+
+def _marks(node: ast.AST) -> set[str]:
+    """The pytest markers a decorator list or a `pytestmark` value names: `pytest.mark.x`,
+    `mark.x`, with or without a call."""
+    found: set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Attribute):
+            if n.value.attr == "mark":
+                found.add(n.attr)
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            if n.value.id == "mark":
+                found.add(n.attr)
+    return found
+
+
+def _names(node: ast.AST) -> set[str]:
+    """The string constants under node: `request.node.add_marker("process")`."""
+    return {
+        n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
+
+
+def _pytestmark(body: list[ast.stmt]) -> tuple[set[str], int]:
+    """The markers a module or class body applies to all its tests with `pytestmark = ...`,
+    and how many statements in that body assign `pytestmark`."""
+    found: set[str] = set()
+    count = 0
+    for node in body:
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AugAssign | ast.AnnAssign):
+            targets = [node.target]
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
+            count += 1
+            value = getattr(node, "value", None)
+            found |= _marks(value) if value is not None else set()
+    return found, count
+
+
+def _runs_code(node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: set[str]) -> bool:
+    """Whether defining node runs code of its own (F3): a default value or an annotation that
+    calls something, a decorator that is not a pytest marker (or a module-level name bound to
+    one), or a marker's argument that calls something. Such a definition can have an effect
+    (a patch applied at definition time) that survives the function's deselection."""
+    a = node.args
+    every = [*a.posonlyargs, *a.args, *a.kwonlyargs, *[x for x in (a.vararg, a.kwarg) if x]]
+    parts: list[ast.AST] = [*a.defaults, *[d for d in a.kw_defaults if d]]
+    parts += [x.annotation for x in every if x.annotation]
+    if node.returns:
+        parts.append(node.returns)
+    for d in node.decorator_list:
+        if isinstance(d, ast.Call) and _marks(d.func):
+            parts += [*d.args, *[k.value for k in d.keywords]]
+        elif not (isinstance(d, ast.Attribute) and _marks(d)) and not (
+            isinstance(d, ast.Name) and d.id in aliases
+        ):
+            parts.append(ast.Call(func=d, args=[], keywords=[]))  # any other decorator is called
+    return any(isinstance(n, ast.Call) for part in parts for n in ast.walk(part))
+
+
+class _Abstain(Exception):  # noqa: N818 - control flow: the text can't be read with certainty
+    """The test selection can't be read from the source (F3)."""
+
+
+def _selected_text(text: str, excluded: set[str], dropped: set[str] | None = None) -> str | None:
+    """text without the test functions an excluded marker removes from the run: a test
+    function (or one of a class) so decorated, or in a class or module whose `pytestmark`
+    names one. Helpers, fixtures and import-time code stay even when marked, since the tests
+    that run still call them (F3, F6): only a function named `test*` is dropped. None when a
+    marker is applied some other way (`add_marker`, `pytest.param(marks=...)`) or the text
+    isn't Python: which tests run can't then be read from the source. Each dropped function
+    leaves a `pass`, so a class left with no test is still valid source (F4), and its name is
+    added to dropped, so the caller can tell whether a kept test calls it (F3)."""
+    if not excluded:
+        return text
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        applied = [k.value for k in call.keywords if k.arg == "marks"]
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "add_marker":
+            applied += call.args
+        if any(_marks(v) & excluded or _names(v) & excluded for v in applied):
+            return None
+    aliases = {  # module-level names bound to a marker: `POSIX_ONLY = pytest.mark.skipif(...)`
+        t.id
+        for n in tree.body
+        if isinstance(n, ast.Assign) and _marks(n.value)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+    drop: list[tuple[int, int]] = []
+    assigned = 0  # the `pytestmark` assignments the walk below read
+
+    def visit(body: list[ast.stmt], inherited: set[str], classes: tuple[str, ...] = ()) -> None:
+        nonlocal assigned
+        marks, count = _pytestmark(body)
+        assigned += count
+        if count > 1:  # a later assignment replaces an earlier one: the union would be wrong
+            raise _Abstain
+        here = inherited | marks
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                own = {m for d in node.decorator_list for m in _marks(d)}
+                visit(node.body, here | own, (*classes, node.name))
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                own = {m for d in node.decorator_list for m in _marks(d)}
+                if node.name.startswith("test") and (here | own) & excluded:
+                    if _runs_code(node, aliases):
+                        raise _Abstain
+                    first = min([d.lineno for d in node.decorator_list] + [node.lineno])
+                    drop.append((first, node.end_lineno or node.lineno))
+                    if dropped is not None:
+                        dropped.update([node.name, *classes])
+
+    try:
+        visit(tree.body, set())
+    except _Abstain:
+        return None
+    stored = sum(
+        1
+        for n in ast.walk(tree)
+        if (isinstance(n, ast.Name) and n.id == "pytestmark" and isinstance(n.ctx, ast.Store))
+        or (isinstance(n, ast.alias) and (n.asname or n.name) == "pytestmark")  # an import
+    )
+    if stored != assigned:  # a `pytestmark` set somewhere the walk didn't read (an `if`, a loop)
+        return None
+    lines = text.split("\n")
+    last_end = 0
+    for first, last in sorted(drop):  # a union: nothing is deleted twice, so no range shifts
+        start = max(first, last_end + 1)
+        if start > last:
+            continue
+        indent = lines[first - 1][: len(lines[first - 1]) - len(lines[first - 1].lstrip())]
+        for i in range(start - 1, last):
+            lines[i] = ""
+        if start == first:
+            lines[first - 1] = f"{indent}pass"
+        last_end = last
+    return "\n".join(lines)
+
+
+_SELECTING = (
+    "--keyword",
+    "--deselect",
+    "--ignore",
+    "--ignore-glob",
+    "--last-failed",
+    "--lf",
+    "--last-failed-no-failures",
+    "--lfnf",
+    "--failed-first",
+    "--ff",
+    "--new-first",
+    "--nf",
+    "--stepwise",
+    "--sw",
+    "--stepwise-skip",
+    "--sw-skip",
+    "--pyargs",
+    "--collect-only",
+    "--co",
+    "--override-ini",
+    "--rootdir",
+    "--config-file",
+    "--confcutdir",
+)
+
+
+def _selects(arg: str) -> bool:
+    """Whether a pytest argument can change which tests run, other than `-m` (F5): `-k`, a
+    deselect or ignore, the last-failed and stepwise modes, `--pyargs`, an override of the
+    ini options (which can rename what a test is), the configuration file, or any abbreviation
+    of those, in any attached form."""
+    if arg.startswith("--"):
+        name = arg.split("=", 1)[0]
+        return len(name) > 2 and any(o.startswith(name) for o in _SELECTING)
+    return arg.startswith("-") and any(c in arg[1:] for c in "kco")
+
+
+def selected_tests(pdir: Path) -> list[str] | None:
+    """The text of the tests the package's mutation run selects (#324, F5, F3): the files under
+    its `pytest_add_cli_args_test_selection` paths, and the conftest.py files they load
+    (those of tests/ and of each selected directory's parents), less the tests its `-m`
+    expression excludes. None, which keeps the classifier's conservative fallback, if the
+    package doesn't say, or if an excluded marker is applied in a way the text can't show."""
+    try:
+        cfg = tomllib.loads((pdir / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["mutmut"]
+        chosen = cfg["pytest_add_cli_args_test_selection"]
+        if not chosen or not all(isinstance(c, str) for c in chosen):
+            return None
+        args = cfg.get("pytest_add_cli_args", [])
+        files: set[Path] = set()
+        for c in chosen:
+            root = Path(c)
+            if root.is_absolute() or ".." in root.parts or not root.exists():
+                return None
+            files.update(root.rglob("*.py") if root.is_dir() else [root])
+            files.update(p / "conftest.py" for p in [root, *root.parents] if p.parts)
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            return None
+        # F9: only a standalone -m or --markexpr is read. An attached value (-mexpr,
+        # --markexpr=expr), a prefix of the long option or a cluster holding m abstains.
+        if any(
+            a.startswith("--mark")
+            and a != "--markexpr"
+            or a.startswith("-")
+            and not a.startswith("--")
+            and "m" in a[1:]
+            and a != "-m"
+            for a in args
+        ):
+            return None
+        if any(_selects(a) for a in args):  # F5: -k, --deselect, --ignore ...: unknown selection
+            return None
+        expression = " ".join(
+            a2
+            for a1, a2 in zip(args, args[1:], strict=False)
+            if a1 in ("-m", "--markexpr") and isinstance(a2, str)
+        )
+        excluded = _excluded_marks(expression)
+        if excluded is None or sum(1 for a1 in args if a1 in ("-m", "--markexpr")) > 1:
+            return None
+        dropped: set[str] = set()
+        texts = [
+            _selected_text(f.read_text(encoding="utf-8"), excluded, dropped)
+            for f in sorted(files)
+            if f.is_file()
+        ]
+        if any(t is None for t in texts):
+            return None
+        kept = [t for t in texts if t]
+        # F3: a deselected test that a kept one calls (or imports) still runs: its evidence
+        # can't be told apart from the caller's, so the report abstains.
+        if dropped and any(
+            re.search(rf"(?<!class )\b{re.escape(n)}\b", t) for n in sorted(dropped) for t in kept
+        ):
+            return None
+        return kept
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def shard_survivors(
+    pdir: Path, pkg: str, files: list[str], wanted: list[str], deadline: float
+) -> list[dict[str, str]]:
+    """The surviving mutants of this shard of pkg, each with its class (#324). Report only:
+    any failure, or passing the deadline (a time.monotonic() value, one for the whole report:
+    the helper process is killed at it and the classification stops there), prints a warning
+    and returns nothing for this package, so the score never depends on it. mutmut's records
+    are still in mutants/; the package's pyproject is patched as for the run while the helper
+    reads them."""
+    pyproject = pdir / "pyproject.toml"
+    original = pyproject.read_bytes()
+    try:
+        if deadline - time.monotonic() <= 0:
+            raise GateError("the report's time budget is used up")
+        pyproject.write_text(set_only_mutate(original.decode("utf-8"), files), encoding="utf-8")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            name = f.name
+        try:  # F7: the input is removed even if writing it fails part-way
+            with open(name, "w", encoding="utf-8") as w:
+                json.dump({"files": files, "generated": [], "wanted": wanted}, w)
+            listed = _helper(pdir, ["survivors", name], timeout=deadline - time.monotonic())
+        finally:
+            os.unlink(name)
+        if not isinstance(listed, list):
+            raise GateError("mutmut_shard.py survivors printed no list")
+        classifier = survivor_classifier()
+        tests = selected_tests(pdir)
+        if tests is None:
+            print(f"::warning::{pkg}/: no test evidence to read; platform evidence unavailable")
+        out: list[dict[str, str]] = []
+        for item in listed:
+            if time.monotonic() > deadline:
+                raise GateError("the report's time budget is used up")
+            source = (pdir / item["file"]).read_text(encoding="utf-8")
+            kind = classifier.classify(item["diff"], source, test_sources=tests)  # type: ignore[attr-defined]
+            out.append(
+                {
+                    "pkg": pkg,
+                    "file": item["file"],
+                    "name": item["name"],
+                    "class": kind,
+                    "diff": item["diff"],
+                }
+            )
+        if time.monotonic() > deadline:  # F4
+            raise GateError("the report's time budget is used up")
+        return out
+    except Exception as e:  # noqa: BLE001 - report only
+        print(f"::warning::survivor report for {pkg}/ unavailable ({type(e).__name__}: {e})")
+        return []
+    finally:
+        pyproject.write_bytes(original)
+
+
 def check_needs(needs: object, shards: int) -> None:
-    """The plan job succeeded; the shard job succeeded, or was skipped for an empty plan."""
-    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", "mutation-shard"}:
+    """The plan job succeeded. For a plan with shards, exactly one of the two shard jobs (the
+    hosted matrix or the self-hosted job, #458) succeeded and the other was skipped; for a
+    plan with none, both were skipped. Anything else (a failed, cancelled or doubly run job)
+    fails."""
+    hosted, own = "mutation-shard", "mutation-shard-selfhosted"
+    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", hosted, own}:
         raise GateError("NEEDS doesn't name the plan and shard jobs")
     results = {}
     for job, v in needs.items():
         results[job] = v.get("result") if isinstance(v, dict) else None
     if results["mutation-plan"] != "success":
         raise GateError(f"the plan job's result is {results['mutation-plan']}")
-    allowed = {"success"} if shards else {"skipped"}
-    if results["mutation-shard"] not in allowed:
-        raise GateError(f"the shard job's result is {results['mutation-shard']}")
+    got = (results[hosted], results[own])
+    allowed = (
+        {("success", "skipped"), ("skipped", "success")} if shards else {("skipped", "skipped")}
+    )
+    if got not in allowed:
+        raise GateError(f"the shard jobs' results are {got[0]} (hosted) and {got[1]} (self-hosted)")
 
 
 def same_run(planned: object, current: str) -> bool:
@@ -667,8 +1116,18 @@ def same_run(planned: object, current: str) -> bool:
 
 
 def merge(
-    fragments: Path, plan_file: Path, run: str, needs: object, scope: str
+    fragments: Path,
+    plan_file: Path,
+    run: str,
+    needs: object,
+    scope: str,
+    survivors: list[dict[str, str]] | None = None,
+    info: dict[str, object] | None = None,
+    reports: Path | None = None,
 ) -> dict[str, tuple[float, int]]:
+    """The score of each package from the shards' counts under fragments, which hold only
+    those (strictly validated). The optional survivor reports are read from reports, a
+    directory of their own, and never change the verdict (#400 F2)."""
     plan = load_plan(plan_file)
     if plan["scope"] != scope:
         raise GateError(f"the plan's scope is {plan['scope']}, not {scope}")
@@ -709,12 +1168,261 @@ def merge(
                 )
             for key in EXPECTED_KEYS:
                 totals[pkg][key] += c[key]
+    if survivors is not None:
+        digests = {
+            k: (counts_digest(f["counts"]), str(f["execution"]))
+            for k, f in seen.items()
+            if isinstance(f.get("execution"), str) and f["execution"]
+        }
+        bad = [0]
+        allowed = {
+            k: {
+                pkg: (frozenset(shards[k][pkg]), int(f["counts"][pkg]["survived"]))  # type: ignore[index]
+                for pkg in shards[k]
+            }
+            for k, f in seen.items()
+        }
+        try:
+            paths = sorted(reports.rglob("*.json")) if reports and reports.is_dir() else []
+        except OSError:
+            paths = []
+            bad[0] += 1
+        read: set[int] = set()
+        for path in paths:
+            got = report_survivors(path, expected, plan["run"], digests, bad, allowed, read)
+            survivors.extend(got)
+        if info is not None:
+            info["malformed"] = int(info.get("malformed", 0)) + bad[0]  # type: ignore[call-overload]
+    if info is not None:
+        info["expected"] = {pkg: t["survived"] for pkg, t in totals.items()}
     results = {}
     for pkg, t in totals.items():
         if t["total"] != plan["packages"][pkg]["mutants"]:  # type: ignore[index]
             raise GateError(f"{pkg}: the shards' counts don't add up to the plan")
         results[pkg] = score(t)
     return results
+
+
+SURVIVOR_KEYS = ("pkg", "file", "name", "class", "diff")
+
+
+def report_survivors(
+    path: Path,
+    plan: str,
+    run: object,
+    digests: dict[int, tuple[str, str]],
+    bad: list[int],
+    allowed: dict[int, dict[str, tuple[frozenset[str], int]]] | None = None,
+    read: set[int] | None = None,
+) -> list[dict[str, str]]:
+    """The well-formed records of one shard's survivor report file (#324). Report only: a file
+    that is unreadable, of another plan or run, of a shard the merge has no execution for, or of
+    another execution (its counts or execution token differ) is counted in bad[0] and
+    left out, never a failure. With allowed (per shard and package: its planned mutant names
+    and its validated survivor count), a record that isn't one of the shard's own mutants, or
+    repeats one, is counted and dropped, a second report of one shard is counted and
+    left out, and a package with more records than the counts say
+    survived is dropped whole (F6), so one shard's surplus can't hide another's shortfall."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        k = doc.get("shard")
+        if (
+            doc.get("schema") != SURVIVORS_SCHEMA
+            or doc.get("plan") != plan
+            or doc.get("run") != run
+            or type(k) is not int
+            or k not in digests  # F10: only a shard whose fragment names its execution
+            or digests[k] != (doc.get("counts"), doc.get("execution"))
+        ):
+            raise ValueError("foreign report")
+        if read is not None:  # one report per shard: a second one would double the records
+            if k in read:
+                raise ValueError("a second report for one shard")
+            read.add(k)
+        good = fragment_survivors(doc.get("survivors"), bad)
+        if allowed is None:
+            return good
+        names = allowed[k]
+        kept: dict[str, dict[str, dict[str, str]]] = {}
+        for r in good:
+            if r["pkg"] not in names or r["name"] not in names[r["pkg"]][0]:
+                bad[0] += 1
+            elif r["name"] in kept.setdefault(r["pkg"], {}):
+                bad[0] += 1
+            else:
+                kept[r["pkg"]][r["name"]] = r
+        out: list[dict[str, str]] = []
+        for pkg, recs in sorted(kept.items()):
+            if len(recs) > names[pkg][1]:
+                bad[0] += len(recs)
+            else:
+                out += [recs[n] for n in sorted(recs)]
+        return out
+    except Exception:  # noqa: BLE001 - report only: nesting past the decoder's limit too (F2)
+        bad[0] += 1
+        return []
+
+
+def fragment_survivors(raw: object, bad: list[int] | None = None) -> list[dict[str, str]]:
+    """The well-formed survivor records of one fragment (#324). A fragment from before the
+    report adds none, and a malformed record is dropped and counted in bad[0]: the report
+    never blocks the gate, and the merge says what it could not read."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        if bad is not None:
+            bad[0] += 1
+        return []
+    good = [
+        {k: r[k] for k in SURVIVOR_KEYS}
+        for r in raw
+        if isinstance(r, dict) and all(isinstance(r.get(k), str) for k in SURVIVOR_KEYS)
+    ]
+    if bad is not None:
+        bad[0] += len(raw) - len(good)
+    return good
+
+
+def survivor_report(
+    survivors: list[dict[str, str]],
+    expected: dict[str, int] | None = None,
+    malformed: int = 0,
+    room: int = SUMMARY_BYTES,
+) -> tuple[str, dict[str, object]]:
+    """(markdown for the job summary, the JSON document): counts per class, then the
+    behavioural survivors, which are the candidates for a new test (#324). Report only.
+    expected is the survivors per package the validated counts hold: a package whose records
+    differ in number is named as incomplete, never reported as zero. The examples take at most
+    room UTF-8 bytes; the counts are always kept."""
+    classifier = survivor_classifier()
+    classes: tuple[str, ...] = classifier.CLASSES  # type: ignore[attr-defined]
+    order = {c: i for i, c in enumerate(classes)}
+    ranked = sorted(
+        survivors, key=lambda r: (order.get(r["class"], len(order)), r["pkg"], r["name"])
+    )
+    counts = {c: sum(1 for r in ranked if r["class"] == c) for c in classes}
+    unknown = sum(1 for r in ranked if r["class"] not in order)
+    if unknown:
+        counts["unclassified"] = unknown
+    listed: dict[str, int] = {}
+    for r in ranked:
+        listed[r["pkg"]] = listed.get(r["pkg"], 0) + 1
+    incomplete = {
+        pkg: {"survived": n, "listed": listed.get(pkg, 0)}
+        for pkg, n in sorted((expected or {}).items())
+        if listed.get(pkg, 0) != n
+    }
+    no_diff = sum(1 for r in ranked if not r["diff"].strip())
+    lines = ["### Mutation survivors by class (report only; the score is unchanged)", ""]
+    lines += ["| class | survivors |", "| --- | ---: |"]
+    lines += [f"| {c} | {n} |" for c, n in counts.items()]
+    for pkg, n in incomplete.items():
+        lines += [
+            "",
+            f"**Incomplete:** {pkg}/ has {n['survived']} survivors; the report lists "
+            f"{n['listed']}. Its counts above are not complete.",
+        ]
+    if malformed:
+        lines += ["", f"**{malformed} malformed survivor record(s) were dropped.**"]
+    if no_diff:
+        lines += [
+            "",
+            f"{no_diff} survivor(s) have no diff (mutmut could not produce one); they count as "
+            f"{classes[0]}.",
+        ]
+    shown = [r for r in ranked if r["class"] == classes[0]]
+    taken = 0
+    used = 0
+    blocks: list[list[str]] = []
+    for r in shown[:SUMMARY_DIFFS]:
+        run = max((len(m) for m in re.findall(r"~+", r["diff"])), default=0)
+        fence = "~" * max(4, run + 1)  # longer than any run in the diff: it can't close early
+        block = ["", f"`{r['name']}`", "", f"{fence}diff", r["diff"], fence]
+        size = len("\n".join(block).encode("utf-8")) + 1
+        if used + size > room:
+            break
+        blocks.append(block)
+        used += size
+        taken += 1
+    if shown:
+        lines += ["", f"#### {classes[0]} survivors (showing {taken} of {len(shown)})"]
+        if taken < len(shown):
+            lines += ["", "The other diffs are in the `mutation-survivors` artifact."]
+        for block in blocks:
+            lines += block
+    doc: dict[str, object] = {
+        "schema": "seriatim-mutation-survivors/1",
+        "counts": counts,
+        "survivors": ranked,
+        "incomplete": incomplete,
+        "malformed": malformed,
+        "diff_unavailable": no_diff,
+    }
+    return "\n".join(lines) + "\n", doc
+
+
+def write_survivor_report(
+    survivors: list[dict[str, str]],
+    summary: Path | None,
+    json_out: Path | None,
+    expected: dict[str, int] | None = None,
+    malformed: int = 0,
+) -> None:
+    """Write the report where asked, each output on its own (F3). Report only: no failure here
+    changes the gate's result."""
+    if summary is None and json_out is None:
+        return
+    try:
+        used = _summary_size(summary)
+        room = max(0, min(SUMMARY_BYTES, SUMMARY_LIMIT - (used or 0) - 64 * 1024))
+        text, doc = survivor_report(survivors, expected, malformed, room)
+    except Exception as e:  # noqa: BLE001 - report only
+        print(f"::warning::survivor report not built ({type(e).__name__}: {e})")
+        return
+    if summary is not None:
+        try:
+            _append_summary(summary, text)
+        except Exception as e:  # noqa: BLE001 - report only
+            print(f"::warning::survivor report summary not written ({type(e).__name__}: {e})")
+    if json_out is not None:
+        try:
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            part = json_out.with_name(json_out.name + ".part")  # F8: the final name is whole
+            try:
+                part.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+                os.replace(part, json_out)
+            finally:
+                part.unlink(missing_ok=True)
+        except Exception as e:  # noqa: BLE001 - report only
+            print(f"::warning::survivor report JSON not written ({type(e).__name__}: {e})")
+
+
+def _summary_size(summary: Path | None) -> int | None:
+    """The step summary's size now; None for no summary, or when it can't be read (the
+    summary is then left alone, and the JSON is still written: F2)."""
+    if summary is None:
+        return None
+    try:
+        return summary.stat().st_size if summary.exists() else 0
+    except OSError:
+        return SUMMARY_LIMIT
+
+
+def _append_summary(summary: Path, text: str) -> None:
+    """Append text to the summary only if all of it fits under GitHub's limit, after a
+    newline if the file's last line has none (F6); otherwise leave the summary as it is."""
+    size = summary.stat().st_size if summary.exists() else 0
+    lead = ""
+    if size:
+        with summary.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            lead = "" if f.read(1) == b"\n" else "\n"
+    add = (lead + text).encode("utf-8")
+    if size + len(add) > SUMMARY_LIMIT:
+        print("::warning::survivor report summary left out: the step summary has no room for it")
+        return
+    with summary.open("ab") as f:
+        f.write(add)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -724,12 +1432,22 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--plan", type=Path, help="write the shard plan here (with --base, --run)")
     g.add_argument("--shard", type=int, help="run this shard of --plan-file, report to --out")
     g.add_argument("--merge", type=Path, help="merge the shard reports under this directory")
+    g.add_argument(
+        "--shard-report", type=int, help="list and classify shard k's survivors, to --out"
+    )
     ap.add_argument("--base", help="the commit to diff against")
     ap.add_argument("--run", help="this workflow run, as <run id>.<attempt>")
     ap.add_argument("--plan-file", type=Path)
     ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--job-end", type=float, help="epoch seconds the report must end by (--shard-report)"
+    )
+    ap.add_argument("--counts-file", type=Path, help="the shard's counts (--shard-report)")
     ap.add_argument("--github-output", type=Path)
     ap.add_argument("--scope", choices=SCOPES, help="functions (pull requests) or files")
+    ap.add_argument("--summary", type=Path, help="append the survivor report here (--merge)")
+    ap.add_argument("--survivors-in", type=Path, help="the optional survivor reports (--merge)")
+    ap.add_argument("--survivors-out", type=Path, help="write the survivor JSON here (--merge)")
     a = ap.parse_args(argv)
     try:
         if a.plan:
@@ -740,6 +1458,10 @@ def main(argv: list[str] | None = None) -> int:
             if not a.plan_file or not a.out:
                 raise GateError("--shard needs --plan-file and --out")
             return run_shard(a.shard, a.plan_file, a.out)
+        if a.shard_report is not None:
+            if not a.plan_file or not a.out or not a.counts_file:
+                raise GateError("--shard-report needs --plan-file, --counts-file and --out")
+            return run_report(a.shard_report, a.plan_file, a.counts_file, a.out, job_end=a.job_end)
         if a.merge:
             if not a.plan_file or not a.run or not a.scope:
                 raise GateError("--merge needs --plan-file, --run and --scope")
@@ -747,7 +1469,27 @@ def main(argv: list[str] | None = None) -> int:
                 needs = json.loads(os.environ.get("NEEDS", ""))
             except ValueError:
                 raise GateError("NEEDS is not the jobs' results as JSON") from None
-            results = merge(a.merge, a.plan_file, a.run, needs, a.scope)
+            reporting = any(x is not None for x in (a.summary, a.survivors_in, a.survivors_out))
+            found: list[dict[str, str]] = []
+            info: dict[str, object] = {}
+            results = merge(
+                a.merge,
+                a.plan_file,
+                a.run,
+                needs,
+                a.scope,
+                found if reporting else None,  # the score alone reads no report
+                info,
+                a.survivors_in,
+            )
+            if results and reporting:
+                write_survivor_report(
+                    found,
+                    a.summary,
+                    a.survivors_out,
+                    info.get("expected"),  # type: ignore[arg-type]
+                    int(info.get("malformed", 0)),  # type: ignore[call-overload]
+                )
             if not results:
                 print(NOTHING_CHANGED)
                 return 0

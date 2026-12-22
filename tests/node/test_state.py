@@ -7,6 +7,7 @@ half (the node starts offline in a new epoch, the `ERROR`) to the same tests (§
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -348,6 +349,72 @@ def test_state_survives_an_emptied_lock_directory(tmp_path, sdir):
 
 
 # --- AS13: init-state ----------------------------------------------------------------------
+
+
+@pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX or os.geteuid() == 0, reason="needs a non-root caller on POSIX")
+@pytest.mark.parametrize("existing", [False, True])
+def test_init_state_checks_the_parent_chain_before_it_creates_anything(
+    tmp_path: Path, existing: bool
+) -> None:
+    """Production mode judges the parents first: pytest's temporary directories sit under
+    the caller's own, which is not root's (#260 F12-B)."""
+    d = tmp_path / "new"
+    if existing:
+        d.mkdir(mode=0o700)
+    result = state.init_state(d, test_mode=False)
+    assert result.outcome == "failed"
+    assert "not root" in result.detail
+    assert not (d / state.FILE_NAME).exists()
+    assert d.exists() is existing
+
+
+@pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+def test_init_state_reports_a_parent_it_cannot_look_up_and_never_initialises(
+    tmp_path: Path,
+) -> None:
+    class Recording(state.RealFs):
+        def __init__(self) -> None:
+            self.creations: list[Path] = []
+
+        def mkdir(self, path: Path, mode: int) -> None:
+            self.creations.append(path)
+            super().mkdir(path, mode)
+
+        def open_excl(self, path: Path, mode: int) -> int:
+            self.creations.append(path)
+            return super().open_excl(path, mode)
+
+    fs = Recording()
+    d = tmp_path / "gone" / "state"
+    result = state.init_state(d, test_mode=False, fs=fs)
+    assert result.outcome == "failed"
+    gone = str(tmp_path / "gone")
+    assert gone in result.detail
+    assert os.strerror(errno.ENOENT) in result.detail
+    # the lookup refusal stopped it before the write path: no mkdir or file was attempted
+    assert fs.creations == []
+
+
+@pytest.mark.td("AS13")
+@pytest.mark.skipif(not POSIX, reason="POSIX ownership")
+@pytest.mark.parametrize("test_mode", [False, True])
+def test_init_state_refuses_another_accounts_directory_before_it_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_mode: bool
+) -> None:
+    """The parent chain is made to pass (a runner's temporary directory is not root's), so
+    the refusal is the directory's owner and nothing else."""
+    d = tmp_path / "theirs"
+    d.mkdir(mode=0o700)
+    monkeypatch.setattr(state, "parents_problem", lambda *a, **kw: None)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
+    result = state.init_state(d, test_mode=test_mode)
+    assert result.outcome == "failed"
+    assert str(d) in result.detail
+    assert str(os.stat(d).st_uid) in result.detail
+    assert not (d / state.FILE_NAME).exists()
+    assert list(d.iterdir()) == []
 
 
 @pytest.mark.td("AS13")
