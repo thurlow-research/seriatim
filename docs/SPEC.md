@@ -1427,6 +1427,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     Anything else is exit code 2 naming it.
   - **The unload's re-check interval** (slice S4c-3d; TD-slice-4c §2.3, §6):
     `SERIATIM_NODE_UNLOAD_RECHECK_S`, a float from 5 to 3600 seconds, default 30. While
+    - `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, an absolute path, unset by default: no metrics
+      file is written (REQ-67). A relative path exits 2.
     the light is red, `/api/ps` is read again this often, and a failed unload's retry delay
     doubles up to it (REQ-19a). Anything else is exit code 2 naming it.
   - Only `.env.example`, with placeholder values, is committed.
@@ -2051,8 +2053,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - `refused`: every answer with `X-Seriatim-Gate: refused` (`NODE_STARTING`,
         `NODE_OFFLINE`, `OLLAMA_EXPOSED`, `EXPOSURE_UNVERIFIED`, and
         `NUM_CTX_EXCEEDS_LIMIT`, which is decided after the slot was taken);
-      - `rejected`: it took a slot and then ended before Ollama, with a 400, 408 or 413, or
-        because the client disconnected while its body was being read (REQ-10).
+      - `rejected`: it took a slot and then ended with no send to Ollama attempted, for any
+        other reason: a 400, 408 or 413, or the client disconnecting while its body was
+        being read (REQ-10), for example.
 
       A request that took a slot and was then refused or rejected is never also counted as
       `acquired`. A gated request turned away before the admission check (a bad path, or a
