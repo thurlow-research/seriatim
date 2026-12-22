@@ -3129,7 +3129,7 @@ command output, and never just says "tests pass".
     `ubuntu-latest` is a required check** (ruling Q9).
   - When the job fails or is cancelled (a timeout included), it uploads every container's
     whole timestamped log as the artifact `ppe-logs`, kept 30 days, before it stops the
-    PPE (#163). A second artifact, `ppe-state`, holds each container's status, processes and
+    PPE (#163). A second artifact, `ppe-state`, also kept 30 days, holds each container's status, processes and
     Docker state (never its environment) and Docker's container lifecycle events, since a
     container that does not come back may log nothing (#480). It is collected after `ppe-logs`
     and the test report are uploaded, so its queries cannot take their time; a job cut off

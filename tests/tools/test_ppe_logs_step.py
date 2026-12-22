@@ -39,7 +39,6 @@ timeout() {
 docker() {
   local query="$*"
   case "$query" in
-    *"ps -a --services") return 0 ;;
     *"ps -a -q") query=ids ;;
     *"ps -a") query=containers ;;
     inspect*) query=inspect ;;
@@ -131,7 +130,7 @@ def test_many_stalls_share_one_budget(tmp_path: Path) -> None:
 def test_stalled_containers_stop_at_the_budget(tmp_path: Path) -> None:
     files = run(tmp_path, fail="stall-after-listing", ids="a\nb\nc\nd\n")
     spent = sum(int(n) for n in (tmp_path / "limits").read_text().split())
-    assert spent <= 60  # the step's budget, which leaves the upload its time
+    assert spent <= 60  # the step's budget, which leaves "Stop the PPE" its time
     assert (
         "collection skipped (time budget spent): docker top d"  # quality-ok: the note #480
         in files["processes.txt"]
@@ -206,3 +205,6 @@ def test_the_logs_and_the_report_upload_before_the_state_queries() -> None:
     assert "ppe-state" not in logs["run"]
     for query in ("docker inspect", "docker top", "docker events"):
         assert query not in logs["run"]
+    upload = next(s for s in STEPS if s.get("with", {}).get("name") == "ppe-state")
+    assert STEP["if"] == upload["if"] == "failure() || cancelled()"
+    assert upload["with"]["path"] == "${{ runner.temp }}/ppe-state"
