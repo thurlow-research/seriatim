@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -226,7 +228,27 @@ def test_an_api_error_fails_closed() -> None:
         raise gate.ApiError("HTTP 502")
 
     code, lines = gate.gate(ENV, broken)
-    assert code == 1 and lines[0].startswith("::error::") and "ApiError" in lines[0]
+    assert code == 1 and lines[0].startswith("::error::") and "HTTP 502" in lines[0]
+
+
+def failing(error: Exception, at: str) -> Callable[[str], object]:
+    """A fetch that lists two harmless files, then raises `error` for the URL ending `at`."""
+
+    def fetch(url: str) -> object:
+        if url.split("?")[0].endswith(at):
+            raise error
+        return [entry("a.py"), entry("b.py")]
+
+    return fetch
+
+
+@pytest.mark.parametrize("at", ["/files", "/pulls/7"])  # the file list, then the merge check
+def test_only_an_api_error_shows_its_text_in_the_log_line(at: str) -> None:
+    code, lines = gate.gate(ENV, failing(ValueError("text from an answer"), at))
+    words = set(re.findall(r"\w+", lines[0]))
+    assert code == 1 and "ValueError" in words and not words & {"text", "answer"}
+    code, lines = gate.gate(ENV, failing(gate.ApiError("HTTP 502"), at))
+    assert code == 1 and {"HTTP", "502"} <= set(re.findall(r"\w+", lines[0]))
 
 
 @pytest.mark.parametrize("answer", [{"message": "x"}, "text", None, 3, [{"no": "name"}], [5]])
@@ -294,6 +316,7 @@ class FakeConn:
     """Stands in for http.client.HTTPSConnection."""
 
     seen: list[tuple[Any, ...]] = []
+    headers_seen: list[dict[str, str]] = []
     status = 200
     body = b"[]"
 
@@ -302,6 +325,7 @@ class FakeConn:
 
     def request(self, method: str, path: str, headers: dict[str, str]) -> None:
         self.seen.append((*self.target, method, path, headers["Authorization"]))
+        self.headers_seen.append(dict(headers))
 
     def getresponse(self) -> Reply:
         return Reply(FakeConn.status, FakeConn.body)
@@ -320,6 +344,17 @@ def test_the_client_sends_the_token_to_one_https_host(monkeypatch: pytest.Monkey
     with pytest.raises(ValueError):
         gate.request("http://api.example.invalid/x", "tok")
     assert len(FakeConn.seen) == 1  # the http URL was refused before any connection
+
+
+def test_every_request_names_its_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    # GitHub's API answers 403 to a request without a User-Agent (#475); a fake that keeps
+    # only the Authorization header let that through.
+    FakeConn.seen, FakeConn.headers_seen = [], []
+    FakeConn.status, FakeConn.body = 200, b"[]"
+    monkeypatch.setattr(gate.http.client, "HTTPSConnection", FakeConn)
+    gate.request("https://api.example.invalid/x", "tok")
+    sent = {name.lower(): value for name, value in FakeConn.headers_seen[0].items()}
+    assert sent.get("user-agent") == gate.USER_AGENT and gate.USER_AGENT.strip()
 
 
 @pytest.mark.parametrize("status", [301, 302, 403, 404, 500])
