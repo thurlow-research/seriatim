@@ -206,5 +206,9 @@ def test_the_logs_and_the_report_upload_before_the_state_queries() -> None:
     for query in ("docker inspect", "docker top", "docker events"):
         assert query not in logs["run"]
     upload = next(s for s in STEPS if s.get("with", {}).get("name") == "ppe-state")
-    assert STEP["if"] == upload["if"] == "failure() || cancelled()"
-    assert upload["with"]["path"] == "${{ runner.temp }}/ppe-state"
+    assert (
+        STEP["if"] == upload["if"] == "failure() || cancelled()"  # quality-ok: the condition #480
+    )
+    assert (
+        upload["with"]["path"] == "${{ runner.temp }}/ppe-state"  # quality-ok: the step's dir #480
+    )
