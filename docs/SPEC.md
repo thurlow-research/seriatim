@@ -2828,6 +2828,19 @@ before S12. It is temporary.
       environment `ppe` or `prod`, and runs on `[self-hosted, seriatim-ppe]` or
       `[self-hosted, seriatim-prod]`.
     - **It checks out the pushed SHA,** and fails closed unless all of these hold:
+      - the pushed commit is still the pushed branch's current tip, as fetched when the job
+        checked out (read by exact ref, so a missing tracking ref fails closed). An older
+        promotion's run, approved or re-run after a newer promotion, stops before the PPE wipe
+        instead of removing the project the newer one deployed. The check is a snapshot: the
+        branch can still advance while this run is active, when another promotion merges after
+        the fetch. The deployment that merge triggers can't overlap this one, because
+        deployments on one branch never run at the same time. The
+        group keeps a single pending run, so a run still waiting when a further one enters the
+        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
+        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
+        of an older promotion enters later, keeps its original ref and SHA, and can replace a
+        newer one, so it then fails this check and the newer promotion stays undeployed (the
+        queue setting predates this guard: #444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
