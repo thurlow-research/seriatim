@@ -1,9 +1,12 @@
 """The `ppe` job's log collection, run with a stubbed Docker (#480)."""
 
+import contextlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -18,10 +21,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Functions stand in for the commands, so no daemon or coreutils `timeout` is needed. FAIL names
-# the query that times out silently (exit 124); STOPPED names a container that has stopped.
+# the query that times out silently (exit 124); `stall` makes every query use up its whole limit,
+# and `stall-after-listing` every query that is not Compose's. STOPPED names a stopped container.
 STUB = r"""
 timeout() {
-  [ "$1 $2 $3" = "-k 5 30" ] || return 99  # TERM, then KILL for a client that ignores it
+  # TERM, then KILL for a client that ignores it; no query may have more than 10 s.
+  [ "$1 $2" = "-k 5" ] && [ "$3" -ge 1 ] && [ "$3" -le 10 ] || return 99
+  if [ "$FAIL" = stall ] || { [ "$FAIL" = stall-after-listing ] && [ "$5" != compose ]; }; then
+    echo "$3" >> "$RUNNER_TEMP/limits"
+    SECONDS=$((SECONDS + $3))  # bash's clock, which the step's budget reads
+    return 124
+  fi
   shift 3
   "$@"
 }
@@ -33,10 +43,11 @@ docker() {
     *"ps -a") query=containers ;;
     inspect*) query=inspect ;;
     top*) query=top ;;
-    events*) echo "events: $*"; query=events ;;
+    events*) query=events ;;
   esac
   [ "$query" != "$FAIL" ] || return 124
   case "$query" in
+    events) echo "events: $*" ;;
     ids) printf '%s' "$IDS" ;;
     inspect) echo "${!#} shown as $3" ;;
     top)
@@ -48,12 +59,19 @@ docker() {
 
 
 def run(
-    tmp_path: Path, *, fail: str = "", stopped: str = "", ids: str = "a\nb\n"
+    tmp_path: Path,
+    *,
+    fail: str = "",
+    stopped: str = "",
+    ids: str = "a\nb\n",
+    stub: str = STUB,
+    path: str = os.environ.get("PATH", ""),
 ) -> dict[str, str]:
     env = os.environ | {"RUNNER_TEMP": str(tmp_path), "FAIL": fail, "STOPPED": stopped, "IDS": ids}
+    env["PATH"] = path
     # GitHub runs a Linux `run:` step with no `shell:` as `bash -e {0}`.
     subprocess.run(  # noqa: S603
-        ["bash", "-e", "-c", STUB + STEP["run"]],  # noqa: S607
+        ["bash", "-e", "-c", stub + STEP["run"]],  # noqa: S607
         env=env,
         check=True,
         timeout=60,
@@ -72,7 +90,8 @@ def test_a_silent_listing_timeout_is_named(tmp_path: Path) -> None:
     for name in ("state.txt", "processes.txt"):
         assert (
             files[name]  # quality-ok: the note is the output #480
-            == "collection failed (exit 124): docker compose ps -a -q\n"
+            == "collection failed (exit 124): "
+            "docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q\n"
         )
 
 
@@ -91,6 +110,60 @@ def test_a_silent_query_timeout_is_named(tmp_path: Path, query: str, name: str) 
         "collection failed (exit 124): docker "  # quality-ok: the note is the output #480
         in files[name]
     )
+
+
+def test_a_silent_events_timeout_leaves_only_the_note(tmp_path: Path) -> None:
+    lines = run(tmp_path, fail="events")["events.txt"].splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith(
+        "collection failed (exit 124): docker events "  # quality-ok: the note is the output #480
+    )
+
+
+def test_many_stalls_share_one_budget(tmp_path: Path) -> None:
+    files = run(tmp_path, fail="stall", ids="")
+    listing_spent = sum(int(n) for n in (tmp_path / "limits").read_text().split())
+    assert listing_spent == 30  # containers, events and the listing, 10 s each
+    assert "collection failed (exit 124)" in files["state.txt"]  # quality-ok: the note #480
+
+
+def test_stalled_containers_stop_at_the_budget(tmp_path: Path) -> None:
+    files = run(tmp_path, fail="stall-after-listing", ids="a\nb\nc\nd\n")
+    spent = sum(int(n) for n in (tmp_path / "limits").read_text().split())
+    assert spent <= 60  # the step's budget, which leaves the upload its time
+    assert (
+        "collection skipped (time budget spent): docker top d"  # quality-ok: the note #480
+        in files["processes.txt"]
+    )
+
+
+# `docker` leaves a child that ignores TERM and keeps its stdout, as a stuck Compose plugin would.
+STUCK_DOCKER = """#!/bin/bash
+case "$*" in
+  *"ps -a -q") (trap '' TERM; exec sleep 20) & echo $! > "$RUNNER_TEMP/child"; wait ;;
+esac
+"""
+# The real `timeout`, with the step's deadlines scaled down.
+SHORT_TIMEOUT = 'timeout() { shift 3; command timeout -k 0.5 0.5 "$@"; }\n'
+
+
+@pytest.mark.skipif(not shutil.which("timeout"), reason="needs a real `timeout` binary")
+def test_a_stuck_compose_child_does_not_hold_the_step(tmp_path: Path) -> None:
+    fake = tmp_path / "bin" / "docker"
+    fake.parent.mkdir()
+    fake.write_text(STUCK_DOCKER)
+    fake.chmod(0o755)
+    path = f"{fake.parent}{os.pathsep}{os.environ['PATH']}"
+    started = time.monotonic()
+    try:
+        files = run(tmp_path, stub=SHORT_TIMEOUT, path=path)
+        elapsed = time.monotonic() - started
+    finally:
+        if (tmp_path / "child").exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):  # gone, or not yet written
+                os.kill(int((tmp_path / "child").read_text()), signal.SIGKILL)
+    assert elapsed < 10  # the child sleeps 20 s
+    assert "collection failed (exit 124)" in files["state.txt"]  # quality-ok: the note #480
 
 
 def test_a_stopped_container_keeps_the_others_rows(tmp_path: Path) -> None:

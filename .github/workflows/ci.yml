@@ -207,36 +207,46 @@ jobs:
             docker compose -p seriatim-ppe -f ppe/compose.yaml logs --no-color --timestamps \
               "$svc" > "$RUNNER_TEMP/ppe-logs/$svc.log" 2>&1 || true
           done
-          # One query, appended to its file. A stuck Docker daemon must not hold up the upload,
-          # hence the timeout; a failure (exit 124 is the timeout) is named in the file, so it
-          # never reads as an empty answer, and collection carries on.
+          # These queries must not use up the upload's time, so they share a budget of about
+          # 60 s, 10 s each at most (`-k`: KILL 5 s after TERM). A query that fails (exit 124 is
+          # the timeout, 137 if it had to be killed) or finds the budget spent is named in its
+          # file, so it never reads as an empty answer. Output goes to the file, never a `$(...)`
+          # pipe: a Compose child that outlives its `docker` parent would hold the pipe open past
+          # the timeout.
+          deadline=$((SECONDS + 60))
           collect() {
-            local file="$RUNNER_TEMP/ppe-logs/$1" status=0
+            local file="$RUNNER_TEMP/ppe-logs/$1" status=0 limit=$((deadline - SECONDS))
             shift
-            timeout -k 5 30 "$@" >> "$file" 2>&1 || status=$?
+            if [ "$limit" -le 0 ]; then
+              echo "collection skipped (time budget spent): $*" >> "$file"
+              return 0
+            fi
+            [ "$limit" -le 10 ] || limit=10
+            timeout -k 5 "$limit" "$@" >> "$file" 2>&1 || status=$?
             [ "$status" -eq 0 ] || echo "collection failed (exit $status): $*" >> "$file"
           }
           collect containers.txt docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a
-          : > "$RUNNER_TEMP/ppe-logs/state.txt"
-          : > "$RUNNER_TEMP/ppe-logs/processes.txt"
-          ids=$(timeout -k 5 30 docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q \
-            2>> "$RUNNER_TEMP/ppe-logs/state.txt") || {
-            failed="collection failed (exit $?): docker compose ps -a -q"
-            echo "$failed" >> "$RUNNER_TEMP/ppe-logs/state.txt"
-            echo "$failed" >> "$RUNNER_TEMP/ppe-logs/processes.txt"
-          }
-          # One container at a time: `compose top` prints no rows at all if one stops under it.
-          for id in $ids; do
-            collect state.txt docker inspect --format '{{.Name}} {{.Id}} {{json .State}}' "$id"
-            echo "== $id" >> "$RUNNER_TEMP/ppe-logs/processes.txt"
-            collect processes.txt docker top "$id"
-          done
+          # Before the per-container queries, so stalls there can't use up its share.
           # Subseconds: a whole-second end would drop an event from the second now running.
           # The daemon keeps only its newest events, so events.txt may be partial.
           collect events.txt docker events --since 2h --until "$(date +%s.%N)" \
             --filter type=container --filter label=com.docker.compose.project=seriatim-ppe \
             --filter event=create --filter event=start --filter event=kill \
             --filter event=die --filter event=oom --filter event=stop --filter event=destroy
+          collect ids.txt docker compose -p seriatim-ppe -f ppe/compose.yaml ps -a -q
+          : > "$RUNNER_TEMP/ppe-logs/state.txt"
+          : > "$RUNNER_TEMP/ppe-logs/processes.txt"
+          # A failed listing is named in both per-container files.
+          grep '^collection ' "$RUNNER_TEMP/ppe-logs/ids.txt" |
+            tee -a "$RUNNER_TEMP/ppe-logs/state.txt" >> "$RUNNER_TEMP/ppe-logs/processes.txt" ||
+            true
+          # One container at a time: `compose top` prints no rows at all if one stops under it.
+          # ids.txt also holds any warning Compose printed, hence the hex filter.
+          for id in $(grep -x '[0-9a-f]*' "$RUNNER_TEMP/ppe-logs/ids.txt" || true); do
+            collect state.txt docker inspect --format '{{.Name}} {{.Id}} {{json .State}}' "$id"
+            echo "== $id" >> "$RUNNER_TEMP/ppe-logs/processes.txt"
+            collect processes.txt docker top "$id"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: failure() || cancelled()
         with:
