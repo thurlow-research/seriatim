@@ -2,9 +2,10 @@
 # push to main. The job `ci` rolls up every other job, so the main ruleset needs only `ci`.
 # Event values reach steps only through if: and env:, never inside run:. The one context value
 # a run: line uses is runner.temp, the runner's own path, never event or user data.
-# Linux jobs, here and in the other workflows but release.yml (REQ-68a) and deploy.yml, run on
-# single-use VMs, one per job, named by the variable ENGSYS_VM_LABEL (SPEC §7.9); unset, they
-# run on GitHub's ubuntu-latest. The VM image is minimal: a job installs what else it needs.
+# Linux jobs, here and in the other workflows, run on single-use VMs, one per job, in the runner
+# group engsys-vm under the label ENGSYS_VM_LABEL (SPEC §7.9); unset, they run on GitHub's
+# ubuntu-latest. Not moved: ppe here, release.yml (REQ-68a), deploy.yml, ppe-mirror.yml and
+# promotion-source.yml. The VM image is minimal: a job installs what else it needs.
 name: ci
 
 on:
@@ -37,7 +38,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -66,7 +67,7 @@ jobs:
 
   # SPEC REQ-63: mypy --strict on the sidecar package ([tool.mypy] in pyproject.toml; #124).
   typecheck:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -84,7 +85,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL || 'ubuntu-latest') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest') || matrix.os }}
     timeout-minutes: 20
     steps:
       # A GitHub-hosted runner has both; the tests use them.
@@ -150,31 +151,9 @@ jobs:
   # S0b checks that Ollama answers and the models are real; S1-14 adds the sidecar (node-a) and
   # its P tests, P1-P13 from S4c-4 (tests/behaviour/test_sidecar.py).
   ppe:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest  # not the VMs: no run there has passed yet (SPEC §7.9)
     timeout-minutes: 60
     steps:
-      # Compose for the PPE; zstd so actions/cache does not fall back to gzip for the models.
-      - name: Install the tools the VM image lacks
-        if: runner.environment == 'self-hosted'
-        run: |
-          # The lists lock has no timeout option: retry while boot-time apt holds it.
-          for try in 1 2 3 4 5 6; do
-            if sudo apt-get update; then break; fi
-            sleep 20
-          done
-          sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
-            zstd
-      # The PPE guard needs `compose start --wait`, which Ubuntu 24.04's package lacks.
-      - name: Install Docker Compose (pinned, checksum-verified)
-        if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          file="$RUNNER_TEMP/docker-compose"
-          curl -fsSL -o "$file" \
-            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
-          echo "${COMPOSE_SHA256}  $file" | sha256sum --check --strict
-          sudo install -D -m 0755 "$file" /usr/local/lib/docker/cli-plugins/docker-compose
-          docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # the flake guard below compares a pull request with its merge base
@@ -199,13 +178,6 @@ jobs:
       # with the same script (#69, question 1).
       - name: Stage the sidecar for node-a
         run: python3 -I tools/ppe_stage_node.py
-      # A runner that stops responding leaves no job log; an annotation is kept on the check.
-      - name: Record the machine's size
-        if: runner.environment == 'self-hosted'
-        run: |
-          mem=$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
-          disk=$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)
-          echo "::notice title=VM size::cpus=$(nproc) mem_mib=$mem root_free_gib=$disk"
       - name: Start the PPE through the guard
         run: ppe/ppe up --ci
       - name: S0b checks and P1-P13 (tests/behaviour)
@@ -352,7 +324,7 @@ jobs:
   td-test-ids:
     if: always()
     needs: [test, ppe]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -406,7 +378,7 @@ jobs:
             --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"
 
   coverage:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # A GitHub-hosted runner has both; the tests use them.
@@ -466,7 +438,7 @@ jobs:
   # own runner, and mutation (the job name the ci rollup needs, unchanged) merges and scores them. A whole-run timeout
   # fails a job; it never counts as a pass.
   mutation-plan:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 15
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
@@ -512,7 +484,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 60  # the required work's own limit, as it was (REQ-61); the report fits inside it
     steps:
       - name: Note when this job's limit falls
@@ -594,7 +566,7 @@ jobs:
   mutation:
     if: always()
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -627,7 +599,7 @@ jobs:
   mutation-report:
     if: always() && needs.mutation-shard.result == 'success'
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     continue-on-error: true
     timeout-minutes: 10
     steps:
@@ -668,7 +640,7 @@ jobs:
           retention-days: 7
 
   contract-lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -682,7 +654,7 @@ jobs:
       - run: uv run --frozen python -I tools/ci/contract_lint.py
 
   ip-literals:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -692,7 +664,7 @@ jobs:
 
   pr-size:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -708,7 +680,7 @@ jobs:
   # SPEC REQ-63: the test-quality screen over the test files a PR adds or edits (#325).
   test-quality:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -724,7 +696,7 @@ jobs:
   # SPEC REQ-63: the type check and 3-run flake guard over the test files a PR adds or edits (#392).
   test-quality-types:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # The changed tests may use either; a GitHub-hosted runner has both.
@@ -773,7 +745,7 @@ jobs:
     if: always()
     needs:
       [lint, typecheck, test, ppe, td-test-ids, coverage, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Every CI job passed

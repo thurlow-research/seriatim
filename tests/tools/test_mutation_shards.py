@@ -594,6 +594,7 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
             "shard job",
         ),
         ({"mutation-plan": {"result": "success"}}, 2, "doesn't name"),
+        ({**OK_NEEDS, "extra": {"result": "success"}}, 2, "doesn't name"),
         ([], 2, "doesn't name"),
         ({"mutation-plan": "x", "mutation-shard": {"result": "success"}}, 2, "plan job"),
     ],
