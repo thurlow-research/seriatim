@@ -2034,7 +2034,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       that was forgotten.
     - **Model names** may be the `model` label, on the families where the model matters
       (maintainer, 2026-12-09). A client can't create series: a name is used only once
-      Ollama has shown it to be real (listed as loaded, or answered with a 2xx), and every
+      Ollama has shown it to be real (listed as loaded, or answered with a 2xx in full), and every
       other value is `other`. The values are normalised as `num_ctx` matching does, and never
       carry a registry host. Two separate bounds apply: a label is at most 256 characters,
       and counters and histograms use at most 256 distinct names. The residency gauges show
@@ -2077,11 +2077,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
         being read (REQ-10), for example.
 
       A request that took a slot and was then refused or rejected is never also counted as
-      `acquired`. A gated request turned away before the admission check (a bad path, or a
-      413 on its `Content-Length`) is not an admission, and is not counted in
-      `admissions_total`. It counts in `requests_total` and `errors_total`; the 413, whose
-      route is already classified as gated, also counts once in
-      `model_requests_total{model="other"}`, with the `status` defined below (normally `4xx`);
+      `acquired`. A request turned away before the admission check (a bad path, or a gated
+      request's 413 on its `Content-Length`) is not an admission, and is not counted in
+      `admissions_total`. It counts in `requests_total` and `errors_total`. A bad path is
+      refused before classification, so it is `unclassified`. The 413's route is already
+      classified as gated, so it also counts once in `model_requests_total{model="other"}`,
+      with the `status` defined below (normally `4xx`);
     - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
       `unclassified` for a request refused before it was classified; `status` is the HTTP
       status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
@@ -2089,7 +2090,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
       `ungated` request counted once as `failed` (a failure in the sidecar or between it and
       Ollama, an Ollama 5xx, an error inside an Ollama stream, or a 2xx that ends without its
-      route's terminal record) or `ok`. Deliberate refusals,
+      route's terminal record), `ok`, or `unknown` (that record was needed and couldn't be
+      read; left out of the error rate). Deliberate refusals,
       4xx answers and clients that left are in neither, unless the request failed first:
       `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
