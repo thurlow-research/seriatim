@@ -2094,7 +2094,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       route's terminal record, a malformed one included), `ok`, or `unknown` (that record was
       needed and couldn't be checked: too large, or in an encoding or content type the sidecar
       doesn't read; or a long line of the answer was not examined because the sidecar's bounded
-      observation memory was full; left out of the error rate). Deliberate refusals, 4xx answers and clients
+      observation memory was full; or it was still being examined at shutdown; left out of the error
+      rate). Deliberate refusals, 4xx answers and clients
       that left aren't counted at all, unless the request failed first: `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
