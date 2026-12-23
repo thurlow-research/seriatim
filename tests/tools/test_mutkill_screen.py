@@ -179,3 +179,76 @@ def test_screen_applies_the_quality_rules(body: str, rule: str) -> None:
 def test_screen_refuses_an_unparseable_file() -> None:
     with pytest.raises(SyntaxError):
         screen.screen("def broken(:\n", MODULE, SOURCE, quality.scan)
+
+
+CAPTURE = "from probe import BLANKS, Probe, blank, shared, again\nfrom probe import os as system\n"
+LIBRARY = {
+    "probe": "import os\nfrom deeper import again\nBLANKS = ()\nshared = {}\n"
+    "class Probe: ...\ndef blank(): ...\n",
+    "deeper": "again = 1\n",
+}
+
+
+def test_imported_data_is_a_global_and_imported_code_is_not() -> None:
+    found = screen.module_globals(CAPTURE, "capture", LIBRARY.get)
+    assert found == {"BLANKS", "shared", "again"}
+
+
+def test_an_imported_constant_is_protected_from_the_test() -> None:
+    body = "import capture\ncapture.BLANKS = ('x',)"
+    assert screen.rebinds(body, "capture", CAPTURE, LIBRARY.get) == [(2, "G2")]
+
+
+def test_an_unreadable_import_is_data_when_it_is_all_capitals() -> None:
+    source = "from third.party import LIMIT, helper\nfrom . import sibling\n"
+    assert screen.module_globals(source, "pkg.mod") == {"LIMIT"}
+    assert screen.module_globals(source, "pkg.mod", {"pkg.sibling": ""}.get) == {"LIMIT"}
+
+
+def test_module_scope_decides_what_is_a_global() -> None:
+    source = (
+        "keys = [item for item in () if (last := item)]\n"
+        "def item(): ...\n"
+        "match keys:\n    case [first, *others]: pass\n    case {**rest}: pass\n"
+    )
+    assert screen.module_globals(source) == {"keys", "last", "first", "others", "rest"}
+    body = 'from pkg import mod\nmonkeypatch.setattr(mod, "item", fake)'
+    assert screen.rebinds(body, MODULE, source) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'import importlib\nimportlib.import_module(name="pkg.mod").LIMIT = 9',
+        '\n__import__("pkg.mod").mod.LIMIT = 9',
+        '\n__import__("pkg.mod", fromlist=["x"]).LIMIT = 9',
+        'import sys\nsys.modules.get("pkg.mod").LIMIT = 9',
+        'from pkg import mod\nvars(mod).update({"LIM" "IT": 9})',
+        "from pkg import mod\nsetattr(mod, f\"LIM{'IT'}\", 9)",
+    ],
+)
+def test_module_lookups_that_reach_a_global_are_flagged(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == [(2, "G2")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '\n__import__("pkg.mod").LIMIT = 9',
+        '\n__import__("pkg.other").mod.other.LIMIT = 9',
+        'from pkg import mod\nvars(mod).update({"work": fake})',
+        "from pkg import mod\nsetattr(mod, f\"wo{'rk'}\", fake)",
+        'from pkg import mod\nmod.sub.helper.__globals__["LIMIT"] = 9',
+    ],
+)
+def test_writes_elsewhere_or_to_functions_are_allowed(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == []
+
+
+def test_a_method_of_the_module_shares_its_namespace() -> None:
+    body = 'from pkg import mod\nmod.Thing.run.__globals__["LIMIT"] = 9'
+    assert screen.rebinds(body, MODULE, SOURCE) == [(2, "G2")]
+
+
+def test_a_formatted_literal_names_the_mutation_internals() -> None:
+    assert screen.internals("x = f\"MUTANT_{'UNDER_TEST'}\"\n") == [(1, "G1")]

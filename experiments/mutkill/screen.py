@@ -1,39 +1,58 @@
 """The static half of a valid kill (README.md, "A valid kill"). Standard library only.
 
-    screen(test_source, module, module_source, quality_scan) -> [(line, rule), ...]
+    screen(test_source, module, module_source, quality_scan, source_of) -> [(line, rule), ...]
 
 G1: the test mentions the mutation tool's internals.
 G2: the test rebinds a constant or global of the module under test.
 The other rules (W1, P1, N1, S1) come from the repo's test-quality screen, passed in as
 `quality_scan` so this directory can move without it. A finding is never waived here.
 
-Static matching cannot close G2 completely; the harness also watches the module's globals.
+`source_of` maps a dotted module name to its source, or None when it can't be read. It tells an
+imported function, class or module from imported data.
+
+Static matching cannot close G2 completely; the harness also checks the module's bindings. G1 sees
+only text that is written out: a name computed at run time (a variable, `join`, `format`) is missed.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 Finding = tuple[int, str]
 Aliases = dict[str, set[str]]
+SourceOf = Callable[[str], "str | None"]
 
 INTERNALS_TEXT_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|\bmutants[/\\]")
 INTERNALS_VALUE_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|(^|[/\\])mutants([/\\]|$)|\.meta\b")
 _IMPORTERS = ("importlib.import_module", "__import__")
 _MUTATORS = ("update", "__setitem__", "__delitem__", "pop", "setdefault", "clear", "popitem")
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 def _joined(node: ast.AST) -> str | None:
-    """A string or bytes literal, or a `+` of literals, as text; None for anything else."""
+    """Text written out as literals: a string or bytes, a `+` of them, or an f-string of them."""
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         value = node.value
         return value.decode("latin-1") if isinstance(value, bytes) else value
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, right = _joined(node.left), _joined(node.right)
         return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts = [_formatted(v) for v in node.values]
+        return None if None in parts else "".join(p for p in parts if p is not None)
     return None
+
+
+def _formatted(node: ast.AST) -> str | None:
+    """One part of an f-string, when formatting it cannot change its text."""
+    if isinstance(node, ast.FormattedValue):
+        inner = node.value
+        plain = node.format_spec is None and node.conversion in (-1, ord("s"))
+        is_bytes = isinstance(inner, ast.Constant) and isinstance(inner.value, bytes)
+        return _joined(inner) if plain and not is_bytes else None
+    return _joined(node)
 
 
 def internals(source: str) -> list[Finding]:
@@ -48,22 +67,114 @@ def internals(source: str) -> list[Finding]:
     return [(n, "G1") for n in sorted(lines)]
 
 
-def module_globals(module_source: str) -> frozenset[str]:
-    """Names the module binds by assignment at its top level, and names under `global`."""
-    tree = ast.parse(module_source)
-    names: set[str] = set()
+def _top_level(tree: ast.Module) -> Iterator[ast.AST]:
+    """Nodes that run in module scope. A def or class is yielded, but not its body."""
     todo: list[ast.AST] = list(tree.body)
     while todo:
         node = todo.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        yield node
+        if isinstance(node, (*_DEFS, ast.Lambda)):
             continue
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.add(node.id)
+        if isinstance(node, ast.comprehension):
+            # The target is local to the comprehension; a walrus elsewhere in it is not.
+            todo.extend([node.iter, *node.ifs])
+            continue
         todo.extend(ast.iter_child_nodes(node))
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """The names this node assigns (imports, defs and classes aside)."""
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+        return [node.id]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+        return [node.name]
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return [node.rest]
+    return []
+
+
+def _base(node: ast.ImportFrom, module: str) -> str:
+    """The absolute module an `from ... import` reads."""
+    if not node.level:
+        return node.module or ""
+    parts = module.split(".")[: -node.level]
+    return ".".join([*parts, node.module] if node.module else parts)
+
+
+def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -> bool:
+    """Is `from base import name` data, not a function, class or module?
+
+    When the source can't be read, an all-capitals name is data.
+    """
+    if source_of is None or depth > 5:
+        return name.isupper()
+    if source_of(f"{base}.{name}") is not None:
+        return False
+    source = source_of(base)
+    if source is None:
+        return name.isupper()
+    for node in _top_level(ast.parse(source)):
+        if isinstance(node, _DEFS) and node.name == name:
+            return False
+        if isinstance(node, ast.Import):
+            if any((a.asname or a.name.split(".")[0]) == name for a in node.names):
+                return False
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if (a.asname or a.name) == name:
+                    return _is_data(_base(node, base), a.name, source_of, depth + 1)
+        if name in _bound_names(node):
+            return True
+    return name.isupper()
+
+
+def module_globals(
+    module_source: str, module: str = "", source_of: SourceOf | None = None
+) -> frozenset[str]:
+    """Names the module binds as data at its top level, imports of data included, and `global`s."""
+    tree = ast.parse(module_source)
+    names: set[str] = set()
+    for node in _top_level(tree):
+        names.update(_bound_names(node))
+        if isinstance(node, ast.ImportFrom):
+            base = _base(node, module)
+            for a in node.names:
+                if a.name != "*" and _is_data(base, a.name, source_of):
+                    names.add(a.asname or a.name)
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
             names |= set(node.names)
     return frozenset(names)
+
+
+def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > position:
+        return call.args[position]
+    return next((k.value for k in call.keywords if k.arg == keyword), None)
+
+
+def _imported(call: ast.Call, al: Aliases) -> set[str]:
+    """What a call that looks a module up returns, as dotted paths."""
+    func = call.func
+    named = _paths(func, al) | {getattr(func, "id", "")}
+    name = _argument(call, 0, "name")
+    key = _joined(name) if name is not None else None
+    if isinstance(func, ast.Attribute) and func.attr == "get":
+        if "sys.modules" in _paths(func.value, al):
+            first = _joined(call.args[0]) if call.args else None
+            return {first} if first else set()
+    if not key or not named.intersection(_IMPORTERS):
+        return set()
+    if "__import__" not in named:
+        return {key}
+    # `__import__("a.b")` returns `a`, unless `fromlist` is not empty.
+    top = key.split(".")[0]
+    fromlist = _argument(call, 3, "fromlist")
+    if fromlist is None or (isinstance(fromlist, ast.Constant) and not fromlist.value):
+        return {top}
+    if isinstance(fromlist, (ast.List, ast.Tuple)):
+        return {key} if fromlist.elts else {top}
+    return {top, key}
 
 
 def _paths(node: ast.AST, al: Aliases) -> set[str]:
@@ -75,11 +186,8 @@ def _paths(node: ast.AST, al: Aliases) -> set[str]:
     if isinstance(node, ast.Subscript) and "sys.modules" in _paths(node.value, al):
         key = _joined(node.slice)
         return {key} if key else set()
-    if isinstance(node, ast.Call) and node.args:
-        named = _paths(node.func, al) | {getattr(node.func, "id", "")}
-        key = _joined(node.args[0])
-        if key and named.intersection(_IMPORTERS):
-            return {key}
+    if isinstance(node, ast.Call):
+        return _imported(node, al)
     return set()
 
 
@@ -107,19 +215,26 @@ def _aliases(tree: ast.Module) -> Aliases:
 class _Module:
     """The module under test, as one test file can refer to it."""
 
-    def __init__(self, module: str, names: frozenset[str], al: Aliases) -> None:
-        self.module, self.names, self.al = module, names, al
+    def __init__(
+        self, module: str, names: frozenset[str], defs: frozenset[str], al: Aliases
+    ) -> None:
+        self.module, self.names, self.defs, self.al = module, names, defs, al
         self.targets = {f"{module}.{n}" for n in names}
 
     def is_module(self, node: ast.AST) -> bool:
         return self.module in _paths(node, self.al)
+
+    def owns(self, path: str) -> bool:
+        """Is this a function or method defined in the module, not one of a submodule?"""
+        head, _, rest = path.partition(f"{self.module}.")
+        return not head and rest.split(".")[0] in self.defs
 
     def is_namespace(self, node: ast.AST) -> bool:
         """`module.__dict__`, `vars(module)` or `module.function.__globals__`."""
         if isinstance(node, ast.Attribute) and node.attr == "__dict__":
             return self.is_module(node.value)
         if isinstance(node, ast.Attribute) and node.attr == "__globals__":
-            return any(p.startswith(f"{self.module}.") for p in _paths(node.value, self.al))
+            return any(self.owns(p) for p in _paths(node.value, self.al))
         return (
             isinstance(node, ast.Call)
             and getattr(node.func, "id", "") == "vars"
@@ -134,6 +249,18 @@ class _Module:
         value = _joined(key)
         return value is None or value in self.names
 
+    def updates(self, call: ast.Call) -> bool:
+        """Does `namespace.update(...)` set a global, or keys that can't be read?"""
+        keys = {k.arg for k in call.keywords if k.arg}
+        unknown = any(k.arg is None for k in call.keywords)
+        for arg in call.args:
+            found: list[str | None] = [None]
+            if isinstance(arg, ast.Dict):
+                found = [_joined(k) if k else None for k in arg.keys]
+            unknown = unknown or None in found
+            keys |= {k for k in found if k is not None}
+        return unknown or bool(self.names & keys)
+
     def rebound_by(self, call: ast.Call) -> bool:
         func = call.func
         attr = func.attr if isinstance(func, ast.Attribute) else ""
@@ -147,8 +274,7 @@ class _Module:
         second = call.args[1] if len(call.args) > 1 else kw.get("name", kw.get("attribute"))
         if isinstance(func, ast.Attribute) and self.is_namespace(func.value):
             if attr == "update":
-                unknown = bool(call.args) or any(k.arg is None for k in call.keywords)
-                return unknown or bool(self.names & kw.keys())
+                return self.updates(call)
             return attr in _MUTATORS and (first is None or self.hits(first))
         if isinstance(func, ast.Attribute) and attr in ("__setattr__", "__delattr__"):
             return self.is_module(func.value) and self.hits(first)
@@ -170,10 +296,14 @@ class _Module:
         return False
 
 
-def rebinds(source: str, module: str, module_source: str) -> list[Finding]:
+def rebinds(
+    source: str, module: str, module_source: str, source_of: SourceOf | None = None
+) -> list[Finding]:
     """G2. Mutating a global object in place is not a rebinding and is left to the hand check."""
     tree = ast.parse(source)
-    mod = _Module(module, module_globals(module_source), _aliases(tree))
+    defs = frozenset(n.name for n in _top_level(ast.parse(module_source)) if isinstance(n, _DEFS))
+    names = module_globals(module_source, module, source_of)
+    mod = _Module(module, names, defs, _aliases(tree))
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
@@ -192,7 +322,8 @@ def screen(
     module: str,
     module_source: str,
     quality_scan: Callable[[str], list[Finding]],
+    source_of: SourceOf | None = None,
 ) -> list[Finding]:
     """Every finding against one test file. An unparseable file raises SyntaxError."""
-    found = internals(test_source) + rebinds(test_source, module, module_source)
+    found = internals(test_source) + rebinds(test_source, module, module_source, source_of)
     return sorted(set(found + quality_scan(test_source)))

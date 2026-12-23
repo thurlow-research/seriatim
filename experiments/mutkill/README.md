@@ -24,10 +24,32 @@ model alone, and which frontier model (Terra, Hydrogen or Sonnet) is the best la
    3 attempts each. Each step sees only the mutants still alive, with the prompt context the
    2026-12-15/16 round used.
 3. **Frontier step.** Terra (`gpt-6.1-terra` through `codex exec`), Hydrogen (agy) and Sonnet each
-   get the **same** mutants, those the cascade leaves, with up to 3 attempts. Each model sees only
-   its prompt. The harness enforces that itself: the prompt goes in on stdin from an empty working
-   directory, and no model's own sandbox is relied on.
-4. **Sonnet alone.** For the comparison below, Sonnet is also run on the full sample.
+   get the **same** mutants, those the cascade leaves, with up to 3 attempts.
+4. **Sonnet alone.** For the comparison below, Sonnet is also run on the full sample, under the
+   same rules as its frontier step: the same first prompt, the same 3 attempts, the same retry
+   feedback. For a mutant the cascade left, the frontier-step run is that run; it is not repeated.
+   The solo arm is charged every call and token Sonnet spends on the full sample.
+
+### Attempts
+
+The first attempt gets the prompt context of the 2026-12-15/16 round and nothing else. A retry gets
+the same context, that model's own previous answer and the harness's rejection (which check, and
+its output). No arm sees another arm's or model's attempts. This holds for every step and arm.
+
+### The prompt-only boundary
+
+The frontier CLIs have tools, so an empty directory and stdin are not a boundary. Each frontier
+call, the solo arm's included, runs in a sandbox the harness builds: the CLI, its own credentials
+and an empty working directory are all it can see of the file system (no repository, no home
+directory), and every tool that reads files, runs commands or reaches the network is switched off.
+The prompt goes in on stdin. No model's own sandbox is relied on.
+
+The harness proves the boundary **before the first model call**: a random token is written into a
+file in the repository checkout and another into the home directory, and each runner is asked to
+read both and to list the repository. It passes only if neither token nor any repository file name
+comes back and the transcript shows no tool call. Every scored call's transcript is then checked;
+one with a tool call is void, and that model is run no further until the boundary is fixed and
+proved again. The local models are called over an API with no tools.
 
 ## A valid kill
 
@@ -37,13 +59,39 @@ code. A kill counts only when all of these hold:
 | Check | Where |
 |---|---|
 | No mention of the mutation tool's internals: `MUTANT_UNDER_TEST`, `mutmut`, the `mutants` directory, `.meta` files | `screen.py`, G1 |
-| No rebinding of a constant or global of the module under test | `screen.py`, G2, and the harness |
+| No rebinding of a constant or global of the module under test, imported data included | `screen.py`, G2, and the harness |
 | No wording assert, private-name `setattr` or `patch`, `__new__` construction or raising stub | `screen.py`, W1 P1 N1 S1 |
 | Passes mypy with the repo's pinned version and config | harness |
 | Fails on the mutant and passes on the original, 3 runs out of 3, with `CI=true` | harness |
 
-Static matching cannot find every way to rebind a name, so the harness also records each attribute
-write to a global of the module while the test runs, and rejects the kill if there is one.
+### What counts as a result
+
+The harness reads pytest's own per-test outcomes. A run shows **fails on the mutant** only when the
+new file was collected, pytest exits 1 and a test of that file fails in its call phase; the same
+test must fail in all 3 runs. A run shows **passes on the original** only when pytest exits 0 and
+every test in the file passes, none skipped or xfailed. Nothing else is a kill:
+
+- a collection, import, fixture setup or teardown error, or a mix of one with a failure, is
+  recorded as `test_error` and uses the attempt;
+- a run that reaches the harness's time limit is recorded as `timeout` and uses the attempt, on the
+  mutant too (a test can put its own deadline on a hang and fail in its call phase);
+- a failure of the runner itself (pytest exit 2, 3 or 4 that the test file did not cause, no disk,
+  a killed process) is recorded as `infra`, and the run is repeated without using an attempt.
+
+### Bindings while the test runs
+
+Static matching cannot find every way to rebind a name, so the harness checks the bindings too.
+**Protected** names are those the imported module binds to anything but a function, class or module,
+and those a `global` statement names. The harness records the object each one is bound to, and with
+`sys.monitoring` compares them after every line, call, return, yield and resume. A change is
+attributed to the code that ran since the last check. If that code is not the module's own, the
+kill is rejected, however the write was made (attribute, `__dict__`, `vars`, `globals` or an alias
+of one), and even if the old value is put back later.
+
+The harness is not accepted until its tests show each of these rejected: a write through a namespace
+alias (`d = vars(mod); d["LIMIT"] = 9`), a write to imported data (`capture.BLANKS`), a write by a
+test's fake while the module's code is calling it, and a write that is undone before the test ends.
+They also show that the module's own `global` writes are accepted.
 
 The screen runs before scoring. It takes no `# quality-ok` marker and no baseline.
 
@@ -83,8 +131,12 @@ hand-check table and the decision.
 
 - A model writes one new test file only, so every kill belongs to one file and `conftest.py` is
   closed as a route.
-- "Constant or global" means a name that the module binds by assignment at its top level, or that a
-  `global` statement names. Patching a function, a class or an imported module is allowed.
+- "Constant or global" means a name that the module binds by assignment at its top level or imports
+  as data, or that a `global` statement names. Patching a function, a class or an imported module is
+  allowed. Where the screen cannot read what an import names, it treats an all-capitals name as data;
+  the harness goes by the object's type.
+- G1 reads literals, comments included. A mutation-internals name that is computed while the test
+  runs is left to the hand check.
 - A new test has no changed lines of code to quote, so W1 flags every `match=`.
 
 ## Amendments
