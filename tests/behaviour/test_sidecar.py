@@ -1288,6 +1288,12 @@ def test_p7_a_restart_mid_generation_aborts_the_stream_and_starts_in_quarantine(
                 if line:
                     records.append(json.loads(line))
     assert not any(rec.get("done") for rec in records)
+    # `compose kill` only sends the signal, and the stream breaks before Docker records the
+    # exit. `compose start` skips a container still listed as running, so wait for that (#480).
+    wait_for(
+        "node-a to exit",
+        lambda: not compose("ps", "--status", "running", "-q", "node-a").strip(),
+    )
     # The new process, and its gate, start after this, so its quarantine ends no sooner
     # than DRAIN_S from here.
     t_start = time.monotonic()
