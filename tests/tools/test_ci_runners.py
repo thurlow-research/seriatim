@@ -19,8 +19,8 @@ MATRIX = (
 )
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
-# ppe-mirror.yml moves in a pull request of its own (the 15-file limit).
-ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml"}
+# ppe-mirror.yml and promotion-source.yml move in the stacked pull request (the 15-file limit).
+ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml", "promotion-source.yml"}
 
 
 def jobs(name: str) -> dict[str, Any]:
