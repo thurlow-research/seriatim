@@ -1,0 +1,33 @@
+name: engsys VM smoke
+on:
+  push:
+    branches: [engsys-vm-smoke]
+permissions: {}
+jobs:
+  smoke:
+    runs-on: engsys-vm
+    timeout-minutes: 15
+    steps:
+      - name: Guest
+        run: |
+          uname -a; nproc; free -m; df -h /
+          ip -br addr; ip route
+          cat /etc/resolv.conf
+      - name: Root and Docker
+        run: |
+          sudo id
+          docker run --rm hello-world
+      - name: Allowed
+        run: |
+          curl -fsS -o /dev/null -w 'github %{http_code}\n' https://github.com
+          getent hosts api.github.com
+      - name: Denied
+        run: |
+          deny() { if timeout 5 "$@" >/dev/null 2>&1; then echo "REACHED: $*"; exit 1; else echo "blocked: $*"; fi; }
+          deny curl -sS http://10.123.0.1/
+          deny curl -sS http://192.168.1.1/
+          deny curl -sS http://192.168.1.12/
+          deny curl -sS http://169.254.169.254/
+          deny curl -sS http://1.1.1.1:8080/
+          deny dig +time=2 +tries=1 @8.8.8.8 github.com
+          deny ssh -o BatchMode=yes -o ConnectTimeout=3 git@github.com
