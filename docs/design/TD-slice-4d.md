@@ -104,7 +104,7 @@ count too.
 **Results.** `request_results_total{kind, result}` is the error rate's own population: a
 `gated` or `ungated` request is counted at most once, when it ends, as `failed`, `ok` or
 `unknown`. The alert divides `failed` by `failed` and `ok`, so the failures are always among
-the requests they are divided by. The dispatcher's `finally` commits it; the proxy notes on
+the requests they are divided by. It is committed as below (commit order); the proxy notes on
 the request's record what it needs (sent, Ollama's status, an in-stream error, a missing or
 uncheckable terminal record, and any parse still running).
 
@@ -203,8 +203,9 @@ A client chooses the `model` string, so it can't be a label value as sent.
   normalisation strips only the default registry. So when three `/`-separated parts remain,
   the first is the host and is dropped, but only when it is a non-empty `host[:port]` (ASCII
   letters, digits, `_`, `-`, `.`, then an optional `:` and digits). Otherwise the whole name is
-  `other`: `/team/model` is not `team/model`. What is left is normalised again, so
-  `host/library/model` is `model:latest`, as the default registry's form is. Two names that
+  `other`: `/team/model` is not `team/model`. A leading `library/` is then dropped (only that:
+  no second registry name is stripped), so `host/library/model` is `model:latest`, as the
+  default registry's form is. Two names that
   differ only in the host then share a series, which is accepted.
 - What remains must be `model[:tag]` or `namespace/model[:tag]`, in ASCII letters, digits,
   `_` and `-`, with `.` allowed in the model and tag but not in the namespace (Ollama's own
@@ -374,16 +375,16 @@ reach the host exporter sees which models the node runs and how much.
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
 | MN4 | `requests_total` counts health and status as `seriatim`; only refusals before `classify` (a bad path and the missing `raw_path` included) are `unclassified`; a failed response-start write is `none` and a sent Starlette 500 is `5xx`, with the log lines unchanged; both request counters use the same `status` values | 67, 22 |
 | MN5 | the set of codes in `metrics.py` equals the codes marked `sidecar` or `both` in ADR-001 §5.4; `errors_total` counts a reply and an in-stream record, and not Ollama's own error | 67 |
-| MN6 | two verified spellings of one model (case, `:latest`) share one named series; an invented name, a 404 and a name over 256 characters are `other`, and so is `/team/model` beside a verified `team/model`; a registry-qualified name never puts its host in the file, from a response or from `/api/ps`; a gated request refused for auth, or by the `Content-Length` 413, before admission counts once in `model_requests_total` as `other` (status `4xx`), a forwarded one once, and an ungated request never; a gated stream that sends 200 and breaks before it ends doesn't make its name known | 67 |
+| MN6 | two verified spellings of one model (case, `:latest`) share one named series; an invented name, a 404 and a name over 256 characters are `other`, and so is `/team/model` beside a verified `team/model`; a registry-qualified name never puts its host in the file, from a response or from `/api/ps`; a gated request refused for auth, or by the `Content-Length` 413, before admission counts once in `model_requests_total` as `other` (status `4xx`), a forwarded one once, and an ungated request never; a gated stream that sends 200 and breaks before it ends doesn't make its name known; `host/registry.ollama.ai/model` is `other` | 67 |
 | MN7 | counts read from native and `/v1`, streamed and not; a count written inside model text or tool arguments is not taken, the real count present or absent; an answer whose final line is over 4 MiB counts once in `model_usage_unobserved_total`, adds no tokens and is not `failed`; the client's bytes are unchanged | 67, 7 |
 | MN8 | a `load_duration` of exactly 500,000,000 ns counts and 499,999,999 doesn't; an explicit load counts for a model not listed by the last read and not for a listed one, with no histogram observation; an aborted stream adds no tokens | 67 |
 | MN9 | latency and first byte: forwarded requests only, a failed connect included and a pool timeout not; a cold start shows in first byte; a cold model's first request has one label in every family | 67 |
 | MN10 | a metrics read doesn't move the hand-over light; a hung capacity probe doesn't delay a write; separately, a hung `/api/ps` doesn't delay a write; a metrics read in flight doesn't make status report Ollama unreachable; unset, no extra read or probe, and no `Tail` is made or record parsed | 67, 19a |
 | MN11 | shutdown writes `up 0`; a label value with `\`, `"` and newline is escaped | 67 |
 | MN12 | a failed write then a good one succeeds; an exception in the snapshot leaves the other tasks running; a hung file call doesn't hang shutdown, and no `up 0` is written beside it | 67 |
-| MN13 | PPE, `promtool test rules`: one node failing every request it takes on fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429 or an offline 503, and when every failure is an Ollama 5xx; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
+| MN13 | PPE, `promtool test rules`: one node failing every request it takes on fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429 or an offline 503 or most of its results are `unknown`, and when every failure is an Ollama 5xx; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
 | MN14 | with the known set full, two different models loaded at once each get their own residency, bytes and context series; two entries whose names differ only in host, and a name with no safe label, get none of the four and are counted in `model_residents_unlabelled`; a newly verified name then is `other` in every counter and histogram family while its residency series keep its label; a custom registry's `library/` form and the default registry's form of one name are one label | 67 |
-| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record, or with `"error": null`, is `ok`; on a route that needs a terminal record, a final record over the cap and a content-coded 2xx are `unknown`; an `error` record over 64 KiB whose parse is held back past a client's cancellation, and past a clean end, counts once, as `failed`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in neither | 67 |
+| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record, or with `"error": null`, is `ok`; on a route that needs a terminal record, a final record over the cap and a content-coded 2xx are `unknown`; an `error` record over 64 KiB whose parse is held back past a client's cancellation, and past a clean end, counts once, as `failed`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in none of the three; an unparsable final record is `failed` | 67 |
 
 ### 6.1 Alert rules
 

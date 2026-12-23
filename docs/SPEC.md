@@ -2090,10 +2090,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
       `ungated` request counted once as `failed` (a failure in the sidecar or between it and
       Ollama, an Ollama 5xx, an error inside an Ollama stream, or a 2xx that ends without its
-      route's terminal record), `ok`, or `unknown` (that record was needed and couldn't be
-      read; left out of the error rate). Deliberate refusals,
-      4xx answers and clients that left are in neither, unless the request failed first:
-      `failed` wins;
+      route's terminal record, a malformed one included), `ok`, or `unknown` (that record was
+      needed and couldn't be checked: too large, or in an encoding or content type the sidecar
+      doesn't read; left out of the error rate). Deliberate refusals, 4xx answers and clients
+      that left aren't counted at all, unless the request failed first: `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
