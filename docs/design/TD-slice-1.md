@@ -1827,93 +1827,17 @@ A log line, one per request:
         (`mutmut_shard.py stats`), in the export's nine keys. Its report names the plan's
         hash, the run and the shard.
       - `mutation`, the gate's own check (the name `ci` needs, unchanged), runs with `if: always()`. It fails unless the plan
-        job succeeded and, for a plan with shards, exactly one of the two shard routes
-        succeeded (the hosted `mutation-shard` matrix, or `mutation-shard-selfhosted`) and
-        the other was skipped; for a plan with no shards both shard jobs must be skipped. It also fails on a missing, duplicated, malformed or foreign report (another
+        job succeeded and the shard job succeeded (or was skipped for a plan with no
+        shards). It also fails on a missing, duplicated, malformed or foreign report (another
         plan or run), on a shard whose counts don't cover its planned mutants, and on
         package totals that don't add up to the plan. It then scores each package's summed
         counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
-      - **Where the shards run (#458).** `runner-guard`, a job on a GitHub-hosted runner,
-        decides, and runs for a push only (a pull request's own copy of the workflow can't reach
-        the App key, which sits in an environment that allows `main` alone, or the runner). For a
-        push to the default branch, which GitHub reports as protected, by an
-        operator (the actor and the re-run actor both named in `ENGSYS_RUNNER_OPERATORS`),
-        with `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` set, it asks the API (a
-        GitHub App token with only the organisation permission "Self-hosted runners: read")
-        for the group's runners; if one with the label is online and idle, it answers
-        `self-hosted`. Every other case answers `hosted`: any other event (pull requests,
-        until a later phase), a missing token (a fork or Dependabot run has no secrets), an
-        API error, a malformed answer, or no online idle runner. It also writes the run
-        attempt it answered for.
-        - `mutation-shard-selfhosted` runs only if the guard job succeeded, answered
-          `self-hosted` and answered in this attempt. `mutation-shard` (the matrix above) runs
-          whenever that job does not, so a failed guard job gets the hosted matrix. "Re-run
-          failed jobs" keeps the guard's answer from an earlier attempt, so it never reaches
-          the runner, and it leaves the skipped hosted matrix skipped: after a self-hosted
-          failure, the instruction is "Re-run all jobs" (see the watchdog paragraph below).
-          For a plan with shards in one attempt, exactly one of the two runs.
-        - The self-hosted job runs every shard of the same plan,
-          `ENGSYS_MUTATION_SHARDS_PER_RUNNER` (default 8, at most 8) workers at a time, each
-          in a `git worktree` of its own with its own locked environment, since `--shard`
-          edits the package's `pyproject.toml` and stages `tests/` and `mutants/` in place.
-          The CPUs are split between the workers (`MUTATION_MAX_CHILDREN`, which gives
-          `mutmut run` `--max-children`), so a worker doesn't start one test process per CPU
-          of the host and push a slow mutant into a timeout, which counts as killed. Each shard
-          and each survivor report runs under `engsys-loopback --` (#467): the runner's
-          firewall gives the account no loopback, which the node tests need, and the launcher
-          gives that one command a private IPv4 and IPv6 loopback and no other network, so the
-          workers may reuse the same ports. The command therefore runs on the environment
-          `uv sync --locked` made: `--no-sync` on the outer `uv run`, and `UV_NO_SYNC=1` and
-          `UV_OFFLINE=1` in its environment, since `mutation.py` rewrites `pyproject.toml`
-          and then runs `uv run` itself, which would otherwise rebuild the package and ask the
-          package index. The sync, the worktree and the artifact steps stay outside the
-          launcher. The pool fails at once, saying so, if the launcher
-          is not on the `PATH` (the listener needs `ENGSYS_PRIVATE_LOOPBACK=true`). The
-          launcher's namespace also holds a private non-loopback address with no route out, so
-          the two exposure tests (X8), which read the host's real addresses, run unchanged
-          there and need no skip logic. It runs
-          on the runner group and label alone (the runner has no default labels). It writes
-          the same shard reports, so the plan, the merge, the 75 % threshold and every check
-          above are unchanged. That the same commit gets the same score on either path is
-          a verification target, not a guarantee: `mutmut` 3.10.0 limits each mutant by
-          wall-clock time, and `mutation.py` scores `killed + timeout`, so a mutant that
-          survives on one runner can time out under load on the other and raise its score.
-          **Phase-1 verification (#458), by a maintainer, with the triggers this workflow
-          has (a push to `main`, and "Re-run all jobs"; it has no dispatch):**
-          1. Merge a commit that changes production Python, so the plan has shards, with the
-             runner idle. The guard answers `self-hosted`. The `mutation` job prints only the
-             aggregate score and denominator, so take the counts from the artifact: download
-             `mutation-shards-selfhosted` (one `shard-<k>.json` per shard) and record each
-             shard's killed, timeout and survived counts **before** the rerun.
-          2. On that same SHA, take the runner offline (or keep it busy) and use "Re-run all
-             jobs". The guard answers `hosted` and the matrix runs: this is the offline
-             fallback. Download the `mutation-shard-<k>` artifacts of the rerun and record
-             the same counts. The first attempt's `mutation-shards-selfhosted` artifact stays
-             in the run under its own name.
-          3. Compare the two sets of counts, not the aggregate alone. A difference in timeout
-             or survived counts that leaves the score on the same side of 75 % is noted on
-             #458; a score difference is a finding for the self-hosted path's limits.
-        - `mutation` fails unless exactly one of the two shard jobs succeeded and the other
-          was skipped (both skipped, for a plan with no shards). Each path's reports are an
-          artifact of its own (`mutation-shard-<k>` for the matrix,
-          `mutation-shards-selfhosted` for the job), downloaded only when that path
-          succeeded, so reports left by another attempt's path can't reach the merge.
-        - `mutation-shard-watchdog` cancels the run if the self-hosted job is still waiting
-          for a runner after 10 minutes, and only on seeing it wait: an API error cancels
-          nothing. The cause is a runner that left after the guard looked, or a second push
-          that the guard also sent to the runner while the first one's job held it (the guard
-          looks while the plan job runs, so two pushes close together can both see it idle).
-          "Re-run all jobs" goes through the guard again, which sends the shards to the hosted
-          matrix while the runner is gone or busy. "Re-run failed jobs" keeps the guard's
-          earlier answer, so it never reaches the runner, but it doesn't re-schedule the
-          skipped hosted matrix either: after a self-hosted failure the merge fails closed
-          until "Re-run all jobs". The watchdog is a best-effort safeguard for a job that
-          nobody picks up (GitHub itself would keep it queued for up to 24 hours); the 45
-          minutes is the job's own execution limit, which also covers a wait for a host job
-          slot once the job is assigned. The survivor report runs in it on the same clock as
-          in the hosted shards.
+      - **Where the shards run.** Each shard of the matrix runs on its own single-use virtual
+        machine, as every Linux CI job does (SPEC §7.9). The self-hosted host route of #458
+        (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
+        from the workflow.
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped
@@ -2011,20 +1935,17 @@ A log line, one per request:
           step of the same job (`--shard-report <k>`, `continue-on-error`) lists
           and classifies the survivors, so the report can never fail the score or its
           upload (F1). The hosted shard job keeps its 60-minute limit and the score step has none of
-          its own, as before: the required deadline is unchanged there. On the self-hosted route
-          (#458) all shards share the one job's 45-minute limit; a shard that overruns it fails
-          the job, and the rule stays fail-closed: a timeout is never a pass. The report fits the time the
-          job leaves: a first step notes the job's end (now + 60 min on the hosted route, now + 45 min, 2,700 s, on the self-hosted one), a budget step after the
+          its own, as before: the required deadline is unchanged there. The report fits the time the
+          job leaves: a first step notes the job's end (now + 60 min), a budget step after the
           counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and
           outputs the rest, at most 4, which is the report step's `timeout-minutes` and, as an
           epoch time, its `--job-end`; with under a minute the report and its upload are
           skipped. The upload's limit is 2 minutes, so the optional steps end about 3
           minutes before the job's limit (the job's own clock starts a little before the first
           step's). They can hold the `mutation` job back by at most 6 minutes, never past the
-          route's limit (60 hosted, 45 self-hosted). The report step's deadline is minute 55
-          (hosted) or minute 40 (self-hosted); the upload that follows it has its own
-          2 minutes, so it can still run until about minute 57 or 42. The `mutation` job is as before the report (10
-          minutes, `--merge` with no report arguments). A separate job, `mutation-report`
+          job's limit. The report step's deadline is minute 55; the upload that follows it has
+          its own 2 minutes, so it can still run until about minute 57. The `mutation` job is
+          as before the report (10 minutes, `--merge` with no report arguments). A separate job, `mutation-report`
           (`continue-on-error`, not in the `ci` rollup's needs, 10 minutes), runs the same
           merge with `--survivors-in`, `--summary` and `--survivors-out`, so its failure,
           like a malformed report, can't change the verdict (F1, F2). The
@@ -2119,8 +2040,7 @@ A log line, one per request:
         from the API when it runs, so after a waiver edit, re-running the head's failed jobs
         re-checks it. The `concurrency` group is one per pull request, with
         `cancel-in-progress`, so a newer push cancels the older head's run. Each push to
-        main has a group of its own and no newer push cancels it (only the self-hosted
-        shards' watchdog can, below). A cancelled run's `always()`
+        main has a group of its own and no newer push cancels it. A cancelled run's `always()`
         jobs still run, on the superseded head: `td-test-ids` and `mutation` fail unless the
         jobs they need had already finished (then they check them as usual), and `ci` fails.
       - **A retarget starts no run either** (GitHub sends it as `edited`). The head keeps

@@ -22,7 +22,7 @@ permissions:
 jobs:
   private-terms:
     name: private-terms
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       AGE_VERSION: "1.3.2"
