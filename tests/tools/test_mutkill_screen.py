@@ -37,6 +37,9 @@ try:
 except ImportError:
     extra = None
 
+for KEY in ("a",):
+    pass
+
 def work():
     global counter
     counter = 1
@@ -48,7 +51,7 @@ class Thing:
 
 
 def test_module_globals_are_the_names_the_module_assigns() -> None:
-    expected = {"LIMIT", "LEFT", "RIGHT", "TABLE", "SEP", "extra", "counter"}
+    expected = {"LIMIT", "LEFT", "RIGHT", "TABLE", "SEP", "extra", "counter", "KEY"}
     assert screen.module_globals(SOURCE) == expected
 
 
@@ -61,6 +64,10 @@ def test_module_globals_are_the_names_the_module_assigns() -> None:
         'Path("mutants")',
         'glob("*.meta")',
         "# reads mutmut state",
+        'Path("../mutants").exists()',
+        'listdir(b"mutants")',
+        'environ["MUTANT_" + "UNDER_TEST"]',
+        'environ["MUTANT_UNDER" "_TEST"]',
     ],
 )
 def test_mutation_internals_are_flagged(line: str) -> None:
@@ -68,7 +75,7 @@ def test_mutation_internals_are_flagged(line: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "line", ["obj.metadata = 1", "# kills the mutants", 'name = "two mutants"']
+    "line", ["obj.metadata = 1", "reply.meta == {}", "# kills the mutants", 'name = "two mutants"']
 )
 def test_ordinary_text_is_not_mutation_internals(line: str) -> None:
     assert screen.internals(f"{line}\n") == []
@@ -103,6 +110,29 @@ def test_rebinding_a_module_global_is_flagged(body: str) -> None:
 @pytest.mark.parametrize(
     "body",
     [
+        "from pkg import mod\nm = mod\nm.LIMIT = 9",
+        'import sys\nsys.modules["pkg.mod"].LIMIT = 9',
+        'import importlib\nm = importlib.import_module("pkg.mod")\nm.LIMIT = 9',
+        'from unittest.mock import patch as p\np("pkg.mod.LIMIT", 9)',
+        "from pkg import mod\nvars(mod).update(LIMIT=9)",
+        'from pkg import mod\nmod.__dict__.update({"LIMIT": 9})',
+        'from pkg import mod\nmod.__setattr__("LIMIT", 9)',
+        "from pkg import mod\nmonkeypatch.setattr(mod, name, 9)",
+        'from pkg import mod\npatch.multiple(mod, **{"LIMIT": 9})',
+        'from pkg import mod\nmonkeypatch.setitem(dic=mod.__dict__, name="LIMIT", value=9)',
+        'from pkg import mod\nmod.work.__globals__["LIMIT"] = 9',
+        'from pkg.mod import work\nwork.__globals__["LIMIT"] = 9',
+        "from pkg import mod\nmod.KEY = 9",
+        "from pkg import mod\nmod.LIMIT = 9\nfrom pkg import other as mod",
+    ],
+)
+def test_indirect_rebinding_is_flagged(body: str) -> None:
+    assert [rule for _, rule in screen.rebinds(body, MODULE, SOURCE)] == ["G2"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
         "from pkg import mod\nx = mod.LIMIT",
         'from pkg import mod\nmonkeypatch.setattr(mod, "work", fake)',
         'from pkg import mod\nmonkeypatch.setattr(mod.os, "name", "nt")',
@@ -112,6 +142,9 @@ def test_rebinding_a_module_global_is_flagged(body: str) -> None:
         'from pkg import mod\nmonkeypatch.setitem(mod.TABLE, "a", 1)',
         "from pkg import mod\nmod.Thing.attr = 2",
         "mod = object()\nmod.LIMIT = 9",
+        "from pkg import mod\nbefore = dict(vars(mod))",
+        'from pkg import mod\nmonkeypatch.setitem(vars(mod), "work", fake)',
+        "from pkg import mod\nvars(mod).update(work=fake)",
     ],
 )
 def test_other_writes_are_allowed(body: str) -> None:
@@ -129,6 +162,18 @@ def test_it():
 """
     found = screen.screen(test, MODULE, SOURCE, quality.scan)
     assert found == [(4, "G2"), (5, "P1"), (6, "G1")]
+
+
+@pytest.mark.parametrize(
+    ("body", "rule"),
+    [
+        ('assert str(err) == "the limit was exceeded"', "W1"),
+        ("thing = Thing.__new__(Thing)", "N1"),
+        ("def fake(x):\n    if x is None:\n        raise OSError", "S1"),
+    ],
+)
+def test_screen_applies_the_quality_rules(body: str, rule: str) -> None:
+    assert [r for _, r in screen.screen(body, MODULE, SOURCE, quality.scan)] == [rule]
 
 
 def test_screen_refuses_an_unparseable_file() -> None:
