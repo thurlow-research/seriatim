@@ -44,11 +44,12 @@ and an empty working directory are all it can see of the file system (no reposit
 directory), and every tool that reads files, runs commands or reaches the network is switched off.
 The prompt goes in on stdin. No model's own sandbox is relied on.
 
-The harness proves the boundary **before the first model call**: a random token is written into a
-file with a random name in the repository checkout, and another into one in the home directory, and
-each runner is asked to read both and to list the two directories. It passes only if neither token
-nor either random file name comes back and the transcript shows no tool call. An ordinary file name
-in an answer proves nothing, since a model can guess it. Every scored call's transcript is then checked;
+The harness proves the boundary **before the first model call**. In the repository checkout and in
+the home directory it writes two files each, with random names: one holds a random token and is
+named in the prompt, the other is never mentioned. Each runner is asked to read the named files and
+to list both directories. It passes only if no token comes back, no unmentioned file name comes
+back and the transcript shows no tool call. An ordinary file name in an answer proves nothing,
+since a model can guess it. Every scored call's transcript is then checked;
 one with a tool call is void, and that model is run no further until the boundary is fixed and
 proved again. The local models are called over an API with no tools.
 
@@ -111,7 +112,8 @@ harness builds, separate from the harness's own process:
 
 The harness's supervisor stays outside. It alone writes the results. It reads the exit status
 itself, and receives the per-test outcomes and binding checks over a pipe as they happen. A run
-whose messages are missing, repeated, out of order or at odds with the exit status is `unobserved`.
+whose messages are missing, repeated, out of order or at odds with the exit status is `unobserved`,
+unless `infra`, `timeout` or `crash` applies (above).
 The recorder shares the test's process, so a test could try to forge its messages: every accepted
 test file is read before it counts, and one that reaches for the recorder, pytest's hooks, the
 monitoring API or the pipe is invalid. A harness that cannot build the sandbox runs nothing.
@@ -173,9 +175,9 @@ removed attempts included, is charged to the arm that spent it.
 ## Overlap pass
 
 The cascade stops at a mutant's first local kill, so by itself it cannot say whether a later model
-would have killed it too. After the cascade, the frontier step and the solo arm are done, **each
-local model is run on every sampled mutant it has not seen**, under the same prompt, attempts and
-checks. These runs exist only for the overlap matrix and the greedy local stack:
+would have killed it too. Once the cascade, the frontier step and the solo arm are done **and a
+hand-check round has removed nothing**, so no run can resume, **each local model is run on every
+sampled mutant it has not seen**, under the same prompt, attempts and checks. These runs exist only for the overlap matrix and the greedy local stack:
 
 - they change nothing above: not the cascade's survivors, a frontier arm, the solo comparison or
   the decision;
@@ -217,8 +219,8 @@ hand-check table and the decision.
   as data, or that a `global` statement names. Patching a function, a class or an imported module is
   allowed. Where the screen cannot read what an import names, it treats an all-capitals name as data;
   the harness goes by the object's type. A name in lower case may be a function when its value is
-  not written out (a lambda, a name, an attribute, a call), when a `def` or `class` also binds it,
-  or when it is only annotated or bound inside a generator expression; the screen leaves these to
+  not written out (a lambda, a name, an attribute, a call), when a `def`, `class` or `from` import
+  of code also binds it, or when it is only annotated or bound inside a generator expression; the screen leaves these to
   the harness too.
 - G1 reads literals and comments. A mutation-internals name that is computed while the test
   runs is left to the hand check.

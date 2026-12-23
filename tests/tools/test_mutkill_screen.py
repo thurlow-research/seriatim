@@ -207,7 +207,7 @@ def test_an_unreadable_import_is_data_when_it_is_all_capitals() -> None:
 
 def test_module_scope_decides_what_is_a_global() -> None:
     source = (
-        "keys = [item for item in () if (last := item)]\n"
+        "keys = [item for item in () if (last := 0)]\n"
         "def item(): ...\n"
         "match keys:\n    case [first, *others]: pass\n    case {**rest}: pass\n"
     )
@@ -297,8 +297,7 @@ def test_unpacked_data_and_names_bound_by_a_default_are_globals() -> None:
         "seed",
     }
     source = (
-        "def work(x=(seed := 1), *, y=(other := 2)): ...\n"
-        "@(deco := str)\nclass C((b := int)): ...\n"
+        "def work(x=(seed := 1), *, y=(other := 2)): ...\n@(deco := 3)\nclass C((b := 4)): ...\n"
     )
     assert screen.module_globals(source) == {"seed", "other", "deco", "b"}
 
@@ -370,11 +369,17 @@ def test_a_function_after_a_star_or_a_walrus_may_be_patched(line: str) -> None:
         "run = None\ndef run(): ...",
         "run = make()",
         "gen = ((run := x) for x in ())\ndef other(): ...",
+        "import math\nif (run := math.sin): pass",
+        "try:\n    from fast import run\nexcept ImportError:\n    run = None",
     ],
 )
 def test_a_name_that_may_be_a_function_is_left_to_the_harness(binding: str) -> None:
     body = 'from pkg import mod\npatch.object(mod, "run", fake)'
     assert screen.rebinds(body, MODULE, f"{binding}\n") == []
+
+
+def test_an_all_capitals_walrus_is_data_whatever_its_value() -> None:
+    assert screen.module_globals("if (LIMIT := load()): pass\n") == {"LIMIT"}
 
 
 def test_patch_multiples_own_parameters_are_not_patched_names() -> None:

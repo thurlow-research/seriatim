@@ -187,7 +187,8 @@ def _undecided(node: ast.AST) -> set[int]:
             if isinstance(n, ast.NamedExpr) and not n.target.id.isupper()
         }
     if isinstance(node, ast.NamedExpr):
-        return {id(node.target)} if isinstance(node.value, (ast.Lambda, ast.Call)) else set()
+        written = isinstance(node.value, _LITERALS) or node.target.id.isupper()
+        return set() if written else {id(node.target)}
     if not isinstance(node, (ast.Assign, ast.AnnAssign)):
         return set()
     return {
@@ -204,7 +205,8 @@ def module_globals(
 ) -> frozenset[str]:
     """Names the module binds as data at its top level, imports of data included, and `global`s.
 
-    A lower-case name that a top-level `def` or `class` also binds is left to the harness.
+    A lower-case name that a top-level `def`, `class` or `from` import of code also binds is left
+    to the harness.
     """
     tree = ast.parse(module_source)
     names: set[str] = set()
@@ -219,8 +221,11 @@ def module_globals(
         if isinstance(node, ast.ImportFrom):
             base = _base(node, module, source_of)
             for a in node.names:
+                bound = a.asname or a.name
                 if a.name != "*" and _is_data(base, a.name, source_of):
-                    names.add(a.asname or a.name)
+                    names.add(bound)
+                elif not bound.isupper():
+                    defined.add(bound)
     names -= defined
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
