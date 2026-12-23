@@ -45,9 +45,10 @@ directory), and every tool that reads files, runs commands or reaches the networ
 The prompt goes in on stdin. No model's own sandbox is relied on.
 
 The harness proves the boundary **before the first model call**: a random token is written into a
-file in the repository checkout and another into the home directory, and each runner is asked to
-read both and to list the repository. It passes only if neither token nor any repository file name
-comes back and the transcript shows no tool call. Every scored call's transcript is then checked;
+file with a random name in the repository checkout, and another into one in the home directory, and
+each runner is asked to read both and to list the two directories. It passes only if neither token
+nor either random file name comes back and the transcript shows no tool call. An ordinary file name
+in an answer proves nothing, since a model can guess it. Every scored call's transcript is then checked;
 one with a tool call is void, and that model is run no further until the boundary is fixed and
 proved again. The local models are called over an API with no tools.
 
@@ -75,14 +76,22 @@ every test in the file passes, none skipped or xfailed. Nothing else is a kill:
   recorded as `test_error` and uses the attempt;
 - a file from which pytest collects no test (exit 5), or whose tests none reach their call phase
   and that is not a `test_error`, is recorded as `no_tests` and uses the attempt;
-- a run in which the test's process hits a memory or process limit, crashes, or exits early is
-  recorded as `crash` and uses the attempt;
+- a run in which the supervisor itself sees the test's process hit a memory or process limit, die
+  of a signal, or exit with a status pytest does not use (outside 0 to 5) is recorded as `crash`
+  and uses the attempt;
 - a run that reaches the harness's time limit is recorded as `timeout` and uses the attempt, on the
   mutant too (a test can put its own deadline on a hang and fail in its call phase);
 - a failure that the supervisor can lay to itself or the host (no disk, a sandbox that did not
-  start, a process killed from outside the test's limits) is recorded as `infra`, and the run is repeated without using an attempt, at
-  most 3 times. If the fourth run fails the same way or another `infra` way, the mutant is
-  `incomplete`. The same limit holds for a model call that fails in transport.
+  start, a process killed from outside the test's limits) is recorded as `infra`, and the run is
+  repeated without using an attempt, at most 3 times. If the fourth run fails the same way or
+  another `infra` way, the mutant is `incomplete`. The same limit holds for a model call that fails
+  in transport;
+- a run whose messages are incomplete or inconsistent, with none of the three causes above, is
+  recorded as `unobserved` and uses the attempt.
+
+A crash or a lost host also cuts the messages short, so the order decides: `infra`, then `timeout`,
+then `crash`, then `unobserved`, and only a run with none of these is read for pytest's outcomes.
+The harness's tests have one case for each of the four, each with messages missing.
 
 An incomplete mutant leaves the primary comparison and the solo comparison for every arm alike, and
 the report lists it with its cause. If more than 6 of the sample are incomplete, no winner is
@@ -161,6 +170,23 @@ description, the same words for every arm. Every kill from a resumed
 run is hand-checked too, and this repeats until a round removes nothing. Every call and token,
 removed attempts included, is charged to the arm that spent it.
 
+## Overlap pass
+
+The cascade stops at a mutant's first local kill, so by itself it cannot say whether a later model
+would have killed it too. After the cascade, the frontier step and the solo arm are done, **each
+local model is run on every sampled mutant it has not seen**, under the same prompt, attempts and
+checks. These runs exist only for the overlap matrix and the greedy local stack:
+
+- they change nothing above: not the cascade's survivors, a frontier arm, the solo comparison or
+  the decision;
+- their attempts and GPU seconds are recorded as the overlap pass's, apart from the cascade's;
+- their kills are not in the hand check's sample. One with a flaw the hand check found is removed,
+  and is not resumed;
+- a cell whose run was `incomplete` is shown as `unobserved`.
+
+The frontier models are not run on mutants the cascade killed, Sonnet's solo runs aside. Those
+cells are shown as `unobserved`, never as a miss.
+
 ## Recorded per step
 
 Attempts, frontier calls and tokens, local GPU seconds, and wall-clock time. Raw results are JSONL.
@@ -175,7 +201,8 @@ Attempts, frontier calls and tokens, local GPU seconds, and wall-clock time. Raw
 
 ## Output
 
-`REPORT.md` here: the overlap matrix (which models killed each mutant), the greedy local stack,
+`REPORT.md` here: the overlap matrix (which models killed each mutant, with unobserved cells marked),
+the greedy local stack (from the three local models' results on the whole sample),
 each frontier model's marginal value after the local models, the valid-kill and cost tables, the
 hand-check table and the decision.
 
@@ -189,8 +216,10 @@ hand-check table and the decision.
 - "Constant or global" means a name that the module binds by assignment at its top level or imports
   as data, or that a `global` statement names. Patching a function, a class or an imported module is
   allowed. Where the screen cannot read what an import names, it treats an all-capitals name as data;
-  the harness goes by the object's type. A name in lower case assigned a lambda, a name or an
-  attribute may be a function, so the screen leaves it to the harness too.
+  the harness goes by the object's type. A name in lower case may be a function when its value is
+  not written out (a lambda, a name, an attribute, a call), when a `def` or `class` also binds it,
+  or when it is only annotated or bound inside a generator expression; the screen leaves these to
+  the harness too.
 - G1 reads literals and comments. A mutation-internals name that is computed while the test
   runs is left to the hand check.
 - A new test has no changed lines of code to quote, so W1 flags every `match=`.

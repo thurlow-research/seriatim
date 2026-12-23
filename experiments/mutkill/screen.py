@@ -33,6 +33,8 @@ INTERNALS_VALUE_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|(^|[/\\])mutants([/\\
 _IMPORTERS = ("importlib.import_module", "__import__")
 _MUTATORS = ("update", "__setitem__", "__delitem__", "pop", "setdefault", "clear", "popitem")
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+# `patch.multiple`'s own parameters, which it never patches.
+_MULTIPLE_OPTIONS = {"target", "spec", "create", "spec_set", "autospec", "new_callable"}
 _LITERALS = (
     ast.Constant,
     ast.Tuple,
@@ -173,10 +175,19 @@ def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -
     return name.isupper()
 
 
-def _maybe_callables(node: ast.AST) -> set[int]:
-    """Targets of `run = lambda: 0` or `run = math.sin`, which the harness judges instead."""
-    if isinstance(node, ast.NamedExpr):  # only a lambda is clearly a function here
-        return {id(node.target)} if isinstance(node.value, ast.Lambda) else set()
+def _undecided(node: ast.AST) -> set[int]:
+    """Name targets that may hold a function or nothing, which the harness judges instead:
+    `run = math.sin`, `run = make()`, a bare `run: object`, a walrus in a generator expression."""
+    if isinstance(node, ast.AnnAssign) and node.value is None:
+        return {id(node.target)}  # binds nothing
+    if isinstance(node, ast.GeneratorExp):  # it may never be consumed
+        return {
+            id(n.target)
+            for n in ast.walk(node)
+            if isinstance(n, ast.NamedExpr) and not n.target.id.isupper()
+        }
+    if isinstance(node, ast.NamedExpr):
+        return {id(node.target)} if isinstance(node.value, (ast.Lambda, ast.Call)) else set()
     if not isinstance(node, (ast.Assign, ast.AnnAssign)):
         return set()
     return {
@@ -184,19 +195,25 @@ def _maybe_callables(node: ast.AST) -> set[int]:
         for target, value in _assignments(node)
         if isinstance(target, ast.Name)
         and not target.id.isupper()
-        and isinstance(value, (ast.Lambda, ast.Name, ast.Attribute))
+        and not isinstance(value, _LITERALS)
     }
 
 
 def module_globals(
     module_source: str, module: str = "", source_of: SourceOf | None = None
 ) -> frozenset[str]:
-    """Names the module binds as data at its top level, imports of data included, and `global`s."""
+    """Names the module binds as data at its top level, imports of data included, and `global`s.
+
+    A lower-case name that a top-level `def` or `class` also binds is left to the harness.
+    """
     tree = ast.parse(module_source)
     names: set[str] = set()
     skipped: set[int] = set()
+    defined: set[str] = set()
     for node in _top_level(tree):  # an assignment is yielded before its targets
-        skipped |= _maybe_callables(node)
+        if isinstance(node, _DEFS) and not node.name.isupper():
+            defined.add(node.name)
+        skipped |= _undecided(node)
         if id(node) not in skipped:
             names.update(_bound_names(node))
         if isinstance(node, ast.ImportFrom):
@@ -204,6 +221,7 @@ def module_globals(
             for a in node.names:
                 if a.name != "*" and _is_data(base, a.name, source_of):
                     names.add(a.asname or a.name)
+    names -= defined
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
             names |= set(node.names)
@@ -409,7 +427,8 @@ class _Module:
         if fn == "multiple" and of_patch:
             owner = self.is_module(first) or _joined(first) == self.module
             unknown = any(k.arg is None for k in call.keywords)
-            return owner and (unknown or bool(self.names & kw.keys()))
+            patched = kw.keys() - _MULTIPLE_OPTIONS
+            return owner and (unknown or bool(self.names & patched))
         return False
 
 

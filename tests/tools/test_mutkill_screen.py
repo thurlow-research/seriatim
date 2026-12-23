@@ -363,6 +363,26 @@ def test_a_function_after_a_star_or_a_walrus_may_be_patched(line: str) -> None:
     assert screen.rebinds(body, MODULE, source) == []
 
 
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "run: object\nasync def run(): ...",
+        "run = None\ndef run(): ...",
+        "run = make()",
+        "gen = ((run := x) for x in ())\ndef other(): ...",
+    ],
+)
+def test_a_name_that_may_be_a_function_is_left_to_the_harness(binding: str) -> None:
+    body = 'from pkg import mod\npatch.object(mod, "run", fake)'
+    assert screen.rebinds(body, MODULE, f"{binding}\n") == []
+
+
+def test_patch_multiples_own_parameters_are_not_patched_names() -> None:
+    source = "target = {}\ncreate = 1\ndef work(): ...\n"
+    body = "from pkg import mod\npatch.multiple(target=mod, create=True, work=fake)"
+    assert screen.rebinds(body, MODULE, source) == []
+
+
 def test_an_alias_of_a_patch_receiver_is_known() -> None:
     body = 'from pkg import mod\np = mocker.patch\np.object(mod, "LIMIT", 9)'
     assert screen.rebinds(body, MODULE, SOURCE) == [(3, "G2")]
