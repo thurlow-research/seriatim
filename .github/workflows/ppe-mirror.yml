@@ -110,7 +110,11 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
             skopeo
       # Availability is checked by digest, not by tag (#334 F8): a digest the mirror already

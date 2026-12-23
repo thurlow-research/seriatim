@@ -1934,7 +1934,7 @@ A log line, one per request:
           counts and nothing else; the workflow uploads them (`mutation-shard-<k>`). A later
           step of the same job (`--shard-report <k>`, `continue-on-error`) lists
           and classifies the survivors, so the report can never fail the score or its
-          upload (F1). The hosted shard job keeps its 60-minute limit and the score step has none of
+          upload (F1). The shard job keeps its 60-minute limit and the score step has none of
           its own, as before: the required deadline is unchanged there. The report fits the time the
           job leaves: a first step notes the job's end (now + 60 min), a budget step after the
           counts upload (its own limit 1 minute, `continue-on-error`) keeps 5 minutes back and

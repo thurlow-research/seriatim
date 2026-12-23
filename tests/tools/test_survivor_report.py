@@ -445,7 +445,6 @@ def test_an_empty_plan_writes_no_survivor_report(tmp_path, monkeypatch, capsys):
             {
                 "mutation-plan": {"result": "success"},
                 "mutation-shard": {"result": "skipped"},
-                "mutation-shard-selfhosted": {"result": "skipped"},
             }
         ),
     )

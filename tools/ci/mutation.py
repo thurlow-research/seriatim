@@ -707,7 +707,7 @@ def run_report(
 def max_children() -> list[str]:
     """`--max-children N` when MUTATION_MAX_CHILDREN is set (#458): mutmut starts one test
     process per CPU by default, so shards run side by side in one job share the CPUs between
-    them. Unset (a hosted shard, which has its own VM), it adds nothing. A value that isn't an
+    them. Unset (a CI shard, which has its own VM), it adds nothing. A value that isn't an
     integer from 1 to 64 is an error, never ignored."""
     raw = os.environ.get("MUTATION_MAX_CHILDREN")
     if raw is None:
@@ -1082,24 +1082,17 @@ def shard_survivors(
 
 
 def check_needs(needs: object, shards: int) -> None:
-    """The plan job succeeded. For a plan with shards, exactly one of the two shard jobs (the
-    hosted matrix or the self-hosted job, #458) succeeded and the other was skipped; for a
-    plan with none, both were skipped. Anything else (a failed, cancelled or doubly run job)
-    fails."""
-    hosted, own = "mutation-shard", "mutation-shard-selfhosted"
-    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", hosted, own}:
+    """The plan job succeeded; the shard job succeeded, or was skipped for an empty plan."""
+    if not isinstance(needs, dict) or set(needs) != {"mutation-plan", "mutation-shard"}:
         raise GateError("NEEDS doesn't name the plan and shard jobs")
     results = {}
     for job, v in needs.items():
         results[job] = v.get("result") if isinstance(v, dict) else None
     if results["mutation-plan"] != "success":
         raise GateError(f"the plan job's result is {results['mutation-plan']}")
-    got = (results[hosted], results[own])
-    allowed = (
-        {("success", "skipped"), ("skipped", "success")} if shards else {("skipped", "skipped")}
-    )
-    if got not in allowed:
-        raise GateError(f"the shard jobs' results are {got[0]} (hosted) and {got[1]} (self-hosted)")
+    allowed = {"success"} if shards else {"skipped"}
+    if results["mutation-shard"] not in allowed:
+        raise GateError(f"the shard job's result is {results['mutation-shard']}")
 
 
 def same_run(planned: object, current: str) -> bool:

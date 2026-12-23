@@ -1,11 +1,16 @@
 """Where CI's jobs run (SPEC §7.9): Linux jobs on the single-use VMs the variable names."""
 
+import importlib.util
 from pathlib import Path
 
 import pytest
 import yaml  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).parents[2]
+_SPEC = importlib.util.spec_from_file_location("mutation_gate", ROOT / "tools/ci/mutation.py")
+assert _SPEC is not None and _SPEC.loader is not None
+mutation = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 VM = "${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}"
 MATRIX = (
@@ -43,10 +48,10 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
 @pytest.mark.parametrize(
     ("workflow", "name", "packages"),
     [
-        ("ci.yml", "test", {"docker-compose-v2", "shellcheck"}),
-        ("ci.yml", "coverage", {"docker-compose-v2", "shellcheck"}),
-        ("ci.yml", "test-quality-types", {"docker-compose-v2", "shellcheck"}),
-        ("ci.yml", "ppe", {"docker-compose-v2", "zstd"}),
+        ("ci.yml", "test", {"shellcheck"}),
+        ("ci.yml", "coverage", {"shellcheck"}),
+        ("ci.yml", "test-quality-types", {"shellcheck"}),
+        ("ci.yml", "ppe", {"zstd"}),
         ("ci.yml", "td-test-ids", {"gh"}),
         ("ppe-mirror.yml", "mirror", {"skopeo"}),
     ],
@@ -59,3 +64,18 @@ def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
     linux = "runner.os == 'Linux' && " if name == "test" else ""  # the other legs have neither
     assert step["if"] == linux + hosted_has_them
     assert packages <= set(step["run"].split())
+
+
+@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "ppe"])
+def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
+    first, compose = jobs("ci.yml")[name]["steps"][:2]
+    reference = jobs("ci.yml")["ppe"]["steps"][1]
+    assert compose["if"] == first["if"]
+    assert compose["run"] == reference["run"]
+
+
+@pytest.mark.parametrize("name", ["mutation", "mutation-report"])
+def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
+    """The workflow's `needs` and the script's expectation of them must not drift apart."""
+    needs = {job: {"result": "success"} for job in jobs("ci.yml")[name]["needs"]}
+    mutation.check_needs(needs, 1)

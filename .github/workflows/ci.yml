@@ -31,6 +31,9 @@ concurrency:
 env:
   UV_VERSION: "0.11.19"
   UV_PYTHON: "3.12"
+  # For the VMs: the release's asset digest, checked before install.
+  COMPOSE_VERSION: "5.5.1"
+  COMPOSE_SHA256: db1889184726840f75c4f9c001048430d4f25b3be3cb084d3ddd762bc0aed576
 
 jobs:
   lint:
@@ -88,9 +91,24 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
-            docker-compose-v2 shellcheck
+            shellcheck
+      # The PPE guard needs `compose start --wait`, which Ubuntu 24.04's package lacks.
+      - name: Install Docker Compose (pinned, checksum-verified)
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/docker-compose"
+          curl -fsSL -o "$file" \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  $file" | sha256sum --check --strict
+          sudo install -D -m 0755 "$file" /usr/local/lib/docker/cli-plugins/docker-compose
+          docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -139,9 +157,24 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
-            docker-compose-v2 zstd
+            zstd
+      # The PPE guard needs `compose start --wait`, which Ubuntu 24.04's package lacks.
+      - name: Install Docker Compose (pinned, checksum-verified)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/docker-compose"
+          curl -fsSL -o "$file" \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  $file" | sha256sum --check --strict
+          sudo install -D -m 0755 "$file" /usr/local/lib/docker/cli-plugins/docker-compose
+          docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0  # the flake guard below compares a pull request with its merge base
@@ -322,7 +355,11 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
             gh
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -369,9 +406,24 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
-            docker-compose-v2 shellcheck
+            shellcheck
+      # The PPE guard needs `compose start --wait`, which Ubuntu 24.04's package lacks.
+      - name: Install Docker Compose (pinned, checksum-verified)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/docker-compose"
+          curl -fsSL -o "$file" \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  $file" | sha256sum --check --strict
+          sudo install -D -m 0755 "$file" /usr/local/lib/docker/cli-plugins/docker-compose
+          docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -672,9 +724,24 @@ jobs:
       - name: Install the tools the VM image lacks
         if: runner.environment == 'self-hosted'
         run: |
-          sudo apt-get -o DPkg::Lock::Timeout=120 update
+          # The lists lock has no timeout option: retry while boot-time apt holds it.
+          for try in 1 2 3 4 5 6; do
+            if sudo apt-get update; then break; fi
+            sleep 20
+          done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
-            docker-compose-v2 shellcheck
+            shellcheck
+      # The PPE guard needs `compose start --wait`, which Ubuntu 24.04's package lacks.
+      - name: Install Docker Compose (pinned, checksum-verified)
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/docker-compose"
+          curl -fsSL -o "$file" \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_SHA256}  $file" | sha256sum --check --strict
+          sudo install -D -m 0755 "$file" /usr/local/lib/docker/cli-plugins/docker-compose
+          docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
