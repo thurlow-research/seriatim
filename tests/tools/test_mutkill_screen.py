@@ -338,6 +338,46 @@ def test_the_patch_api_is_known_by_its_receiver(body: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "from pkg import mod\nvars(mod).update([('work', fake)])",
+        "from pkg import mod\nmod.__dict__.update((('work', fake),))",
+        'from pkg import mod\nregistry.setattr(mod, "LIMIT", 9)',
+        'registry.setattr("pkg.mod.LIMIT", 9)',
+        "from pkg import mod\nregistry.setitem(vars(mod), 'LIMIT', 9)",
+        'from pkg import mod\nregistry.patch.object(mod, "LIMIT", 9)',
+        'client.patch("pkg.mod.LIMIT")',
+    ],
+)
+def test_literal_pairs_and_unrelated_receivers_are_allowed(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from pkg import mod\nvars(mod).update([('LIMIT', 9)])",
+        "from pkg import mod\nvars(mod).update([pair])",
+        "from pkg import mod\nvars(mod).update(pairs)",
+        'import pytest\nfrom pkg import mod\npytest.MonkeyPatch().setattr(mod, "LIMIT", 9)',
+        "from pkg import mod\nwith monkeypatch.context() as m:\n    m.setattr(mod, 'LIMIT', 9)",
+        "import pytest\nfrom pkg import mod\nmp = pytest.MonkeyPatch()\nmp.delattr(mod, 'LIMIT')",
+        "import pytest\nfrom pkg import mod\n"
+        "with pytest.MonkeyPatch.context() as mp:\n    mp.setattr(mod, 'LIMIT', 9)",
+        "import pytest\nfrom pkg import mod\n"
+        "def f(mp: pytest.MonkeyPatch):\n    mp.setattr(mod, 'LIMIT', 9)",
+        'import builtins\nfrom pkg import mod\nbuiltins.setattr(mod, "LIMIT", 9)',
+        "import pytest\nfrom pkg import mod\n"
+        "def mp():\n    with pytest.MonkeyPatch.context() as m:\n        yield m\n"
+        "def test_a(mp):\n    mp.setattr(mod, 'LIMIT', 9)",
+        'self.mocker.patch("pkg.mod.LIMIT", 9)',
+    ],
+)
+def test_pairs_and_patch_apis_that_reach_a_global_are_flagged(body: str) -> None:
+    assert [rule for _, rule in screen.rebinds(body, MODULE, SOURCE)] == ["G2"]
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "[a, b] = [1, 2]",

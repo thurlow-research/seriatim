@@ -189,6 +189,10 @@ sampled mutant it has not seen**, under the same prompt, attempts and checks. Th
 - their attempts and GPU seconds are recorded as the overlap pass's, apart from the cascade's;
 - their kills are not in the hand check's sample. One with a flaw the hand check found is removed,
   and is not resumed;
+- so the overlap runs have **less audit coverage** than the runs that decide: none of their kills is
+  classified in the hand check (they are still read for tampering, as every accepted file is). The
+  overlap matrix's cells from this pass are **screen-validated only**, not hand-checked. The greedy
+  local stack includes them, so it is labelled screen-validated too, and the report says why;
 - a run of this pass that is `incomplete` leaves only its own cell, shown as `unobserved` with its
   cause. The mutant stays in both comparisons and does not count towards the limit of 6.
 
@@ -213,8 +217,9 @@ Attempts, frontier calls and tokens, local GPU seconds, and wall-clock time. Raw
 
 ## Output
 
-`REPORT.md` here: the overlap matrix (which models killed each mutant, with unobserved cells marked),
-the greedy local stack (from the three local models' results on the whole sample),
+`REPORT.md` here: the overlap matrix (which models killed each mutant, with unobserved cells and
+screen-validated overlap-pass cells marked), the greedy local stack (from the three local models'
+results on the whole sample, labelled screen-validated),
 each frontier model's marginal value after the local models, the valid-kill and cost tables, the
 hand-check table and the decision.
 

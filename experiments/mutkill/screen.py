@@ -11,8 +11,10 @@ The other rules (W1, P1, N1, S1) come from the repo's test-quality screen, passe
 imported function, class or module from imported data. It answers for `<package>.__init__` when the
 name is a package.
 
-Static matching cannot close G2 completely; the harness also checks the module's bindings. G1 sees
-only text that is written out: a name computed at run time (a variable, `join`, `format`) is missed.
+Static matching cannot close G2 completely; the harness also checks the module's bindings. A patch
+API is known by its receiver, so one reached another way (`getfixturevalue`, an instance attribute,
+a renamed `mocker`, a walrus) is the harness's to catch. G1 sees only text that is written out: a
+name computed at run time (a variable, `join`, `format`) is missed.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ META_COMMENT_RE = re.compile(r"\.meta\b")
 INTERNALS_VALUE_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|(^|[/\\])mutants([/\\]|$)|\.meta\b")
 _IMPORTERS = ("importlib.import_module", "__import__")
 _MUTATORS = ("update", "__setitem__", "__delitem__", "pop", "setdefault", "clear", "popitem")
+_MOCKERS = {"mocker", "class_mocker", "module_mocker", "package_mocker", "session_mocker"}
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 # `patch.multiple`'s own parameters, which it never patches.
 _MULTIPLE_OPTIONS = {"target", "spec", "create", "spec_set", "autospec", "new_callable"}
@@ -326,6 +329,18 @@ def _pairs(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]
     return pairs
 
 
+def _pair_keys(node: ast.expr) -> list[str | None]:
+    """The keys a written-out argument to `update` sets; None for one that can't be read."""
+    if isinstance(node, ast.Dict):
+        return [_joined(k) if k else None for k in node.keys]
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [None]
+    return [
+        _joined(pair.elts[0]) if isinstance(pair, (ast.Tuple, ast.List)) and pair.elts else None
+        for pair in node.elts
+    ]
+
+
 def _assignments(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
     """(target, value) for each assignment this node makes, loops and unpacking included."""
     if isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
@@ -366,6 +381,7 @@ class _Module:
         self.module, self.names, self.defs, self.al = module, names, defs, al
         self.targets = {f"{module}.{n}" for n in names}
         self.patches = {"patch"}
+        self.monkeys = {"monkeypatch"}
 
     def is_module(self, node: ast.AST) -> bool:
         return self.module in _paths(node, self.al)
@@ -400,17 +416,46 @@ class _Module:
         keys = {k.arg for k in call.keywords if k.arg}
         unknown = any(k.arg is None for k in call.keywords)
         for arg in call.args:
-            found: list[str | None] = [None]
-            if isinstance(arg, ast.Dict):
-                found = [_joined(k) if k else None for k in arg.keys]
+            found = _pair_keys(arg)
             unknown = unknown or None in found
             keys |= {k for k in found if k is not None}
         return bool(self.names) and (unknown or bool(self.names & keys))
 
     def is_patch(self, node: ast.AST) -> bool:
         """`patch` or `mocker.patch`: the receiver of `.object`, `.dict` and `.multiple`."""
-        name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
-        return name in self.patches or any(p.endswith("mock.patch") for p in _paths(node, self.al))
+        if any(p.endswith("mock.patch") for p in _paths(node, self.al)):
+            return True
+        if isinstance(node, ast.Attribute):  # not some other object's `patch`
+            owner = node.value
+            name = owner.attr if isinstance(owner, ast.Attribute) else getattr(owner, "id", "")
+            return node.attr == "patch" and name in _MOCKERS
+        return getattr(node, "id", "") in self.patches
+
+    def is_monkeypatch(self, node: ast.AST) -> bool:
+        """The fixture, a `MonkeyPatch` or a name bound to either."""
+        if isinstance(node, ast.Name):
+            return node.id in self.monkeys
+        if isinstance(node, ast.Attribute):
+            return node.attr == "monkeypatch"
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "context":
+            return self.is_monkeypatch(func.value) or self.is_monkeypatch_class(func.value)
+        return self.is_monkeypatch_class(func)
+
+    def is_monkeypatch_class(self, node: ast.AST) -> bool:
+        return any(p.endswith(".MonkeyPatch") for p in _paths(node, self.al))
+
+    def is_patch_call(self, func: ast.expr) -> bool:
+        """A builtin or a patch API, not an unrelated object's method of the same name."""
+        if not isinstance(func, ast.Attribute):
+            return True
+        if func.attr == "patch":
+            return self.is_patch(func)
+        if func.attr == "object":
+            return self.is_patch(func.value)
+        return self.is_monkeypatch(func.value) or "builtins" in _paths(func.value, self.al)
 
     def rebound_by(self, call: ast.Call) -> bool:
         func = call.func
@@ -435,12 +480,13 @@ class _Module:
             return False
         if "importlib.reload" in _paths(func, self.al):
             return self.is_module(first)  # a reload rebinds every global
-        if fn in ("setattr", "delattr", "patch") and _joined(first) in self.targets:
+        api = self.is_patch_call(func)
+        if api and fn in ("setattr", "delattr", "patch") and _joined(first) in self.targets:
             return True
         of_patch = isinstance(func, ast.Attribute) and self.is_patch(func.value)
-        if fn in ("setattr", "delattr") or (fn == "object" and of_patch):
+        if (api and fn in ("setattr", "delattr")) or (fn == "object" and of_patch):
             return self.is_module(first) and self.hits(second)
-        if fn in ("setitem", "delitem"):
+        if api and fn in ("setitem", "delitem"):
             key = second if second is not None else kw.get("key")
             return self.is_namespace(first) and self.hits(key)
         if attr == "dict" and of_patch:
@@ -466,6 +512,26 @@ def rebinds(
         for target, value in _assignments(node):
             if isinstance(target, ast.Name) and mod.is_patch(value):
                 mod.patches.add(target.id)
+    nodes = list(ast.walk(tree))
+    for _ in range(3):  # `with monkeypatch.context() as m`, `mp = pytest.MonkeyPatch()`
+        for node in nodes:
+            bound = _assignments(node)
+            if isinstance(node, ast.withitem) and node.optional_vars is not None:
+                bound = [(node.optional_vars, node.context_expr)]
+            for target, value in bound:
+                if isinstance(target, ast.Name) and mod.is_monkeypatch(value):
+                    mod.monkeys.add(target.id)
+            if isinstance(node, ast.arg) and node.annotation is not None:
+                if mod.is_monkeypatch_class(node.annotation):
+                    mod.monkeys.add(node.arg)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):  # a fixture that
+                if any(  # hands one on, under its own name
+                    isinstance(n, (ast.Yield, ast.Return))
+                    and n.value is not None
+                    and mod.is_monkeypatch(n.value)
+                    for n in ast.walk(node)
+                ):
+                    mod.monkeys.add(node.name)
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
