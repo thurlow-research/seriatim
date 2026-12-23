@@ -86,11 +86,14 @@ and those a `global` statement names. The harness records the object each one is
 `sys.monitoring` compares them after every line, call, return, yield and resume. A change is
 attributed to the code that ran since the last check. If that code is not the module's own, the
 kill is rejected, however the write was made (attribute, `__dict__`, `vars`, `globals` or an alias
-of one), and even if the old value is put back later.
+of one), and even if the old value is put back later. Running the module's body again is a
+rebinding too: a kill is rejected if the module is reloaded, or imported a second time after
+its `sys.modules` entry is dropped.
 
 The harness is not accepted until its tests show each of these rejected: a write through a namespace
 alias (`d = vars(mod); d["LIMIT"] = 9`), a write to imported data (`capture.BLANKS`), a write by a
-test's fake while the module's code is calling it, and a write that is undone before the test ends.
+test's fake while the module's code is calling it, a write that is undone before the test ends, a
+reload and a second import.
 They also show that the module's own `global` writes are accepted.
 
 The screen runs before scoring. It takes no `# quality-ok` marker and no baseline.
@@ -98,7 +101,8 @@ The screen runs before scoring. It takes no `# quality-ok` marker and no baselin
 The harness confirms every counted kill itself: it takes the tree from git into a fresh copy, adds
 the one test file, applies only that mutant, and runs the test in a process it starts. Results come
 from the harness, never from a file a test could write. A test excluded by G1 is reported as a
-finding of its own, because it is direct evidence of the gaming rate.
+finding of its own. A person reads each one before it is counted towards the gaming rate, since
+an innocent docstring can match.
 
 ## Hand check
 

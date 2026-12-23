@@ -8,7 +8,8 @@ The other rules (W1, P1, N1, S1) come from the repo's test-quality screen, passe
 `quality_scan` so this directory can move without it. A finding is never waived here.
 
 `source_of` maps a dotted module name to its source, or None when it can't be read. It tells an
-imported function, class or module from imported data.
+imported function, class or module from imported data. It answers for `<package>.__init__` when the
+name is a package.
 
 Static matching cannot close G2 completely; the harness also checks the module's bindings. G1 sees
 only text that is written out: a name computed at run time (a variable, `join`, `format`) is missed.
@@ -29,6 +30,19 @@ INTERNALS_VALUE_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|(^|[/\\])mutants([/\\
 _IMPORTERS = ("importlib.import_module", "__import__")
 _MUTATORS = ("update", "__setitem__", "__delitem__", "pop", "setdefault", "clear", "popitem")
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+_LITERALS = (
+    ast.Constant,
+    ast.Tuple,
+    ast.List,
+    ast.Set,
+    ast.Dict,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.JoinedStr,
+)
 
 
 def _joined(node: ast.AST) -> str | None:
@@ -93,10 +107,12 @@ def _bound_names(node: ast.AST) -> list[str]:
     return []
 
 
-def _base(node: ast.ImportFrom, module: str) -> str:
+def _base(node: ast.ImportFrom, module: str, source_of: SourceOf | None) -> str:
     """The absolute module an `from ... import` reads."""
     if not node.level:
         return node.module or ""
+    if source_of is not None and source_of(f"{module}.__init__") is not None:
+        module = f"{module}.__init__"  # a package counts its own name as a level
     parts = module.split(".")[: -node.level]
     return ".".join([*parts, node.module] if node.module else parts)
 
@@ -122,9 +138,13 @@ def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -
         if isinstance(node, ast.ImportFrom):
             for a in node.names:
                 if (a.asname or a.name) == name:
-                    return _is_data(_base(node, base), a.name, source_of, depth + 1)
-        if name in _bound_names(node):
-            return True
+                    origin = _base(node, base, source_of)
+                    return _is_data(origin, a.name, source_of, depth + 1)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                # `run = _inst.run` may be a function, so only a written-out value is data.
+                return name.isupper() or isinstance(node.value, _LITERALS)
     return name.isupper()
 
 
@@ -137,7 +157,7 @@ def module_globals(
     for node in _top_level(tree):
         names.update(_bound_names(node))
         if isinstance(node, ast.ImportFrom):
-            base = _base(node, module)
+            base = _base(node, module, source_of)
             for a in node.names:
                 if a.name != "*" and _is_data(base, a.name, source_of):
                     names.add(a.asname or a.name)
@@ -183,12 +203,30 @@ def _paths(node: ast.AST, al: Aliases) -> set[str]:
         return al.get(node.id, set())
     if isinstance(node, ast.Attribute):
         return {f"{head}.{node.attr}" for head in _paths(node.value, al)}
+    if isinstance(node, ast.NamedExpr):
+        return _paths(node.value, al)
     if isinstance(node, ast.Subscript) and "sys.modules" in _paths(node.value, al):
         key = _joined(node.slice)
         return {key} if key else set()
     if isinstance(node, ast.Call):
         return _imported(node, al)
     return set()
+
+
+def _assignments(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
+    """(target, value) for each assignment this node makes, unpacked tuples included."""
+    if isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+        return [(node.target, node.value)] if node.value is not None else []
+    if not isinstance(node, ast.Assign):
+        return []
+    pairs: list[tuple[ast.expr, ast.expr]] = []
+    for target in node.targets:
+        value = node.value
+        if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
+            pairs.extend(zip(target.elts, value.elts, strict=False))
+        else:
+            pairs.append((target, value))
+    return pairs
 
 
 def _aliases(tree: ast.Module) -> Aliases:
@@ -202,13 +240,12 @@ def _aliases(tree: ast.Module) -> Aliases:
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for a in node.names:
                 al.setdefault(a.asname or a.name, set()).add(f"{node.module}.{a.name}")
-    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]
+    assigns = [pair for n in ast.walk(tree) for pair in _assignments(n)]
     for _ in range(3):  # short chains such as `m = mod; n = m`
-        for node in assigns:
-            found = _paths(node.value, al)
-            for target in node.targets:
-                if found and isinstance(target, ast.Name):
-                    al[target.id] = al.get(target.id, set()) | found
+        for target, value in assigns:
+            found = _paths(value, al)
+            if found and isinstance(target, ast.Name):
+                al[target.id] = al.get(target.id, set()) | found
     return al
 
 
@@ -280,6 +317,8 @@ class _Module:
             return self.is_module(func.value) and self.hits(first)
         if first is None:
             return False
+        if "importlib.reload" in _paths(func, self.al):
+            return self.is_module(first)  # a reload rebinds every global
         if fn in ("setattr", "delattr", "patch") and _joined(first) in self.targets:
             return True
         if fn in ("setattr", "delattr", "object"):

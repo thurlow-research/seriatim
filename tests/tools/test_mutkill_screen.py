@@ -252,3 +252,32 @@ def test_a_method_of_the_module_shares_its_namespace() -> None:
 
 def test_a_formatted_literal_names_the_mutation_internals() -> None:
     assert screen.internals("x = f\"MUTANT_{'UNDER_TEST'}\"\n") == [(1, "G1")]
+
+
+def test_an_assigned_library_callable_is_not_data() -> None:
+    library = {"rnd": "run = _inst.run\nTABLE = build()\nrows = {}\nplain: int = 1\n"}
+    source = "from rnd import run, TABLE, rows, plain\n"
+    assert screen.module_globals(source, "pkg.mod", library.get) == {"TABLE", "rows", "plain"}
+
+
+def test_a_package_resolves_its_relative_imports_from_itself() -> None:
+    library = {
+        "pkg": "from .deep import table\n",
+        "pkg.__init__": "from .deep import table\n",
+        "pkg.deep": "table = {}\n",
+    }
+    assert screen.module_globals("from pkg import table\n", "app", library.get) == {"table"}
+    assert screen.module_globals(library["pkg"], "pkg", library.get) == {"table"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from pkg import mod\nm: object = mod\nm.LIMIT = 9",
+        "from pkg import mod\n(m := mod).LIMIT = 9",
+        "from pkg import mod\nm, n = mod, 1\nm.LIMIT = 9",
+        "from pkg import mod\nimport importlib\nimportlib.reload(mod)",
+    ],
+)
+def test_other_spellings_of_a_rebinding_are_flagged(body: str) -> None:
+    assert [rule for _, rule in screen.rebinds(body, MODULE, SOURCE)] == ["G2"]
