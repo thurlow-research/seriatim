@@ -377,7 +377,7 @@ def _key(ref: str) -> str:
 
 def _mirror_step() -> str:
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppe-mirror.yml").read_text("utf-8"))
-    return workflow["jobs"]["mirror"]["steps"][-1]["run"]  # after the VM tool install
+    return workflow["jobs"]["mirror"]["steps"][0]["run"]
 
 
 def _run_mirror(

@@ -18,7 +18,8 @@ MATRIX = (
 )
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
-ELSEWHERE = {"release.yml", "deploy.yml"}
+# ppe-mirror.yml moves in a pull request of its own (the 15-file limit).
+ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml"}
 
 
 def jobs(name: str) -> dict[str, dict]:
@@ -53,7 +54,6 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
         ("ci.yml", "test-quality-types", {"shellcheck"}),
         ("ci.yml", "ppe", {"zstd"}),
         ("ci.yml", "td-test-ids", {"gh"}),
-        ("ppe-mirror.yml", "mirror", {"skopeo"}),
     ],
 )
 def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
