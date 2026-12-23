@@ -598,12 +598,12 @@ def test_merge_rejects_a_plan_whose_counts_its_shards_dont_hold(two_shards):
         ({"mutation-plan": "x", "mutation-shard": {"result": "success"}}, 2, "plan job"),
     ],
 )
-def test_check_needs_fails_closed(needs, shards, match):
+def test_check_needs_fails_closed(needs: object, shards: int, match: str) -> None:
     with pytest.raises(mutation.GateError, match=match):
         mutation.check_needs(needs, shards)
 
 
-def test_check_needs_passes():
+def test_check_needs_passes() -> None:
     mutation.check_needs(OK_NEEDS, 3)
     skipped = {**OK_NEEDS, "mutation-shard": {"result": "skipped"}}
     mutation.check_needs(skipped, 0)

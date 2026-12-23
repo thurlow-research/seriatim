@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml  # type: ignore[import-untyped]
@@ -21,8 +22,10 @@ MATRIX = (
 ELSEWHERE = {"release.yml", "deploy.yml"}
 
 
-def jobs(name: str) -> dict[str, dict]:
-    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"]
+def jobs(name: str) -> dict[str, Any]:
+    loaded: dict[str, Any] = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    found: dict[str, Any] = loaded["jobs"]
+    return found
 
 
 ROUTED = [
