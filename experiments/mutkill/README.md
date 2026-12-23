@@ -88,13 +88,17 @@ every test in the file passes, none skipped or xfailed. Nothing else is a kill:
   another `infra` way, the mutant is `incomplete`. The same limit holds for a model call that fails
   in transport;
 - a run whose messages are incomplete or inconsistent, with none of the three causes above, is
-  recorded as `unobserved` and uses the attempt.
+  recorded as `unobserved` and uses the attempt;
+- a run with complete messages in which pytest exits 2, 3 or 4 (interrupted, internal error, usage
+  error) and that is not a `test_error` is recorded as `pytest_error` and uses the attempt.
 
 A crash or a lost host also cuts the messages short, so the order decides: `infra`, then `timeout`,
 then `crash`, then `unobserved`, and only a run with none of these is read for pytest's outcomes.
-The harness's tests have one case for each of the four, each with messages missing.
+The harness's tests have one case for each of the four, each with messages missing, and one for
+`pytest_error`: exit 3 with a complete report.
 
-An incomplete mutant leaves the primary comparison and the solo comparison for every arm alike, and
+A mutant that becomes incomplete in the cascade, the frontier step or the solo arm (their resumed
+runs included) leaves the primary comparison and the solo comparison for every arm alike, and
 the report lists it with its cause. If more than 6 of the sample are incomplete, no winner is
 declared.
 
@@ -184,7 +188,8 @@ sampled mutant it has not seen**, under the same prompt, attempts and checks. Th
 - their attempts and GPU seconds are recorded as the overlap pass's, apart from the cascade's;
 - their kills are not in the hand check's sample. One with a flaw the hand check found is removed,
   and is not resumed;
-- a cell whose run was `incomplete` is shown as `unobserved`.
+- a run of this pass that is `incomplete` leaves only its own cell, shown as `unobserved` with its
+  cause. The mutant stays in both comparisons and does not count towards the limit of 6.
 
 The frontier models are not run on mutants the cascade killed, Sonnet's solo runs aside. Those
 cells are shown as `unobserved`, never as a miss.
@@ -198,8 +203,12 @@ Attempts, frontier calls and tokens, local GPU seconds, and wall-clock time. Raw
 - **Primary:** the frontier model with the most valid kills on what the cascade leaves wins.
 - **Tie-break:** every arm within 1 kill of the best is tied. Budget headroom decides, in the order
   fixed at registration: Terra, then Hydrogen, then Sonnet.
+- If the cascade leaves no mutant for the frontier arms to compare (all killed, or the rest
+  incomplete), the primary comparison is recorded as not evaluated and no frontier winner is
+  declared: neither rule above applies. The report says that no frontier step was needed, or why
+  none could be compared.
 - Also reported: whether cascade plus winner is at least as good as Sonnet alone on the full sample,
-  and what each costs in frontier calls and tokens.
+  and what each costs in frontier calls and tokens. With no winner, the cascade alone is compared.
 
 ## Output
 
@@ -219,7 +228,7 @@ hand-check table and the decision.
   as data, or that a `global` statement names. Patching a function, a class or an imported module is
   allowed. Where the screen cannot read what an import names, it treats an all-capitals name as data;
   the harness goes by the object's type. A name in lower case may be a function when its value is
-  not written out (a lambda, a name, an attribute, a call), when a `def`, `class` or `from` import
+  not written out (a lambda, a name, an attribute, a call), when a `def`, `class` or import
   of code also binds it, or when it is only annotated or bound inside a generator expression; the screen leaves these to
   the harness too.
 - G1 reads literals and comments. A mutation-internals name that is computed while the test

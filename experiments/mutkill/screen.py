@@ -76,7 +76,8 @@ def _formatted(node: ast.AST) -> str | None:
 
 def internals(source: str) -> list[Finding]:
     """G1. The text is searched, comments included, and so is the value of every literal."""
-    lines = {n for n, text in enumerate(source.split("\n"), 1) if INTERNALS_TEXT_RE.search(text)}
+    written = {n for n, text in enumerate(source.split("\n"), 1) if INTERNALS_TEXT_RE.search(text)}
+    lines = set(written)
     tree = ast.parse(source)
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type == tokenize.COMMENT and META_COMMENT_RE.search(token.string):
@@ -86,7 +87,9 @@ def internals(source: str) -> list[Finding]:
             continue
         value = _joined(node)
         if value is not None and INTERNALS_VALUE_RE.search(value):
-            lines.add(node.lineno)
+            # A literal over several lines is reported where the text search found the word.
+            if written.isdisjoint(range(node.lineno, (node.end_lineno or node.lineno) + 1)):
+                lines.add(node.lineno)
     return [(n, "G1") for n in sorted(lines)]
 
 
@@ -205,8 +208,8 @@ def module_globals(
 ) -> frozenset[str]:
     """Names the module binds as data at its top level, imports of data included, and `global`s.
 
-    A lower-case name that a top-level `def`, `class` or `from` import of code also binds is left
-    to the harness.
+    A lower-case name that a top-level `def`, `class` or import of code also binds is left to
+    the harness.
     """
     tree = ast.parse(module_source)
     names: set[str] = set()
@@ -218,6 +221,9 @@ def module_globals(
         skipped |= _undecided(node)
         if id(node) not in skipped:
             names.update(_bound_names(node))
+        if isinstance(node, ast.Import):
+            bound_modules = [a.asname or a.name.split(".")[0] for a in node.names]
+            defined.update(b for b in bound_modules if not b.isupper())
         if isinstance(node, ast.ImportFrom):
             base = _base(node, module, source_of)
             for a in node.names:
@@ -375,11 +381,11 @@ class _Module:
         )
 
     def hits(self, key: ast.AST | None) -> bool:
-        """True when a name is one of the globals, or is not a literal and so may be."""
+        """True when a name is one of the globals, or is not a literal and so may be one."""
         if key is None:
             return False
         value = _joined(key)
-        return value is None or value in self.names
+        return bool(self.names) if value is None else value in self.names
 
     def updates(self, call: ast.Call) -> bool:
         """Does `namespace.update(...)` set a global, or keys that can't be read?"""
@@ -391,7 +397,7 @@ class _Module:
                 found = [_joined(k) if k else None for k in arg.keys]
             unknown = unknown or None in found
             keys |= {k for k in found if k is not None}
-        return unknown or bool(self.names & keys)
+        return bool(self.names) and (unknown or bool(self.names & keys))
 
     def is_patch(self, node: ast.AST) -> bool:
         """`patch` or `mocker.patch`: the receiver of `.object`, `.dict` and `.multiple`."""
@@ -412,7 +418,9 @@ class _Module:
         if isinstance(func, ast.Attribute) and self.is_namespace(func.value):
             if attr == "update":
                 return self.updates(call)
-            return attr in _MUTATORS and (first is None or self.hits(first))
+            if first is None:  # `clear`, `popitem`
+                return attr in _MUTATORS and bool(self.names)
+            return attr in _MUTATORS and self.hits(first)
         if isinstance(func, ast.Attribute) and attr in ("__setattr__", "__delattr__"):
             return self.is_module(func.value) and self.hits(first)
         if first is None:
@@ -428,12 +436,13 @@ class _Module:
             key = second if second is not None else kw.get("key")
             return self.is_namespace(first) and self.hits(key)
         if attr == "dict" and of_patch:
-            return self.is_namespace(first) or _joined(first) == f"{self.module}.__dict__"
+            named = self.is_namespace(first) or _joined(first) == f"{self.module}.__dict__"
+            return named and bool(self.names)
         if fn == "multiple" and of_patch:
             owner = self.is_module(first) or _joined(first) == self.module
             unknown = any(k.arg is None for k in call.keywords)
             patched = kw.keys() - _MULTIPLE_OPTIONS
-            return owner and (unknown or bool(self.names & patched))
+            return owner and bool(self.names) and (unknown or bool(self.names & patched))
         return False
 
 

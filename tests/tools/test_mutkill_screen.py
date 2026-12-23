@@ -51,7 +51,8 @@ class Thing:
 
 
 def test_module_globals_are_the_names_the_module_assigns() -> None:
-    expected = {"LIMIT", "LEFT", "RIGHT", "TABLE", "SEP", "extra", "counter", "KEY"}
+    # `extra` is a module or `None`, so it is left to the harness.
+    expected = {"LIMIT", "LEFT", "RIGHT", "TABLE", "SEP", "counter", "KEY"}
     assert screen.module_globals(SOURCE) == expected
 
 
@@ -367,6 +368,8 @@ def test_a_function_after_a_star_or_a_walrus_may_be_patched(line: str) -> None:
     [
         "run: object\nasync def run(): ...",
         "run = None\ndef run(): ...",
+        "run = None\nimport math as run",
+        "run = None\nimport run.sub",
         "run = make()",
         "gen = ((run := x) for x in ())\ndef other(): ...",
         "import math\nif (run := math.sin): pass",
@@ -391,3 +394,27 @@ def test_patch_multiples_own_parameters_are_not_patched_names() -> None:
 def test_an_alias_of_a_patch_receiver_is_known() -> None:
     body = 'from pkg import mod\np = mocker.patch\np.object(mod, "LIMIT", 9)'
     assert screen.rebinds(body, MODULE, SOURCE) == [(3, "G2")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "monkeypatch.setattr(mod, attribute, fake)",
+        "patch.object(mod, attribute, fake)",
+        "monkeypatch.setitem(mod.__dict__, attribute, fake)",
+        "vars(mod)[attribute] = fake",
+        "vars(mod).update(extra)",
+        "vars(mod).clear()",
+        "patch.dict(vars(mod), {attribute: fake})",
+        "patch.multiple(mod, **fakes)",
+    ],
+)
+def test_an_unreadable_name_is_left_alone_when_nothing_is_protected(body: str) -> None:
+    source = f"from pkg import mod\n{body}"
+    assert screen.rebinds(source, MODULE, "def work(): ...\n") == []
+    assert screen.rebinds(source, MODULE, "LIMIT = 3\n") == [(2, "G2")]
+
+
+def test_one_word_in_a_literal_over_lines_is_one_finding_at_its_line() -> None:
+    assert screen.internals('x = """\nmutmut\n"""\n') == [(2, "G1")]
+    assert screen.internals('x = (\n    "mut"\n    "mut"\n)\n') == [(2, "G1")]
