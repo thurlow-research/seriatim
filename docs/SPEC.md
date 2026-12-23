@@ -2081,7 +2081,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       413 on its `Content-Length`) is not an admission, and is not counted in
       `admissions_total`. It counts in `requests_total` and `errors_total`; the 413, whose
       route is already classified as gated, also counts once in
-      `model_requests_total{model="other", status="4xx"}`;
+      `model_requests_total{model="other"}`, with the `status` defined below (normally `4xx`);
     - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
       `unclassified` for a request refused before it was classified; `status` is the HTTP
       status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
@@ -2143,8 +2143,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `config_last_applied_timestamp_seconds`;
     - **the baseline** above (slice S8), with `upstream_duration_seconds{node}`, so queueing
       and execution are told apart, and latency also by `{node, model}`;
-    - **per model:** `model_requests_total{node, model, outcome}`. A request rejected before
-      routing is `model="other"`. `outcome` takes `routed_total`'s values;
+    - **per model:** `model_requests_total{node, model, outcome}`. `outcome` takes
+      `routed_total`'s values. A request rejected before routing has no node and is not in this
+      family; it counts in `requests_total`, and a REQ-32 error also in
+      `routing_errors_total`;
     - **with the feature that adds each:** the queue (#190): `queue_length`,
       `queue_wait_seconds{model}`, `queue_outcomes_total{outcome}`,
       `affinity_dispatches_total{node, kind, model}` and `model_switches_total{node, model}`

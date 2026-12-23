@@ -60,7 +60,7 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   the next interval.
 - With the lock held, it removes leftover `.seriatim_node.prom.*.tmp` files.
 - **Write.** Create `.seriatim_node.prom.<pid>.tmp` with `O_CREAT | O_EXCL`, plus
-  `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask,
+  `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask (on POSIX),
   write, close, then `os.replace`. On Windows a `PermissionError` from the replace is retried
   5 times, 100 ms apart. **Every failure path removes the temporary file**, so one full disk
   doesn't block all later writes. The old, complete file stays.
@@ -109,8 +109,8 @@ in-stream error, a missing terminal record).
 
 - `failed`: the log outcome is `internal_error`, `upstream_unavailable`, `upstream_error`,
   `hold_exceeded` or `saturated` (a stream cut short with no error record included); or Ollama
-  answered with a 5xx; or any record the relay received (§2.5) has a top-level `error` key,
-  which is how Ollama reports a failure inside a 200 stream; or a 2xx answered in full lacks
+  answered with a 5xx; or any record the relay received (§2.5) has a top-level `error` value
+  other than `null`, which is how Ollama reports a failure inside a 200 stream; or a 2xx answered in full lacks
   the route's terminal record (§2.5).
 - A failure already seen stays: a client that leaves after the error record arrived, before
   the response ended, doesn't turn it into an excluded disconnect.
@@ -250,7 +250,10 @@ four numbers.
 
 **In-stream errors.** As each line completes, the `Tail` checks a line that contains the bytes
 `"error"` (after `data:`, for an event stream): if it parses to an object with a top-level
-`error` key, the request is marked `failed` at once (§2.3). The mark survives a later
+`error` value other than `null` (`/v1/responses` sends `"error": null` on success), the request
+is marked `failed` at once (§2.3). The end of the response completes an unterminated last line,
+and it is checked the same way. A line of up to 64 KiB is parsed where it arrives; a longer one
+is parsed in a worker thread, and the chunk is sent on without waiting for the result. The mark survives a later
 disconnect or cancellation. Token and load counts still need the full response. An error in a
 line over the cap isn't seen.
 
@@ -264,7 +267,8 @@ is answered in full, these routes also need their terminal record, or the reques
 | `/v1/chat/completions`, `/v1/completions`, event stream only | be `data: [DONE]` |
 
 An unparsable final record fails the check. A final record over the cap can't be checked and
-doesn't fail the request. Every other route needs no terminal record. A cancellation while the
+doesn't fail the request, and neither does a response with no `Tail` (a content coding or
+another content type), which can't be checked. Every other route needs no terminal record. A cancellation while the
 record is being parsed counts the request neither way, unless it had already failed.
 
 **Loads.** `load_duration` is an integer in nanoseconds. A value of 500,000,000 or more
@@ -365,7 +369,7 @@ reach the host exporter sees which models the node runs and how much.
 | MN12 | a failed write then a good one succeeds; an exception in the snapshot leaves the other tasks running; a hung file call doesn't hang shutdown, and no `up 0` is written beside it | 67 |
 | MN13 | PPE, `promtool test rules`: one node failing every request it takes on fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429 or an offline 503, and when every failure is an Ollama 5xx; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
 | MN14 | with the known set full, two different models loaded at once each get their own residency, bytes and context series; two entries whose names differ only in host, and a name with no safe label, get none of the four and are counted in `model_residents_unlabelled` | 67 |
-| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record is `ok`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in neither | 67 |
+| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record, or with `"error": null`, is `ok`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in neither | 67 |
 
 ### 6.1 Alert rules
 
