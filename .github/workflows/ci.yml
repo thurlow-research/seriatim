@@ -38,7 +38,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -67,7 +67,7 @@ jobs:
 
   # SPEC REQ-63: mypy --strict on the sidecar package ([tool.mypy] in pyproject.toml; #124).
   typecheck:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -85,7 +85,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest') || matrix.os }}
     timeout-minutes: 20
     steps:
       # A GitHub-hosted runner has both; the tests use them.
@@ -95,6 +95,7 @@ jobs:
           # The lists lock has no timeout option: retry while boot-time apt holds it.
           for try in 1 2 3 4 5 6; do
             if sudo apt-get update; then break; fi
+            [ "$try" -lt 6 ] || { echo "apt-get update failed $try times" >&2; exit 1; }
             sleep 20
           done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
@@ -324,7 +325,7 @@ jobs:
   td-test-ids:
     if: always()
     needs: [test, ppe]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -337,6 +338,7 @@ jobs:
           # The lists lock has no timeout option: retry while boot-time apt holds it.
           for try in 1 2 3 4 5 6; do
             if sudo apt-get update; then break; fi
+            [ "$try" -lt 6 ] || { echo "apt-get update failed $try times" >&2; exit 1; }
             sleep 20
           done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
@@ -378,7 +380,7 @@ jobs:
             --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"
 
   coverage:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # A GitHub-hosted runner has both; the tests use them.
@@ -388,6 +390,7 @@ jobs:
           # The lists lock has no timeout option: retry while boot-time apt holds it.
           for try in 1 2 3 4 5 6; do
             if sudo apt-get update; then break; fi
+            [ "$try" -lt 6 ] || { echo "apt-get update failed $try times" >&2; exit 1; }
             sleep 20
           done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
@@ -438,7 +441,7 @@ jobs:
   # own runner, and mutation (the job name the ci rollup needs, unchanged) merges and scores them. A whole-run timeout
   # fails a job; it never counts as a pass.
   mutation-plan:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 15
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
@@ -484,7 +487,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 60  # the required work's own limit, as it was (REQ-61); the report fits inside it
     steps:
       - name: Note when this job's limit falls
@@ -566,7 +569,7 @@ jobs:
   mutation:
     if: always()
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -599,7 +602,7 @@ jobs:
   mutation-report:
     if: always() && needs.mutation-shard.result == 'success'
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     continue-on-error: true
     timeout-minutes: 10
     steps:
@@ -640,7 +643,7 @@ jobs:
           retention-days: 7
 
   contract-lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -654,7 +657,7 @@ jobs:
       - run: uv run --frozen python -I tools/ci/contract_lint.py
 
   ip-literals:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -664,7 +667,7 @@ jobs:
 
   pr-size:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -680,7 +683,7 @@ jobs:
   # SPEC REQ-63: the test-quality screen over the test files a PR adds or edits (#325).
   test-quality:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -696,7 +699,7 @@ jobs:
   # SPEC REQ-63: the type check and 3-run flake guard over the test files a PR adds or edits (#392).
   test-quality-types:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # The changed tests may use either; a GitHub-hosted runner has both.
@@ -706,6 +709,7 @@ jobs:
           # The lists lock has no timeout option: retry while boot-time apt holds it.
           for try in 1 2 3 4 5 6; do
             if sudo apt-get update; then break; fi
+            [ "$try" -lt 6 ] || { echo "apt-get update failed $try times" >&2; exit 1; }
             sleep 20
           done
           sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends \
@@ -745,7 +749,7 @@ jobs:
     if: always()
     needs:
       [lint, typecheck, test, ppe, td-test-ids, coverage, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Every CI job passed

@@ -24,7 +24,7 @@ env:
 
 jobs:
   ignore-lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -33,7 +33,7 @@ jobs:
       - run: python3 -I tools/ci/security_ignore.py lint
 
   bandit:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -65,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest') || matrix.os }}
     timeout-minutes: 10
     defaults:
       run:
@@ -90,7 +90,7 @@ jobs:
             -r "$RUNNER_TEMP/requirements.txt"
 
   trivy:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       TRIVY_VERSION: "0.76.1"
@@ -131,7 +131,7 @@ jobs:
   security:
     if: always()
     needs: [ignore-lint, bandit, pip-audit, trivy]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Every security job passed
