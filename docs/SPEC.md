@@ -2078,15 +2078,18 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 
       A request that took a slot and was then refused or rejected is never also counted as
       `acquired`. A gated request turned away before the admission check (a bad path, or a
-      413 on its `Content-Length`) is not an admission, and is counted only in
-      `requests_total` and `errors_total`;
+      413 on its `Content-Length`) is not an admission, and is not counted in
+      `admissions_total`. It counts in `requests_total` and `errors_total`; the 413, whose
+      route is already classified as gated, also counts once in
+      `model_requests_total{model="other", status="4xx"}`;
     - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
       `unclassified` for a request refused before it was classified; `status` is the HTTP
       status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
       when there was none. `model_requests_total` uses the same values;
     - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
       `ungated` request counted once as `failed` (a failure in the sidecar or between it and
-      Ollama, an Ollama 5xx, or an error inside an Ollama stream) or `ok`. Deliberate refusals,
+      Ollama, an Ollama 5xx, an error inside an Ollama stream, or a 2xx that ends without its
+      route's terminal record) or `ok`. Deliberate refusals,
       4xx answers and clients that left are in neither, unless the request failed first:
       `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
@@ -2118,7 +2121,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `model_tokens_total{model, direction}` (`prompt` or `completion`, read from Ollama's
       final record and never altered, REQ-7), `model_loads_total{model}` and
       `model_load_seconds{model}` (a `load_duration` of 0.5 s or more; an explicit load,
-      which reports none, is counted but not timed), and from `/api/ps`
+      which reports none, is counted but not timed), `model_usage_unobserved_total{model}`
+      (answers whose final record is too large to read, so their tokens and load are not
+      counted), and from `/api/ps`
       `model_resident{model}`, `model_resident_bytes{model}` (`size_vram`),
       `model_size_bytes{model}` and `model_context_length{model}`, with
       `model_residents_unlabelled` counting the loaded models that no safe label tells apart.
@@ -2139,13 +2144,19 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **the baseline** above (slice S8), with `upstream_duration_seconds{node}`, so queueing
       and execution are told apart, and latency also by `{node, model}`;
     - **per model:** `model_requests_total{node, model, outcome}`. A request rejected before
-      routing is `model="other"`;
+      routing is `model="other"`. `outcome` takes `routed_total`'s values;
     - **with the feature that adds each:** the queue (#190): `queue_length`,
       `queue_wait_seconds{model}`, `queue_outcomes_total{outcome}`,
       `affinity_dispatches_total{node, kind, model}` and `model_switches_total{node, model}`
       (the model switched to); routing
       (#189): `route_decisions_total{node, reason}` and `route_preflight_total`; the context
       warning (#194): `ctx_warnings_total{node}`.
+    - **fixed values** (maintainer, 2026-12-09, #40):
+      - `queue_outcomes_total`'s `outcome`: `dispatched`, `wait_expired`, `disconnected`,
+        `full` or `requeued`;
+      - `affinity_dispatches_total`'s `kind`: `same_model`, `head` or `head_forced`, where
+        `head_forced` counts the times the starvation bound fired;
+      - `route_decisions_total`'s `reason`: `preference`, `ctx_fit` or `spill`.
   - **Counters reset** when the process restarts, as Prometheus expects.
   - **The install scripts** (§7.3, §7.4) set the directory when an exporter with a textfile
     collector is present, and never install or reconfigure the exporter. They read the
