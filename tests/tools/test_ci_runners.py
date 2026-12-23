@@ -1,6 +1,10 @@
 """Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
 
 import importlib.util
+import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +19,7 @@ _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
     "vars.ENGSYS_VM_LABEL && fromJSON(format("
-    """'{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest'"""
+    """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
 )
 VM = "${{ " + ROUTE + " }}"
 MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
@@ -50,6 +54,36 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
 
 def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
     assert jobs("ci.yml")["ppe"]["runs-on"] == "ubuntu-latest"
+
+
+@pytest.mark.parametrize("label", ["vm", 'a "quoted" label', "back\\slash"])
+def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
+    """`format` and `str.format` share `{{`, `}}` and `{0}`; `toJSON` is `json.dumps` here."""
+    found = re.search(r"format\('(.*)', toJSON\(vars\.ENGSYS_VM_LABEL\)\)", ROUTE)
+    assert found is not None
+    selector = json.loads(found.group(1).format(json.dumps(label)))
+    assert selector == {"group": "engsys-vm", "labels": label}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
+def test_the_tools_are_installed_only_after_the_index_refreshes(
+    tmp_path: Path, name: str, failures: int, installed: bool
+) -> None:
+    stubs = f"""
+    sleep() {{ :; }}
+    sudo() {{
+      case " $* " in
+        *" update "*) echo x >> tries; [ "$(wc -l < tries)" -gt {failures} ];;
+        *) echo "$*" >> installs ;;
+      esac
+    }}
+    """
+    step = jobs("ci.yml")[name]["steps"][0]["run"]
+    done = subprocess.run(["bash", "-ec", stubs + step], cwd=tmp_path, check=False)
+    assert (done.returncode == 0) is installed
+    assert (tmp_path / "installs").exists() is installed
 
 
 def test_release_jobs_stay_on_github_hosted_runners() -> None:

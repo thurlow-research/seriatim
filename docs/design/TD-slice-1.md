@@ -1834,8 +1834,10 @@ A log line, one per request:
         counts as above. A plan from an earlier attempt of the same run is accepted ("re-run
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
-      - **Where the shards run.** Each shard of the matrix runs on its own single-use virtual
-        machine, as every Linux CI job does (SPEC §7.9). The self-hosted host route of #458
+      - **Where the shards run.** While `ENGSYS_VM_LABEL` is set, each shard of the matrix
+        runs on its own single-use virtual machine in the group `engsys-vm`; unset, each runs
+        on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way, until
+        a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
         (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
         from the workflow.
       - In CI the plan decides "no mutants": a package whose files generate none. The
