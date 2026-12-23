@@ -2020,7 +2020,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       directory, writable by the container's user. A named volume the exporter can't see is
       a configuration error. A service can't tell this from inside its container, so no
       startup check is made: the local-only check reports it for a node (REQ-53), and the
-      gateway's deployment refuses it for the gateway (S10).
+      gateway's deployment refuses it for the gateway (REQ-59). A containerised node outside
+      the supported installs has no automatic check: its operator verifies the mount, and a
+      missing series is the symptom.
     - **A failed write** is logged at `WARNING` at most once a minute, and never affects
       serving.
   - **What the file must not contain:** keys, key hashes, prompts, request bodies or
@@ -2085,7 +2087,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
       `ungated` request counted once as `failed` (a failure in the sidecar or between it and
       Ollama, an Ollama 5xx, or an error inside an Ollama stream) or `ok`. Deliberate refusals,
-      4xx answers and clients that left are in neither;
+      4xx answers and clients that left are in neither, unless the request failed first:
+      `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
@@ -2584,7 +2587,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
 
 ### 7.5 Gateway host
 
-- **REQ-59.** The gateway ships an OCI image and an example systemd unit. Its config lists
+- **REQ-59.** The gateway ships an OCI image and an example systemd unit. The deployment
+  refuses a metrics directory mount that the host's exporter can't see (REQ-67). Its config lists
   each node's id, URL, keys and priority, its optional size policy (`max_params_b` or
   `capacity`), the per-model eligible-nodes lists, and `size_overrides` (REQ-44), and
   is reloaded live (REQ-45). Examples use placeholders only, such as `node-a.example`, and

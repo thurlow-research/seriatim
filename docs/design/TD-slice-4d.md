@@ -109,7 +109,7 @@ in-stream error).
 
 - `failed`: the log outcome is `internal_error`, `upstream_unavailable`, `upstream_error`,
   `hold_exceeded` or `saturated` (a stream cut short with no error record included); or Ollama
-  answered with a 5xx; or a gated request's final record (§2.5) has a top-level `error` key,
+  answered with a 5xx; or the response's final record (§2.5) has a top-level `error` key,
   which is how Ollama reports a failure inside a 200 stream.
 - `ok`: not `failed`, sent to Ollama, and answered in full with a status that isn't `4xx`.
 - Anything else is not counted: every deliberate refusal whatever its status (429, the offline,
@@ -170,7 +170,8 @@ connections: on the status client a metrics read could hold both, and a status r
 report Ollama unreachable. No `before_ps` is passed, so a metrics read never touches the
 hand-over light. `ollama_reachable` comes from the version read. A failed or unreadable
 `/api/ps` leaves every residency series out. `loaded_models` checks only that each
-entry is an object, so an entry without a non-empty string `name` is skipped, and a size or
+entry is an object, so an entry without a non-empty string `name` gets no series (it is counted in
+`model_residents_unlabelled`), and a size or
 context length that isn't a non-negative integer (a boolean is not one) is left out.
 
 **Capacity.** A task of its own calls `CapacitySampler.get()` every 15 s, so a slow probe never
@@ -213,9 +214,10 @@ So an invented name creates no series, and neither does a request Ollama answers
 
 ### 2.5 `usage.py`: counts from Ollama's final record
 
-The relay stays byte for byte (REQ-7). For a gated inference route with a 2xx, no
+The relay stays byte for byte (REQ-7). For any `gated` or `ungated` route with a 2xx, no
 `Content-Encoding`, and a JSON, NDJSON or event-stream content type, a `Tail` is fed a copy of
-each chunk sent. It keeps only the last two non-empty lines, each at most 4 MiB. Ollama writes
+each chunk sent. The error check below reads it on all of them (a pull or a create reports a
+failure this way); token and load counts are read on gated inference routes only. It keeps only the last two non-empty lines, each at most 4 MiB. Ollama writes
 a whole JSON answer as one line and a stream as one record per line, so this holds the final
 record in every case. A longer line is dropped, and counts nothing.
 
@@ -299,8 +301,9 @@ The interval is REQ-67's 15 s and is not a setting.
 
 In the same PR as this TD: REQ-67 allows the bounded `model` label and bans clients and keys,
 records the approved per-service baseline and the later slices' families, adds the latency,
-failure, per-model and residency families, `unclassified` and `none`, and states the
-non-gated cases above. ADR-001 T12 no longer says the file has no model names: anyone who can
+result, per-model and residency families, `unclassified` and `none`, and states the
+non-gated cases above. REQ-67 drops the startup check of the metrics mount, which REQ-53 (a node) and
+REQ-59 (the gateway) take over, and ADR-001's S5, S6 and S10 rows carry it. ADR-001 T12 no longer says the file has no model names: anyone who can
 reach the host exporter sees which models the node runs and how much.
 
 ## 6. Tests to write
@@ -319,9 +322,9 @@ reach the host exporter sees which models the node runs and how much.
 | MN1 | unset: no file; a relative path exits 2 | 67 |
 | MN2 | each admission case of §2.3 counts once, with one `result`; a `num_ctx` refusal changes only `refused` | 67 |
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
-| MN4 | a gated request refused for auth before the proxy counts once in `model_requests_total` as `other`, and a forwarded one once; an ungated request never does; `requests_total` counts health and status, and every refusal before `classify` (the missing `raw_path` included) as `unclassified`; a failed response-start write is `none` and a sent Starlette 500 is `5xx`, with the log lines unchanged; both request counters use the same `status` values | 67, 22 |
+| MN4 | `requests_total` counts health and status, and every refusal before `classify` (the missing `raw_path` included) as `unclassified`; a failed response-start write is `none` and a sent Starlette 500 is `5xx`, with the log lines unchanged; both request counters use the same `status` values | 67, 22 |
 | MN5 | the set of codes in `metrics.py` equals the codes marked `sidecar` or `both` in ADR-001 §5.4; `errors_total` counts a reply and an in-stream record, and not Ollama's own error | 67 |
-| MN6 | invented, differently cased, 404 and over-256 names: `other`, or one series; a registry-qualified name never puts its host in the file, from a response or from `/api/ps` | 67 |
+| MN6 | invented, differently cased, 404 and over-256 names: `other`, or one series; a registry-qualified name never puts its host in the file, from a response or from `/api/ps`; a gated request refused for auth before the proxy counts once in `model_requests_total` as `other`, a forwarded one once, and an ungated request never | 67 |
 | MN7 | counts read from native and `/v1`, streamed and not; a count written inside model text or tool arguments is not taken, the real count present or absent; the client's bytes are unchanged | 67, 7 |
 | MN8 | a `load_duration` of exactly 500,000,000 ns counts and 499,999,999 doesn't; an explicit load counts for a model not listed by the last read and not for a listed one, with no histogram observation; an aborted stream adds no tokens | 67 |
 | MN9 | latency and first byte: forwarded requests only, a failed connect included and a pool timeout not; a cold start shows in first byte; a cold model's first request has one label in every family | 67 |
@@ -330,7 +333,7 @@ reach the host exporter sees which models the node runs and how much.
 | MN12 | a failed write then a good one succeeds; an exception in the snapshot leaves the other tasks running; a hung file call doesn't hang shutdown, and no `up 0` is written beside it | 67 |
 | MN13 | PPE, `promtool test rules`: one node failing every request it takes on fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429 or an offline 503, and when every failure is an Ollama 5xx; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
 | MN14 | with the known set full, two different models loaded at once each get their own residency, bytes and context series; two entries whose names differ only in host, and a name with no safe label, get none of the four and are counted in `model_residents_unlabelled` | 67 |
-| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record and an Ollama 4xx followed by a transport error are `failed`; a full 2xx is `ok`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in neither | 67 |
+| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`; a full 2xx is `ok`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in neither | 67 |
 
 ### 6.1 Alert rules
 
