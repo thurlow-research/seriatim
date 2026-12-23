@@ -1,4 +1,4 @@
-"""Where CI's jobs run (SPEC §7.9): Linux jobs on the single-use VMs the variable names."""
+"""Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
 
 import importlib.util
 from pathlib import Path
@@ -13,10 +13,12 @@ assert _SPEC is not None and _SPEC.loader is not None
 mutation = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
-VM = "${{ vars.ENGSYS_VM_LABEL || 'ubuntu-latest' }}"
-MATRIX = (
-    "${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL || 'ubuntu-latest') || matrix.os }}"
+ROUTE = (
+    "vars.ENGSYS_VM_LABEL && fromJSON(format("
+    """'{{"group":"engsys-vm","labels":"{0}"}}', vars.ENGSYS_VM_LABEL)) || 'ubuntu-latest'"""
 )
+VM = "${{ " + ROUTE + " }}"
+MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
 ELSEWHERE = {"release.yml", "deploy.yml"}
@@ -33,6 +35,7 @@ ROUTED = [
     for path in sorted(WORKFLOWS.glob("*.yml"))
     if path.name not in ELSEWHERE
     for job in jobs(path.name)
+    if (path.name, job) != ("ci.yml", "ppe")  # hosted: no run of it has passed on a VM
 ]
 
 
@@ -42,6 +45,10 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
     systems = job.get("strategy", {}).get("matrix", {}).get("os")
     assert job["runs-on"] == (MATRIX if systems else VM)
     assert 0 < job["timeout-minutes"] < 350  # a VM lives 360 minutes, waiting included
+
+
+def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
+    assert jobs("ci.yml")["ppe"]["runs-on"] == "ubuntu-latest"
 
 
 def test_release_jobs_stay_on_github_hosted_runners() -> None:
@@ -54,7 +61,6 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
         ("ci.yml", "test", {"shellcheck"}),
         ("ci.yml", "coverage", {"shellcheck"}),
         ("ci.yml", "test-quality-types", {"shellcheck"}),
-        ("ci.yml", "ppe", {"zstd"}),
         ("ci.yml", "td-test-ids", {"gh"}),
         ("ppe-mirror.yml", "mirror", {"skopeo"}),
     ],
@@ -69,10 +75,10 @@ def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
     assert packages <= set(step["run"].split())
 
 
-@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "ppe"])
+@pytest.mark.parametrize("name", ["coverage", "test-quality-types"])
 def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
     first, compose = jobs("ci.yml")[name]["steps"][:2]
-    reference = jobs("ci.yml")["ppe"]["steps"][1]
+    reference = jobs("ci.yml")["test"]["steps"][1]
     assert compose["if"] == first["if"]
     assert compose["run"] == reference["run"]
 
