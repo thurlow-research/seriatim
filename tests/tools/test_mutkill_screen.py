@@ -1,0 +1,136 @@
+"""Tests for the kill-test screen of the mutkill experiment (#335; experiments/mutkill)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(name: str, path: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+screen = load("mutkill_screen", "experiments/mutkill/screen.py")
+quality = load("mutkill_quality", "tools/ci/test_quality.py")
+
+MODULE = "pkg.mod"
+SOURCE = """\
+import os
+LIMIT = 3
+LEFT, RIGHT = 1, 2
+TABLE: dict[str, int] = {}
+if os.name == "nt":
+    SEP = ";"
+else:
+    SEP = ":"
+try:
+    import extra
+except ImportError:
+    extra = None
+
+def work():
+    global counter
+    counter = 1
+    local = 2
+
+class Thing:
+    attr = 1
+"""
+
+
+def test_module_globals_are_the_names_the_module_assigns() -> None:
+    expected = {"LIMIT", "LEFT", "RIGHT", "TABLE", "SEP", "extra", "counter"}
+    assert screen.module_globals(SOURCE) == expected
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'os.environ.get("MUTANT_UNDER_TEST")',
+        "import mutmut",
+        'open("mutants/x.py")',
+        'Path("mutants")',
+        'glob("*.meta")',
+        "# reads mutmut state",
+    ],
+)
+def test_mutation_internals_are_flagged(line: str) -> None:
+    assert screen.internals(f"x = 1\n{line}\n") == [(2, "G1")]
+
+
+@pytest.mark.parametrize(
+    "line", ["obj.metadata = 1", "# kills the mutants", 'name = "two mutants"']
+)
+def test_ordinary_text_is_not_mutation_internals(line: str) -> None:
+    assert screen.internals(f"{line}\n") == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from pkg import mod\nmod.LIMIT = 9",
+        "from pkg import mod as m\nm.LIMIT += 1",
+        "import pkg.mod\npkg.mod.LIMIT = 9",
+        "import pkg.mod as m\ndel m.LIMIT",
+        "from pkg import mod\nfor mod.LIMIT in range(2): pass",
+        "from pkg import mod\nmod.LIMIT, x = 1, 2",
+        'from pkg import mod\nsetattr(mod, "LIMIT", 9)',
+        'from pkg import mod\nmonkeypatch.setattr(mod, "SEP", "|")',
+        '\nmonkeypatch.setattr("pkg.mod.LIMIT", 9)',
+        'from pkg import mod\nmonkeypatch.delattr(mod, "LIMIT")',
+        '\npatch("pkg.mod.TABLE", {})',
+        'from pkg import mod\npatch.object(mod, "LIMIT", 9)',
+        "from pkg import mod\npatch.multiple(mod, LIMIT=9)",
+        'from pkg import mod\nmod.__dict__["LIMIT"] = 9',
+        'from pkg import mod\nvars(mod)["LIMIT"] = 9',
+        'from pkg import mod\nmonkeypatch.setitem(mod.__dict__, "LIMIT", 9)',
+        'from pkg import mod\npatch.dict(vars(mod), {"LIMIT": 9})',
+    ],
+)
+def test_rebinding_a_module_global_is_flagged(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == [(2, "G2")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from pkg import mod\nx = mod.LIMIT",
+        'from pkg import mod\nmonkeypatch.setattr(mod, "work", fake)',
+        'from pkg import mod\nmonkeypatch.setattr(mod.os, "name", "nt")',
+        '\npatch("pkg.other.LIMIT", 9)',
+        "from pkg import other as mod\nmod.LIMIT = 9",
+        "from pkg import mod\nmod.TABLE['a'] = 1",
+        'from pkg import mod\nmonkeypatch.setitem(mod.TABLE, "a", 1)',
+        "from pkg import mod\nmod.Thing.attr = 2",
+        "mod = object()\nmod.LIMIT = 9",
+    ],
+)
+def test_other_writes_are_allowed(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == []
+
+
+def test_screen_joins_its_own_rules_with_the_quality_screen() -> None:
+    test = """\
+from pkg import mod
+
+def test_it():
+    mod.LIMIT = 9  # quality-ok: a model may not waive a rule #335
+    monkeypatch.setattr(mod, "_hidden", 1)  # quality-ok: nor this one #335
+    import mutmut
+"""
+    found = screen.screen(test, MODULE, SOURCE, quality.scan)
+    assert found == [(4, "G2"), (5, "P1"), (6, "G1")]
+
+
+def test_screen_refuses_an_unparseable_file() -> None:
+    with pytest.raises(SyntaxError):
+        screen.screen("def broken(:\n", MODULE, SOURCE, quality.scan)
