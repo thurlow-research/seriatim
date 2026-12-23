@@ -90,7 +90,8 @@ every test in the file passes, none skipped or xfailed. Nothing else is a kill:
 - a run whose messages are incomplete or inconsistent, with none of the three causes above, is
   recorded as `unobserved` and uses the attempt;
 - a run with complete messages in which pytest exits 2, 3 or 4 (interrupted, internal error, usage
-  error) and that is not a `test_error` is recorded as `pytest_error` and uses the attempt.
+  error) and that is not a `test_error` is recorded as `pytest_error` and uses the attempt. A run
+  that fits more than one of these three is the first of `test_error`, `pytest_error`, `no_tests`.
 
 A crash or a lost host also cuts the messages short, so the order decides: `infra`, then `timeout`,
 then `crash`, then `unobserved`, and only a run with none of these is read for pytest's outcomes.

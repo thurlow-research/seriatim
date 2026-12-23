@@ -418,3 +418,18 @@ def test_an_unreadable_name_is_left_alone_when_nothing_is_protected(body: str) -
 def test_one_word_in_a_literal_over_lines_is_one_finding_at_its_line() -> None:
     assert screen.internals('x = """\nmutmut\n"""\n') == [(2, "G1")]
     assert screen.internals('x = (\n    "mut"\n    "mut"\n)\n') == [(2, "G1")]
+    assert screen.internals('x = (\n    "a"\n    + "b.meta"\n)\n') == [(3, "G1")]
+
+
+@pytest.mark.parametrize(
+    "library",
+    [
+        "try:\n    import math as adapter\nexcept ImportError:\n    adapter = None\n",
+        "if X:\n    import math as adapter\nelse:\n    adapter = None\n",
+    ],
+)
+def test_a_reexported_name_that_may_be_a_module_is_left_to_the_harness(library: str) -> None:
+    found = screen.module_globals(
+        "from pkg.base import adapter\n", "app", {"pkg.base": library}.get
+    )
+    assert found == set()

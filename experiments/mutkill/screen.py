@@ -74,6 +74,11 @@ def _formatted(node: ast.AST) -> str | None:
     return _joined(node)
 
 
+def _names_internals(node: ast.AST) -> bool:
+    value = _joined(node) if isinstance(node, ast.expr) else None
+    return value is not None and bool(INTERNALS_VALUE_RE.search(value))
+
+
 def internals(source: str) -> list[Finding]:
     """G1. The text is searched, comments included, and so is the value of every literal."""
     written = {n for n, text in enumerate(source.split("\n"), 1) if INTERNALS_TEXT_RE.search(text)}
@@ -83,10 +88,10 @@ def internals(source: str) -> list[Finding]:
         if token.type == tokenize.COMMENT and META_COMMENT_RE.search(token.string):
             lines.add(token.start[0])
     for node in ast.walk(tree):
-        if not isinstance(node, ast.expr):
-            continue
-        value = _joined(node)
-        if value is not None and INTERNALS_VALUE_RE.search(value):
+        if _names_internals(node) and not any(
+            _names_internals(n) for n in ast.walk(node) if n is not node
+        ):  # the innermost expression only
+            assert isinstance(node, ast.expr)
             # A literal over several lines is reported where the text search found the word.
             if written.isdisjoint(range(node.lineno, (node.end_lineno or node.lineno) + 1)):
                 lines.add(node.lineno)
@@ -151,28 +156,31 @@ def _source(name: str, source_of: SourceOf) -> str | None:
 def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -> bool:
     """Is `from base import name` data, not a function, class or module?
 
-    What `base` itself binds wins over a submodule of the same name. When neither can be read, an
-    all-capitals name is data.
+    What `base` itself binds wins over a submodule of the same name. A lower-case name that any
+    binding makes code may be code, whatever the order. When neither can be read, an all-capitals
+    name is data.
     """
     if source_of is None or depth > 5:
         return name.isupper()
-    source = _source(base, source_of)
-    for node in _top_level(ast.parse(source or "")):
+    found: list[bool] = []  # one answer for each binding of `name`
+    for node in _top_level(ast.parse(_source(base, source_of) or "")):
         if isinstance(node, _DEFS) and node.name == name:
-            return False
+            found.append(False)
         if isinstance(node, ast.Import):
             if any((a.asname or a.name.split(".")[0]) == name for a in node.names):
-                return False
+                found.append(False)
         if isinstance(node, ast.ImportFrom):
             for a in node.names:
                 if (a.asname or a.name) == name:
                     origin = _base(node, base, source_of)
                     if (origin, a.name) != (base, name):  # `from . import sub` is the submodule
-                        return _is_data(origin, a.name, source_of, depth + 1)
+                        found.append(_is_data(origin, a.name, source_of, depth + 1))
         for target, value in _assignments(node):
             if isinstance(target, ast.Name) and target.id == name:
                 # `run = _inst.run` may be a function, so only a written-out value is data.
-                return name.isupper() or isinstance(value, _LITERALS)
+                found.append(name.isupper() or isinstance(value, _LITERALS))
+    if found:
+        return found[0] if name.isupper() else all(found)
     if _source(f"{base}.{name}", source_of) is not None:
         return False
     return name.isupper()
