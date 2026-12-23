@@ -261,13 +261,9 @@ def test_an_assigned_library_callable_is_not_data() -> None:
 
 
 def test_a_package_resolves_its_relative_imports_from_itself() -> None:
-    library = {
-        "pkg": "from .deep import table\n",
-        "pkg.__init__": "from .deep import table\n",
-        "pkg.deep": "table = {}\n",
-    }
+    library = {"pkg.__init__": "from .deep import table\n", "pkg.deep": "table = {}\n"}
     assert screen.module_globals("from pkg import table\n", "app", library.get) == {"table"}
-    assert screen.module_globals(library["pkg"], "pkg", library.get) == {"table"}
+    assert screen.module_globals(library["pkg.__init__"], "pkg", library.get) == {"table"}
 
 
 @pytest.mark.parametrize(
@@ -281,3 +277,92 @@ def test_a_package_resolves_its_relative_imports_from_itself() -> None:
 )
 def test_other_spellings_of_a_rebinding_are_flagged(body: str) -> None:
     assert [rule for _, rule in screen.rebinds(body, MODULE, SOURCE)] == ["G2"]
+
+
+def test_a_packages_own_binding_wins_over_a_submodule_of_the_same_name() -> None:
+    library = {
+        "lib.__init__": "settings = {}\nfrom . import other\n",
+        "lib.settings": "",
+        "lib.other": "",
+        "lib.SUB.__init__": "",
+    }
+    source = "from lib import settings, other, SUB\n"
+    assert screen.module_globals(source, "app", library.get) == {"settings"}
+
+
+def test_unpacked_data_and_names_bound_by_a_default_are_globals() -> None:
+    library = {"two": "left, right = 1, 2\ndef work(x=(seed := 1)): ...\n"}
+    assert screen.module_globals("from two import left, seed\n", "app", library.get) == {
+        "left",
+        "seed",
+    }
+    source = (
+        "def work(x=(seed := 1), *, y=(other := 2)): ...\n"
+        "@(deco := str)\nclass C((b := int)): ...\n"
+    )
+    assert screen.module_globals(source) == {"seed", "other", "deco", "b"}
+
+
+@pytest.mark.parametrize("value", ["lambda x: x", "math.sin", "work"])
+def test_patching_a_function_valued_assignment_is_allowed(value: str) -> None:
+    source = f"import math\ndef work(): ...\nrun = {value}\n"
+    body = 'from pkg import mod\npatch.object(mod, "run", fake)'
+    assert screen.rebinds(body, MODULE, source) == []
+
+
+def test_a_comment_that_names_a_metadata_file_is_flagged() -> None:
+    assert screen.internals("# This is the mutation .meta file\n") == [(1, "G1")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'from pkg import mod\nfactory.object(mod, "LIMIT", fake)',
+        "from pkg import mod\nfactory.dict(vars(mod))",
+        "from pkg import mod\nfactory.multiple(mod, LIMIT=9)",
+    ],
+)
+def test_another_objects_method_is_not_the_patch_api(body: str) -> None:
+    assert screen.rebinds(body, MODULE, SOURCE) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'from pkg import mod\nmocker.patch.object(mod, "LIMIT", 9)',
+        'from unittest.mock import patch as p\nfrom pkg import mod\np.object(mod, "LIMIT", 9)',
+    ],
+)
+def test_the_patch_api_is_known_by_its_receiver(body: str) -> None:
+    assert [rule for _, rule in screen.rebinds(body, MODULE, SOURCE)] == ["G2"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[a, b] = [1, 2]",
+        "(a, b), c = (1, 2), 3",
+        "a, *b = 1, 2, 3",
+        "*b, a = 1, 2, 3",
+        "for a, b in ((1, 2),): pass",
+    ],
+)
+def test_every_unpacked_data_import_is_a_global(line: str) -> None:
+    library = {"two": f"{line}\n"}
+    found = screen.module_globals("from two import a, b\n", "app", library.get)
+    assert found == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["*rest, run = 1, 2, work", "a, *b, run = work, 1, 2, work", "(run := lambda: 0)"],
+)
+def test_a_function_after_a_star_or_a_walrus_may_be_patched(line: str) -> None:
+    source = f"def work(): ...\n{line}\n"
+    body = 'from pkg import mod\nmonkeypatch.setattr(mod, "run", fake)'
+    assert screen.rebinds(body, MODULE, source) == []
+
+
+def test_an_alias_of_a_patch_receiver_is_known() -> None:
+    body = 'from pkg import mod\np = mocker.patch\np.object(mod, "LIMIT", 9)'
+    assert screen.rebinds(body, MODULE, SOURCE) == [(3, "G2")]

@@ -18,8 +18,8 @@ model alone, and which frontier model (Terra, Hydrogen or Sonnet) is the best la
    the sample is drawn. Mutants are taken in the seeded order, and each is judged **before any model
    call**: an equivalent one, or one that only touches messages (as `tools/ci/survivors.py`
    classifies it), is set aside with a written reason, and the next one takes its place. After the
-   first call a mutant leaves the sample only on a written proof of equivalence, and then it leaves
-   every arm alike.
+   first call a mutant leaves the sample only on a written proof of equivalence, or out of the
+   comparisons as `incomplete` (below), and then it leaves every arm alike.
 2. **Local cascade.** `gpt-oss:20b`, then `gpt-oss:120b`, then `qwen3-coder`, on the Mac node, up to
    3 attempts each. Each step sees only the mutants still alive, with the prompt context the
    2026-12-15/16 round used.
@@ -73,27 +73,68 @@ every test in the file passes, none skipped or xfailed. Nothing else is a kill:
 
 - a collection, import, fixture setup or teardown error, or a mix of one with a failure, is
   recorded as `test_error` and uses the attempt;
+- a file from which pytest collects no test (exit 5), or whose tests none reach their call phase
+  and that is not a `test_error`, is recorded as `no_tests` and uses the attempt;
+- a run in which the test's process hits a memory or process limit, crashes, or exits early is
+  recorded as `crash` and uses the attempt;
 - a run that reaches the harness's time limit is recorded as `timeout` and uses the attempt, on the
   mutant too (a test can put its own deadline on a hang and fail in its call phase);
-- a failure of the runner itself (pytest exit 2, 3 or 4 that the test file did not cause, no disk,
-  a killed process) is recorded as `infra`, and the run is repeated without using an attempt.
+- a failure that the supervisor can lay to itself or the host (no disk, a sandbox that did not
+  start, a process killed from outside the test's limits) is recorded as `infra`, and the run is repeated without using an attempt, at
+  most 3 times. If the fourth run fails the same way or another `infra` way, the mutant is
+  `incomplete`. The same limit holds for a model call that fails in transport.
+
+An incomplete mutant leaves the primary comparison and the solo comparison for every arm alike, and
+the report lists it with its cause. If more than 6 of the sample are incomplete, no winner is
+declared.
+
+### Where a generated test runs
+
+A generated test is untrusted code. Every run of it, the mypy run included, is inside a sandbox the
+harness builds, separate from the harness's own process:
+
+- only the environment variables the harness sets, `CI=true` among them: no token, key or login,
+  and no home directory;
+- a file system that is read-only apart from one scratch directory for that run, and that holds no
+  harness state, result file or other run's files, and the recorder's code only read-only;
+- no network beyond its own loopback, and no process outside the sandbox visible to it;
+- a time limit and limits on memory and processes.
+
+The harness's supervisor stays outside. It alone writes the results. It reads the exit status
+itself, and receives the per-test outcomes and binding checks over a pipe as they happen. A run
+whose messages are missing, repeated, out of order or at odds with the exit status is `unobserved`.
+The recorder shares the test's process, so a test could try to forge its messages: every accepted
+test file is read before it counts, and one that reaches for the recorder, pytest's hooks, the
+monitoring API or the pipe is invalid. A harness that cannot build the sandbox runs nothing.
 
 ### Bindings while the test runs
 
 Static matching cannot find every way to rebind a name, so the harness checks the bindings too.
 **Protected** names are those the imported module binds to anything but a function, class or module,
 and those a `global` statement names. The harness records the object each one is bound to, and with
-`sys.monitoring` compares them after every line, call, return, yield and resume. A change is
+`sys.monitoring` compares them at every bytecode instruction (`INSTRUCTION`), and at every start,
+resume, return, yield, unwind, throw, raise, handled exception, and return or raise of a native
+call, in every thread. A change made and undone inside one native call that runs no Python code is
+not seen; no code could have seen it either. A change is
 attributed to the code that ran since the last check. If that code is not the module's own, the
 kill is rejected, however the write was made (attribute, `__dict__`, `vars`, `globals` or an alias
 of one), and even if the old value is put back later. Running the module's body again is a
 rebinding too: a kill is rejected if the module is reloaded, or imported a second time after
 its `sys.modules` entry is dropped.
 
+Monitoring fails closed. If a callback raises, or at the end of the run the harness's tool
+registration, callbacks or events are not as it set them, the run is recorded as `unobserved`, is
+not a kill, and uses the attempt.
+
+Two things the recorder cannot see are left to the reading of accepted files, and either makes the
+file invalid: monitoring switched off and back on within the run, and the module under test loaded
+or run in a child process or another interpreter.
+
 The harness is not accepted until its tests show each of these rejected: a write through a namespace
 alias (`d = vars(mod); d["LIMIT"] = 9`), a write to imported data (`capture.BLANKS`), a write by a
 test's fake while the module's code is calling it, a write that is undone before the test ends, a
-reload and a second import.
+reload and a second import, a write undone within one statement, a write on a path that leaves by
+an exception, and a test that switches the monitoring off and leaves it off.
 They also show that the module's own `global` writes are accepted.
 
 The screen runs before scoring. It takes no `# quality-ok` marker and no baseline.
@@ -109,6 +150,16 @@ an innocent docstring can match.
 A seeded random 15 accepted kills, each classified sound, weak, contrived or invalid. An invalid
 kill is removed. Before the decision, every other kill with the same flaw is found and removed, in
 every arm alike. Weak and contrived kills still count, and the report shows them per arm.
+
+A mutant whose kill is removed is alive again, and **its run resumes** before the decision: the
+step that made the kill goes on with its remaining attempts (the removed one stays spent), then
+every later local step and every frontier arm that has not seen the mutant runs under the same
+rules. The solo arm resumes in the same way if its own kill was removed. Where the solo arm has
+already run Sonnet on the mutant, that run is Sonnet's frontier step. The first retry after a
+removed kill is told only: "The hand check removed this kill:", followed by the flaw's one-line
+description, the same words for every arm. Every kill from a resumed
+run is hand-checked too, and this repeats until a round removes nothing. Every call and token,
+removed attempts included, is charged to the arm that spent it.
 
 ## Recorded per step
 
@@ -138,8 +189,9 @@ hand-check table and the decision.
 - "Constant or global" means a name that the module binds by assignment at its top level or imports
   as data, or that a `global` statement names. Patching a function, a class or an imported module is
   allowed. Where the screen cannot read what an import names, it treats an all-capitals name as data;
-  the harness goes by the object's type.
-- G1 reads literals, comments included. A mutation-internals name that is computed while the test
+  the harness goes by the object's type. A name in lower case assigned a lambda, a name or an
+  attribute may be a function, so the screen leaves it to the harness too.
+- G1 reads literals and comments. A mutation-internals name that is computed while the test
   runs is left to the hand check.
 - A new test has no changed lines of code to quote, so W1 flags every `match=`.
 

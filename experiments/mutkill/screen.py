@@ -18,7 +18,9 @@ only text that is written out: a name computed at run time (a variable, `join`, 
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 from collections.abc import Callable, Iterator
 
 Finding = tuple[int, str]
@@ -26,6 +28,7 @@ Aliases = dict[str, set[str]]
 SourceOf = Callable[[str], "str | None"]
 
 INTERNALS_TEXT_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|\bmutants[/\\]")
+META_COMMENT_RE = re.compile(r"\.meta\b")
 INTERNALS_VALUE_RE = re.compile(r"MUTANT_UNDER_TEST|mutmut|(^|[/\\])mutants([/\\]|$)|\.meta\b")
 _IMPORTERS = ("importlib.import_module", "__import__")
 _MUTATORS = ("update", "__setitem__", "__delitem__", "pop", "setdefault", "clear", "popitem")
@@ -72,7 +75,11 @@ def _formatted(node: ast.AST) -> str | None:
 def internals(source: str) -> list[Finding]:
     """G1. The text is searched, comments included, and so is the value of every literal."""
     lines = {n for n, text in enumerate(source.split("\n"), 1) if INTERNALS_TEXT_RE.search(text)}
-    for node in ast.walk(ast.parse(source)):
+    tree = ast.parse(source)
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT and META_COMMENT_RE.search(token.string):
+            lines.add(token.start[0])
+    for node in ast.walk(tree):
         if not isinstance(node, ast.expr):
             continue
         value = _joined(node)
@@ -82,18 +89,31 @@ def internals(source: str) -> list[Finding]:
 
 
 def _top_level(tree: ast.Module) -> Iterator[ast.AST]:
-    """Nodes that run in module scope. A def or class is yielded, but not its body."""
+    """Nodes that run in module scope. A def or class is yielded without its body, but with the
+    defaults, decorators and bases that run where it is defined."""
     todo: list[ast.AST] = list(tree.body)
     while todo:
         node = todo.pop()
         yield node
         if isinstance(node, (*_DEFS, ast.Lambda)):
+            todo.extend(_enclosing(node))
             continue
         if isinstance(node, ast.comprehension):
             # The target is local to the comprehension; a walrus elsewhere in it is not.
             todo.extend([node.iter, *node.ifs])
             continue
         todo.extend(ast.iter_child_nodes(node))
+
+
+def _enclosing(node: ast.AST) -> list[ast.expr]:
+    """The parts of a def, class or lambda that run in the scope around it."""
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *(k.value for k in node.keywords)]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return []
+    decorators = [] if isinstance(node, ast.Lambda) else node.decorator_list
+    defaults = [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+    return [*decorators, *defaults]
 
 
 def _bound_names(node: ast.AST) -> list[str]:
@@ -117,19 +137,22 @@ def _base(node: ast.ImportFrom, module: str, source_of: SourceOf | None) -> str:
     return ".".join([*parts, node.module] if node.module else parts)
 
 
+def _source(name: str, source_of: SourceOf) -> str | None:
+    """A module's source; a package answers under `<package>.__init__`."""
+    source = source_of(f"{name}.__init__")
+    return source_of(name) if source is None else source
+
+
 def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -> bool:
     """Is `from base import name` data, not a function, class or module?
 
-    When the source can't be read, an all-capitals name is data.
+    What `base` itself binds wins over a submodule of the same name. When neither can be read, an
+    all-capitals name is data.
     """
     if source_of is None or depth > 5:
         return name.isupper()
-    if source_of(f"{base}.{name}") is not None:
-        return False
-    source = source_of(base)
-    if source is None:
-        return name.isupper()
-    for node in _top_level(ast.parse(source)):
+    source = _source(base, source_of)
+    for node in _top_level(ast.parse(source or "")):
         if isinstance(node, _DEFS) and node.name == name:
             return False
         if isinstance(node, ast.Import):
@@ -139,13 +162,30 @@ def _is_data(base: str, name: str, source_of: SourceOf | None, depth: int = 0) -
             for a in node.names:
                 if (a.asname or a.name) == name:
                     origin = _base(node, base, source_of)
-                    return _is_data(origin, a.name, source_of, depth + 1)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                    if (origin, a.name) != (base, name):  # `from . import sub` is the submodule
+                        return _is_data(origin, a.name, source_of, depth + 1)
+        for target, value in _assignments(node):
+            if isinstance(target, ast.Name) and target.id == name:
                 # `run = _inst.run` may be a function, so only a written-out value is data.
-                return name.isupper() or isinstance(node.value, _LITERALS)
+                return name.isupper() or isinstance(value, _LITERALS)
+    if _source(f"{base}.{name}", source_of) is not None:
+        return False
     return name.isupper()
+
+
+def _maybe_callables(node: ast.AST) -> set[int]:
+    """Targets of `run = lambda: 0` or `run = math.sin`, which the harness judges instead."""
+    if isinstance(node, ast.NamedExpr):  # only a lambda is clearly a function here
+        return {id(node.target)} if isinstance(node.value, ast.Lambda) else set()
+    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return set()
+    return {
+        id(target)
+        for target, value in _assignments(node)
+        if isinstance(target, ast.Name)
+        and not target.id.isupper()
+        and isinstance(value, (ast.Lambda, ast.Name, ast.Attribute))
+    }
 
 
 def module_globals(
@@ -154,8 +194,11 @@ def module_globals(
     """Names the module binds as data at its top level, imports of data included, and `global`s."""
     tree = ast.parse(module_source)
     names: set[str] = set()
-    for node in _top_level(tree):
-        names.update(_bound_names(node))
+    skipped: set[int] = set()
+    for node in _top_level(tree):  # an assignment is yielded before its targets
+        skipped |= _maybe_callables(node)
+        if id(node) not in skipped:
+            names.update(_bound_names(node))
         if isinstance(node, ast.ImportFrom):
             base = _base(node, module, source_of)
             for a in node.names:
@@ -213,20 +256,48 @@ def _paths(node: ast.AST, al: Aliases) -> set[str]:
     return set()
 
 
+def _names(target: ast.expr) -> Iterator[ast.Name]:
+    """The plain names a target stores, however deeply it is unpacked."""
+    if isinstance(target, ast.Name):
+        yield target
+    elif isinstance(target, ast.Starred):
+        yield from _names(target.value)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _names(element)
+
+
+def _pairs(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
+    """(target, value) for each store. A part whose value can't be told gets the whole value."""
+    if isinstance(target, ast.Starred):
+        return [(name, value) for name in _names(target)]
+    if not isinstance(target, (ast.Tuple, ast.List)):
+        return [(target, value)]
+    targets = target.elts
+    values = value.elts if isinstance(value, (ast.Tuple, ast.List)) else []
+    if not values or any(isinstance(v, ast.Starred) for v in values):
+        return [(name, value) for name in _names(target)]
+    stars = [i for i, t in enumerate(targets) if isinstance(t, ast.Starred)]
+    head = stars[0] if stars else len(targets)
+    tail = len(targets) - head - 1 if stars else 0
+    pairs = [p for t, v in zip(targets[:head], values, strict=False) for p in _pairs(t, v)]
+    if stars:
+        pairs += [(name, value) for name in _names(targets[head])]
+    if tail:
+        for t, v in zip(targets[-tail:], values[-tail:], strict=False):
+            pairs += _pairs(t, v)
+    return pairs
+
+
 def _assignments(node: ast.AST) -> list[tuple[ast.expr, ast.expr]]:
-    """(target, value) for each assignment this node makes, unpacked tuples included."""
+    """(target, value) for each assignment this node makes, loops and unpacking included."""
     if isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
         return [(node.target, node.value)] if node.value is not None else []
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return [(name, node.iter) for name in _names(node.target)]
     if not isinstance(node, ast.Assign):
         return []
-    pairs: list[tuple[ast.expr, ast.expr]] = []
-    for target in node.targets:
-        value = node.value
-        if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
-            pairs.extend(zip(target.elts, value.elts, strict=False))
-        else:
-            pairs.append((target, value))
-    return pairs
+    return [pair for target in node.targets for pair in _pairs(target, node.value)]
 
 
 def _aliases(tree: ast.Module) -> Aliases:
@@ -257,6 +328,7 @@ class _Module:
     ) -> None:
         self.module, self.names, self.defs, self.al = module, names, defs, al
         self.targets = {f"{module}.{n}" for n in names}
+        self.patches = {"patch"}
 
     def is_module(self, node: ast.AST) -> bool:
         return self.module in _paths(node, self.al)
@@ -298,6 +370,11 @@ class _Module:
             keys |= {k for k in found if k is not None}
         return unknown or bool(self.names & keys)
 
+    def is_patch(self, node: ast.AST) -> bool:
+        """`patch` or `mocker.patch`: the receiver of `.object`, `.dict` and `.multiple`."""
+        name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+        return name in self.patches or any(p.endswith("mock.patch") for p in _paths(node, self.al))
+
     def rebound_by(self, call: ast.Call) -> bool:
         func = call.func
         attr = func.attr if isinstance(func, ast.Attribute) else ""
@@ -321,14 +398,15 @@ class _Module:
             return self.is_module(first)  # a reload rebinds every global
         if fn in ("setattr", "delattr", "patch") and _joined(first) in self.targets:
             return True
-        if fn in ("setattr", "delattr", "object"):
+        of_patch = isinstance(func, ast.Attribute) and self.is_patch(func.value)
+        if fn in ("setattr", "delattr") or (fn == "object" and of_patch):
             return self.is_module(first) and self.hits(second)
         if fn in ("setitem", "delitem"):
             key = second if second is not None else kw.get("key")
             return self.is_namespace(first) and self.hits(key)
-        if attr == "dict":
+        if attr == "dict" and of_patch:
             return self.is_namespace(first) or _joined(first) == f"{self.module}.__dict__"
-        if fn == "multiple":
+        if fn == "multiple" and of_patch:
             owner = self.is_module(first) or _joined(first) == self.module
             unknown = any(k.arg is None for k in call.keywords)
             return owner and (unknown or bool(self.names & kw.keys()))
@@ -343,6 +421,10 @@ def rebinds(
     defs = frozenset(n.name for n in _top_level(ast.parse(module_source)) if isinstance(n, _DEFS))
     names = module_globals(module_source, module, source_of)
     mod = _Module(module, names, defs, _aliases(tree))
+    for node in ast.walk(tree):  # `p = mocker.patch`
+        for target, value in _assignments(node):
+            if isinstance(target, ast.Name) and mod.is_patch(value):
+                mod.patches.add(target.id)
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
