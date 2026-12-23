@@ -54,8 +54,9 @@ main() {
         esac
     done
     if [ -n "$uv_archive" ] || [ -n "$uv_archive_sha256" ]; then
-        [ -n "$uv_archive" ] && [ -n "$uv_archive_sha256" ] ||
+        if [ -z "$uv_archive" ] || [ -z "$uv_archive_sha256" ]; then
             refuse "--uv-archive and --uv-sha256 go together; nothing was run."
+        fi
     fi
     if [ -n "$source_dir" ] && [ ! -d "$source_dir" ]; then
         refuse "--source is not a directory; nothing was run."
