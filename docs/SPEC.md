@@ -2018,7 +2018,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (`(OI)(CI)`). The sidecar sets no ACL itself.
     - **In a container,** the directory must be a bind mount of the host's collector
       directory, writable by the container's user. A named volume the exporter can't see is
-      a configuration error, and the startup check reports it.
+      a configuration error. A service can't tell this from inside its container, so no
+      startup check is made: the local-only check reports it for a node (REQ-53), and the
+      gateway's deployment refuses it for the gateway (S10).
     - **A failed write** is logged at `WARNING` at most once a minute, and never affects
       serving.
   - **What the file must not contain:** keys, key hashes, prompts, request bodies or
@@ -2080,8 +2082,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `unclassified` for a request refused before it was classified; `status` is the HTTP
       status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
       when there was none. `model_requests_total` uses the same values;
-    - `request_failures_total{kind}`: `gated` and `ungated` requests that failed in the
-      sidecar or between it and Ollama, for the error-rate alert;
+    - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
+      `ungated` request counted once as `failed` (a failure in the sidecar or between it and
+      Ollama, an Ollama 5xx, or an error inside an Ollama stream) or `ok`. Deliberate refusals,
+      4xx answers and clients that left are in neither;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
@@ -2113,8 +2117,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `model_load_seconds{model}` (a `load_duration` of 0.5 s or more; an explicit load,
       which reports none, is counted but not timed), and from `/api/ps`
       `model_resident{model}`, `model_resident_bytes{model}` (`size_vram`),
-      `model_size_bytes{model}` and `model_context_length{model}`. TD-slice-4d §2 gives the
-      exact cases.
+      `model_size_bytes{model}` and `model_context_length{model}`, with
+      `model_residents_unlabelled` counting the loaded models that no safe label tells apart.
+      TD-slice-4d §2 gives the exact cases.
   - **Gateway metrics** (prefix `seriatim_gw_`):
     - `up`, `build_info{version}`, `metrics_timestamp_seconds`;
     - **per node:** `node_healthy{node}` and `node_offline{node}`. Per-node series exist only
@@ -2133,8 +2138,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **per model:** `model_requests_total{node, model, outcome}`. A request rejected before
       routing is `model="other"`;
     - **with the feature that adds each:** the queue (#190): `queue_length`,
-      `queue_wait_seconds`, `queue_outcomes_total{outcome}`,
-      `affinity_dispatches_total{node, kind}` and `model_switches_total{node}`; routing
+      `queue_wait_seconds{model}`, `queue_outcomes_total{outcome}`,
+      `affinity_dispatches_total{node, kind, model}` and `model_switches_total{node, model}`
+      (the model switched to); routing
       (#189): `route_decisions_total{node, reason}` and `route_preflight_total`; the context
       warning (#194): `ctx_warnings_total{node}`.
   - **Counters reset** when the process restarts, as Prometheus expects.
@@ -2463,7 +2469,10 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
-  - the firewall has no rule for 11435.
+  - the firewall has no rule for 11435;
+  - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
+    directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
+    build this check.
 
   - **When it runs:** after install, after every model update by `update-models` (REQ-54),
     after every Ollama upgrade, and weekly (REQ-55).
