@@ -75,7 +75,7 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   exporter can see the directory (REQ-67's container case) can't be told from inside the
   sidecar; the local-only check does that for a node (REQ-53, built by S5 and S6), and the
   gateway's deployment for the gateway (S10). The sidecar makes no startup check of it.
-- **Shutdown.** After the lifespan's tasks are cancelled, one last write with `up 0`, waited
+- **Shutdown.** After the lifespan's tasks are cancelled, the waiting results are committed (§2.3, commit order) and then one last write with `up 0`, waited
   for at most `close_timeout_s`. If an earlier write is still running, the last one is
   skipped, so an old `up 1` can never replace a newer file.
 
@@ -108,21 +108,26 @@ the requests they are divided by. It is committed as below (commit order); the p
 the request's record what it needs (sent, Ollama's status, an in-stream error, a missing or
 uncheckable terminal record, and any parse still running).
 
-**Commit order.** A result is committed only when both the dispatcher's `finally` has run and
-every parse of that request (§2.5) has ended; whichever comes last commits, exactly once. The
-parses run as tasks outside the request's cancel scope, and the commit is a completion callback
-on them. Nothing awaits it: forwarding, the lease and cancellation go on as before. A parse
-still running at shutdown is lost with its count.
+**Commit order.** A result is committed exactly once, after the dispatcher's `finally` has run.
+If a failure has been seen by then, it is committed at once, since `failed` can't change back.
+Otherwise it waits until every parse of that request (§2.5) has ended, and whichever comes last
+commits. The parses run as tasks outside the request's cancel scope, and the commit is a
+completion callback on them. Nothing awaits it: forwarding, the lease and cancellation go on as
+before. At shutdown, before the writer takes its last snapshot, every result still waiting is
+committed from the evidence so far: `failed` if a failure was seen, else `unknown` if it would
+otherwise be `ok`, else not counted.
 
 - `failed`: the log outcome is `internal_error`, `upstream_unavailable`, `upstream_error`,
   `hold_exceeded` or `saturated` (a stream cut short with no error record included); or Ollama
   answered with a 5xx; or any record the relay received (§2.5) has a top-level `error` value
-  other than `null`, which is how Ollama reports a failure inside a 200 stream; or a 2xx answered in full lacks
-  the route's terminal record (§2.5).
+  other than `null`, which is how Ollama reports a failure inside a 200 stream, or is a
+  `response.failed` event on `/v1/responses`; or a 2xx answered in full lacks the route's
+  terminal record (§2.5).
 - A failure already seen stays: a client that leaves after the error record arrived, before
   the response ended, doesn't turn it into an excluded disconnect.
 - `unknown`: otherwise `ok`, but the route needs a terminal record (§2.5) that couldn't be
-  checked. It is in neither side of the alert.
+  checked, or the observer's budget (§2.5) dropped a line of the answer. It is in neither side
+  of the alert.
 - `ok`: not `failed`, sent to Ollama, answered in full with a status that isn't `4xx`, and,
   where the route needs a terminal record, that record read.
 - Anything else is not counted: every deliberate refusal whatever its status (429, the offline,
@@ -213,8 +218,10 @@ A client chooses the `model` string, so it can't be a label value as sent.
 
 **Two bounds, kept apart.** A label is at most **256 characters**. The **known** set, which
 the counters and histograms use, holds at most **256 distinct labels**. A label joins it only
-from Ollama: listed by `/api/ps`, or the model of a gated request that Ollama answered with a
-2xx in full. A label that isn't known is `model="other"`, and so is a request with no model,
+from Ollama: listed by `/api/ps`, or the model of a gated request whose evidence, when the
+  label is picked, makes its result `ok`: a 2xx in full, no failure seen, no parse still
+  running, and the terminal record read where the route needs one. A `failed` or `unknown`
+  request doesn't add its name. A label that isn't known is `model="other"`, and so is a request with no model,
 an ungated request and a route the sidecar never parses. Once the set is full, new labels are
 `other` in the counters and histograms.
 
@@ -237,7 +244,7 @@ The relay stays byte for byte (REQ-7). With metrics unset, none of this section 
 type, a `Tail` is fed a copy of each chunk as it arrives from Ollama, before it is sent on.
 The error and completion checks below read it on all of them (a pull or a create reports a
 failure this way); token and load counts are read on gated inference routes only. It keeps
-only the last two non-empty lines, each at most 4 MiB. Ollama writes a whole JSON answer as
+only the last two non-empty lines, each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
 one line and a stream as one record per line, so this holds the final record unless that line
 is longer than the cap. A longer line is dropped, and the `Tail` remembers it, so an earlier
 line is never read as the final record.
@@ -260,6 +267,15 @@ known. The request counts once in `model_usage_unobserved_total{model}` and adds
 the token or load families. Decided: report the gap rather than scan megabytes of JSON for
 four numbers.
 
+**The observer's budget.** One budget for the whole sidecar, 32 MiB, covers every line over
+64 KiB that a `Tail` holds or that a parse not yet ended holds. A line takes from it as it
+grows past 64 KiB, and gives it back when the line is discarded and no parse holds it. A line
+that would exceed the budget is dropped like one over the cap: the relay goes on unchanged,
+nothing waits for room, and the request is `unknown` unless it failed (on any route, since the
+line may have held the error). Its counts are unobserved. So long lines hold at most 32 MiB,
+and fewer than 512 parses are queued. Lines of 64 KiB or less are outside the budget, so a
+usual final record can always be read; a response in flight holds two of them at most.
+
 **In-stream errors.** As each line completes, the `Tail` checks a line that contains the bytes
 `"error"` (after `data:`, for an event stream): if it parses to an object with a top-level
 `error` value other than `null` (`/v1/responses` sends `"error": null` on success), the request
@@ -271,6 +287,9 @@ or after the response ended, still makes the request `failed`. The mark survives
 disconnect or cancellation. Token and load counts still need the full response. An error in a
 line over the cap isn't seen.
 
+On `/v1/responses` the failure is nested under `response`, so it is read from the event's name
+instead: a completed line that is exactly `event: response.failed` marks the request `failed`.
+
 **Completion.** HTTP framing that ends cleanly doesn't show that Ollama finished. When a 2xx
 is answered in full, these routes also need their terminal record, or the request is `failed`:
 
@@ -279,6 +298,12 @@ is answered in full, these routes also need their terminal record, or the reques
 | `/api/generate`, `/api/chat` | have `"done": true` |
 | `/api/pull`, `/api/push`, `/api/create` | have `"status": "success"` |
 | `/v1/chat/completions`, `/v1/completions`, event stream only | be `data: [DONE]` |
+| `/v1/responses`, event stream only | follow the line `event: response.completed` |
+
+For `/v1/responses` the check reads the last `event:` line, which the `Tail` keeps even when
+the data line after it was dropped for its length (that event's data repeats the whole answer),
+so the data's length doesn't matter. Pinned Ollama writes each event as one `event:` line and
+one `data:` line, and no `[DONE]`.
 
 An unparsable final record fails the check. A final record over the cap can't be checked, and
 neither can a response with no `Tail` (a content coding or another content type): such a
@@ -375,7 +400,7 @@ reach the host exporter sees which models the node runs and how much.
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
 | MN4 | `requests_total` counts health and status as `seriatim`; only refusals before `classify` (a bad path and the missing `raw_path` included) are `unclassified`; a failed response-start write is `none` and a sent Starlette 500 is `5xx`, with the log lines unchanged; both request counters use the same `status` values | 67, 22 |
 | MN5 | the set of codes in `metrics.py` equals the codes marked `sidecar` or `both` in ADR-001 §5.4; `errors_total` counts a reply and an in-stream record, and not Ollama's own error | 67 |
-| MN6 | two verified spellings of one model (case, `:latest`) share one named series; an invented name, a 404 and a name over 256 characters are `other`, and so is `/team/model` beside a verified `team/model`; a registry-qualified name never puts its host in the file, from a response or from `/api/ps`; a gated request refused for auth, or by the `Content-Length` 413, before admission counts once in `model_requests_total` as `other` (status `4xx`), a forwarded one once, and an ungated request never; a gated stream that sends 200 and breaks before it ends doesn't make its name known; `host/registry.ollama.ai/model` is `other` | 67 |
+| MN6 | two verified spellings of one model (case, `:latest`) share one named series; an invented name, a 404 and a name over 256 characters are `other`, and so is `/team/model` beside a verified `team/model`; a registry-qualified name never puts its host in the file, from a response or from `/api/ps`; a gated request refused for auth, or by the `Content-Length` 413, before admission counts once in `model_requests_total` as `other` (status `4xx`), a forwarded one once, and an ungated request never; a gated stream that sends 200 and breaks before it ends doesn't make its name known, and neither does a cleanly framed one that is `failed` (only `done: false`, or an `error` record) or `unknown`; `host/registry.ollama.ai/model` is `other` | 67 |
 | MN7 | counts read from native and `/v1`, streamed and not; a count written inside model text or tool arguments is not taken, the real count present or absent; an answer whose final line is over 4 MiB counts once in `model_usage_unobserved_total`, adds no tokens and is not `failed`; the client's bytes are unchanged | 67, 7 |
 | MN8 | a `load_duration` of exactly 500,000,000 ns counts and 499,999,999 doesn't; an explicit load counts for a model not listed by the last read and not for a listed one, with no histogram observation; an aborted stream adds no tokens | 67 |
 | MN9 | latency and first byte: forwarded requests only, a failed connect included and a pool timeout not; a cold start shows in first byte; a cold model's first request has one label in every family | 67 |
@@ -384,7 +409,7 @@ reach the host exporter sees which models the node runs and how much.
 | MN12 | a failed write then a good one succeeds; an exception in the snapshot leaves the other tasks running; a hung file call doesn't hang shutdown, and no `up 0` is written beside it | 67 |
 | MN13 | PPE, `promtool test rules`: one node failing every request it takes on fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429 or an offline 503 or most of its results are `unknown`, and when every failure is an Ollama 5xx; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
 | MN14 | with the known set full, two different models loaded at once each get their own residency, bytes and context series; two entries whose names differ only in host, and a name with no safe label, get none of the four and are counted in `model_residents_unlabelled`; a newly verified name then is `other` in every counter and histogram family while its residency series keep its label; a custom registry's `library/` form and the default registry's form of one name are one label | 67 |
-| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record, or with `"error": null`, is `ok`; on a route that needs a terminal record, a final record over the cap and a content-coded 2xx are `unknown`; an `error` record over 64 KiB whose parse is held back past a client's cancellation, and past a clean end, counts once, as `failed`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in none of the three; an unparsable final record is `failed` | 67 |
+| MN15 | `request_results_total`: each failure case of §2.3, an Ollama 5xx, an in-stream `error` record (from a generation, a pull and a create) and an Ollama 4xx followed by a transport error are `failed`, as are a cleanly framed 200 with no terminal record (a `/api/generate` stream of only `done: false`, a pull with no `success`, a `/v1` stream with no `[DONE]`) and an `error` record followed by the client leaving before the response ends; a full 2xx with its terminal record is `ok`, also when that record has `"error": null`, while `"error": null` with `done: false` is `failed`; a `/v1/responses` stream ending in `response.completed` is `ok`, also with a data line over 4 MiB, and one ending in `response.failed` or in neither is `failed`; on a route that needs a terminal record, a content-coded 2xx and (`/v1/responses` apart) a final record over the cap are `unknown`; an `error` record over 64 KiB whose parse is held back past a client's cancellation, and past a clean end, counts once, as `failed`; with the observer's budget used up, the client's bytes are unchanged and an otherwise good answer with a line over 64 KiB is `unknown`, and the budget is all returned once the requests and parses end; at shutdown, a request with a known error and another parse held is in the last file as `failed`, and one with only a held parse as `unknown`; every deliberate refusal, an auth refusal, a bad body, a plain Ollama 4xx and a client that left count in none of the three; an unparsable final record is `failed` | 67 |
 
 ### 6.1 Alert rules
 

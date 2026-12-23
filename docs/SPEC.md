@@ -2034,7 +2034,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       that was forgotten.
     - **Model names** may be the `model` label, on the families where the model matters
       (maintainer, 2026-12-09). A client can't create series: a name is used only once
-      Ollama has shown it to be real (listed as loaded, or answered with a 2xx in full), and every
+      Ollama has shown it to be real (listed as loaded, or answered with a result that is `ok`),
+      and every
       other value is `other`. The values are normalised as `num_ctx` matching does, and never
       carry a registry host. Two separate bounds apply: a label is at most 256 characters,
       and counters and histograms use at most 256 distinct names. The residency gauges show
@@ -2092,7 +2093,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       Ollama, an Ollama 5xx, an error inside an Ollama stream, or a 2xx that ends without its
       route's terminal record, a malformed one included), `ok`, or `unknown` (that record was
       needed and couldn't be checked: too large, or in an encoding or content type the sidecar
-      doesn't read; left out of the error rate). Deliberate refusals, 4xx answers and clients
+      doesn't read; or a long line of the answer was not examined because the sidecar's bounded
+      observation memory was full; left out of the error rate). Deliberate refusals, 4xx answers and clients
       that left aren't counted at all, unless the request failed first: `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
