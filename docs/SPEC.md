@@ -1429,10 +1429,12 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     `SERIATIM_NODE_UNLOAD_RECHECK_S`, a float from 5 to 3600 seconds, default 30. While
     the light is red, `/api/ps` is read again this often, and a failed unload's retry delay
     doubles up to it (REQ-19a). Anything else is exit code 2 naming it.
+  - **The metrics directory** (slice S4d): `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, an absolute
+    path, unset by default: no metrics file is written (REQ-67). A relative path exits 2.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
-  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34.
+  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34; TD-slice-4d §6: MN1.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
@@ -2016,24 +2018,49 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       (`(OI)(CI)`). The sidecar sets no ACL itself.
     - **In a container,** the directory must be a bind mount of the host's collector
       directory, writable by the container's user. A named volume the exporter can't see is
-      a configuration error, and the startup check reports it.
+      a configuration error. A service can't tell this from inside its container, so no
+      startup check is made: the local-only check reports it for a node (REQ-53), and the
+      gateway's deployment refuses it for the gateway (REQ-59). A containerised node outside
+      the supported installs has no automatic check: its operator verifies the mount, and a
+      missing series is the symptom.
     - **A failed write** is logged at `WARNING` at most once a minute, and never affects
       serving.
   - **What the file must not contain:** keys, key hashes, prompts, request bodies or
     addresses. Labels may carry only configured node ids, the gateway instance name, device
-    indices, error codes, the Seriatim version, and the fixed values listed below for each
-    label.
+    indices, error codes, the Seriatim version, model names bounded as below, and the fixed
+    values listed below for each label.
     - **A retired gateway instance's file** stays in the directory until removed. The
       install notes say to remove it, and alerts on `metrics_timestamp_seconds` catch one
       that was forgotten.
-    - **No model names in labels.** They are unbounded and partly user-controlled.
-    - **No client key ids in labels.** The request log (REQ-22) answers "who".
+    - **Model names** may be the `model` label, on the families where the model matters
+      (maintainer, 2026-12-09). A client can't create series: a name is used only once
+      Ollama has shown it to be real (listed as loaded, or answered with a result that is `ok`),
+      and every
+      other value is `other`. The values are normalised as `num_ctx` matching does, and never
+      carry a registry host. Two separate bounds apply: a label is at most 256 characters,
+      and counters and histograms use at most 256 distinct names. The residency gauges show
+      what is loaded now, so they don't use up, or depend on, that second bound.
+    - **No client, key id or principal in any label,** configured client names included. The
+      request log (REQ-22) answers "who".
+  - **The baseline for every service** (maintainer, 2026-12-09, #40), each name under the
+    service's own prefix:
+    - **health:** `up`, `build_info{version}`, `metrics_timestamp_seconds`, and a readiness
+      gauge for each dependency the service needs;
+    - **traffic and errors:** `requests_total{kind, status}` and `errors_total{error_code}`;
+    - **latency:** `request_duration_seconds{kind}` and `time_to_first_byte_seconds{kind}`,
+      with buckets from 0.1 s to 1 h;
+    - **saturation:** its limited resource (a node's slots, the gateway's queue, the
+      harness's jobs running and queued).
+
+    The sidecar carries it in S4d, the gateway in S8, the harness service (#191) from its
+    first slice, and any later service likewise. The harness client (#192) is not a service.
   - **Sidecar metrics** (prefix `seriatim_node_`):
     - **Every family** has `# HELP` and `# TYPE` lines. Info and state metrics, such as
       `build_info`, `capacity_source` and `exposure`, are gauges with the value 1 for the
       current label value.
-    - `up`: 1 while serving, and 0 in the file written at a clean shutdown. After a crash the
-      exporter keeps serving the last file, so alerts must use
+    - `up`: 1 while serving, and 0 in the file written at a clean shutdown. If an earlier
+      write is still running then (a hung directory), that last write is skipped. Then, and
+      after a crash, the exporter keeps serving the last file, so alerts must use
       `time() - metrics_timestamp_seconds`, not `up` alone;
     - `build_info{version}` and
       `metrics_timestamp_seconds`, which lets a stale file be alerted on;
@@ -2046,15 +2073,30 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       - `refused`: every answer with `X-Seriatim-Gate: refused` (`NODE_STARTING`,
         `NODE_OFFLINE`, `OLLAMA_EXPOSED`, `EXPOSURE_UNVERIFIED`, and
         `NUM_CTX_EXCEEDS_LIMIT`, which is decided after the slot was taken);
-      - `rejected`: it took a slot and then ended before Ollama, with a 400, 408 or 413, or
-        because the client disconnected while its body was being read (REQ-10).
+      - `rejected`: it took a slot and then ended with no send to Ollama attempted, for any
+        other reason: a 400, 408 or 413, or the client disconnecting while its body was
+        being read (REQ-10), for example.
 
       A request that took a slot and was then refused or rejected is never also counted as
-      `acquired`. A gated request turned away before the admission check (a bad path, or a
-      413 on its `Content-Length`) is not an admission, and is counted only in
-      `requests_total` and `errors_total`;
-    - `requests_total{kind, status}`: `kind` is `gated`, `ungated` or `seriatim`;
-      `status` is the HTTP status class (`2xx`, `4xx`, `5xx`);
+      `acquired`. A request turned away before the admission check (a bad path, or a gated
+      request's 413 on its `Content-Length`) is not an admission, and is not counted in
+      `admissions_total`. It counts in `requests_total` and `errors_total`. A bad path is
+      refused before classification, so it is `unclassified`. The 413's route is already
+      classified as gated, so it also counts once in `model_requests_total{model="other"}`,
+      with the `status` defined below (normally `4xx`);
+    - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
+      `unclassified` for a request refused before it was classified; `status` is the HTTP
+      status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
+      when there was none. `model_requests_total` uses the same values;
+    - `request_results_total{kind, result}`, for the error-rate alert: each `gated` or
+      `ungated` request counted once as `failed` (a failure in the sidecar or between it and
+      Ollama, an Ollama 5xx, an error inside an Ollama stream, or a 2xx that ends without its
+      route's terminal record, a malformed one included), `ok`, or `unknown` (that record was
+      needed and couldn't be checked: too large, or in an encoding or content type the sidecar
+      doesn't read; or a long line of the answer was not examined because the sidecar's bounded
+      observation memory was full; or it was still being examined at shutdown; left out of the error
+      rate). Deliberate refusals, 4xx answers and clients
+      that left aren't counted at all, unless the request failed first: `failed` wins;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
@@ -2076,6 +2118,21 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **capacity, from REQ-16:** `capacity_usable_bytes`, `capacity_source{source}` and
       `device_memory_bytes{index, kind}`, where `kind` is `total`, `free` or `usable`. A
       figure that is `null` in the report is left out of the file, never written as 0.
+      `capacity_measured_timestamp_seconds` shows the report's age;
+    - **latency:** histograms `request_duration_seconds{kind, model}` and
+      `time_to_first_byte_seconds{kind, model}`, for the gated and ungated requests sent to
+      Ollama, with buckets 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 900 and 3600 s;
+    - **per model:** `model_requests_total{model, status}`,
+      `model_tokens_total{model, direction}` (`prompt` or `completion`, read from Ollama's
+      final record and never altered, REQ-7), `model_loads_total{model}` and
+      `model_load_seconds{model}` (a `load_duration` of 0.5 s or more; an explicit load,
+      which reports none, is counted but not timed), `model_usage_unobserved_total{model}`
+      (answers whose final record is too large to read, so their tokens and load are not
+      counted), and from `/api/ps`
+      `model_resident{model}`, `model_resident_bytes{model}` (`size_vram`),
+      `model_size_bytes{model}` and `model_context_length{model}`, with
+      `model_residents_unlabelled` counting the loaded models that no safe label tells apart.
+      TD-slice-4d §2 gives the exact cases.
   - **Gateway metrics** (prefix `seriatim_gw_`):
     - `up`, `build_info{version}`, `metrics_timestamp_seconds`;
     - **per node:** `node_healthy{node}` and `node_offline{node}`. Per-node series exist only
@@ -2088,7 +2145,25 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       or down is not a spill-over, and is counted in `skipped_total{node, verdict}`;
     - `routing_errors_total{error_code}`, for the REQ-32 errors;
     - `config_reloads_total{result}` (`applied` or `rejected`) and
-      `config_last_applied_timestamp_seconds`.
+      `config_last_applied_timestamp_seconds`;
+    - **the baseline** above (slice S8), with `upstream_duration_seconds{node}`, so queueing
+      and execution are told apart, and latency also by `{node, model}`;
+    - **per model:** `model_requests_total{node, model, outcome}`. `outcome` takes
+      `routed_total`'s values. A request rejected before routing has no node and is not in this
+      family; it counts in `requests_total`, and a REQ-32 error also in
+      `routing_errors_total`;
+    - **with the feature that adds each:** the queue (#190): `queue_length`,
+      `queue_wait_seconds{model}`, `queue_outcomes_total{outcome}`,
+      `affinity_dispatches_total{node, kind, model}` and `model_switches_total{node, model}`
+      (the model switched to); routing
+      (#189): `route_decisions_total{node, reason}` and `route_preflight_total`; the context
+      warning (#194): `ctx_warnings_total{node}`.
+    - **fixed values** (maintainer, 2026-12-09, #40):
+      - `queue_outcomes_total`'s `outcome`: `dispatched`, `wait_expired`, `disconnected`,
+        `full` or `requeued`;
+      - `affinity_dispatches_total`'s `kind`: `same_model`, `head` or `head_forced`, where
+        `head_forced` counts the times the starvation bound fired;
+      - `route_decisions_total`'s `reason`: `preference`, `ctx_fit` or `spill`.
   - **Counters reset** when the process restarts, as Prometheus expects.
   - **The install scripts** (§7.3, §7.4) set the directory when an exporter with a textfile
     collector is present, and never install or reconfigure the exporter. They read the
@@ -2108,7 +2183,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - the write is atomic under concurrent reads;
   - a failed write doesn't affect serving;
   - a `null` capacity figure is left out;
-  - no key, address or model name appears in the file;
+  - no key, key id, client name or address appears in the file, and an invented model name
+    creates no series;
   - an unset directory writes nothing;
   - the gateway's per-node series follow config reloads.
 
@@ -2414,7 +2490,10 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
-  - the firewall has no rule for 11435.
+  - the firewall has no rule for 11435;
+  - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
+    directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
+    build this check.
 
   - **When it runs:** after install, after every model update by `update-models` (REQ-54),
     after every Ollama upgrade, and weekly (REQ-55).
@@ -2526,7 +2605,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
 
 ### 7.5 Gateway host
 
-- **REQ-59.** The gateway ships an OCI image and an example systemd unit. Its config lists
+- **REQ-59.** The gateway ships an OCI image and an example systemd unit. The deployment
+  refuses a metrics directory mount that the host's exporter can't see (REQ-67). Its config lists
   each node's id, URL, keys and priority, its optional size policy (`max_params_b` or
   `capacity`), the per-model eligible-nodes lists, and `size_overrides` (REQ-44), and
   is reloaded live (REQ-45). Examples use placeholders only, such as `node-a.example`, and

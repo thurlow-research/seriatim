@@ -247,8 +247,9 @@ it green and stops the unloading.
   comes back as an explicit, machine-readable error. It is never a silent success.
 - **Monitoring.** The sidecar and the gateway write Prometheus metrics for the textfile
   collector of the exporter you already run (`node_exporter` or `windows_exporter`): slots,
-  busy answers, errors, drains, spill-over, offline machines, and measured memory. Seriatim
-  opens no extra port for them. If you run more than one gateway, give each its own
+  busy answers, errors, drains, spill-over, offline machines, measured memory, latency, and
+  which models are loaded and how much each is used (never who used them). Seriatim opens no
+  extra port for them. If you run more than one gateway, give each its own
   instance name, so each writes its own file.
 
 ## Is it the standard API?
