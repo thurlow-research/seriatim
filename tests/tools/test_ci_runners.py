@@ -65,10 +65,19 @@ def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize(
+    ("workflow", "name"),
+    [
+        ("ci.yml", "test"),
+        ("ci.yml", "coverage"),
+        ("ci.yml", "test-quality-types"),
+        ("ci.yml", "td-test-ids"),
+        ("ppe-mirror.yml", "mirror"),
+    ],
+)
 @pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
 def test_the_tools_are_installed_only_after_the_index_refreshes(
-    tmp_path: Path, name: str, failures: int, installed: bool
+    tmp_path: Path, workflow: str, name: str, failures: int, installed: bool
 ) -> None:
     stubs = f"""
     sleep() {{ :; }}
@@ -79,7 +88,7 @@ def test_the_tools_are_installed_only_after_the_index_refreshes(
       esac
     }}
     """
-    step = jobs("ci.yml")[name]["steps"][0]["run"]
+    step = jobs(workflow)[name]["steps"][0]["run"]
     done = subprocess.run(["bash", "-ec", stubs + step], cwd=tmp_path, check=False)
     assert (done.returncode == 0) is installed
     assert (tmp_path / "installs").exists() is installed
