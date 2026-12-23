@@ -111,8 +111,9 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           # The lists lock has no timeout option: retry while boot-time apt holds it.
+          # --error-on=any: a plain update exits 0 when a fetch fails.
           for try in 1 2 3 4 5 6; do
-            if sudo apt-get update; then break; fi
+            if sudo apt-get update --error-on=any; then break; fi
             [ "$try" -lt 6 ] || { echo "apt-get update failed $try times" >&2; exit 1; }
             sleep 20
           done

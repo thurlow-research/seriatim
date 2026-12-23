@@ -83,7 +83,8 @@ def test_the_tools_are_installed_only_after_the_index_refreshes(
     sleep() {{ :; }}
     sudo() {{
       case " $* " in
-        *" update "*) echo x >> tries; [ "$(wc -l < tries)" -gt {failures} ];;
+        *" update --error-on=any "*) echo x >> tries; [ "$(wc -l < tries)" -gt {failures} ];;
+        *" update "*) ;;  # plain `update` exits 0 even when a fetch fails
         *) echo "$*" >> installs ;;
       esac
     }}
