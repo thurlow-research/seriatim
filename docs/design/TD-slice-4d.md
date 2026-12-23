@@ -20,8 +20,8 @@ set the directory (S5, S6), and any scrape, storage or dashboard server.
 | `node/seriatim_node/metrics.py` | new: the registry, the renderer and the writer |
 | `node/seriatim_node/usage.py` | new: reads the counts from Ollama's final record |
 | `node/seriatim_node/config.py` | `metrics_textfile_dir` |
-| `node/seriatim_node/app.py` | builds the registry and the writer; the request-log and error observers |
-| `node/seriatim_node/proxy.py` | admissions, drains, holds, latency, first byte, usage |
+| `node/seriatim_node/app.py` | builds the registry, the writer and the Ollama reader; counts each request; the error observer |
+| `node/seriatim_node/proxy.py` | admissions, drains, holds, failures, latency, first byte, usage |
 | `deploy/monitoring/seriatim-alerts.yml` | new: starter alert rules |
 | `deploy/monitoring/README.md` | new: the dashboard's panels and their queries |
 | `ppe/` and the `ppe` job | a pinned `node_exporter` and `promtool` |
@@ -38,7 +38,8 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
 - A family is declared once, with its name, help, type and label names. An update with an
   undeclared family or label set raises, so a typo fails a test.
 - Counters whose label values are all fixed (`admissions_total`, `drains_total`,
-  `errors_total`) start at 0 for every value, so `rate()` works from the first event.
+  `errors_total`, `requests_total`, `request_failures_total`) start at 0 for every value, so `rate()` works
+  from the first event.
 - `app.ErrorCode` mirrors the whole contract, gateway codes included, so `metrics.py` holds
   an explicit set of the sidecar's codes. MN5 checks it against the "by" column of ADR-001
   §5.4 (`sidecar` or `both`).
@@ -68,9 +69,9 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   a hung directory stalls neither the event loop nor shutdown. While a write is running, no
   other is started.
 - **Failure.** Any `Exception` from the snapshot, the render or the file calls is logged at
-  `WARNING`, at most once a minute, and the loop goes on. Nothing from the writer or the
-  capacity task reaches the lifespan's task group, so neither can cancel the sidecar's other
-  tasks or a request. A missing or unwritable directory is not a startup error. Whether the
+  `WARNING`, at most once a minute, and the loop goes on. Nothing from the writer, the
+  Ollama reader or the capacity task reaches the lifespan's task group, so none can cancel the
+  sidecar's other tasks or a request. A missing or unwritable directory is not a startup error. Whether the
   exporter can see the directory (REQ-67's container case) can't be told from inside the
   sidecar; the install and local-only checks do that (S5, S6, S10).
 - **Shutdown.** After the lifespan's tasks are cancelled, one last write with `up 0`, waited
@@ -79,11 +80,27 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
 
 ### 2.3 Where each figure comes from
 
-**Requests.** `RequestLog` takes an observer, called for every request line **before** the
-level filter, so `DEBUG` lines (health, status) count too. It feeds
-`requests_total{kind, status}`. `kind` is the line's `kind`; a request refused before
-classification (505, the framing 400, `BAD_PATH`) is `unclassified`. `status` is the class of
-the line's `status` (`1xx` to `5xx`), or `none` when the line has none.
+**Requests.** `_Dispatcher.__call__` keeps one record per HTTP request and counts it in
+`requests_total{kind, status}` once, in a `finally`, so health, status and cancelled requests
+count too.
+
+- `kind` starts as `unclassified` and is set from the route right after `classify`. Every
+  request that ends before that stays `unclassified`: 505, the framing 400, the
+  missing-`raw_path` `INTERNAL` and `BAD_PATH`.
+- `status` describes the response start the server accepted, not the log line's `status`.
+  `__call__` wraps `send`, and records the status of `http.response.start` only when that
+  `send` returned without raising. The value is its class (`1xx` to `5xx`), or `none` when no
+  start was sent. So a refusal whose start fails to write is `none` although its line says 429,
+  and a Starlette 500 is `5xx` although its line has a null status. The request log (REQ-22)
+  is unchanged. uvicorn returns without raising once the client has disconnected, so a client
+  that had already left can still be counted with the status; the wrapper cannot tell.
+- `model_requests_total{model, status}` uses the same record and the same `status` values.
+
+**Failures.** `request_failures_total{kind}` counts a `gated` or `ungated` request once when
+its log outcome is `internal_error`, `upstream_unavailable`, `upstream_error`, `hold_exceeded`
+or `saturated`. It includes a stream cut short with no error record. It never counts a
+`seriatim` or `unclassified` request. An error answer Ollama itself returns, a 500 included,
+is passed through with the outcome `ok` and is not a failure here.
 
 **Errors.** `ErrorFactory.response` feeds `errors_total{error_code}`, and so does the place
 that builds an in-stream error record. An error Ollama returned and the sidecar passed
@@ -95,34 +112,48 @@ through has no Seriatim code and is not counted here.
 |---|---|
 | the admission 429 | `busy` |
 | offline, exposure, starting, or the `num_ctx` limit | `refused` |
-| a slot was taken and the request ended with no send to Ollama attempted, for any reason | `rejected` |
+| a slot was taken, the request was not `refused`, and no send to Ollama was attempted, for any other reason | `rejected` |
 | a slot was taken and the request went to Ollama, a failed connect included | `acquired` |
 
-A 413 on `Content-Length`, a bad path and an auth refusal happen before admission and are not
+The `num_ctx` check runs after the slot is taken, so it is `refused` and never also
+`rejected`. A 413 on `Content-Length`, a bad path and an auth refusal happen before admission and are not
 counted here.
 
 **Drains**, when `_end` ends a lease as not clean: `disconnect` if the client left, else
 `deadline` if the hold limit passed, else `upstream_error` for a transport error, else
 `cancel`. A stuck slot is not a drain; `slots{state="stuck"}` shows it.
 
-**Holds and latency.** `hold_seconds` takes the log line's `hold_ms`.
+**Holds and latency.** `hold_seconds` takes the proxy's `hold_ms`.
 `request_duration_seconds{kind, model}` and `time_to_first_byte_seconds{kind, model}` cover
 `gated` and `ungated` requests that were sent to Ollama. A refusal answers in microseconds
-and would hide real latency; it is in the counters. **Sent to Ollama** means the send was
-attempted, a failed connect included: a new `Outcome.send_attempted`, set before
-`client.send` and never reset (`sent_upstream` is reset on a failed connect). Both start at
-the request's arrival. First byte is the first non-empty body message relayed from Ollama's
-response; the sidecar's own error reply is not one, so such a request has no observation.
-Duration ends when the request's line is written.
+and would hide real latency; it is in the counters. **Sent to Ollama** means a connection was
+attempted: a new `Outcome.send_attempted`, set before `client.send`. A failed connect keeps it
+(`sent_upstream` is reset there). `httpx.PoolTimeout` clears it: that is the sidecar's own
+`NODE_SATURATED`, raised while waiting for a free connection, with nothing tried. Both
+measurements start at the request's arrival. First byte is the first non-empty body message
+relayed from Ollama's response; the sidecar's own error reply is not one, so such a request
+has no observation. Duration ends when the response has been finished. An ungated request
+whose client leaves while it waits for a connection keeps the flag, which is accepted.
+
+**When they are committed.** The proxy only notes the times while it relays. At the end of the
+request, after the lease has ended and the usage counts (§2.5) are read, it picks the `model`
+label once (§2.4) and records both histograms and the per-model families with it. So a cold
+model's first request has the same label in all of them. A cancellation while the counts are
+being read records the rest without them.
 
 **State gauges**, read at each write: `slots{state}` and `starting` from the gate,
 `admin_offline` from the switch, `exposure{state}` from the monitor.
 
-**Ollama.** The writer reads `/api/version` and `/api/ps` with `status.read_ollama`, under
-`health_probe_timeout_s`, on a client of its own with two connections. On the status client
-a metrics read could hold both, and a status request would report Ollama unreachable. It passes no `before_ps`, so a metrics read
-never touches the hand-over light. `ollama_reachable` comes from the version read. A failed or
-unreadable `/api/ps` leaves every residency series out. `loaded_models` checks only that each
+**Ollama.** A task of its own reads `/api/version` and `/api/ps` with `status.read_ollama`,
+the two concurrently, each under `health_probe_timeout_s` (at most 30 s), and starts the next
+read 15 s after the last one started, or when it ends if that is later. **The writer never
+waits for it:** it uses the last completed read, so a slow Ollama delays no write, and the
+Ollama series can then be up to one read older. Before the first read ends there are no
+`ollama_reachable` or residency series. The reads use a client of their own with two
+connections: on the status client a metrics read could hold both, and a status request would
+report Ollama unreachable. No `before_ps` is passed, so a metrics read never touches the
+hand-over light. `ollama_reachable` comes from the version read. A failed or unreadable
+`/api/ps` leaves every residency series out. `loaded_models` checks only that each
 entry is an object, so an entry without a non-empty string `name` is skipped, and a size or
 context length that isn't a non-negative integer (a boolean is not one) is left out.
 
@@ -135,14 +166,28 @@ series. `capacity_measured_timestamp_seconds` shows a stale report.
 A client chooses the `model` string, so it can't be a label value as sent.
 
 - The source is the parsed body's `model` (`Parsed.model`), not the holder's copy, which is
-  cut for display. A name over 256 characters, one that can't be encoded as UTF-8, or one
-  containing `://` is `other`.
-- The value is `num_ctx.normalise_name(name)`, so `Llama3` and `llama3:latest` are one series.
-- The registry keeps the set of **known** models. A name joins it only from Ollama: a name
-  listed by `/api/ps`, or the model of a gated request that Ollama answered with a 2xx in full.
-- A name that isn't known is `model="other"`, and so is a request with no model, an ungated
-  request and a route the sidecar never parses.
-- The set holds at most 256 names. After that, new ones are `other`.
+  cut for display, or a `/api/ps` entry's `name`. Both go through one function,
+  `metrics.model_label(name)`.
+- It applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series.
+- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme, and
+  normalisation strips only the default registry. So when three `/`-separated parts remain,
+  the first is the host and is dropped. Two names that differ only in the host then share a
+  series, which is accepted.
+- What remains must be `model[:tag]` or `namespace/model[:tag]`, in ASCII letters, digits,
+  `_` and `-`, with `.` allowed in the model and tag but not in the namespace (Ollama's own
+  rule). Anything else, a value over 256 characters included, is `other`.
+
+**Two bounds, kept apart.** A label is at most **256 characters**. The **known** set, which
+the counters and histograms use, holds at most **256 distinct labels**. A label joins it only
+from Ollama: listed by `/api/ps`, or the model of a gated request that Ollama answered with a
+2xx in full. A label that isn't known is `model="other"`, and so is a request with no model,
+an ungated request and a route the sidecar never parses. Once the set is full, new labels are
+`other` in the counters and histograms.
+
+**The residency gauges don't use the known set.** They describe only what is loaded now, so
+each entry of the current `/api/ps` keeps its own label even when the set is full. One write
+carries at most 64 of them, in name order; the rest, and names with no safe label, are summed
+under `other`.
 
 So an invented name creates no series, and neither does a request Ollama answers 404.
 
@@ -157,8 +202,8 @@ record in every case. A longer line is dropped, and counts nothing.
 When the response ends in full, `usage.counts` parses the final record with `json.loads` in a
 worker thread and reads **only its own keys**:
 
-- native: `prompt_eval_count`, `eval_count`, `load_duration`, at the top level of the last
-  line;
+- native: `prompt_eval_count`, `eval_count`, `load_duration` and `done_reason`, at the top
+  level of the last line;
 - `/v1`: `prompt_tokens` and `completion_tokens` inside the top-level `usage` object, of the
   whole answer or of the last `data:` line before `[DONE]`.
 
@@ -166,9 +211,20 @@ Text a model wrote and a tool call's arguments are nested deeper, so they are ne
 when a count is absent. Only a non-negative integer counts. An unparsable record, a missing
 count, an abort, a `/v1` stream without `usage` and `/api/embeddings` add no tokens.
 
-A `load_duration` of 0.5 s or more is a load: `model_loads_total` and `model_load_seconds`. A
-warm model reports milliseconds. `/v1` answers carry no load time, so loads made by `/v1`
-requests are not counted; the residency gauges still show them.
+**Loads.** `load_duration` is an integer in nanoseconds. A value of 500,000,000 or more
+(0.5 s, inclusive) is a load: `model_loads_total` and `model_load_seconds`. The threshold is a
+heuristic. Ollama measures from the start of its handler until the model is scheduled, so the
+figure, and the histogram, include any wait before scheduling; a warm model usually reports
+milliseconds.
+
+**An explicit load** (a native generate with an empty prompt, or a chat with no messages) is
+answered `done_reason: "load"` with no `load_duration`, warm or cold. It counts in
+`model_loads_total` only if the last completed `/api/ps` read did not list the model when the
+request arrived (or no read has succeeded), and it adds nothing to `model_load_seconds`. That
+read can be up to one interval old, so a repeated warm-up within it can count twice.
+
+`/v1` answers carry no load time, so loads made by `/v1` requests are not counted; the
+residency gauges still show them.
 
 ## 3. The families
 
@@ -186,6 +242,7 @@ All names start with `seriatim_node_`.
 | `model_resident`, `model_resident_bytes`, `model_size_bytes`, `model_context_length` | gauge | `model` |
 | `admissions_total` | counter | `result` |
 | `requests_total` | counter | `kind`, `status` |
+| `request_failures_total` | counter | `kind`: `gated`, `ungated` |
 | `errors_total` | counter | `error_code` |
 | `drains_total` | counter | `cause` |
 | `model_requests_total` | counter | `model`, `status` |
@@ -200,8 +257,9 @@ All names start with `seriatim_node_`.
 - `model_requests_total` counts every gated inference request. One refused before its body
   is read has no model, so it is `other`.
 - `model_resident_bytes` is `/api/ps`'s `size_vram` and `model_size_bytes` its `size`, so
-  calibration data builds up from the start (#277). The residency series use `/api/ps`'s names,
-  normalised. Two entries with one name are summed (bytes) or take the larger context length.
+  calibration data builds up from the start (#277). The residency series use `/api/ps`'s
+  names as §2.4 labels them. Two entries with one label are summed (bytes) or take the larger
+  context length.
 - A figure that is `null` or absent is left out, never written as 0.
 - The file has no key, key id, client name, principal, prompt, body, address or path.
 
@@ -216,7 +274,8 @@ The interval is REQ-67's 15 s and is not a setting.
 ## 5. SPEC and ADR changes
 
 In the same PR as this TD: REQ-67 allows the bounded `model` label and bans clients and keys,
-adds the latency, per-model and residency families, `unclassified` and `none`, and states the
+records the approved per-service baseline and the later slices' families, adds the latency,
+failure, per-model and residency families, `unclassified` and `none`, and states the
 non-gated cases above. ADR-001 T12 no longer says the file has no model names: anyone who can
 reach the host exporter sees which models the node runs and how much.
 
@@ -234,17 +293,19 @@ reach the host exporter sees which models the node runs and how much.
 | MX8 | planted keys, key ids, client names, prompts and addresses never appear in the file | 67 |
 | MX9 | a second writer on one directory writes nothing and logs the `ERROR` | 67 |
 | MN1 | unset: no file; a relative path exits 2 | 67 |
-| MN2 | each admission case of §2.3 counts once, with one `result` | 67 |
+| MN2 | each admission case of §2.3 counts once, with one `result`; a `num_ctx` refusal changes only `refused` | 67 |
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
-| MN4 | `requests_total` counts `DEBUG` lines, `unclassified` refusals and `none` | 67 |
+| MN4 | `requests_total` counts health and status, and every refusal before `classify` (the missing `raw_path` included) as `unclassified`; a failed response-start write is `none` and a sent Starlette 500 is `5xx`, with the log lines unchanged; both request counters use the same `status` values | 67, 22 |
 | MN5 | `errors_total` counts a reply and an in-stream record, and not Ollama's own error | 67 |
-| MN6 | invented, differently cased, 404 and over-256 names: `other`, or one series | 67 |
+| MN6 | invented, differently cased, 404 and over-256 names: `other`, or one series; a registry-qualified name never puts its host in the file, from a response or from `/api/ps` | 67 |
 | MN7 | counts read from native and `/v1`, streamed and not; a count written inside model text or tool arguments is not taken, the real count present or absent; the client's bytes are unchanged | 67, 7 |
-| MN8 | loads at and below 0.5 s; an aborted stream adds no tokens | 67 |
-| MN9 | latency and first byte: forwarded requests only; a cold start shows in first byte | 67 |
-| MN10 | a metrics read doesn't move the hand-over light; a hung probe doesn't delay a write; a metrics read in flight doesn't make status report Ollama unreachable; unset, no extra read or probe | 67, 19a |
+| MN8 | a `load_duration` of exactly 500,000,000 ns counts and 499,999,999 doesn't; an explicit load counts for a model not listed by the last read and not for a listed one, with no histogram observation; an aborted stream adds no tokens | 67 |
+| MN9 | latency and first byte: forwarded requests only, a failed connect included and a pool timeout not; a cold start shows in first byte; a cold model's first request has one label in every family | 67 |
+| MN10 | a metrics read doesn't move the hand-over light; a hung capacity probe doesn't delay a write; separately, a hung `/api/ps` doesn't delay a write; a metrics read in flight doesn't make status report Ollama unreachable; unset, no extra read or probe | 67, 19a |
 | MN11 | shutdown writes `up 0`; a label value with `\`, `"` and newline is escaped | 67 |
 | MN12 | a failed write then a good one succeeds; an exception in the snapshot leaves the other tasks running; a hung file call doesn't hang shutdown, and no `up 0` is written beside it | 67 |
+| MN13 | PPE, `promtool test rules`: one node failing every request fires `SeriatimErrorRate` beside a busy healthy one, also while most of its requests get a 429; management and unclassified errors don't; a target with no Seriatim sample fires `SeriatimNodeMissing` beside a healthy one | 67 |
+| MN14 | with the known set full, two different models loaded at once each get their own residency, bytes and context series | 67 |
 
 ### 6.1 Alert rules
 
@@ -252,17 +313,31 @@ reach the host exporter sees which models the node runs and how much.
 |---|---|
 | `SeriatimNodeStale` | `time() - seriatim_node_metrics_timestamp_seconds > 60` for 2 min |
 | `SeriatimNodeDown` | `seriatim_node_up == 0` for 2 min |
+| `SeriatimNodeMissing` | a node's exporter target has no `seriatim_node_metrics_timestamp_seconds` for 5 min (below) |
 | `SeriatimOllamaExposed` | `seriatim_node_exposure{state="exposed"} == 1` |
 | `SeriatimOllamaUnreachable` | `seriatim_node_ollama_reachable == 0` for 5 min |
 | `SeriatimSlotStuck` | `seriatim_node_slots{state="stuck"} > 0` |
 | `SeriatimErrorRate` | real failures over 10 % of requests for 10 min (below) |
 
-The error rate reads error codes, not statuses: health answers 503 while a node is offline on
-purpose, and a stream that breaks after a 200 is logged as 200.
+The stale and down rules need a sample to exist. A node whose exporter reads the wrong
+directory, or whose file was removed, has none, and Prometheus can't know which targets should
+have one. So the scrape config labels each Seriatim node's exporter target
+`seriatim="node"`; the dashboard notes say so, and the release checklist (#195) checks it.
 
 ```
-sum(rate(seriatim_node_errors_total{error_code=~"INTERNAL|UPSTREAM_UNAVAILABLE|UPSTREAM_PROTOCOL_ERROR|UPSTREAM_STREAM_BROKEN|LOCK_HOLD_EXCEEDED|NODE_SATURATED"}[10m]))
-  / sum(rate(seriatim_node_requests_total{kind!="seriatim"}[10m])) > 0.1
+up{seriatim="node"} unless on (job, instance) seriatim_node_metrics_timestamp_seconds
+```
+
+The error rate reads outcomes, not statuses: health answers 503 while a node is offline on
+purpose, and a stream that breaks after a 200 is logged as 200. Both sides count `gated` and
+`ungated` requests only. The denominator leaves out `4xx` answers (429s, auth refusals, bad
+bodies), which are never failures and would hide a node that fails everything it takes on.
+Each scrape target keeps its own ratio, so a quiet failing node isn't hidden. Ollama's own
+error answers are not counted as failures.
+
+```
+sum by (job, instance) (rate(seriatim_node_request_failures_total[10m]))
+  / sum by (job, instance) (rate(seriatim_node_requests_total{kind=~"gated|ungated",status!="4xx"}[10m])) > 0.1
 ```
 
 The dashboard notes give panels for health, requests and errors by status, latency and first
@@ -274,11 +349,12 @@ byte by model, slots held, capacity, and models resident and loaded.
 |---|---|---|
 | S4d-1 | `metrics.py` (registry, renderer, writer), the setting | MX2, MX4–MX6, MX9, MN1, MN11, MN12 |
 | S4d-2 | requests, errors, admissions, drains, holds | MN2–MN5 |
-| S4d-3 | state gauges, Ollama and capacity reads, `usage.py`, latency and the per-model families | MX3, MX7, MX8, MN6–MN10 |
-| S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1 |
+| S4d-3 | state gauges, Ollama and capacity reads, `usage.py`, latency and the per-model families | MX3, MX7, MX8, MN6–MN10, MN14 |
+| S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1, MN13 |
 
-S4d-4 changes the `ppe` job and may add an image to the mirror's allowlist, both gates, so it
-needs the maintainer's approval (#227).
+S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a deployment
+change, and if it adds an image to the mirror's allowlist, that loosens a gate. Adding a PPE
+check alone only tightens one and would not need it.
 
 Before S4d closes, each node's exporter is checked to have its textfile collector on and to be
 scraped. That is a release checklist item for the migration (#195).

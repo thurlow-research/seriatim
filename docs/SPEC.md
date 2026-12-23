@@ -1427,14 +1427,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     Anything else is exit code 2 naming it.
   - **The unload's re-check interval** (slice S4c-3d; TD-slice-4c §2.3, §6):
     `SERIATIM_NODE_UNLOAD_RECHECK_S`, a float from 5 to 3600 seconds, default 30. While
-    - `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, an absolute path, unset by default: no metrics
-      file is written (REQ-67). A relative path exits 2.
     the light is red, `/api/ps` is read again this often, and a failed unload's retry delay
     doubles up to it (REQ-19a). Anything else is exit code 2 naming it.
+  - **The metrics directory** (slice S4d): `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, an absolute
+    path, unset by default: no metrics file is written (REQ-67). A relative path exits 2.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
-  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34.
+  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34; TD-slice-4d §6: MN1.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
@@ -2031,16 +2031,31 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **Model names** may be the `model` label, on the families where the model matters
       (maintainer, 2026-12-09). A client can't create series: a name is used only once
       Ollama has shown it to be real (listed as loaded, or answered with a 2xx), and every
-      other value is `other`. The values are normalised as `num_ctx` matching does, and are
-      at most 256.
+      other value is `other`. The values are normalised as `num_ctx` matching does, and never
+      carry a registry host. Two separate bounds apply: a label is at most 256 characters,
+      and counters and histograms use at most 256 distinct names. The residency gauges show
+      what is loaded now, so they don't use up, or depend on, that second bound.
     - **No client, key id or principal in any label,** configured client names included. The
       request log (REQ-22) answers "who".
+  - **The baseline for every service** (maintainer, 2026-12-09, #40), each name under the
+    service's own prefix:
+    - **health:** `up`, `build_info{version}`, `metrics_timestamp_seconds`, and a readiness
+      gauge for each dependency the service needs;
+    - **traffic and errors:** `requests_total{kind, status}` and `errors_total{error_code}`;
+    - **latency:** `request_duration_seconds{kind}` and `time_to_first_byte_seconds{kind}`,
+      with buckets from 0.1 s to 1 h;
+    - **saturation:** its limited resource (a node's slots, the gateway's queue, the
+      harness's jobs running and queued).
+
+    The sidecar carries it in S4d, the gateway in S8, the harness service (#191) from its
+    first slice, and any later service likewise. The harness client (#192) is not a service.
   - **Sidecar metrics** (prefix `seriatim_node_`):
     - **Every family** has `# HELP` and `# TYPE` lines. Info and state metrics, such as
       `build_info`, `capacity_source` and `exposure`, are gauges with the value 1 for the
       current label value.
-    - `up`: 1 while serving, and 0 in the file written at a clean shutdown. After a crash the
-      exporter keeps serving the last file, so alerts must use
+    - `up`: 1 while serving, and 0 in the file written at a clean shutdown. If an earlier
+      write is still running then (a hung directory), that last write is skipped. Then, and
+      after a crash, the exporter keeps serving the last file, so alerts must use
       `time() - metrics_timestamp_seconds`, not `up` alone;
     - `build_info{version}` and
       `metrics_timestamp_seconds`, which lets a stale file be alerted on;
@@ -2063,7 +2078,10 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       `requests_total` and `errors_total`;
     - `requests_total{kind, status}`: `kind` is `gated`, `ungated`, `seriatim`, or
       `unclassified` for a request refused before it was classified; `status` is the HTTP
-      status class (`1xx` to `5xx`), or `none` when no response was started;
+      status class (`1xx` to `5xx`) of the response start the server accepted, or `none`
+      when there was none. `model_requests_total` uses the same values;
+    - `request_failures_total{kind}`: `gated` and `ungated` requests that failed in the
+      sidecar or between it and Ollama, for the error-rate alert;
     - `errors_total{error_code}`, for every code the **sidecar** can produce (the codes
       marked "sidecar" or "both" in ADR-001 §5.4), including in-stream
       `UPSTREAM_STREAM_BROKEN` records. Gateway-only codes never appear in the sidecar's
@@ -2092,7 +2110,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - **per model:** `model_requests_total{model, status}`,
       `model_tokens_total{model, direction}` (`prompt` or `completion`, read from Ollama's
       final record and never altered, REQ-7), `model_loads_total{model}` and
-      `model_load_seconds{model}` (a `load_duration` of 0.5 s or more), and from `/api/ps`
+      `model_load_seconds{model}` (a `load_duration` of 0.5 s or more; an explicit load,
+      which reports none, is counted but not timed), and from `/api/ps`
       `model_resident{model}`, `model_resident_bytes{model}` (`size_vram`),
       `model_size_bytes{model}` and `model_context_length{model}`. TD-slice-4d §2 gives the
       exact cases.
@@ -2108,7 +2127,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       or down is not a spill-over, and is counted in `skipped_total{node, verdict}`;
     - `routing_errors_total{error_code}`, for the REQ-32 errors;
     - `config_reloads_total{result}` (`applied` or `rejected`) and
-      `config_last_applied_timestamp_seconds`.
+      `config_last_applied_timestamp_seconds`;
+    - **the baseline** above (slice S8), with `upstream_duration_seconds{node}`, so queueing
+      and execution are told apart, and latency also by `{node, model}`;
+    - **per model:** `model_requests_total{node, model, outcome}`. A request rejected before
+      routing is `model="other"`;
+    - **with the feature that adds each:** the queue (#190): `queue_length`,
+      `queue_wait_seconds`, `queue_outcomes_total{outcome}`,
+      `affinity_dispatches_total{node, kind}` and `model_switches_total{node}`; routing
+      (#189): `route_decisions_total{node, reason}` and `route_preflight_total`; the context
+      warning (#194): `ctx_warnings_total{node}`.
   - **Counters reset** when the process restarts, as Prometheus expects.
   - **The install scripts** (§7.3, §7.4) set the directory when an exporter with a textfile
     collector is present, and never install or reconfigure the exporter. They read the
