@@ -3,6 +3,7 @@ writer. The writer runs against a real directory under `tmp_path`."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from harness import key_tables
 
 from seriatim_node import __version__, metrics
 from seriatim_node.app import RequestLog, create_app
+from seriatim_node.app import main as app_main
 from seriatim_node.auth import new_key
 from seriatim_node.config import ConfigError, load_settings
 from seriatim_node.metrics import NAME, Gauge, Registry, Writer, liveness
@@ -354,20 +356,96 @@ def test_unset_there_is_no_writer(tmp_path):
     assert create_app(load_settings(settings_env(tmp_path)))._new_writer() is None
 
 
-@pytest.mark.td("MN11")
-def test_the_app_writes_up_1_and_at_shutdown_up_0(tmp_path):
-    out = tmp_path / "collector"
-    out.mkdir()
-    app = create_app(load_settings(settings_env(tmp_path, **{VAR: str(out)})))
+@pytest.mark.td("MN12")
+def test_a_temporary_file_that_could_not_be_removed_does_not_block_later_writes(
+    tmp_path, monkeypatch
+):
+    temporary = tmp_path / f".{NAME}.{os.getpid()}.tmp"
 
     async def main() -> None:
-        w = app._new_writer()
-        assert w is not None
+        w = writer(tmp_path)
         await w.write(up=True)
-        text = (out / NAME).read_text()
-        assert "seriatim_node_up 1\n" in text
-        assert f'seriatim_node_build_info{{version="{__version__}"}} 1\n' in text
+        temporary.write_bytes(b"left by a write whose cleanup was refused")
+        await w.write(up=False)
         await w.close(5)
-        assert "seriatim_node_up 0\n" in (out / NAME).read_text()
 
     anyio.run(main)
+    assert b"seriatim_node_up 0\n" in (tmp_path / NAME).read_bytes()
+    assert not temporary.exists()
+
+
+@pytest.mark.td("MX4")
+def test_reads_during_repeated_writes_see_a_complete_file(tmp_path):
+    payloads = [bytes([letter]) * 200_000 for letter in b"ab"]
+    turn = [0]
+
+    def snapshot(up: bool) -> bytes:
+        turn[0] += 1
+        return payloads[turn[0] % 2]
+
+    stop = threading.Event()
+    seen: list[bytes] = []
+
+    def read() -> None:
+        while not stop.is_set():
+            # Windows can refuse a read that meets the replace; a partial file is the failure.
+            with contextlib.suppress(PermissionError, FileNotFoundError):
+                seen.append((tmp_path / NAME).read_bytes())
+
+    async def main() -> None:
+        w = writer(tmp_path, snapshot)
+        await w.write(up=True)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        for _ in range(100):
+            await w.write(up=True)
+        stop.set()
+        reader.join(5)
+        await w.close(5)
+
+    anyio.run(main)
+    assert seen and set(seen) <= set(payloads)
+
+
+class Exposure:
+    async def first_check(self) -> None:
+        return None
+
+    async def run(self) -> None:
+        await anyio.sleep_forever()
+
+
+@pytest.mark.td("MX6", "MN11")
+@pytest.mark.parametrize("present", [True, False])
+def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path, present):
+    out = tmp_path / "collector"
+    if present:
+        out.mkdir()
+    environ = settings_env(tmp_path, **{VAR: str(out)})
+    environ["SERIATIM_NODE_ALLOW_UNAUTHENTICATED"] = "true"
+    environ["SERIATIM_NODE_STATE_DIR"] = str(tmp_path / "state")
+    app = create_app(load_settings(environ), exposure=Exposure())
+
+    async def main() -> None:
+        with anyio.fail_after(5):
+            async with app._lifespan(None):
+                if present:
+                    while not (out / NAME).exists():
+                        await anyio.sleep(0.01)
+                    text = (out / NAME).read_text()
+                    assert "seriatim_node_up 1\n" in text
+                    assert f'seriatim_node_build_info{{version="{__version__}"}} 1\n' in text
+                else:
+                    await anyio.sleep(0.05)  # a missing directory stops nothing
+        if present:
+            assert "seriatim_node_up 0\n" in (out / NAME).read_text()
+
+    anyio.run(main)
+
+
+@pytest.mark.td("MN1")
+def test_a_relative_directory_exits_2(tmp_path, monkeypatch, capsys):
+    for name, value in settings_env(tmp_path, **{VAR: "collector"}).items():
+        monkeypatch.setenv(name, value)
+    assert app_main([]) == 2
+    assert VAR in capsys.readouterr().err

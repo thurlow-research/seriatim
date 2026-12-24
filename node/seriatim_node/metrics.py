@@ -306,7 +306,8 @@ class Writer:
             return False
         self._lock_fd = fd
         for leftover in self._directory.glob(f".{NAME}.*.tmp"):
-            leftover.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # one that won't go doesn't stop the writes
+                leftover.unlink()
         return True
 
     def _write_file(self, data: bytes) -> None:
@@ -315,6 +316,7 @@ class Writer:
         temporary = self._directory / f".{NAME}.{os.getpid()}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        temporary.unlink(missing_ok=True)  # one a failed write couldn't remove
         fd = os.open(temporary, flags, 0o644)
         try:
             try:
