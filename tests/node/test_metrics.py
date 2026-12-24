@@ -4,6 +4,7 @@ writer. The writer runs against a real directory under `tmp_path`."""
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import json
 import math
@@ -15,6 +16,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -476,20 +478,29 @@ def test_a_linked_lock_file_is_not_followed(
 
 
 @pytest.mark.td("MX6")
-@pytest.mark.skipif(POSIX, reason="only Windows opens the lock through a native handle")
 def test_the_lock_handle_is_closed_when_it_gets_no_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import msvcrt
+    """The Windows branch against stand-ins for `kernel32` and `msvcrt`, so it runs anywhere."""
+    handle, closed = 42, []
 
-    def refuse(handle: int, flags: int) -> int:
+    def create_file(*args: object) -> int:
+        return handle
+
+    def close_handle(h: int) -> None:
+        closed.append(h)
+
+    def refuse(h: int, flags: int) -> int:
         raise OSError(errno.EMFILE, "too many open files")
 
-    monkeypatch.setattr(msvcrt, "open_osfhandle", refuse)
-    lock = tmp_path / f".{NAME}.lock"
-    with pytest.raises(OSError, match="too many open files"):
-        metrics._open_lock(lock)
-    lock.unlink()  # refused while a handle without FILE_SHARE_DELETE is open
+    kernel32 = SimpleNamespace(CreateFileW=create_file, CloseHandle=close_handle)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: kernel32, raising=False)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(open_osfhandle=refuse))
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(OSError) as caught:
+        metrics._open_lock(tmp_path / f".{NAME}.lock")
+    assert caught.value.errno == errno.EMFILE
+    assert closed == [handle]
 
 
 @pytest.mark.td("MN12")
