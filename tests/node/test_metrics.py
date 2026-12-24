@@ -421,13 +421,13 @@ def test_reads_during_repeated_writes_see_a_complete_file(tmp_path: Path) -> Non
         return payloads[turn[0] % 2]
 
     stop = threading.Event()
-    seen: list[bytes] = []
+    seen: set[bytes] = set()  # distinct contents only: a list of every read can fill memory
 
     def read() -> None:
-        while not stop.is_set():
+        while not stop.wait(0.001):  # a gap in which Windows lets the file be replaced
             # Windows can refuse a read that meets the replace; a partial file is the failure.
             with contextlib.suppress(PermissionError, FileNotFoundError):
-                seen.append((tmp_path / NAME).read_bytes())
+                seen.add((tmp_path / NAME).read_bytes())
 
     async def main() -> None:
         w = writer(tmp_path, snapshot)
@@ -441,7 +441,7 @@ def test_reads_during_repeated_writes_see_a_complete_file(tmp_path: Path) -> Non
         await w.close(5)
 
     anyio.run(main)
-    assert seen and set(seen) <= set(payloads)
+    assert seen and seen <= set(payloads)
 
 
 class Exposure:
