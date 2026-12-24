@@ -113,7 +113,8 @@ maintainer as a required reviewer, so that human oversight scales. Changes to CI
 mergeable only by a ruleset bypass that the human code owner alone holds (being put in place).
 That bypass, with `ci-change-gate`, is what protects `ci`.
 
-The code owner uses the bypass only when the overseer has approved **and** they approve it
+Every other CI gate is green before the code owner looks at the change, so the only red check
+left is `ci-change-gate`. The code owner uses the bypass only when the overseer has approved **and** they approve it
 themselves, and exercises judgement each time. GitHub doesn't enforce that pairing; it is the
 maintainer's rule. A bypass skips every rule of its ruleset, so they check the other results
 before using it. (Giving `ci-change-gate` a ruleset of its own would narrow what a bypass can
