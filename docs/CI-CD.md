@@ -1,0 +1,112 @@
+# Seriatim CI/CD
+
+This describes what the workflows on `main` do. The rules they enforce are in
+[SPEC](SPEC.md) §7 and §8; where the two disagree, the SPEC is the requirement and this page is
+wrong. Proposed changes are in [design/CI-runner-failover.md](design/CI-runner-failover.md).
+
+## Flow
+
+```
+pull request ──> ci, security, secret-scan, private-terms, ci-change-gate ──> merge to main
+main ──> the same checks again (except ci-change-gate)
+tag vX.Y.Z ──> release: build ──> maintainer approval ──> publish
+main ──> promote pull request ──> ppe ──> prod      (interim deployment, SPEC §7.8)
+```
+
+## Workflows
+
+| Workflow | Runs on | Jobs | Required check |
+| --- | --- | --- | --- |
+| `ci` | pull requests, pushes to `main` | build, test, mutation and static checks (below) | `ci`, and `ppe` |
+| `security` | pull requests, pushes to `main`, Mondays | `ignore-lint`, `bandit`, `pip-audit` (three systems), `trivy` | `security` |
+| `secret-scan` | every push, pull requests, Mondays | `gitleaks`, full history | `gitleaks` |
+| `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
+| `ci-change-gate` | pull requests into `main` (from `main`'s copy) | fails a change to `.github/` or `tools/ci/` | `ci-change-gate` |
+| `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
+| `record-capacity` | pull requests that touch the recording scripts, manual | runs the scripts on three systems | no |
+| `ppe-mirror` | pushes to `main` that change the pinned images, manual | copies images to GHCR | no |
+| `release` | tags `v*` | `build`, `publish` | no |
+| `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
+
+A pull request that changes the CI definition fails `ci-change-gate` by design. A maintainer
+reviews it and merges with a bypass (SPEC §7.9).
+
+### The `ci` jobs
+
+| Job | What it does | Runs the product or its tests? |
+| --- | --- | --- |
+| `lint` | ruff, format check, hash-pinned package build | no |
+| `typecheck` | `mypy --strict` | no |
+| `test` | the unit and component suites on Linux, Windows and macOS | yes |
+| `coverage` | runs the suite again, with coverage gates of 80 % combined and 80 % branch | yes |
+| `ppe` | behaviour tests against real micro-models in Docker Compose | yes |
+| `td-test-ids` | checks the test reports against the test IDs in the designs | no |
+| `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
+| `mutation-shard` | runs the tests against each shard's mutants | yes |
+| `mutation` | merges the shard counts; fails below 75 % | no |
+| `mutation-report` | lists surviving mutants; never fails the run | no |
+| `contract-lint` | validates the API contract | no |
+| `ip-literals` | refuses disallowed IP addresses | no |
+| `pr-size` | at most 15 files and 150,000 bytes (lock files excluded) | no |
+| `test-quality` | static screen of changed tests | no |
+| `test-quality-types` | type check, and three runs of each changed test | yes |
+| `ci` | fails unless every job it needs passed | no |
+
+"No" still means the job may run a script from `tools/ci/`, which a pull request can change.
+`ci-change-gate` is what stops such a change from reaching `main` unreviewed.
+
+`test` and `coverage` run the same suite on Linux. A separate pull request folds the coverage
+gates into `test`'s Linux run and removes the `coverage` job.
+
+### Order
+
+Only these jobs wait for others; every other job can run at the same time:
+
+- `td-test-ids` after `test` and `ppe`
+- `mutation-shard` after `mutation-plan`, then `mutation` and `mutation-report`
+- `ci` and `security` after the jobs they roll up
+
+A newer push to a pull request cancels its `ci` run. Runs on `main` are never cancelled.
+
+## Where Linux jobs run
+
+Linux jobs choose their runner from the repository Actions variable `ENGSYS_VM_LABEL`:
+
+- **set:** a single-use VM in the organization runner group `engsys-vm`, one job per VM;
+- **unset:** a GitHub-hosted `ubuntu-latest`.
+
+`ppe`, `release`, `deploy`, `ppe-mirror` and `promotion-source` don't use the variable. Windows
+and macOS jobs always run on GitHub-hosted runners.
+
+**The variable is a manual switch. Nothing fails over by itself.** If the pool is down while the
+variable is set, jobs stay queued, and GitHub fails them after 24 hours.
+
+The pool runs at most 2 VMs at once (4 vCPUs, 8 GB memory, 40 GB disk) and serves other
+repositories too. Its image is minimal, so jobs install what else they need. A VM has outbound
+HTTP and HTTPS to public addresses and DNS only, and lives at most 360 minutes.
+
+### Switching by hand
+
+```
+gh variable delete ENGSYS_VM_LABEL                  # to GitHub-hosted
+gh variable set ENGSYS_VM_LABEL --body engsys-vm    # back to the VMs
+```
+
+A job keeps the runner it was queued for. After switching, cancel any run still waiting for a
+VM, wait until it has finished cancelling, then re-run it. The new attempt reads the variable
+again.
+
+## Releases and deployment
+
+- **Release** (SPEC §7.6): a `vX.Y.Z` tag on a commit of `main` builds the packages, then waits
+  for the maintainer's approval in the `release` environment before attesting and publishing.
+  It runs only on GitHub-hosted runners, because installers refuse an attestation from a
+  self-hosted one (REQ-68a).
+- **Interim deployment** (SPEC §7.8): `ppe` and `prod` change only through approved pull
+  requests. `deploy` runs on that environment's own self-hosted runner. Its deploy step does
+  nothing yet.
+
+## Dependencies
+
+Dependabot opens weekly grouped pull requests for Python packages, GitHub Actions and the PPE's
+image digests. They are never merged automatically.
