@@ -1,194 +1,160 @@
 # CI runner placement and failover
 
-Status: **proposed**. Nothing here is built. The current behaviour is in
-[CI-CD.md](../CI-CD.md).
+Status: **planned**. Except where it says otherwise, nothing here is built. The current
+behaviour is in [CI-CD.md](../CI-CD.md). It follows engsys's CI/CD contract (engsys
+`docs/ci-cd.md`, in review); the points still open are at the end.
 
 ## Goals
 
-1. Run every Linux job on our own runners: a VM or the host runner.
+1. Run Linux jobs on our own runners, and no pull request's job on a persistent one.
 2. Move CI to GitHub-hosted runners by itself when ours can't take jobs, and back again.
 3. Never override a maintainer who switched our runners off.
 
-The only planned exceptions are the Windows and macOS jobs, which we can't run yet.
+## 1. Routing
 
-## 1. Which jobs run where
+A pull request controls its own workflow files. A pull request job on a persistent runner could
+therefore run anything its author writes, even if the job on `main` only reads files. So pull
+request jobs run on single-use runners only: a VM, or GitHub-hosted during a fallback.
 
-**Rule: a job that runs the code under test runs on a VM. Every other Linux job runs on the
-host runner.** "Runs the code" includes anything that executes something a pull request
-controls: its tests, its scripts, its package build or its dependencies' install code.
+The first matching row wins.
 
-| Job | Runner | Note |
+| # | Job | Runner |
 | --- | --- | --- |
-| `test-linux` (measures coverage) | VM | also takes `lint`'s package build check |
-| `ppe` | VM, once a run has passed there | runs the product |
-| `test-quality-types` | VM | runs changed tests |
-| `mutation-plan`, `mutation-shard` | VM | run the package's tooling and tests |
-| `record` (Linux, in `record-capacity`) | VM | runs the recording script |
-| `lint`, `typecheck` | host | read the source |
-| `bandit`, `pip-audit`, `trivy`, `gitleaks` | host | scanners |
-| `contract-lint`, `ip-literals`, `pr-size`, `test-quality`, `ignore-lint`, `checksums` | host | read files |
-| `coverage`, `td-test-ids`, `mutation`, `mutation-report`, `ci`, `security` | host | read reports |
-| `private-terms`, `ci-change-gate`, `promotion-source`, `ppe-mirror` | host | already written to run `main`'s code |
+| 1 | `release` | GitHub-hosted: installers refuse other attestations (SPEC REQ-68a) |
+| 2 | `deploy` | the environment's own runner (SPEC §7.8) |
+| 3 | Windows and macOS legs | GitHub-hosted, until we have our own |
+| 4 | Linux job while the fallback variable is set, or the VM label is unset | GitHub-hosted |
+| 5 | any `pull_request` job | VM |
+| 6 | weekly scheduled scans | VM; they never deploy |
+| 7 | a default-branch job listed for the host runner | host runner |
+| 8 | anything else | VM |
 
-`release` stays on GitHub-hosted runners for now: installers refuse an attestation from a
-self-hosted runner (SPEC REQ-68a). Moving it means changing that requirement. `deploy` already
-runs on its environment's own runner.
+A guard job, on a GitHub-hosted runner, is the single place routing happens. It reads the
+variables and gives every other job its `runs-on`. It doesn't look for idle runners, since VMs
+exist only once jobs queue. Job and check names don't change, so rulesets don't either.
 
-### Keeping the host runner safe
+### The host runner
 
-This repository is public, and the host runner is not a throwaway machine. GitHub runs a pull
-request's own copy of a workflow, so the host's runner group must admit **only workflow files
-as they are on `main`**. Then a pull request can't change what runs there.
+Only default-branch jobs may use it. Its runner group admits only the reviewed workflow files as
+they are on `main`, so a pull request can't route itself there. That restriction, not the guard,
+is what keeps it safe, because a pull request can edit the guard's caller. Verify it with a
+throwaway workflow before re-enabling the runner, which is currently stopped.
 
-- Host jobs live in workflows pinned to `main`: reusable workflows that `ci` and `security`
-  call at `@main`, or the existing `pull_request_target` workflows.
-- A host job takes its scripts, tool versions and tool settings from `main`. It reads the pull
-  request's files and reports as data, and never installs the pull request's project.
-- `typecheck` uses `main`'s settings, because mypy plugins are code. A pull request that
-  changes `uv.lock` needs new dependencies, so its `typecheck` runs on a VM.
-- A change to a host job therefore takes effect only after it merges.
+### Static checks and coverage
 
-**To verify before relying on it:** that a runner group limited to selected workflows accepts
-jobs from a reusable workflow at `@main` when a pull request calls it, and refuses the caller's
-own jobs; and that such a workflow can read the caller's variables and artifacts.
+Each static check stays its own job, so a failure names its cause. The suite runs once on Linux
+(`test-linux`) and `coverage` judges its report (built).
 
-The host runner is currently stopped. It was paused while pull request code could run on it.
+### Every job runs on both kinds of runner
 
-### Capacity
-
-The VMs run 2 jobs at once. Mutation starts only after `test-linux` and `coverage`, so a pull
-request that fails them uses no VM on shards, and one that passes starts mutation later. A pull request with no mutants needs about 8 VM minutes for tests,
-5 for `ppe` and a few short jobs, so roughly 9 to 11 minutes on 2 VMs. Mutation can add up to 8
-shards of up to 60 minutes each, which is 4 rounds. If that proves too slow, raise the VM limit
-or run the shards side by side in one job; both need timing data first. These are estimates from
-single runs.
-
-The host runner takes one job at a time. Its jobs are mostly seconds long.
-
-### Operating system
-
-A proposed rule, not yet in the SPEC: CI's Linux runs the same release as the development host.
-The VM image and the GitHub-hosted fallback would both follow it. Step conditions should test
-`runner.os`, never the matrix text, so that pinning a release can't silently skip a step.
+The same pinned tool versions, no host-only paths, and no reliance on a runner's local cache.
+Step conditions test `runner.os`, never a matrix label.
 
 ### Windows and macOS, later
 
-Eventually a job will send this work to real Windows and macOS machines of ours. Those aren't
-single-use, so running a pull request's code on one needs its own design first: how the machine
-is returned to a clean state, and what it can reach.
+A job will send this work to real Windows and macOS machines. Those aren't single-use, so
+running a pull request's code on one needs its own design first.
 
-## 2. Failover
+## 2. Mutation layout
 
-### Why a monitor, not a job in the workflow
+Mutation starts only after `test-linux` and `coverage` pass (built). The rest is planned.
 
-The pool creates a VM only when a job is queued for it, so there is normally no idle runner for
-a routing job to find. The decision has to come from the pool's own health. The monitor runs on
-a separate monitoring host, not on the machine it watches.
+Keep: shards of about 150 mutants, never one job per mutant; changed functions only on pull
+requests; and the `mutation` merge job, which always runs when there is a plan and checks every
+shard against it.
+
+Change: run several shards per job.
+
+- **Shards per job** is the runner's vCPU count, read from an Actions variable for the current
+  runner target.
+- **Jobs** grow with the change, up to a configured maximum. A small change uses one job; a
+  large one spreads shards over several jobs, each on its own runner.
+- **Total shards** is jobs times shards per job. At the maximum, shards get larger.
+
+The layout is the same on GitHub-hosted runners during a fallback. It must be correct when the
+jobs run one after another, because VM capacity is shared. No workflow hard-codes a shard or
+worker count. Each shard in a shared job gets its share of the cores and its own workspace, so
+the job's time limit (SPEC REQ-61) has to be measured and set again.
+
+## 3. Gates a pull request can change
+
+`ci`'s list of required jobs lives in the pull request's own workflow, as do its `runs-on`
+values. The protection is maintainer review of any change under `.github/` or `tools/ci/`, which
+`ci-change-gate` enforces from `main`. A later engsys release replaces this with a check that
+only an App can post, after verifying the run.
+
+## 4. Fallback
+
+The repository is public, so speed comes before cost.
 
 ### Variables
 
 | Variable | Written by | Meaning |
 | --- | --- | --- |
-| `ENGSYS_VM_LABEL` | the maintainer only | the manual switch: unset means never use VMs |
-| `ENGSYS_VM_FAILOVER` | the monitor only | `true` means the pool is unhealthy |
-| `ENGSYS_HOST_LABEL` | the maintainer only | the same manual switch for the host runner |
-| `ENGSYS_HOST_FAILOVER` | the monitor only | `true` means the host runner is unhealthy |
+| `ENGSYS_VM_LABEL` | the maintainer only | manual switch: unset means never use VMs |
+| fallback variable (name to be agreed with engsys) | the monitor only | a self-hosted runner is down |
 
-```yaml
-runs-on: ${{ vars.ENGSYS_VM_LABEL && vars.ENGSYS_VM_FAILOVER != 'true'
-  && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL)))
-  || 'ubuntu-26.04' }}
-```
+Each has one writer, so the monitor can't undo a manual switch-off.
 
-Host jobs use the same form with the host variables. Because each variable has one writer, the monitor can't undo a manual switch-off and needs no
-memory of who switched.
+### Monitor
 
-### Signals
+A scheduled workflow on GitHub-hosted runners, so it still runs when the host is down. It
+watches the VM controller, through the age of queued VM jobs and the runners it registers, and
+the host runner's listener.
 
-The controllers already publish these to Prometheus. Demand and running VMs cover everything
-the pool serves.
+When a runner is down it:
 
-| Condition | Test | For |
-| --- | --- | --- |
-| Controller silent | `engsys_vm_generated_timestamp_seconds` over 2 minutes old | 5 minutes |
-| Stalled | `engsys_vm_demand > 0` and `engsys_vm_running == 0` | 5 minutes |
-| Starved | oldest queued VM job over 30 minutes old, and no VM started in that time | at once |
-| Host runner down | `engsys_runner_service_active == 0` for this repository's runner | 5 minutes |
+1. sets the fallback variable, so every new run goes to GitHub-hosted runners;
+2. cancels runs still waiting for a self-hosted runner and, once each has completed, re-runs all
+   its jobs, so the guard reads the variable again;
+3. alerts the maintainer.
 
-A monitor that can't query Prometheus knows nothing: it alerts and changes nothing. A busy pool
-keeps starting VMs, so it isn't starved. The thresholds are starting values.
+It re-runs only a run whose commit is still the pull request's head, or is on `main`:
+re-running an old commit would cancel the newer run. It records what it cancelled, so a later
+pass finishes the job. A job already running finishes where it is.
 
-### Actions
-
-To fail over, for the pool or the host runner:
-
-1. Set its failover variable to `true`.
-2. On every pass while failed over, find this repository's runs with a job still **queued** for
-   that runner. For each, check that its commit is still the pull request's head (or a commit
-   on `main`), cancel it, wait until it has completed, then re-run all its jobs. An old commit's
-   run is left alone: re-running it would cancel the newer one.
-3. Alert the maintainer.
-
-The monitor holds a lock, so passes never overlap, and records each run it cancels until that
-run has been re-run, so a restart finishes the job. A job already running on a lost runner fails
-by itself; the monitor re-runs only what it cancelled.
-
-To fail back after 15 healthy minutes:
-
-- **Host runner:** set `ENGSYS_HOST_FAILOVER=false`.
-- **VMs:** first start a canary, a `vm-canary` workflow run by dispatch whose one job always
-  targets the VM group. If it passes within 10 minutes of starting, set
-  `ENGSYS_VM_FAILOVER=false`. If not, stay failed over; wait 1 hour, then 6 hours. Without the
-  canary a pool that boots no VM would look healthy once nothing asks it for one.
-
-With a label variable unset, the monitor only watches and alerts.
+It clears the variable after the runners have been healthy for a configured time. A repository
+that has fallen back sends the VMs no work, so health is proven by a canary job that bypasses
+the guard and targets the VMs.
 
 ### Credential
 
-A GitHub App used for nothing else, installed only on this repository:
+A GitHub App used for nothing else. Its key is in a deployment environment that only the default
+branch can use, so no pull request can read it.
 
-| Repository permission | Level | For |
+| Permission | Level | For |
 | --- | --- | --- |
-| Variables | read and write | the failover flag |
-| Actions | read and write | list, cancel, re-run and dispatch runs |
-| Metadata | read | required by GitHub |
+| Repository variables | read and write | the fallback variable |
+| Repository actions | read and write | list, cancel, re-run and dispatch runs |
+| Organization self-hosted runners | read | runner registrations and the host listener |
 
-No organization permissions, contents access or webhook. The private key stays on the
-monitoring host, readable only by the monitor's service user. Both write permissions reach
-further than needed: they allow changing any repository variable, and disabling workflows or
-deleting run logs.
+### Limits
 
-### Where it lives
+- GitHub can delay or drop scheduled runs, and disables schedules in a public repository after
+  60 days without activity.
+- Jobs that start on a VM and then fail (lost runner, bad image) aren't detected. The
+  maintainer unsets `ENGSYS_VM_LABEL`.
 
-The monitor (a script and a 1-minute timer) lives with the monitoring configuration, outside
-this repository, because it names hosts. This repository holds only the `runs-on` expression
-and the canary workflow.
+## 5. Rollout
 
-### Failure modes
-
-| Failure | Effect | Cover |
-| --- | --- | --- |
-| Monitor stops | the flag keeps its last value | alert when its own heartbeat is stale |
-| Monitoring host can't reach the pool host | alerts; no change | treated as unknown |
-| GitHub API unavailable | no change | retry; alert |
-| VMs start but jobs fail (lost runner, bad image) | **not detected** | the maintainer unsets `ENGSYS_VM_LABEL` |
-
-## 3. Rollout
-
-1. Give `coverage` the test run's report instead of running the suite again, and start mutation
-   only after both.
-2. Verify the runner group behaviour above with a throwaway workflow.
-3. Move the host jobs into `main`-pinned workflows, and re-enable the host runner.
-4. Add the failover variables to `runs-on`, and the canary workflow.
-5. Create the App. Run the monitor in alert-only mode for a week, then let it act.
-6. Set the label variables. Before that, confirm that **Require approval for all external
+1. Coverage from the test run's report, and mutation after it (built).
+2. Several shards per job, with counts from configuration.
+3. The guard, the routing table, and pull request jobs off the host runner.
+4. The monitor, its App and environment, and the canary; alert only for a week.
+5. Set the VM label again, after confirming that **Require approval for all external
    contributors** is on for fork pull requests (SPEC §7.9).
 
-Steps 1, 3 and 4 change `.github/`, so each needs the maintainer's merge bypass, and updates to
-SPEC §7.9, ADR-001 T17 and `tests/tools/test_ci_runners.py`.
+Each step that changes `.github/` or `tools/ci/` needs the maintainer's merge bypass, with
+updates to SPEC §7.9, ADR-001 T17 and `tests/tools/test_ci_runners.py`.
 
-## Open decisions
+## Open points
 
-- Whether `release` should move, which means changing REQ-68a.
-- The thresholds under Signals.
-- Whether to detect jobs that fail on a VM, which needs the monitor to read job results.
+- **Coverage job.** engsys asks for coverage in the test job; the maintainer chose a separate
+  job for clearer failures. Built as a separate job.
+- **`pull_request_target` gates** (`private-terms`, `ci-change-gate`, `promotion-source`). Their
+  definition comes from `main`, so a pull request can't rewrite them, and they could count as
+  default-branch jobs. Until agreed, row 7 doesn't list them.
+- **Time on the VMs.** Moving every pull request job to the VMs puts many seconds-long jobs, each
+  needing a fresh VM, onto a small pool.
+- **Where the monitor runs.** A workflow on GitHub can't read the host's telemetry; a monitor on
+  our own monitoring host can, but is another system to keep running.
