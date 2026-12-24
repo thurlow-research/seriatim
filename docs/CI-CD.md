@@ -2,7 +2,7 @@
 
 This describes what the workflows on `main` do. The rules they enforce are in
 [SPEC](SPEC.md) §7 and §8; where the two disagree, the SPEC is the requirement and this page is
-wrong. Proposed changes are in [design/ci-cd-integration.md](design/ci-cd-integration.md).
+wrong. Proposed changes are in `docs/design/ci-cd-integration.md`, in its own pull request.
 
 ## Flow
 
