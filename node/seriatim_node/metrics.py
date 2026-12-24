@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import itertools
 import math
 import os
+import stat
 import sys
 import threading
 import time
@@ -196,6 +198,45 @@ def _replace(
     replace(source, target)
 
 
+def _open_lock(path: Path) -> int:
+    """The lock file's descriptor, never opened through a link (TD-slice-4d §2.2). Windows has
+    no `O_NOFOLLOW`: `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its target, and
+    that is then refused."""
+    if sys.platform != "win32":
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    handle = create(
+        str(path),
+        0xC0000000,  # GENERIC_READ | GENERIC_WRITE
+        0x3,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        None,
+        4,  # OPEN_ALWAYS
+        0x00200080,  # FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+    if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        os.close(fd)
+        raise OSError(errno.ELOOP, "the lock file is a link", str(path))
+    return fd
+
+
 class Writer:
     """Writes `snapshot(up)` to `directory` every `interval_s`, under an exclusive lock, so two
     sidecars never share the file. The snapshot is taken on the event loop; the file calls run
@@ -222,23 +263,33 @@ class Writer:
         self._lock_fd: int | None = None
         self._locked_out = False  # another process holds the lock: nothing until a restart
         self._running: threading.Event | None = None  # set when the last write's thread ends
+        self._closed = False
+        self._release_guard = threading.Lock()  # close() against the end of a write's thread
         self._warned_at = -math.inf
 
     async def run(self) -> None:
         while True:
+            started = self._clock()
             await self.write(up=True)
             if self._locked_out:
                 return
-            await self._sleep(self._interval_s)
+            # From one start to the next; a write that overruns is followed at once.
+            await self._sleep(max(0.0, started + self._interval_s - self._clock()))
 
     async def close(self, timeout_s: float) -> None:
-        """One last write with `up` 0, waited for at most `timeout_s`, and the lock released.
-        Skipped if an earlier write still runs, so an old `up` 1 never replaces a newer file."""
-        if self._busy():
-            return
-        with anyio.move_on_after(timeout_s):
-            await self.write(up=False)
-        if not self._busy() and self._lock_fd is not None:
+        """One last write with `up` 0, waited for at most `timeout_s`, and the lock released:
+        now, or by a write's thread that still runs, when it ends. The last write is skipped if
+        an earlier one still runs, so an old `up` 1 never replaces a newer file."""
+        if not self._busy():
+            with anyio.move_on_after(timeout_s):
+                await self.write(up=False)
+        with self._release_guard:
+            self._closed = True
+            if not self._busy():
+                self._release()
+
+    def _release(self) -> None:
+        if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
 
@@ -282,7 +333,10 @@ class Writer:
             except Exception as exc:
                 failed.append(exc)
             finally:
-                finished.set()
+                with self._release_guard:
+                    finished.set()
+                    if self._closed:
+                        self._release()
                 with contextlib.suppress(RuntimeError):  # the loop has closed
                     loop.call_soon_threadsafe(done.set)
 
@@ -294,8 +348,7 @@ class Writer:
     def _take_lock(self) -> bool:
         """The lock, and the temporary files an earlier sidecar left removed. False if another
         process holds it; any other failure raises, and the next write tries again."""
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self._directory / LOCK_NAME, flags, 0o644)
+        fd = _open_lock(self._directory / LOCK_NAME)
         try:
             _lock(fd)
         except OSError as e:

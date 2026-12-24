@@ -8,6 +8,7 @@ import json
 import math
 import os
 import stat
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -62,6 +63,23 @@ def writer(
         interval_s,
         log=RequestLog("INFO", "n1"),
     )
+
+
+def icacls(*args: str) -> str:
+    return subprocess.run(["icacls", *args], check=True, capture_output=True, text=True).stdout
+
+
+def access_entries(path: Path) -> list[str]:
+    """Windows: the file's access entries as icacls prints them."""
+    rows = icacls(str(path)).replace(str(path), "").splitlines()
+    return sorted(row.strip() for row in rows if ":(" in row)
+
+
+def join_writes() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "seriatim-metrics":
+            thread.join(5)
+            assert not thread.is_alive()
 
 
 def lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, str]]:
@@ -169,6 +187,8 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
             assert (tmp_path / NAME).read_bytes() == before
         await w.close(5)
 
+    if not POSIX:  # an entry only this directory has, for the file to inherit (BUILTIN\Guests)
+        icacls(str(tmp_path), "/grant", "*S-1-5-32-546:(OI)(CI)R")
     old = os.umask(0o077)
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
@@ -179,6 +199,12 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == [f".{NAME}.lock", NAME]
     if POSIX:
         assert stat.S_IMODE((tmp_path / NAME).stat().st_mode) == 0o644
+    else:
+        (tmp_path / "plain").write_bytes(b"created in the directory the ordinary way")
+        entries = access_entries(tmp_path / NAME)
+        assert entries == access_entries(tmp_path / "plain")
+        assert any("Guests:(I)" in entry for entry in entries)
+        assert all("(I)" in entry for entry in entries)
 
 
 def held_replace(
@@ -372,6 +398,93 @@ def test_a_last_write_that_hangs_is_waited_for_only_so_long(
         release.set()
 
     anyio.run(main)
+
+
+@pytest.mark.td("MN12")
+@pytest.mark.parametrize("during_shutdown", [False, True])
+def test_a_write_that_outlives_shutdown_releases_the_lock_when_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_shutdown: bool
+) -> None:
+    release = threading.Event()
+    real = os.replace
+
+    def replace(source: Path, target: Path) -> None:
+        release.wait(10)
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    async def main() -> None:
+        first = writer(tmp_path)
+        with anyio.fail_after(5):
+            if not during_shutdown:  # a write in flight when shutdown begins
+                with anyio.move_on_after(0.2):
+                    await first.write(up=True)
+            await first.close(0.2)
+        second = writer(tmp_path)
+        await second.write(up=True)  # refused: the first one's write still runs
+        assert not (tmp_path / NAME).exists()
+        release.set()
+        join_writes()
+        third = writer(tmp_path)
+        await third.write(up=False)
+        assert b"seriatim_node_up 0\n" in (tmp_path / NAME).read_bytes()
+        await third.close(5)
+
+    anyio.run(main)
+
+
+@pytest.mark.td("MX6")
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_a_linked_lock_file_is_not_followed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target_exists: bool
+) -> None:
+    directory = tmp_path / "collector"
+    directory.mkdir()
+    target = tmp_path / "elsewhere"
+    if target_exists:
+        target.write_bytes(b"untouched")
+    (directory / f".{NAME}.lock").symlink_to(target)
+
+    async def main() -> None:
+        w = writer(directory)
+        await w.write(up=True)
+        await w.close(5)
+
+    anyio.run(main)
+    assert not (directory / NAME).exists()
+    assert target.exists() == target_exists
+    assert not target_exists or target.read_bytes() == b"untouched"
+    assert [line["level"] for line in lines(capsys)] == ["WARNING"]
+
+
+@pytest.mark.td("MX2")
+def test_the_next_write_is_timed_from_the_last_ones_start(tmp_path: Path) -> None:
+    clock = Clock()
+    takes = [10.0, 10.0, 20.0, 1.0]
+    started: list[float] = []
+
+    def snapshot(up: bool) -> bytes:
+        started.append(clock.now - 1000.0)
+        clock.now += takes[len(started) - 1]  # the write's own time
+        return b"ok\n"
+
+    async def sleep(seconds: float) -> None:
+        if len(started) == len(takes):
+            await anyio.sleep_forever()
+        clock.now += seconds
+
+    async def main() -> None:
+        w = Writer(tmp_path, snapshot, clock, sleep, log=RequestLog("INFO", "n1"))
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(w.run)
+            with anyio.fail_after(5):
+                while len(started) < len(takes):
+                    await anyio.sleep(0.01)
+            tasks.cancel_scope.cancel()
+
+    anyio.run(main)
+    assert started == [0, 15, 30, 50]
 
 
 @pytest.mark.td("MN1")
