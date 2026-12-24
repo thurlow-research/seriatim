@@ -3732,12 +3732,18 @@ command output, and never just says "tests pass".
       - the overseer reviews the pull request first, reading it as data and running none of it,
         and covering safe execution, including `.github/` and everything the workflows run;
       - findings go to the contributor, and the maintainer isn't asked or notified while any
-        are open;
+        are open. For a private-terms match the contributor gets only the fixed failure line, and
+        the design says who handles the match;
       - the maintainer acts once, at the end: every fork pull request needs his approval, on a
-        head the overseer has reviewed and found clean;
+        head the overseer has reviewed and found clean. Approving a fork's workflow run (§7.9)
+        must not become a second or earlier request to him;
+      - what is imported and merged is exactly the approved head; a new push needs a new review
+        and approval;
       - he does no manual steps: tooling or a bot does the private-terms scan and any import to
         a branch here;
-      - it merges without a bypass;
+      - it merges without a bypass. `ci-change-gate` (§7.9) fails a change to CI paths and asks
+        for one, so the design has to settle that; until then its message doesn't apply to a
+        fork's pull request, which waits;
       - an imported change can't run as this repository's own before that approval. A fork's
         commits on a branch here let its workflows run with this repository's rights, possibly
         with its secrets in reach, so the design says what stops that, or imports only after the
@@ -3845,7 +3851,7 @@ command output, and never just says "tests pass".
           That checksum was recorded from the release asset, without verifying the
           release's sigsum transparency-log proof, so it proves only that the binary hasn't
           changed since it was pinned.
-    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor could
+    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor
       who can push a branch here could in principle learn whether one candidate name is on the
       list by opening a pull request that contains it; a fork gets no result. That is accepted for three reasons:
       - each probe costs a public pull request, which the maintainer sees;
