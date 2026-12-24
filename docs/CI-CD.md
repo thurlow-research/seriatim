@@ -8,9 +8,10 @@ wrong. Proposed changes are in [design/CI-runner-failover.md](design/CI-runner-f
 
 ```
 pull request ──> ci, security, secret-scan, private-terms, ci-change-gate ──> merge to main
-main ──> the same checks again (except ci-change-gate)
+main ──> ci, security, secret-scan, private-terms again
 tag vX.Y.Z ──> release: build ──> maintainer approval ──> publish
-main ──> promote pull request ──> ppe ──> prod      (interim deployment, SPEC §7.8)
+main ──> promotion pull request ──> ppe             (interim deployment, SPEC §7.8)
+main ──> pull request ──> prod
 ```
 
 ## Workflows
@@ -23,8 +24,8 @@ main ──> promote pull request ──> ppe ──> prod      (interim deploym
 | `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
 | `ci-change-gate` | pull requests into `main` (from `main`'s copy) | fails a change to `.github/` or `tools/ci/` | `ci-change-gate` |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
-| `record-capacity` | pull requests that touch the recording scripts, manual | runs the scripts on three systems | no |
-| `ppe-mirror` | pushes to `main` that change the pinned images, manual | copies images to GHCR | no |
+| `record-capacity` | pull requests that touch the recording scripts, the node package, lock or manifests; manual | runs the scripts on three systems | no |
+| `ppe-mirror` | pushes to `main` that change the pinned images or the mirror itself; manual | copies images to GHCR | no |
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
 
@@ -38,7 +39,7 @@ reviews it and merges with a bypass (SPEC §7.9).
 | `lint` | ruff, format check, hash-pinned package build | no |
 | `typecheck` | `mypy --strict` | no |
 | `test` | the unit and component suites on Linux, Windows and macOS | yes |
-| `coverage` | runs the suite again, with coverage gates of 80 % combined and 80 % branch | yes |
+| `coverage` | holds 80 % combined and 80 % branch coverage, from the Linux test run's report | no |
 | `ppe` | behaviour tests against real micro-models in Docker Compose | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
@@ -55,13 +56,14 @@ reviews it and merges with a bypass (SPEC §7.9).
 "No" still means the job may run a script from `tools/ci/`, which a pull request can change.
 `ci-change-gate` is what stops such a change from reaching `main` unreviewed.
 
-`test` and `coverage` run the same suite on Linux. A separate pull request folds the coverage
-gates into `test`'s Linux run and removes the `coverage` job.
+The Linux run of `test` measures coverage, so the suite runs once; a red `coverage` means the
+numbers are too low, not that a test failed.
 
 ### Order
 
 Only these jobs wait for others; every other job can run at the same time:
 
+- `coverage` after `test`
 - `td-test-ids` after `test` and `ppe`
 - `mutation-shard` after `mutation-plan`, then `mutation` and `mutation-report`
 - `ci` and `security` after the jobs they roll up
@@ -81,8 +83,8 @@ and macOS jobs always run on GitHub-hosted runners.
 **The variable is a manual switch. Nothing fails over by itself.** If the pool is down while the
 variable is set, jobs stay queued, and GitHub fails them after 24 hours.
 
-The pool runs at most 2 VMs at once (4 vCPUs, 8 GB memory, 40 GB disk) and serves other
-repositories too. Its image is minimal, so jobs install what else they need. A VM has outbound
+The pool runs at most 2 VMs at once (4 vCPUs, 8 GB memory, 40 GB disk) and the host's capacity may be
+shared with other work. Its image is minimal, so jobs install what else they need. A VM has outbound
 HTTP and HTTPS to public addresses and DNS only, and lives at most 360 minutes.
 
 ### Switching by hand
@@ -103,8 +105,8 @@ again.
   It runs only on GitHub-hosted runners, because installers refuse an attestation from a
   self-hosted one (REQ-68a).
 - **Interim deployment** (SPEC §7.8): `ppe` and `prod` change only through approved pull
-  requests. `deploy` runs on that environment's own self-hosted runner. Its deploy step does
-  nothing yet.
+  requests. `deploy` runs on that environment's own self-hosted runner. A `ppe` deployment first
+  removes the PPE project's containers, networks and volumes. Nothing is deployed yet.
 
 ## Dependencies
 
