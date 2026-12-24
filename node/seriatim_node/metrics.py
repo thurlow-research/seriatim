@@ -310,11 +310,15 @@ class Writer:
         done = anyio.Event()
 
         def release() -> None:
-            os.close(fd)
+            with contextlib.suppress(OSError):  # nothing to do, and `done` must still be set
+                os.close(fd)
             with contextlib.suppress(RuntimeError):  # the loop has closed
                 loop.call_soon_threadsafe(done.set)
 
-        threading.Thread(target=release, name="seriatim-metrics", daemon=True).start()
+        try:
+            threading.Thread(target=release, name="seriatim-metrics", daemon=True).start()
+        except RuntimeError:  # no thread: the process's exit releases it, and nothing blocks
+            return
         await done.wait()
 
     def _take_fd(self) -> int | None:

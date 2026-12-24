@@ -363,6 +363,7 @@ def test_a_snapshot_that_raises_leaves_the_loop_running(
                     await anyio.sleep(0.01)
             tasks.cancel_scope.cancel()
         await w.close(5)
+        join_writes()  # a write cancelled midway keeps the lock until it ends
 
     anyio.run(main)
     assert [line["error"].split(":")[0] for line in lines(capsys)] == ["RuntimeError"]
@@ -495,7 +496,7 @@ def test_the_lock_handle_is_closed_when_it_gets_no_descriptor(
 def test_a_lock_that_is_slow_to_close_does_not_hold_up_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     real = os.close
     closers: list[int] = []
 
@@ -507,15 +508,37 @@ def test_a_lock_that_is_slow_to_close_does_not_hold_up_shutdown(
         def close(fd: int) -> None:
             if fd == lock_fd:
                 closers.append(threading.get_ident())
+                entered.set()
                 release.wait(10)
             real(fd)
 
         monkeypatch.setattr(os, "close", close)
         with anyio.fail_after(5):
             await w.close(0.2)
+        assert entered.wait(5)  # the last write may have used up the 0.2 s
         assert len(closers) == 1 and closers[0] != threading.get_ident()
         release.set()
         join_writes()
+
+    anyio.run(main)
+
+
+@pytest.mark.td("MN12")
+def test_shutdown_survives_having_no_thread_to_release_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        await w.write(up=True)
+        lock_fd = w._lock_fd
+        assert lock_fd is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            await w.close(5)
+        os.close(lock_fd)  # left open for the process's exit
 
     anyio.run(main)
 
@@ -547,6 +570,7 @@ def test_the_next_write_is_timed_from_the_last_ones_start(tmp_path: Path) -> Non
         assert started == [0, 15, 30, 50]  # before the last write, which close() adds
         takes.append(0.0)
         await w.close(5)
+        join_writes()
 
     anyio.run(main)
 
