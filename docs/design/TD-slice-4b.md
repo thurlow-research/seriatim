@@ -11,7 +11,8 @@ Enforced: yes
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4b's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
 **last** one, S4b-5, sets this line to `yes`, so from then on every ID of §8 must have a
-passing test: M1 to M17, K-CAP1 and CP1 to CP9 in `test-linux` and `test`, P12 in the `ppe` job.)
+passing test: M1 to M17, K-CAP1 and CP1 to CP9 run in `test-linux` and `test`, P12 in the `ppe`
+job; IDs are discharged from the `test-linux` and `ppe` reports only.)
 
 **Revision 5** applies two changes the maintainer asked for after #170 merged. **Flexibility:**
 machines and GPUs are swapped in and out at will, so nothing names a machine, a GPU model, a

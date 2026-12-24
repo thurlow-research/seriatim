@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -140,8 +141,12 @@ def test_the_coverage_step_holds_both_gates(
     }
     (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
     step = jobs("ci.yml")["test-linux"]["steps"][-1]["run"]
-    env = {"RUNNER_TEMP": str(tmp_path), "PATH": "/usr/bin:/bin"}
-    done = subprocess.run(["bash", "-ec", step], env=env, check=False)
+    # The interpreters the developer has, wherever they are installed: the step runs `python3`.
+    bash = shutil.which("bash")
+    assert bash is not None
+    path = f"{Path(sys.executable).parent}:/usr/bin:/bin"
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": path}
+    done = subprocess.run([bash, "-ec", step], env=env, check=False)
     assert (done.returncode == 0) is passes
 
 
@@ -159,3 +164,5 @@ def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
     found = jobs("ci.yml")
     assert found["mutation-plan"]["needs"] == "test-linux"
     assert found["test"]["strategy"]["matrix"]["os"] == ["windows-latest", "macos-latest"]
+    # Or the two legs run somewhere else.
+    assert found["test"]["runs-on"] == "${{ matrix.os }}"  # quality-ok: workflow text #509

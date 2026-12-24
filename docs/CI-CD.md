@@ -2,7 +2,8 @@
 
 This describes what the workflows on `main` do. The rules they enforce are in
 [SPEC](SPEC.md) §7 and §8; where the two disagree, the SPEC is the requirement and this page is
-wrong. Proposed changes are in `docs/design/ci-cd-integration.md`, in its own pull request.
+wrong. Proposed changes are in draft
+[pull request #514](https://github.com/thurlow-research/seriatim/pull/514), not yet on `main`.
 
 ## Flow
 
@@ -10,9 +11,17 @@ wrong. Proposed changes are in `docs/design/ci-cd-integration.md`, in its own pu
 pull request ──> ci, security, secret-scan, private-terms, ci-change-gate ──> merge to main
 main ──> ci, security, secret-scan, private-terms again
 tag vX.Y.Z ──> release: build ──> maintainer approval ──> publish
-main ──> promotion pull request ──> ppe             (interim deployment, SPEC §7.8)
-main ──> pull request ──> prod
+branch ──> promotion pull request ──> ppe           (to test a branch before it merges)
+main ──> promotion pull request ──> ppe             (maintainer approval, then deploy)
+  ──> smoke test on ppe of that exact main commit
+  ──> pull request main ──> prod                    (maintainer approval, then deploy)
 ```
+
+Deployment is interim (SPEC §7.8). Each promotion pull request needs the maintainer's approval,
+and so does each `deploy` job, through its environment. A promotion comes from a branch of this
+repository, never a fork. `promotion-source` checks the source only, **not** the smoke test: before
+approving `prod`, the maintainer checks that the same `main` commit passed it, and if `main` has
+moved, deploys to `ppe` and tests again (REQ-70).
 
 ## Workflows
 
@@ -29,8 +38,13 @@ main ──> pull request ──> prod
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
 
-A pull request that changes the CI definition fails `ci-change-gate` by design. A maintainer
-reviews it and merges with a bypass (SPEC §7.9).
+A pull request that changes the CI definition fails `ci-change-gate` by design. The
+[`main` ruleset](https://github.com/thurlow-research/seriatim/rules/27341402) requires that
+check and names no reviewers by path, so **today** such a pull request merges only by a ruleset
+bypass, after the maintainer's review (SPEC §7.9). That is a current block, not the policy: by
+the maintainer's ruling of 2026-12-24, where their approval is needed they are a required
+reviewer, and a bypass is for emergencies only. The transition is proposed in draft
+[#514](https://github.com/thurlow-research/seriatim/pull/514).
 
 ### The `ci` jobs
 
@@ -51,7 +65,7 @@ reviews it and merges with a bypass (SPEC §7.9).
 | `pr-size` | at most 15 files and 150,000 bytes (lock files excluded) | no |
 | `test-quality` | static screen of changed tests | no |
 | `test-quality-types` | type check, and three runs of each changed test | yes |
-| `ci` | fails unless every job it needs passed | no |
+| `ci` | fails unless every job it needs passed; on a push to `main`, `pr-size`, `test-quality` and `test-quality-types` may be skipped | no |
 
 "No" still means the job may run a script from `tools/ci/`, which a pull request can change.
 `ci-change-gate` is what stops such a change from reaching `main` unreviewed.
@@ -61,7 +75,8 @@ shows as that step failing, not as a test.
 
 ### Order
 
-Only these jobs wait for others; every other job can run at the same time:
+In `ci` and `security`, only these jobs wait for others; every other job in them can run at the
+same time:
 
 - `td-test-ids` after `test-linux`, `test` and `ppe`
 - `mutation-plan` after `test-linux`, then `mutation-shard`, `mutation` and `mutation-report`
