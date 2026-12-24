@@ -83,7 +83,8 @@ def saved_acl(path: Path) -> str:
     """Windows: the file's access list as SDDL."""
     saved = path.parent.parent / f"{path.parent.name}.acl"
     icacls(str(path), "/save", str(saved))
-    return saved.read_text(encoding="utf-16")
+    # icacls writes UTF-16 little-endian, with no byte-order mark
+    return saved.read_text(encoding="utf-16-le")
 
 
 def join_writes() -> None:
