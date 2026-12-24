@@ -105,9 +105,13 @@ jobs read the pull request's head commit, not its test merge.
 
 `ci-change-gate` and `private-terms` stay **outside** `Data-only gate` (section 9).
 
-Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`;
-turn on **require code owner review** for `main`, which is off today although `CODEOWNERS`
-covers everything. That review is what protects `ci`.
+Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`.
+
+**Review is deliberately not code owner review.** `main` needs approval from someone with write
+access: the maintainer or the overseer bot. The overseer escalates a risky change by adding the
+maintainer as a required reviewer, so that human oversight scales. Changes to CI/CD are to be
+mergeable only by a ruleset bypass that the human code owner alone holds (being put in place).
+That bypass, with `ci-change-gate`, is what protects `ci`.
 
 ## 4. Mutation
 
@@ -158,7 +162,7 @@ If the monitoring host is down nothing fails over. The owner accepts that.
 | VM pool enrollment | `thurlow-research/seriatim`, by the host operator (done) |
 | Apps | VM registrar (engsys's); monitor App (new); promotion and deployment Apps: none yet (section 7) |
 | Rulesets | section 3 |
-| Code owners | `CODEOWNERS` already covers everything; code owner review to be required |
+| Code owners | `CODEOWNERS` names the maintainer for everything; code owner review stays off (section 7) |
 | Actions settings | fork approval for all external contributors (to confirm); an Active Actions policy for `data-*.yml` allowing `pull_request_target`, `push`, `schedule`, `workflow_dispatch`, plus entries letting `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml` use `pull_request_target`; no secrets or write tokens for forks |
 | Secrets | move `PRIVATE_TERMS` to an environment limited to `main` |
 
@@ -169,8 +173,9 @@ data-only lane are in place.
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
+| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval; `promotion-source` |
-| No promotion App: `promotion-source` is a GitHub Actions check | not built | required, bound to GitHub Actions, run from `main`; code owner approval |
+| No promotion App: `promotion-source` is a GitHub Actions check | not built | required, bound to GitHub Actions, run from `main`; approval as above |
 | `private-terms` is outside the data-only lane | it needs a secret, which rule 5 forbids | hosted runner; scanner from `main`; reads Git objects only; its own required check |
 | `release` is hosted only, fallback or not | installers refuse other attestations (REQ-68a) | GitHub-hosted |
 | `ppe` stays hosted until a run has passed on a VM | its one VM run lost its runner, cause unknown | single-use either way |
@@ -179,7 +184,7 @@ data-only lane are in place.
 ## 8. Changes from today, in order
 
 1. *Built:* `test-linux` with the coverage step; mutation after it.
-2. Settings and code owner review (owner): variables, VM group, fork approval.
+2. Settings (owner): variables, VM group, fork approval, the bypass rule for CI/CD changes.
 3. The guard, used by the code lane; pin `ubuntu-26.04`; step conditions use `runner.os`. The VM
    image moves to 26.04 first, so both kinds of runner match.
 4. The data-only lane: policy, workflows and hostile-input tests. They take effect only once on
@@ -218,3 +223,9 @@ For the reviewers. None of these is worked around above without being named.
    files. We propose a parser of `uv.lock` on `main`; a shared one in engsys would be better.
 8. **The guard's code.** Is it engsys's to ship, or each repository's to write? It must come
    from `main` either way.
+9. **Code owner review.** The guidance requires it and rests the code lane's gate on it.
+   Seriatim uses write-access approval with escalation, and a human-only bypass for CI/CD.
+10. **What counts as CI/CD.** `ci-change-gate` covers `.github/` and `tools/ci/`. CI also runs or
+    obeys files elsewhere: `ppe/`, `tools/ppe_stage_node.py`, `tools/record_capacity.*`,
+    `.gitleaks.toml`, `.security-ignore.toml` and the tool settings in `pyproject.toml`. A
+    change to these needs no bypass today. The rule being put in place should say which count.
