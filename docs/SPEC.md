@@ -3724,13 +3724,24 @@ command output, and never just says "tests pass".
     - **What it does.** It scans the pull request's changes against a list of private terms
       (host names and personal names) held in a CI secret.
     - **A pull request from another repository** (a fork) is not scanned: the check fails
-      before any step is given the secret, with "maintainer scan needed". The maintainer scans
-      the change locally. A clean scan says nothing about whether the code is safe to run, and
-      workflows from a branch here can run before any pull request review. So the maintainer
-      also reviews the code and every CI definition it changes (`.github/` and what the workflows
-      run) for safe execution. Only then does the maintainer push its commits to a branch here
-      and open the pull request from that. If the secret is unavailable, the check fails; it
-      never passes in that case.
+      before any step is given the secret, with "maintainer scan needed". That is fixed text and
+      asks nobody to act: the pull request stays refused and waits, and isn't handed to the
+      maintainer. If the secret is unavailable, the check fails; it never passes in that case.
+    - **Accepting a fork's change is not built yet** (its design is tracked in #514). Until it
+      is, a fork's change is not accepted. The flow must guarantee that:
+      - the overseer reviews the pull request first, reading it as data and running none of it,
+        and covering safe execution, including `.github/` and everything the workflows run;
+      - findings go to the contributor, and the maintainer isn't asked or notified while any
+        are open;
+      - the maintainer acts once, at the end: every fork pull request needs his approval, on a
+        head the overseer has reviewed and found clean;
+      - he does no manual steps: tooling or a bot does the private-terms scan and any import to
+        a branch here;
+      - it merges without a bypass;
+      - an imported change can't run as this repository's own before that approval. A fork's
+        commits on a branch here let its workflows run with this repository's rights, possibly
+        with its secrets in reach, so the design says what stops that, or imports only after the
+        approval, without asking him to approve twice.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and

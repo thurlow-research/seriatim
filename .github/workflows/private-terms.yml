@@ -2,8 +2,8 @@
 #
 # pull_request_target runs this file, and the scanner it checks out, from main (GITHUB_SHA),
 # never from the pull request. A pull request from another repository fails before any step is
-# given the term list, and is the maintainer's to check. Otherwise the pull request is read only
-# as git objects, fetched by validated SHA into a fresh bare repository by
+# given the term list, and waits: fork intake is not built yet (SPEC REQ-63). Otherwise the pull
+# request is read only as git objects, fetched by validated SHA into a fresh bare repository by
 # tools/ci/private_terms.py; it is never checked out.
 #
 # A scan reports one fixed line publicly. The match locations go to the maintainer only, in an
