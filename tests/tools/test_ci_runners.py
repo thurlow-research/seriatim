@@ -128,7 +128,7 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
 @pytest.mark.parametrize(
     ("combined", "branch", "branches", "passes"),
-    [(80, 80, 10, True), (79.9, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
+    [(80, 80, 10, True), (79.996, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
 )
 def test_the_coverage_step_holds_both_gates(
     tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
@@ -141,13 +141,17 @@ def test_the_coverage_step_holds_both_gates(
     }
     (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
     step = jobs("ci.yml")["test-linux"]["steps"][-1]["run"]
-    # The interpreters the developer has, wherever they are installed: the step runs `python3`.
     bash = shutil.which("bash")
     assert bash is not None
-    path = f"{Path(sys.executable).parent}:/usr/bin:/bin"
-    env = {"RUNNER_TEMP": str(tmp_path), "PATH": path}
-    done = subprocess.run([bash, "-ec", step], env=env, check=False)
-    assert (done.returncode == 0) is passes
+    # The step runs `python3`; make that this interpreter, however the developer's is installed.
+    (tmp_path / "python3").symlink_to(sys.executable)
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path)}
+    done = subprocess.run([bash, "-ec", step], env=env, check=False, capture_output=True, text=True)
+    assert (done.returncode == 0) is passes, done.stderr
+    # Unrounded, or 79.996 shows as 80.00 beside "below 80 %".
+    # With no branches measured, the step stops before it prints.
+    line = f"combined coverage {combined} %, branch coverage {branch} %"
+    assert done.stdout.count(line) == min(branches, 1)
 
 
 @pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))

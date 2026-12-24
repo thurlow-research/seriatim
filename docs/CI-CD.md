@@ -10,7 +10,7 @@ wrong. Proposed changes are in draft
 ```
 pull request ──> ci, security, secret-scan, private-terms, ci-change-gate ──> merge to main
 main ──> ci, security, secret-scan, private-terms again
-tag vX.Y.Z ──> release: build ──> maintainer approval ──> publish
+tag vX.Y.Z[-rc.N] ──> release: build ──> maintainer approval ──> publish
 branch ──> promotion pull request ──> ppe           (to test a branch before it merges)
 main ──> promotion pull request ──> ppe             (maintainer approval, then deploy)
   ──> smoke test on ppe of that exact main commit
@@ -33,7 +33,7 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
 | `ci-change-gate` | pull requests into `main` (from `main`'s copy) | fails a change to `.github/` or `tools/ci/` | `ci-change-gate` |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
-| `record-capacity` | pull requests that touch the recording scripts, the node package, lock or manifests; manual | runs the scripts on three systems | no |
+| `record-capacity` | pull requests that touch the recording scripts, the node package, lock, manifests or this workflow; manual | runs the scripts on three systems | no |
 | `ppe-mirror` | pushes to `main` that change the pinned images or the mirror itself; manual | copies images to GHCR | no |
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
@@ -117,10 +117,10 @@ again.
 
 ## Releases and deployment
 
-- **Release** (SPEC §7.6): a `vX.Y.Z` tag on a commit of `main` builds the packages, then waits
-  for the maintainer's approval in the `release` environment before attesting and publishing.
-  It runs only on GitHub-hosted runners, because installers refuse an attestation from a
-  self-hosted one (REQ-68a).
+- **Release** (SPEC §7.6): a `vX.Y.Z` or `vX.Y.Z-rc.N` tag on a commit of `main` builds the
+  packages, then waits for the maintainer's approval in the `release` environment before
+  attesting and publishing (an rc as a pre-release). It runs only on GitHub-hosted runners,
+  because installers refuse an attestation from a self-hosted one (REQ-68a).
 - **Interim deployment** (SPEC §7.8): `ppe` and `prod` change only through approved pull
   requests. `deploy` runs on that environment's own self-hosted runner. A `ppe` deployment first
   removes the PPE project's containers, networks and volumes. Nothing is deployed yet.

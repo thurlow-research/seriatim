@@ -146,7 +146,7 @@ jobs:
               sys.exit("::error::no branches measured")
           combined = totals["percent_covered"]
           branch = totals["percent_branches_covered"]
-          print(f"node: combined coverage {combined:.2f} %, branch coverage {branch:.2f} % "
+          print(f"node: combined coverage {combined} %, branch coverage {branch} % "
                 f"({totals['covered_branches']}/{totals['num_branches']})")
           if combined < 80:
               sys.exit("::error::node combined coverage below 80 % (SPEC REQ-60)")
