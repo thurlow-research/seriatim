@@ -109,8 +109,9 @@ and they approve it themselves. That pairing is the maintainer's rule; GitHub do
 
 **What counts as CI/CD**, and so needs the bypass: `.github/`, `tools/ci/`, `deploy/`, `ppe/`,
 `tools/ppe_stage_node.py`, `tools/record_capacity.*`, `.gitleaks.toml`, `.security-ignore.toml`,
-every `pyproject.toml` and `conftest.py`, and the build constraints. `ci-change-gate` covers this
-list. It already fails closed on an incomplete file list.
+every `pyproject.toml` and `conftest.py`, and the build constraints. `ci-change-gate` is to be
+widened to this list; it covers `.github/` and `tools/ci/` today, and already fails closed on an
+incomplete file list.
 
 ## 4. Mutation
 
