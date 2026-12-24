@@ -1,7 +1,7 @@
 # How Seriatim follows the engsys CI/CD guidance
 
 Status: **proposed**, for review beside engsys's guidance (`docs/ci-cd.md`, engsys PR #39, at
-commit `495c7f9`). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built* or *in
+commit `28bc0cf`). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built* or *in
 place*, nothing here exists yet. Section 9 lists where the guidance doesn't fit Seriatim.
 
 Seriatim is a public repository in an organization. So a pull request's code never runs on a
@@ -23,7 +23,8 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `pip-audit` (Windows, macOS) | as the workflow | both of the above | both | hosted |
 | `Data-only gate` | control | `data-checks.yml` | PRT | hosted |
 | `private-terms` | holds a secret (section 7) | `private-terms.yml` | PRT, push | hosted |
-| `ci-change-gate` | control | `ci-change-gate.yml` | PRT into `main` | hosted |
+| `ci-change-gate` (CI changes and new suppressions) | control | `ci-change-gate.yml` | PRT into `main` | hosted |
+| `private-terms-maintainer` (section 7) | holds a secret | its own, manual | dispatch | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
 | `test-linux`: tests, then the *coverage step*, then the mutation plan step | code | `ci.yml` | PR, push | code |
@@ -62,14 +63,19 @@ Every job in `data-checks.yml` meets the rules the same way:
 
 | Job | Settings, and how the pull request's are ignored |
 | --- | --- |
-| `lint` | `--config` from `main`; `--no-cache`; `--no-respect-gitignore`; `--ignore-noqa` (section 9) |
+| `lint` | `--config` from `main`; `--no-cache`; `--no-respect-gitignore`; inline suppressions honoured, new ones reviewed (below) |
 | `contract-lint` | `main`'s script and validator; a reference outside the file is refused **before** validation |
 | `ip-literals`, `pr-size`, `test-quality` | `main`'s scripts and baselines, over Git objects |
-| `gitleaks` | `--config` and ignore file from `main`; inline allow comments ignored |
+| `gitleaks` | `--config` and ignore file from `main`; new allow comments reviewed (below) |
 | `ignore-lint` | `main`'s script; reads the pull request's exception file as data, to validate it |
-| `bandit` | settings from `main`; `--ignore-nosec` (section 9); exceptions from `main` |
+| `bandit` | settings and exceptions from `main`; new `nosec` comments reviewed (below) |
 | `pip-audit` | a lock parser on `main` that refuses path, Git, URL and editable sources and index options |
 | `trivy` | `--config`, `--ignorefile` and `--secret-config` from `main` |
+
+**New suppressions.** Code owner review is off, so a person doesn't otherwise see a
+suppression in an ordinary file. `ci-change-gate` also lists every suppression a pull request
+adds (`noqa`, `nosec`, type-check ignores, coverage and mutation pragmas, secret-scan allow
+comments) and fails until the maintainer merges it by the bypass. Existing ones stay.
 
 Before a job moves, a hostile-input test proves each of these: for example that no settings or
 ignore file in the pull request is read, and no reference or link leaves it.
@@ -136,28 +142,28 @@ timeout stays below the VM's lifetime less its idle time.
 
 ## 5. Fallback
 
-The monitor is a platform component that engsys builds and runs on the monitoring host, for
-every repository that falls back. It follows the guidance's down conditions, thresholds, canaries
-and restart procedure. Seriatim doesn't build it. Seriatim's part is to install its App, run
-every job through the guard, and provide the check workflows and canary it may restart or start.
+engsys builds and runs the monitor as a shared component; its permissions, configuration,
+down conditions and restart procedure are in the guidance's "The monitor" section. Seriatim
+provides the five things it asks of a repository:
+
+| Asked of the repository | Seriatim |
+| --- | --- |
+| public | yes |
+| the monitor's App installed | the owner installs it |
+| a guard that reads both fallback variables, with the two hosted settings | section 6 |
+| jobs that pass on GitHub-hosted runners | every job runs there today |
+| check workflows the monitor may restart | `ci.yml`, `data-checks.yml`, `main-checks.yml`, `record-capacity.yml` |
+
+No release, deployment or promotion workflow is on that list (`ppe-mirror`, `release`,
+`deploy`, `promotion-source`). The canary is engsys's.
 
 | Variable | Written by | Meaning |
 | --- | --- | --- |
 | `ENGSYS_FALLBACK` | the monitor | a pool is down |
 | `ENGSYS_FALLBACK_FORCE` | the maintainer | use GitHub regardless; the monitor never touches it |
 
-- **Down:** the monitor sets `ENGSYS_FALLBACK=true` and restarts waiting runs.
-- **Restarting:** only this repository's check workflows, never release or deployment. It records
-  a run before cancelling it; cancels only a run with a job waiting for a self-hosted runner,
-  which also stops that run's running jobs; and re-runs all jobs only if the commit is still the
-  pull request's head or the branch's tip. Every step can be repeated.
-- **Recovery:** a canary on each pool must pass, and no down condition hold, before the variable
-  is deleted. The VM canary also gates moving `ppe` there, with its own run of `ppe`.
-- **App:** engsys's monitor App, installed on this repository: repository variables and actions
-  (read and write) and organization self-hosted runners (read). Its key stays on the monitoring
-  host.
-
-If the monitoring host is down nothing fails over. The maintainer accepts that.
+The VM canary passing also gates moving `ppe` there, with its own run of `ppe`. If the
+monitoring host is down nothing fails over; the maintainer accepts that.
 
 ## 6. Repository setup
 
@@ -170,7 +176,7 @@ If the monitoring host is down nothing fails over. The maintainer accepts that.
 | Rulesets | section 3; `ppe` and `prod` as below; creation of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
 | Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
-| Secrets | environments with required reviewers; never a repository secret |
+| Secrets | environments with required reviewers, except `PRIVATE_TERMS` (section 7) |
 
 **Promotion.** A check that only the promotion App can post verifies the head repository, that
 the commit is `main`'s tip, and that commit's push run, attempt and every expected job. `ppe` and
@@ -188,7 +194,7 @@ The host runner stays stopped until the group restriction and the lane are in pl
 | --- | --- | --- |
 | Code jobs on `main` run on the VM pool, not the host pool | the maintainer's rule: code under test runs on a VM; approval on `main` isn't always a human's | single-use runners |
 | No required code owner review | to scale human oversight (section 3) | writer approval with escalation; the maintainer's bypass for CI/CD |
-| `private-terms` is outside the lane | it needs a secret | open, section 9 |
+| `private-terms` gives a repository secret to a `pull_request_target` job, outside the lane | it must run before a same-repository pull request merges | never for a fork (it fails, "maintainer scan needed"); scanner from `main`; pull request read as Git objects; one fixed public line, not even a count. Until the manual workflow exists, the maintainer scans locally and pushes a clean change to a branch here |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval |
 | `ppe` is promoted from a `promote/ppe-*` branch, not `main` itself | the branch is built from `main`'s tree (SPEC §7.9) | the App check compares it with `main` |
 | `release` is hosted only | installers refuse other attestations (REQ-68a) | GitHub-hosted |
@@ -198,32 +204,28 @@ The host runner stays stopped until the group restriction and the lane are in pl
 ## 8. Order of work
 
 1. *Built:* `test-linux` with the coverage step; mutation after it.
-2. Settings (owner): the CI/CD bypass rule and the wider `ci-change-gate` list, fork approval
+2. The fork refusal in `private-terms` (#512); later the maintainer's manual scan workflow.
+3. Settings (owner): the CI/CD bypass rule and the wider `ci-change-gate` list, fork approval
    confirmed, variables.
-3. The guard; an exact hosted image, after the VM image has moved to the same release; step
+4. The guard; an exact hosted image, after the VM image has moved to the same release; step
    conditions on `runner.os`.
-4. The data-only lane, its policy and hostile-input tests; a trial fork pull request; then the
+5. The data-only lane, its policy and hostile-input tests; a trial fork pull request; then the
    rulesets, and the host runner.
-5. Promotion App, deployment branch rules, release evidence.
-6. Mutation layout.
-7. engsys's monitor, with Seriatim's canaries: alert only for a week, then act.
+6. Promotion App, deployment branch rules, release evidence.
+7. Mutation layout.
+8. engsys's monitor: its App installed; alert only for a week, then act.
 
-## 9. Where the guidance doesn't fit
+## 9. Where the guidance still doesn't fit
 
-1. **A required check with a secret.** `private-terms` needs one. No `pull_request_target` job
-   may have a secret or environment, and running it only on push to `main` checks after the
-   merge. Open: the maintainer decides between that, a run a reviewer approves, or keeping the
-   job as it is outside the lane.
-2. **Code owner review.** The guidance requires it; Seriatim uses the review in section 3.
-3. **Ignoring inline suppressions.** Turning it on would report existing `noqa` and `nosec`
-   comments as findings. Seriatim must first move each to `main`'s settings or fix it, or the
-   guidance could accept suppressions that are already on `main`.
-4. **Code on `main`.** The guidance sends it to the host pool; section 7 keeps it on VMs.
-5. **Promotion from the default branch only.** `ppe` takes a promotion branch.
-6. **Policy scope.** The guidance describes the lane's workflows; three control workflows also
-   use `pull_request_target` and need the same allowance.
-7. **One bypass ruleset.** Reviewers ask for the bypass in a ruleset holding only the CI change
-   rule, so that it can't skip another check. The maintainer's procedure in section 3 covers this
-   by judgement. Open; the reviewers' form is recommended.
-8. **Names.** Workflows on `main` carry the VM group's name today; they stop once the guard
-   supplies it.
+1. **A secret in a `pull_request_target` job.** The new fork rule lets a secret-holding job run
+   for a same-repository pull request, but the job rules also say never to give a secret to a
+   `pull_request_target` job, and to require reviewers for every secret. `private-terms` needs
+   the first and not the second: a reviewer approving every run isn't workable. Please reconcile.
+2. **Code owner review.** The rulesets row still requires it. Seriatim uses the review in
+   section 3, with the bypass for protected files and new suppressions.
+3. **Policy scope.** The guidance's Actions policy covers the lane's workflows. `private-terms`,
+   `ci-change-gate` and `promotion-source` also use `pull_request_target` and need the same
+   allowance.
+
+Seriatim's own open decision: whether the bypass gets a ruleset holding only `ci-change-gate`,
+so that it can't skip another check. Reviewers recommend it.
