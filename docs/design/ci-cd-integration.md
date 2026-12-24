@@ -141,12 +141,13 @@ the team rule and the one-approval count. Its contract:
 - **Otherwise it doesn't:** a new push has no status; a missing or incomplete review, or a head
   shared by two open pull requests into `main`, leaves it pending; an error replaces an earlier
   pass with a failure.
-- **Refresh:** every 15 minutes, so it turns green that soon after the maintainer's approval.
+- **Refresh:** every 2 minutes, apart from the overseer's review cycle, so it turns green, or is
+  taken back, that soon after a review changes.
 - **If the runner is down,** nothing new passes and pull requests wait. Restart it: the status is
   recomputed from the reviews, so nothing is lost. Only in an emergency does the maintainer merge
   by bypass, and records why.
 - **Limits:** a status belongs to a commit, so a second pull request on an approved commit shows
-  its pass until the next run. And the overseer's model and the worker run under the same user
+  its pass until the next run, up to 2 minutes. And the overseer's model and the worker run under the same user
   account as the App key, so this stops workflows and accidents, not a process that reads the key.
   A separate account for the runner's code closes that.
 
