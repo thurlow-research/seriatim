@@ -27,8 +27,8 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   absent from every TD fails.
 - **Fail closed on the jobs it reads** (`--check-needs`, and again in the main check). With
   `NEEDS` set (the workflow's `toJSON(needs)`), every job it lists must have succeeded: a
-  failed, cancelled or skipped `test` or `ppe` fails this check, even while every TD says
-  `Enforced: no`.
+  failed, cancelled or skipped `test-linux`, `test` or `ppe` fails this check, even while
+  every TD says `Enforced: no`.
 - **Obligations can't silently shrink** (pull requests only). Against the base commit:
   - every ID that disappears needs a PR-body line `TD-ID-REMOVED: <ID> - <reason>`;
   - so does an ID an enforced base TD listed that the PR moves into a TD at 'Enforced: no',
