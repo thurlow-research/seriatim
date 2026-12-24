@@ -29,7 +29,7 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `private-terms-scan` | holds a secret (section 7) | `private-terms.yml` | PRT, push | hosted |
 | `private-terms` (the required check over the two) | control | `private-terms.yml` | PRT, push | hosted |
 | `Main checks gate` | control | `main-checks.yml` | push to `main`, weekly, dispatch | hosted |
-| `gitleaks (branches)`, not required | code | `secret-scan.yml` | push to any branch but `main`, and tags | code |
+| `gitleaks (branches)`, not required | code | `secret-scan.yml` | push to any branch but `main`, and tags | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
 | `threshold-check` (section 3) | control | `threshold-check.yml` | PRT into `main` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
@@ -50,9 +50,13 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 The `security` workflow goes away into `data-checks.yml` and `main-checks.yml`. So does
 `secret-scan`, but for branch pushes: it scans full history on every push today, so
 `secret-scan.yml` keeps that scan for every other branch and tag (`push` with
-`branches-ignore: [main]` and `tags: ['**']`), on a single-use runner, with a branch pushed
-without a pull request included. It scans with the branch's own settings, as today, and gates
-nothing. Both new `gitleaks` jobs scan full history too.
+`branches-ignore: [main]` and `tags: ['**']`), with a branch pushed without a pull request
+included. It scans with the branch's own settings, as today, and gates nothing. Both new
+`gitleaks` jobs scan full history too. **Decided:** it moves to a GitHub-hosted runner. A lone
+branch or tag push may never be followed by another, so a run queued for a pool that is down
+could wait indefinitely; a hosted one needs no route, fallback or restart; reply to overrule. The
+change that moves it updates SPEC §7.9's runner group row and ADR-001 T17, and shows that a branch
+push is scanned with the VM pool unavailable.
 Jobs that run code stay on single-use runners on **every** event, `main` included (section 7).
 *From `main`* names the script a job checks out, not its workflow. On `pull_request` the workflow
 file is the pull request's own, so one that changes `ci.yml` (a restricted path) can change what
@@ -75,7 +79,7 @@ Every job in `data-checks.yml` meets the rules the same way:
 | 1. workflow from `main` | PRT, with a concurrency group per pull request that cancels superseded runs |
 | 2. tools from `main` | `trusted/` checked out at the workflow's commit; packages only from `main`'s hash-pinned tools lock (section 3), no project installed; binaries checksum-pinned |
 | 3. settings from `main` | passed explicitly, discovery off (table below) |
-| 4. inert files | no checkout action: fetch the commit into a fresh repository with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`; refuse modes 120000 and 160000 from `git ls-tree -r`; write regular files only, without filters, text conversion or LFS; check again for links |
+| 4. inert files | no checkout action: fetch the commit (below) into a fresh repository with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`; refuse modes 120000 and 160000 from `git ls-tree -r`; write regular files only, without filters, text conversion or LFS; check again for links |
 | 5. no authority | `permissions: {}` for the workflow, `contents: read` per job; no secret, no environment |
 | 6. runner state out of reach | fresh home and temp directory, no cache; tool output captured privately, and only approved fields published, bounded. Keeping job processes from the runner's registration depends on engsys's host sandbox, proven before the host runner starts (section 6) |
 | 7. required | `Data-only gate` |
@@ -104,7 +108,17 @@ ignore file in the pull request is read, and no reference or link leaves it.
 The code lane also checks that `uv.lock` matches the project, for each supported platform.
 
 Because settings come from `main`, a pull request that changes one is judged by the old value
-until it merges. These jobs read the pull request's head commit, not its test merge.
+until it merges.
+
+**Which commit.** Each check reads what it reads today. `pr-size`, `test-quality` and
+`suppressions` compare the pull request's head with its base. The others read GitHub's **test
+merge** (`refs/pull/N/merge`) as inert files, so a break that only the merged tree has still fails:
+two pull requests can each pass alone and break `main` together. `pull_request_target` doesn't
+supply that commit, so the job fetches it, waiting a bounded time, and fails unless its second
+parent is the event's head and its first is on `main`, at or after the event's base. A conflicted
+pull request has no current test merge and fails. That the ref is ready in time is untested. As
+today, nothing re-runs a pass when `main` moves; `Main checks gate` checks the merged tree on the
+push, and promotion requires it.
 
 ## 3. Gates and review
 
@@ -152,7 +166,10 @@ green after the maintainer approves and re-runs it, and red again after a new pu
    (`lint`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality`, `gitleaks`,
    `ignore-lint`, `bandit`, `pip-audit` on each platform, `trivy`) fails it and must fail
    `Data-only gate`. A test also compares the gate's `needs` with the table above, which covers
-   `suppressions`.
+   `suppressions`. A two-pull-request case proves the test merge is read: with an unused schema
+   in the API contract on `main`, one pull request removes it and another adds a reference to it
+   elsewhere in the file. Each passes alone. After the first merges, a push to the second (changing
+   something else) must fail `Data-only gate`. The merged removal is the only change that lands.
 3. The owner removes the `gitleaks` and `security` required contexts.
 4. Only then does one pull request remove the old jobs from `ci` and the old workflows (but for
    the branch scan), updating SPEC §7.9 and §8.4, and the matching ADR-001 and TD references.
@@ -262,7 +279,14 @@ merges is the approved head; reply to overrule. In order:
    is the one time he is asked, and he approves that head.
 5. The overseer's App sees the approval and closes and reopens the pull request. **Decided:**
    not a re-run, which would use the workflow and code of the first event and stops after 30
-   days; reply to overrule. The new run of the workflow, from `main`, doesn't take the App's word: `private-terms-source`
+   days; reply to overrule. The two calls can be interrupted, so before closing, the App records the
+   intent in a fixed-text comment naming the head. On every pass, and after a restart, it looks for
+   an intent with no completed reopen, among closed pull requests too, trusting only its own comment.
+   It reopens one only if the App itself was the last to close it, so a pull request the contributor
+   or maintainer closed stays closed. It rechecks the head and both approvals: if they stand, the
+   scan runs; if not, the reopened pull request starts again at step 1. If GitHub refuses the reopen
+   (the branch was deleted or force-pushed), the overseer says so to the contributor.
+   The new run of the workflow, from `main`, doesn't take the App's word: `private-terms-source`
    (`pull-requests: read`) passes a fork only if the pull request's current head is the event's
    head, the overseer's latest decision on it is an approval or an `Escalation hold:`, and the
    maintainer's latest decision on it is an approval. Then the scan reads that head as Git
@@ -376,20 +400,35 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 | Rulesets | section 3; `ppe` and `prod` as below; `promote-branches` moves its one bypass actor from the worker's App to the promotion App; creation, update and deletion of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
 | Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy naming each file by exact path with exactly its events: `pull_request_target` for `data-checks.yml`, `promotion-source.yml` and `threshold-check.yml`, and `pull_request_target` and `push` for `private-terms.yml`; no secrets or write tokens for forks |
-| Secrets | release credentials in environments with required reviewers; others restricted by branch and workflow. `PRIVATE_TERMS` moves from a repository secret to an environment limited to `main`, without reviewers, so a branch's workflow can't read it |
+| Secrets | release credentials in environments with required reviewers. `PRIVATE_TERMS` moves from a repository secret to an environment limited to `main`, without reviewers. That limits the branch, **not the workflow** (below) |
 
 **`private-terms` jobs.** A first job with no secret and no environment refuses a fork. The scan
 job needs it and names the environment. The required check `private-terms` is a third job that
 runs with `if: always()` and requires `success` from both, so a skipped scan fails it. All three run
 GitHub-hosted on every event: the guard publishes no `code-runner` on `pull_request_target`, and a
 hosted run needs no route, fallback or restart. The scan is on the VM pool today, so the change that
-moves it updates SPEC §7.9's runner group row and ADR-001 T17. That the
-environment's `main` rule admits `pull_request_target` runs, for every base branch, is untested.
+moves it updates SPEC §7.9's runner group row and ADR-001 T17.
+
+**Who can read `PRIVATE_TERMS`.** An environment's branch rule matches the run's ref, and nothing
+in it names a workflow. So **any** workflow that runs on `main` and names the environment gets the
+secret, whatever its event; the Actions policy limits events per file, not environments. The trust
+boundary is the workflow files on `main`, and the control is their review: the team rule requires
+the maintainer for `.github/**` (in place before the secret moves, section 8), and the overseer
+reviews them. Before the real value moves in, a dummy secret in the environment tests the boundary:
+
+| Run that names the environment | Must |
+| --- | --- |
+| a `push` workflow on another branch | be refused |
+| a `pull_request` workflow from a branch here | be refused |
+| `private-terms.yml` on `pull_request_target`, into `main`, `ppe` and `prod` | get the secret |
+| a second, temporary workflow merged to `main` | get the secret: the recorded limit |
+
+That GitHub behaves so is untested until then.
 
 **Promotion.** A check that only the promotion App can post (`promotion-verified`, not the name of
 the `promotion-source` job) verifies the head repository, the source commit on `main`, and that
 commit's push evidence: the run, attempt and every expected job of `ci`, `Main checks gate` and
-`private-terms`. For `prod` the commit is `main`'s tip. A `promote/ppe-*` commit has its own SHA,
+`private-terms`. The evidence is each run's **latest** attempt. For `prod` the commit is `main`'s tip. A `promote/ppe-*` commit has its own SHA,
 so the App checks that its tree equals its source commit's and that the source is on `main`.
 
 The App's check adds to today's checks and replaces none of them (SPEC §7.8). `promotion-source` still
@@ -398,6 +437,15 @@ requires a `ppe` candidate to sit on the current `ppe` tip and its `.github/` tr
 stale when it changes `.github/`; it is then rebuilt from a newer `main` commit. This narrows SPEC §7.8 and §7.9, which let any branch into `ppe` today; the SPEC change ships with the App. Only the App creates
 `promote/*` branches, and it opens the promotion pull request and enables auto-merge, so the
 maintainer is never its author. It re-checks when the target branch or `main` moves.
+
+**A re-run moves no branch.** A source run can get a new attempt, and fail, after
+`promotion-verified` went green. So the App records the attempt of each run it used, and compares it
+with the latest one every 2 minutes for each open promotion pull request. On a newer attempt it sets
+its check back to in progress, and recomputes it when the attempt completes. It polls because a
+re-run sends no `workflow_run` `requested` event. Until the next poll, or while the App is down, the
+old pass stays usable, so the deployer's final check also requires the latest attempt of every
+source run to have succeeded, and refuses otherwise. The release build does the same for the tagged
+commit. `deploy.yml` makes no such check today.
 
 **A stale `ppe` candidate can still merge.** A `.github/` change on `main` moves neither the
 candidate's head nor `ppe`, so a green `promotion-source` or `promotion-verified` stays usable until
@@ -440,6 +488,7 @@ built and tested on each branch:
 | only `deploy.yml` on that branch reaches its deploy runners | a throwaway workflow on another branch that asks for the runner gets none |
 | `deploy.yml` checks the merged pull request as today | a run for a commit that didn't come from one is refused |
 | the stale-candidate case above (`ppe` only) | as above |
+| a newer source attempt is honoured, with no branch moved | with a green candidate, re-run all jobs of the source `ci` run and cancel it: `promotion-verified` goes pending, then red. Repeat with the App stopped and merge: the deploy refuses |
 
 If GitHub blocks the maintainer's own approval in that case, the rollout stops there and the
 environment reviewers stay. A `promote/prod-*` branch that the promotion App pushes, so that the App
@@ -468,6 +517,8 @@ bypass turned off; `v*` tags are restricted from update and deletion as well as 
 | --- | --- | --- |
 | Restricted paths use a team's required review, not `CODEOWNERS` and code owner review on `main` | `CODEOWNERS` stays `*` for promotions | the team rule; the overseer's holds |
 | `private-terms` gives a secret to a `pull_request_target` job, outside the lane | it must run before a same-repository pull request merges | the secret in an environment limited to `main` (section 6); for a fork, refused until the overseer and then the maintainer have approved the head (fork intake, section 3); scanner from `main`; pull request read as Git objects; one fixed public line, not even a count |
+| `PRIVATE_TERMS` is limited by branch, not by workflow | GitHub's environment rules name no workflow | the team rule and the overseer's review on every `.github/` change to `main` (section 6) |
+| `gitleaks (branches)` is GitHub-hosted on every event | a queued scan of a lone push would wait out a pool outage | single-use; it gates nothing |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner, runner account and group per environment, apart from the data lane's, restricted to `deploy.yml` on that branch; the maintainer's approval of the promotion pull request |
 | Promotion and release require job conclusions, `mutation` among them, that no isolated collector gathered | none is designed; today's `prod` rule also rests on the checks `main` passed | review on `main`; the maintainer's approval of the promotion pull request, or of the `release` environment; no score authorizes anything (section 4) |
 | `ppe` is promoted from a `promote/ppe-*` branch, not `main` itself | the branch is built from a commit on `main` | the App check compares its tree with that commit's |
@@ -584,6 +635,8 @@ blocked:
 | Clean | the overseer approves the held runs; after CI, its `Escalation hold:` and the request |
 | Maintainer approves | the scan runs on that head, the check turns green, the hold is dismissed, and merging is offered |
 | Closed and reopened before his approval | still refused |
+| The overseer's runner stopped between its close and reopen | on restart it reopens, rechecks, and the scan runs once |
+| Closed by the contributor after his approval | stays closed |
 | Changes a team-rule path | the overseer tells the contributor it isn't taken; it stays refused |
 | Opened before intake was installed | the reopen after approval runs the current workflow and passes |
 | Push after his approval | refused again on the new head; the approval dismissed |
