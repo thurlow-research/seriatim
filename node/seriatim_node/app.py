@@ -46,7 +46,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route as StarletteRoute
 
-from seriatim_node import state
+from seriatim_node import __version__, state
 from seriatim_node.auth import Decision, Verdict, authorise, keygen
 from seriatim_node.config import (
     ALLOW_WARNING,
@@ -69,6 +69,7 @@ if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time
     from seriatim_node.admin import AdminSwitch, Light, Result
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
+    from seriatim_node.metrics import Writer
 
 
 class ErrorCode(StrEnum):
@@ -543,6 +544,7 @@ class _Dispatcher:
         # F2). A pinned `none` only turns the probe off, and a GPU may still be there.
         if s.capacity_probe == "cpu-only":
             admin.no_gpu = True
+        writer = self._new_writer()
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -552,13 +554,31 @@ class _Dispatcher:
                 await monitor.first_check()
                 tasks.start_soon(monitor.run)
                 tasks.start_soon(admin.run_unloader)
+                if writer is not None:
+                    tasks.start_soon(writer.run)
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
         finally:
+            if writer is not None:  # after the tasks: the last write says `up 0`
+                await writer.close(s.close_timeout_s)
             await self.health_client.aclose()
             await self.status_client.aclose()
             if owned:
                 await client.aclose()
+
+    def _new_writer(self) -> Writer | None:
+        """The metrics file's writer (TD-slice-4d §2.2), or None when no directory is set."""
+        directory = self.settings.metrics_textfile_dir
+        if directory is None:
+            return None
+        from seriatim_node import metrics  # it imports this module
+
+        registry = metrics.Registry(__version__)
+
+        def snapshot(up: bool) -> bytes:
+            return registry.render(metrics.liveness(up, time.time()))
+
+        return metrics.Writer(directory, snapshot, time.monotonic, anyio.sleep, log=self.log)
 
     def _new_monitor(self) -> ExposureMonitor:
         """The real monitor (TD-slice-4a §2.3): the node's own addresses and TCP probes, or

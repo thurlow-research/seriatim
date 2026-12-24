@@ -1,0 +1,373 @@
+"""The metrics file (SPEC REQ-67; TD-slice-4d §2.1, §2.2): the registry, the renderer and the
+writer. The writer runs against a real directory under `tmp_path`."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat
+import sys
+import threading
+from pathlib import Path
+
+import anyio
+import pytest
+from harness import key_tables
+
+from seriatim_node import __version__, metrics
+from seriatim_node.app import RequestLog, create_app
+from seriatim_node.auth import new_key
+from seriatim_node.config import ConfigError, load_settings
+from seriatim_node.metrics import NAME, Gauge, Registry, Writer, liveness
+
+POSIX = sys.platform != "win32"
+VAR = "SERIATIM_NODE_METRICS_TEXTFILE_DIR"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def writer(directory: Path, snapshot=None, clock: Clock | None = None) -> Writer:
+    registry = Registry("1.2.3")
+
+    def live(up: bool) -> bytes:
+        return registry.render(liveness(up, 5.0))
+
+    return Writer(
+        directory, snapshot or live, clock or Clock(), anyio.sleep, log=RequestLog("INFO", "n1")
+    )
+
+
+def lines(capsys) -> list[dict]:
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def settings_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    config = tmp_path / "node.toml"
+    config.write_text(key_tables([("a", "admin", new_key())]))
+    return {"SERIATIM_NODE_CONFIG": str(config), **extra}
+
+
+@pytest.mark.td("MX2")
+def test_the_text_format_has_help_and_type_and_no_timestamps():
+    registry = Registry("1.2.3")
+    registry.counter("admissions_total", "A.", ["result"], {"result": ["busy", "acquired"]})
+    registry.counter("errors_total", "E.", ["error_code"])
+    registry.counter("plain_total", "P.")
+    registry.histogram("hold_seconds", "H.", [1, 5])
+    registry.inc("admissions_total", result="busy")
+    registry.inc("errors_total", 2, error_code="X")
+    for value in (0.5, 1, 3, 100):
+        registry.observe("hold_seconds", value)
+    gauges = [Gauge("slots", "S.", [({"state": "held"}, 1), ({"state": "free"}, 0.5)])]
+    gauges.append(Gauge("absent", "N.", [({}, None)]))
+    out = registry.render(gauges).decode()
+    assert out == "".join(
+        line + "\n"
+        for line in [
+            "# HELP seriatim_node_absent N.",
+            "# TYPE seriatim_node_absent gauge",
+            "# HELP seriatim_node_admissions_total A.",
+            "# TYPE seriatim_node_admissions_total counter",
+            'seriatim_node_admissions_total{result="acquired"} 0',
+            'seriatim_node_admissions_total{result="busy"} 1',
+            "# HELP seriatim_node_build_info The sidecar's version.",
+            "# TYPE seriatim_node_build_info gauge",
+            'seriatim_node_build_info{version="1.2.3"} 1',
+            "# HELP seriatim_node_errors_total E.",
+            "# TYPE seriatim_node_errors_total counter",
+            'seriatim_node_errors_total{error_code="X"} 2',
+            "# HELP seriatim_node_hold_seconds H.",
+            "# TYPE seriatim_node_hold_seconds histogram",
+            'seriatim_node_hold_seconds_bucket{le="1"} 2',
+            'seriatim_node_hold_seconds_bucket{le="5"} 3',
+            'seriatim_node_hold_seconds_bucket{le="+Inf"} 4',
+            "seriatim_node_hold_seconds_sum 104.5",
+            "seriatim_node_hold_seconds_count 4",
+            "# HELP seriatim_node_plain_total P.",
+            "# TYPE seriatim_node_plain_total counter",
+            "seriatim_node_plain_total 0",
+            "# HELP seriatim_node_slots S.",
+            "# TYPE seriatim_node_slots gauge",
+            'seriatim_node_slots{state="free"} 0.5',
+            'seriatim_node_slots{state="held"} 1',
+        ]
+    )
+
+
+@pytest.mark.td("MX2")
+def test_a_typo_in_an_update_raises():
+    registry = Registry("1")
+    registry.counter("c_total", "C.", ["k"], {"k": ["a"]})
+    registry.histogram("h", "H.", [1])
+    with pytest.raises(KeyError):
+        registry.inc("d_total", k="a")
+    with pytest.raises(ValueError):
+        registry.inc("c_total", other="a")
+    with pytest.raises(ValueError):
+        registry.inc("c_total", k="b")
+    with pytest.raises(ValueError):
+        registry.inc("h")
+    with pytest.raises(ValueError):
+        registry.observe("c_total", 1, k="a")
+    with pytest.raises(ValueError):
+        registry.counter("c_total", "again")
+    with pytest.raises(ValueError):
+        registry.render([Gauge("c_total", "clash", [])])
+    assert [metrics._number(v) for v in (math.inf, -math.inf, 2.0)] == ["+Inf", "-Inf", "2"]
+
+
+@pytest.mark.td("MN11")
+def test_a_label_value_is_escaped():
+    out = Registry('a\\b"c\nd').render([])
+    assert b'{version="a\\\\b\\"c\\nd"} 1\n' in out
+
+
+@pytest.mark.td("MX2", "MX4")
+def test_a_write_leaves_one_complete_readable_file(tmp_path):
+    (tmp_path / f".{NAME}.99999.tmp").write_bytes(b"left over")
+    seen: list[str] = []
+    real = metrics._replace
+
+    def spy(source: Path, target: Path) -> None:
+        seen.append(source.name)
+        real(source, target)
+
+    async def main(monkeypatch) -> None:
+        monkeypatch.setattr(metrics, "_replace", spy)
+        w = writer(tmp_path)
+        await w.write(up=True)
+        for _ in range(20):
+            before = (tmp_path / NAME).read_bytes()
+            await w.write(up=True)
+            assert (tmp_path / NAME).read_bytes() == before
+        await w.close(5)
+
+    old = os.umask(0o077)
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            anyio.run(main, monkeypatch)
+    finally:
+        os.umask(old)
+    assert seen and not any(name.endswith(".prom") for name in seen)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f".{NAME}.lock", NAME]
+    if POSIX:
+        assert stat.S_IMODE((tmp_path / NAME).stat().st_mode) == 0o644
+
+
+def held_replace(failures: int):
+    calls: list[int] = []
+    waits: list[float] = []
+
+    def replace(source: Path, target: Path) -> None:
+        calls.append(1)
+        if len(calls) <= failures:
+            raise PermissionError("held open")
+
+    return replace, calls, waits
+
+
+@pytest.mark.td("MX5")
+@pytest.mark.parametrize(("failures", "calls_made", "waits_made"), [(0, 1, 0), (5, 6, 5)])
+def test_windows_retries_a_held_replace(failures, calls_made, waits_made):
+    replace, calls, waits = held_replace(failures)
+    metrics._replace(Path("a"), Path("b"), windows=True, replace=replace, sleep=waits.append)
+    assert (len(calls), waits) == (calls_made, [0.1] * waits_made)
+
+
+@pytest.mark.td("MX5")
+@pytest.mark.parametrize(("windows", "calls_made"), [(True, 6), (False, 1)])
+def test_a_replace_that_stays_refused_raises(windows, calls_made):
+    replace, calls, waits = held_replace(100)
+    with pytest.raises(PermissionError):
+        metrics._replace(Path("a"), Path("b"), windows=windows, replace=replace, sleep=waits.append)
+    assert len(calls) == calls_made
+
+
+@pytest.mark.td("MX5")
+@pytest.mark.skipif(POSIX, reason="only Windows refuses to replace an open file")
+def test_a_file_held_open_keeps_the_old_complete_file(tmp_path, capsys):
+    async def main() -> None:
+        w = writer(tmp_path)
+        await w.write(up=True)
+        with open(tmp_path / NAME, "rb") as held:
+            old = held.read()
+            await w.write(up=False)
+            assert (tmp_path / NAME).read_bytes() == old
+        await w.close(5)
+
+    anyio.run(main)
+    assert [line["level"] for line in lines(capsys)] == ["WARNING"]
+
+
+@pytest.mark.td("MX6", "MN12")
+def test_a_missing_directory_warns_once_a_minute_and_then_recovers(tmp_path, capsys):
+    directory = tmp_path / "later"
+    clock = Clock()
+
+    async def main() -> None:
+        w = writer(directory, clock=clock)
+        for step in (0, 15, 44, 1):
+            clock.now += step
+            await w.write(up=True)
+        directory.mkdir()
+        await w.write(up=True)
+        await w.close(5)
+
+    anyio.run(main)
+    logged = lines(capsys)
+    assert [(line["event"], line["level"]) for line in logged] == [("metrics", "WARNING")] * 2
+    assert logged[0]["file"] == str(directory / NAME)
+    assert b"seriatim_node_up 0\n" in (directory / NAME).read_bytes()
+
+
+@pytest.mark.td("MX6", "MN12")
+def test_a_failed_replace_removes_the_temporary_file(tmp_path, capsys, monkeypatch):
+    real = os.replace
+    failing = [True]
+
+    def replace(source, target):
+        if failing[0]:
+            raise OSError("disk full")
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        await w.write(up=True)
+        assert sorted(p.name for p in tmp_path.iterdir()) == [f".{NAME}.lock"]
+        failing[0] = False
+        await w.write(up=True)
+        await w.close(5)
+
+    anyio.run(main)
+    assert (tmp_path / NAME).exists()
+    assert [line["error"] for line in lines(capsys)] == ["OSError: disk full"]
+
+
+@pytest.mark.td("MX9")
+def test_a_second_writer_writes_nothing(tmp_path, capsys):
+    async def main() -> None:
+        first = writer(tmp_path)
+        await first.write(up=True)
+        second = writer(tmp_path)
+        with anyio.fail_after(5):
+            await second.run()  # returns: nothing to do until a restart
+        await second.write(up=False)
+        await second.close(5)
+        assert b"seriatim_node_up 1\n" in (tmp_path / NAME).read_bytes()
+        await first.close(5)
+        third = writer(tmp_path)  # the closed writer released the lock
+        await third.write(up=True)
+        await third.close(5)
+
+    anyio.run(main)
+    assert [(line["level"], line["file"]) for line in lines(capsys)] == [
+        ("ERROR", str(tmp_path / NAME))
+    ]
+
+
+@pytest.mark.td("MN12")
+def test_a_snapshot_that_raises_leaves_the_loop_running(tmp_path, capsys):
+    calls: list[bool] = []
+
+    def snapshot(up: bool) -> bytes:
+        calls.append(up)
+        if len(calls) == 1:
+            raise RuntimeError("no state")
+        return b"ok\n"
+
+    async def main() -> None:
+        w = writer(tmp_path, snapshot)
+        w._interval_s = 0
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(w.run)
+            with anyio.fail_after(5):
+                while not (tmp_path / NAME).exists():
+                    await anyio.sleep(0.01)
+            tasks.cancel_scope.cancel()
+
+    anyio.run(main)
+    assert [line["error"] for line in lines(capsys)] == ["RuntimeError: no state"]
+
+
+@pytest.mark.td("MN12")
+def test_a_hung_write_holds_up_neither_shutdown_nor_a_second_write(tmp_path, monkeypatch):
+    release = threading.Event()
+    started: list[int] = []
+    real = os.replace
+
+    def replace(source, target):
+        started.append(1)
+        release.wait(10)
+        real(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        with anyio.move_on_after(0.2):
+            await w.write(up=True)
+        with anyio.fail_after(5):
+            await w.write(up=True)  # one is running: nothing starts
+            await w.close(5)  # and no `up 0` is written beside it
+        assert started == [1]
+        release.set()
+
+    anyio.run(main)
+
+
+@pytest.mark.td("MN12")
+def test_a_last_write_that_hangs_is_waited_for_only_so_long(tmp_path, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(os, "replace", lambda source, target: release.wait(10))
+
+    async def main() -> None:
+        with anyio.fail_after(5):
+            await writer(tmp_path).close(0.2)
+        release.set()
+
+    anyio.run(main)
+
+
+@pytest.mark.td("MN1")
+def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path):
+    assert load_settings(settings_env(tmp_path)).metrics_textfile_dir is None
+    directory = str(tmp_path)
+    assert (
+        load_settings(settings_env(tmp_path, **{VAR: directory})).metrics_textfile_dir == tmp_path
+    )
+    for relative in ("collector", ""):
+        with pytest.raises(ConfigError, match=f"^{VAR}: "):
+            load_settings(settings_env(tmp_path, **{VAR: relative}))
+
+
+@pytest.mark.td("MN1")
+def test_unset_there_is_no_writer(tmp_path):
+    assert create_app(load_settings(settings_env(tmp_path)))._new_writer() is None
+
+
+@pytest.mark.td("MN11")
+def test_the_app_writes_up_1_and_at_shutdown_up_0(tmp_path):
+    out = tmp_path / "collector"
+    out.mkdir()
+    app = create_app(load_settings(settings_env(tmp_path, **{VAR: str(out)})))
+
+    async def main() -> None:
+        w = app._new_writer()
+        assert w is not None
+        await w.write(up=True)
+        text = (out / NAME).read_text()
+        assert "seriatim_node_up 1\n" in text
+        assert f'seriatim_node_build_info{{version="{__version__}"}} 1\n' in text
+        await w.close(5)
+        assert "seriatim_node_up 0\n" in (out / NAME).read_text()
+
+    anyio.run(main)

@@ -60,6 +60,7 @@ ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode only; keys are enforced"
 FIXTURE_NEEDS_ALLOW = f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
 PROBE_FIXTURE_VAR = "SERIATIM_NODE_PROBE_FIXTURE"
 PROBE_FIXTURE_NEEDS_ALLOW = f"{PROBE_FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
+METRICS_VAR = "SERIATIM_NODE_METRICS_TEXTFILE_DIR"
 VISIBLE_VAR = "SERIATIM_NODE_CUDA_VISIBLE_DEVICES"
 SERVICE_VAR = "SERIATIM_NODE_OLLAMA_SERVICE"
 NO_KEYS = (
@@ -149,6 +150,8 @@ class Settings(BaseSettings):
     # TD-slice-4c §2.3, §6 (S4c-3d): while red, the unloader re-reads `/api/ps` this often,
     # and its retry delay doubles up to it.
     unload_recheck_s: float = Field(30, ge=5, le=3600)
+    # TD-slice-4d §4: the textfile collector's directory; unset, no metrics file is written.
+    metrics_textfile_dir: Path | None = None
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
@@ -293,6 +296,10 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         raise ConfigError(FIXTURE_NEEDS_ALLOW)
     if not settings.allow_unauthenticated and settings.probe_fixture is not None:
         raise ConfigError(PROBE_FIXTURE_NEEDS_ALLOW)
+
+    metrics_dir = settings.metrics_textfile_dir
+    if metrics_dir is not None and not metrics_dir.is_absolute():
+        raise ConfigError(f"{METRICS_VAR}: {str(metrics_dir)!r} is not an absolute path")
 
     # 6a. The capacity settings (TD-slice-4b §2.6): the service's name and the visible devices.
     check_capacity(settings)
