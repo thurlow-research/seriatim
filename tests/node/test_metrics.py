@@ -237,10 +237,12 @@ def test_a_write_that_makes_no_progress_fails_and_is_retried(
 def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
     (tmp_path / f".{NAME}.99999.tmp").write_bytes(b"left over")
     seen: list[str] = []
+    present: list[bool] = []  # was the target still there when its replacement was ready?
     real = os.replace
 
     def spy(source: Path, target: Path) -> None:
         seen.append(source.name)
+        present.append(target.exists())
         real(source, target)
 
     async def main(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -262,6 +264,7 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
     finally:
         os.umask(old)
     assert seen and not any(name.endswith(".prom") for name in seen)
+    assert present == [False] + [True] * (len(seen) - 1)
     assert sorted(p.name for p in tmp_path.iterdir()) == [f".{NAME}.lock", NAME]
     if POSIX:
         assert stat.S_IMODE((tmp_path / NAME).stat().st_mode) == 0o644
