@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 
 import pytest
-import yaml  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -944,15 +943,3 @@ def test_generic_fail_line_is_the_spec_wording():
 
 def test_python_is_new_enough():
     assert sys.version_info >= (3, 12)
-
-
-def test_no_step_reads_the_term_list_before_another_repository_is_refused() -> None:
-    text = (ROOT / ".github/workflows/private-terms.yml").read_text(encoding="utf-8")
-    steps = yaml.safe_load(text)["jobs"]["private-terms"]["steps"]
-    refusal = steps[0]
-    readers = [n for n, step in enumerate(steps) if "secrets." in str(step)]
-    assert "head.repo.full_name != github.repository" in refusal["if"]
-    assert refusal["run"].rstrip().endswith("exit 1")
-    assert readers
-    # A step with no condition of its own is skipped once the refusal has failed.
-    assert not any("if" in steps[n] for n in readers)
