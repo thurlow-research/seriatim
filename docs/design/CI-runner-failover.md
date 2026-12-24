@@ -142,9 +142,21 @@ Each has one writer, so the monitor can't undo a manual switch-off.
 
 ### Monitor
 
-A scheduled workflow on GitHub-hosted runners, so it still runs when the host is down. It
-watches the VM controller, through the age of queued VM jobs and the runners it registers, and
-the host runner's listener.
+A service on our monitoring host, apart from the machine it watches, run by a 1-minute timer.
+It reads the telemetry that host already collects, and GitHub's API for this repository's runs.
+
+| Signal | Down when | For |
+| --- | --- | --- |
+| VM controller's heartbeat | over 2 minutes old | 5 minutes |
+| Queued VM jobs with no VM running | any | 5 minutes |
+| Oldest queued VM job over 30 minutes old, and no VM started in that time | true | at once |
+| Host runner's service | inactive | 5 minutes |
+
+The thresholds are starting values. If the monitor can't read the telemetry it alerts and
+changes nothing. It lives with the monitoring configuration, outside this repository, because it
+names hosts. engsys's contract proposes a scheduled GitHub workflow instead; we chose the
+monitoring host because it can read the pool's own telemetry, and GitHub can delay or drop
+scheduled runs.
 
 When a runner is down it:
 
@@ -163,19 +175,19 @@ the guard and targets the VMs.
 
 ### Credential
 
-A GitHub App used for nothing else. Its key is in a deployment environment that only the default
-branch can use, so no pull request can read it.
+A GitHub App used for nothing else, installed only on this repository. Its private key stays on
+the monitoring host, readable only by the monitor's service user, so no pull request can reach
+it.
 
-| Permission | Level | For |
+| Repository permission | Level | For |
 | --- | --- | --- |
-| Repository variables | read and write | the fallback variable |
-| Repository actions | read and write | list, cancel, re-run and dispatch runs |
-| Organization self-hosted runners | read | runner registrations and the host listener |
+| Variables | read and write | the fallback variable |
+| Actions | read and write | list, cancel, re-run and dispatch runs |
+| Metadata | read | required by GitHub |
 
 ### Limits
 
-- GitHub can delay or drop scheduled runs, and disables schedules in a public repository after
-  60 days without activity.
+- If the monitoring host is down, nothing fails over, and its own alerts are down with it.
 - Jobs that start on a VM and then fail (lost runner, bad image) aren't detected. The
   maintainer unsets `ENGSYS_VM_LABEL`.
 
@@ -185,7 +197,7 @@ branch can use, so no pull request can read it.
 2. Several shards per job, with counts from configuration.
 3. The guard, the routing table, the data-only lane with its gate, its Actions policy and the
    required check, then the host runner again.
-4. The monitor, its App and environment, and the canary; alert only for a week.
+4. The monitor, its App and the canary; alert only for a week.
 5. Set the VM label again, after confirming that **Require approval for all external
    contributors** is on for fork pull requests (SPEC §7.9).
 
@@ -196,5 +208,3 @@ updates to SPEC §7.9, ADR-001 T17 and `tests/tools/test_ci_runners.py`.
 
 - **Report readers on GitHub.** The maintainer wants every Linux job on our own runners; rows
   5 and 6 put `ci`, the mutation merge and `td-test-ids` on GitHub-hosted ones.
-- **Where the monitor runs.** A workflow on GitHub can't read the host's telemetry; a monitor on
-  our own monitoring host can, but is another system to keep running.
