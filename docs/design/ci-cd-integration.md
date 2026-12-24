@@ -1,8 +1,9 @@
 # How Seriatim follows the engsys CI/CD guidance
 
 Status: **proposed**, for review beside engsys's guidance (`docs/ci-cd.md`, engsys PR #39, at
-commit `d11dba1` and the reviews of both). What runs today is in `docs/CI-CD.md`,
-added by pull request #510. Unless marked *built* or *in
+commit `d11dba1` and the reviews of both). A description of what runs today, `docs/CI-CD.md`, is
+still pending in [pull request #510](https://github.com/thurlow-research/seriatim/pull/510) and is
+not on `main`. Unless marked *built* or *in
 place*, nothing here exists yet. Section 9 lists where the guidance doesn't fit Seriatim.
 
 Seriatim is a public repository in an organization. So a pull request's code never runs on a
@@ -30,6 +31,7 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `Main checks gate` | control | `main-checks.yml` | push to `main`, weekly, dispatch | hosted |
 | `private-terms-maintainer` (section 7; advice only, not a required check) | holds a secret | its own, manual | dispatch | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
+| `threshold-check` (section 3) | control | `threshold-check.yml` | PRT into `main` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
 | `test-linux`: tests, then the *coverage step* | code | `ci.yml` | PR, push, weekly | code |
 | `mutation-plan` (after `test-linux`; never runs the pull request's code) | code, logic from `main` | `ci.yml` | PR, push, weekly | hosted |
@@ -105,18 +107,40 @@ until it merges. These jobs read the pull request's head commit, not its test me
 
 A gate runs with `if: always()` and requires `success` from every expected job and matrix entry:
 failed, cancelled, skipped or missing fails it. The one skip allowed is `mutation-shard` after a
-verified empty plan. `mutation-report` never gates. `private-terms` and `promotion-source` are
-required checks of their own. `Main checks gate` expects every job of `main-checks.yml`; the
+verified empty plan. `mutation-report` never gates. `private-terms`, `promotion-source` and
+`threshold-check` are required checks of their own. `Main checks gate` expects every job of `main-checks.yml`; the
 promotion App verifies it for the commit `ppe` or `prod` takes.
 
-Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`. The
+**The threshold check.** Judging with `main`'s thresholds keeps them in force during a pull
+request, but doesn't show that a proposed lower one would take effect after merge.
+`threshold-check` does. It runs `main`'s code, reads the pull request's gate settings as Git
+objects, compares them with those at the merge base, and fails if any threshold is loosened (a
+minimum lowered or a maximum raised) or removed, a baseline of allowed findings grows, or the
+settings can't be read. The thresholds are combined and branch coverage and the mutation score
+(minimums), and the `pr-size` limits (maximums); the baselines are `test-quality`'s. Today some are
+written into `ci.yml`, `mutation.py` and `pr_size.py`; they move into a gate settings file under
+`tools/ci/` first. A failure clears only when
+the maintainer's latest review approves the current head. An approval doesn't re-run a
+`pull_request_target` workflow, so the maintainer then re-runs the job. It reads the pull
+request's current head and reviews (`pull-requests: read`), and fails if that head isn't the
+event's. A check run belongs to a commit, so a pass could show on a second pull request on the
+same commit. The settings file and baselines are under `tools/ci/**`, so the team rule still
+requires the maintainer on each pull request that changes them.
+
+Before it is required, one test pull request lowers the coverage minimum by one point and another
+raises a `pr-size` limit. Each must be red with no review and with the overseer's approval only,
+green after the maintainer approves and re-runs it, and red again after a new push.
+
+Ruleset changes, all the owner's: add `Data-only gate` and `threshold-check`; remove `gitleaks`,
+`security` and `ppe`. The
 approval changes have their own order (section 10).
 The new lane is tried with a real pull request from a fork before it is required; a dispatch
 run doesn't prove it.
 
 A gate's name can be imitated by another workflow, so gates stop mistakes; review stops attacks.
 
-**Review.** The overseer approves every pull request into `main`. The maintainer is added on
+**Review.** The overseer reviews every pull request into `main`, and approves it, sends it back
+or holds it. The maintainer is added on
 top, only for restricted paths and escalations. A release into `ppe` or `prod` always needs the
 maintainer. Changes that weaken or remove a gate, change deployment or promotion, change
 repository settings or rulesets, or cut a release are escalations
@@ -130,7 +154,7 @@ is the scarcest resource.
 | Overseer's hold | an escalation: a *request changes* review starting `Escalation hold:`, plus a review request to the maintainer. Released when the maintainer approves the head | *in place*, not yet exercised |
 | Fork hold | the overseer holds **every** pull request from a fork, because a path rule can't catch a malicious change elsewhere, such as in `uv.lock` | to build: the overseer reviews only the worker's pull requests today |
 | Restricted dismissals | only the maintainer and the overseer's App can dismiss a review | owner to set; that GitHub accepts an App there is untested |
-| `overseer-approval`, a required status from the overseer's App | makes the overseer's approval mandatory (below) | to build |
+| `overseer-approval`, a status from the overseer's App | shows whether the overseer's review is complete on the head; **not required** (below) | to build |
 | `CODEOWNERS` `*` | the maintainer on every `ppe` and `prod` pull request | *in place* |
 
 Every file that decides what the host runner installs or runs, or how its checks judge, joins the
@@ -140,33 +164,46 @@ baselines, `.gitleaks.toml` and `.security-ignore.toml`. Other files that can ch
 result (`ppe/`, `tools/ppe_stage_node.py`, `tools/record_capacity.*`, `uv.lock`,
 `pyproject.toml`) and `deploy/` are the overseer's to judge and to hold.
 
-**The `overseer-approval` status.** Without it the maintainer's approval alone would satisfy both
-the team rule and the one-approval count. Its contract:
+**The `overseer-approval` status.** The maintainer's approval alone satisfies both the team rule
+and the one-approval count, so GitHub doesn't require the overseer's review. This status shows
+whether it happened. Its contract:
 
 - **Name:** `overseer-approval`, a commit status on the pull request's head.
 - **Posted by:** the overseer's App, from the overseer's runner, by code and never by the model;
-  never a workflow. The ruleset accepts it only from that App, so a workflow job of the same name
-  doesn't count (GitHub docs; untested here). The App needs *Commit statuses: read and write*.
-- **Passes only when** the overseer's latest review approves the current head and names it, and,
-  if the pull request was escalated, the maintainer's latest review approves that same head.
-  Escalated means any overseer review on it ever started `Escalation hold:` (a dismissed one still
-  counts), or it comes from a fork.
+  never a workflow. If it is ever required, the ruleset would accept it only from that App, so a
+  workflow job of the same name wouldn't count (GitHub docs; untested here). The App needs
+  *Commit statuses: read and write*.
+- **Escalated** means any overseer review on the pull request ever started `Escalation hold:` (a
+  dismissed one still counts), or it comes from a fork.
+- **Passes, not escalated,** only when the overseer's latest review approves the current head and
+  names it.
+- **Passes, escalated,** only when the maintainer's latest review approves the current head, and
+  the overseer's latest review **of that head** is an approval or an `Escalation hold:`, dismissed
+  or not. The overseer posts a hold only when its review is complete and the maintainer's decision
+  is all that is left; anything to fix is sent back instead. So the hold records the completed
+  review, and no formal approval is needed from the overseer. The existing release helper
+  dismisses the hold after the maintainer approves that head. That a dismissed review still shows
+  its commit and text is untested.
 - **Otherwise it doesn't:** a new push has no status; a missing or incomplete review, or a head
   shared by two open pull requests into `main`, leaves it pending; an error replaces an earlier
   pass with a failure.
 - **Refresh:** every 2 minutes, apart from the overseer's review cycle, so it turns green, or is
   taken back, that soon after a review changes.
-- **If the runner is down,** nothing new passes and pull requests wait. Restart it: the status is
-  recomputed from the reviews, so nothing is lost. Only in an emergency does the maintainer merge
-  by bypass, and records why.
-- **Limits:** a status belongs to a commit, so a second pull request on an approved commit shows
-  its pass until the next run, up to 2 minutes. And the overseer's model and the worker run under the same user
-  account as the App key, so this stops workflows and accidents, not a process that reads the key.
-  A separate account for the runner's code closes that.
+- **If the runner is down,** nothing is posted and a posted status stays as it was. After a
+  restart it is recomputed from the reviews.
+- **Limits:** a status belongs to a commit, not a pull request. A second pull request on an
+  approved commit shows its pass until the next run, and with the runner down that has no upper
+  bound. And the overseer's model and the worker run under the same user account as the App key,
+  so this stops workflows and accidents, not a process that reads the key.
 
-**Before it is required,** the overseer must review every pull request into `main`, including
-Dependabot's, forks' and ones from other sessions. Today it reviews only the worker's, so the
-others would wait forever.
+**It is not a required check.** It becomes one only after a test shows that a pass for one pull
+request can't satisfy another's outstanding review, with the runner up and down. A commit status
+as designed here can't show that, so this needs a mechanism tied to the pull request, which is not
+designed yet. Until then the native rules are what block a merge, the overseer's hold among them,
+and the maintainer approves only after the overseer's review of that head is complete: an
+approval or an `Escalation hold:`. Requiring it would also need the overseer
+to review every pull request into `main`, including Dependabot's, forks' and ones from other
+sessions; today it reviews only the worker's.
 
 **A pull request the maintainer authors** can't be approved by its author. With one person in the
 team, one that touches the team rule's patterns can't merge without a bypass. Such changes are opened by
@@ -221,7 +258,7 @@ provides the five things it asks of a repository:
 | public | yes |
 | the monitor's App installed | the owner installs it |
 | a guard that reads both fallback variables, with the two hosted settings | section 6 |
-| jobs that pass on GitHub-hosted runners | every job runs there today |
+| check jobs that pass on GitHub-hosted runners | shown for `ppe` and the Windows and macOS jobs, which run there today, and for the Linux checks before they moved to the VM pool. New jobs (the data-only lane, `mutation-plan`, `threshold-check`) are unproven. `deploy` keeps its dedicated runners and has no fallback |
 | check workflows the monitor may restart | `ci.yml`, `data-checks.yml`, `main-checks.yml`, `record-capacity.yml` |
 
 No release, deployment or promotion workflow is on that list (`ppe-mirror`, `release`,
@@ -245,7 +282,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 | Apps | VM registrar and monitor App (engsys's); the overseer's App (section 3); promotion App (section 8) |
 | Rulesets | section 3; `ppe` and `prod` as below; `promote-branches` moves its one bypass actor from the worker's App to the promotion App; creation, update and deletion of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
-| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy naming each file by exact path with exactly its events: `pull_request_target` for `data-checks.yml` and `promotion-source.yml`, and `pull_request_target` and `push` for `private-terms.yml`; no secrets or write tokens for forks |
+| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy naming each file by exact path with exactly its events: `pull_request_target` for `data-checks.yml`, `promotion-source.yml` and `threshold-check.yml`, and `pull_request_target` and `push` for `private-terms.yml`; no secrets or write tokens for forks |
 | Secrets | release credentials in environments with required reviewers; others restricted by branch and workflow. `PRIVATE_TERMS` moves from a repository secret to an environment limited to `main`, without reviewers, so a branch's workflow can't read it |
 
 **`private-terms` jobs.** A first job with no secret and no environment refuses a fork. The scan
@@ -257,13 +294,23 @@ environment's `main` rule admits `pull_request_target` runs, for every base bran
 the `promotion-source` job) verifies the head repository, the source commit on `main`, and that
 commit's push evidence: the run, attempt and every expected job of `ci`, `Main checks gate` and
 `private-terms`. For `prod` the commit is `main`'s tip. A `promote/ppe-*` commit has its own SHA,
-so the App checks that its tree equals its source commit's and that the source is on `main`; `main` moving on doesn't make it stale. This narrows SPEC §7.8 and §7.9, which let any branch into `ppe` today; the SPEC change ships with the App. Only the App creates
+so the App checks that its tree equals its source commit's and that the source is on `main`.
+
+The App's check adds to today's guards and replaces none (SPEC §7.8). `promotion-source` still
+requires a `ppe` candidate to sit on the current `ppe` tip and its `.github/` tree to equal current
+`main`'s, and `deploy.yml` checks that tree again. So `main` moving on makes a `ppe` candidate
+stale when it changes `.github/`; it is then rebuilt from a newer `main` commit. This narrows SPEC §7.8 and §7.9, which let any branch into `ppe` today; the SPEC change ships with the App. Only the App creates
 `promote/*` branches, and it opens the promotion pull request and enables auto-merge, so the
-maintainer is never its author. It re-checks when the target branch moves, and for `prod` when `main` moves, so a stale
+maintainer is never its author. It re-checks when the target branch or `main` moves, so a stale
 candidate can't merge. `ppe` and `prod` require the check, dismiss stale approvals, require
 approval of the last push, and block direct pushes, force pushes and deletion, with no bypass
 actor (as today); the deployer verifies the evidence before it runs. That the maintainer's
 approval still counts on a `prod` pull request whose head they pushed to `main` is untested.
+
+**PPE before production.** REQ-70 stays: before approving the `prod` pull request, the maintainer
+confirms that its exact `main` commit was deployed to `ppe` and passed the smoke test. If `main`
+has advanced, the `ppe` deployment and smoke test are repeated for the new commit first.
+Automating that check stays deferred (SPEC §7.7), so nothing mechanical enforces it.
 
 **One pull request deploys.** A release to production is one pull request into `prod`. The
 maintainer's approval is the only one: the pull request then merges by itself, the update to
@@ -306,7 +353,7 @@ bypass turned off; `v*` tags are restricted from update and deletion as well as 
 3. The approval pilot (section 10). Settings (owner): fork approval confirmed, variables.
 4. The guard; an exact hosted image, after the VM image has moved to the same release; step
    conditions on `runner.os`.
-5. The data-only lane, its policy and hostile-input tests; a trial fork pull request; then the
+5. The gate settings file and `threshold-check` with its test (section 3). The data-only lane, its policy and hostile-input tests; a trial fork pull request; then the
    rulesets; then the owner adds the host inputs to the team rule, and, once section 6's
    conditions hold, the host runner.
 6. Promotion App, taking over `promote/*` from the worker's builder; deployment branch rules,
@@ -343,19 +390,17 @@ by GitHub's docs and are untested: check them on screen.
    the overseer couldn't release its holds.
 3. **Test the native rules** (tests below).
 4. **Remove the old gate.** Ruleset `main` → *Require status checks to pass* → remove
-   `ci-change-gate` → **Save changes**. From here until step 5 the maintainer approves only after
-   the overseer has, since nothing enforces that.
-5. **The overseer status.**
+   `ci-change-gate` → **Save changes**. From here on the maintainer approves only after
+   the overseer's review of that head is complete (an approval or an `Escalation hold:`), since
+   nothing enforces that.
+5. **The overseer status,** shown but not required (section 3).
    1. Its code, which lives with the overseer's tooling and not in this repository, is reviewed,
-      installed and tested, and the overseer reviews every pull request into `main`.
+      installed and tested.
    2. `https://github.com/organizations/thurlow-research/settings/apps/seriatim-overseer/permissions`
       → *Repository permissions* → **Commit statuses: Read and write** → **Save changes**.
    3. `https://github.com/organizations/thurlow-research/settings/installations` →
       `seriatim-overseer` → **Configure** → review and accept the new permission†.
-   4. After the status has posted at least once (GitHub offers only sources seen in the last
-      seven days): ruleset `main` → *Require status checks to pass* → add `overseer-approval` →
-      expected source `seriatim-overseer`† → **Save changes**.
-   5. Run the tests again.
+   4. Run the tests again. Do **not** add `overseer-approval` to the required checks.
 6. **Later: narrow `CODEOWNERS`.** First give the `ppe` and `prod` ruleset the team as required
    reviewers for every file, and prove with a test promotion into each that touches no restricted
    path that it is blocked without the maintainer.
@@ -368,12 +413,12 @@ close them.
 
 | Throwaway pull request | Step 3 (native rules) | Step 5 (with the status) |
 | --- | --- | --- |
-| Changes a comment under `tools/ci/` | the team is requested; blocked until it approves | blocked until both approve |
-| An ordinary change | the overseer's approval is enough | the same |
-| Escalation: a comment under `deploy/` | held; blocked even with an approval; released after the maintainer approves | the same, and the status is green only then |
+| Changes a comment under `tools/ci/` | the team is requested; blocked until it approves | the status is green after the overseer's review |
+| An ordinary change | the overseer's approval is enough | the same, and the status is green |
+| Escalation with nothing to fix: a comment under `deploy/` | held; blocked even with an approval; released after the maintainer approves | the status is pending while held; after the maintainer approves, the hold is dismissed and the status turns green with no approval from the overseer |
 | A push after approval | approvals dismissed; blocked | and no status on the new head |
-| Adds a workflow job named `overseer-approval` that passes | (not yet required) | still waiting for the App's status |
-| Restricted path, approved only by the maintainer | **would merge**: the gap step 5 closes | must not merge |
+| Restricted path, approved only by the maintainer | **would merge**: the known gap | the same, with the status pending |
+| Two pull requests into `main` on one commit, one approved | each needs its own review | pending after the next run; before it, or with the runner stopped, the pass shows on both (why it isn't required) |
 | From a fork (needs a second account) | held | held |
 
 The overseer must be told, before the tests, not to merge a `pilot test:` pull request, and not
