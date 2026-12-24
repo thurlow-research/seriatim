@@ -78,6 +78,10 @@ def _escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def _help(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
 def _line(name: str, labels: Iterable[tuple[str, str]], value: float) -> str:
     pairs = ",".join(f'{label}="{_escape(text)}"' for label, text in labels)
     return f"{name}{{{pairs}}} {_number(value)}" if pairs else f"{name} {_number(value)}"
@@ -87,7 +91,8 @@ class Registry:
     """The counters and histograms. Every method is synchronous and never awaits, and it is
     used on the event loop only, so it needs no lock. An update of an undeclared family, label
     set or fixed label value raises, so a typo fails a test. A NaN or infinite update is
-    dropped: kept, it would spoil its counter or sum until a restart."""
+    dropped (kept, it would spoil its counter or sum until a restart), as is a negative counter
+    increment (Prometheus reads a counter that falls as a reset)."""
 
     def __init__(self, node_version: str) -> None:
         self._version = node_version
@@ -125,7 +130,7 @@ class Registry:
         if family.kind != "counter":
             raise ValueError(f"{name} is not a counter")
         key = family.key(labels)
-        if math.isfinite(amount):
+        if math.isfinite(amount) and amount >= 0:
             family.series.setdefault(key, [0])[0] += amount
 
     def observe(self, name: str, value: float, /, **labels: str) -> None:
@@ -152,7 +157,7 @@ class Registry:
         def block(name: str, help: str, kind: str) -> list[str]:
             if name in blocks:
                 raise ValueError(f"{name} appears twice")
-            blocks[name] = [f"# HELP {PREFIX}{name} {help}", f"# TYPE {PREFIX}{name} {kind}"]
+            blocks[name] = [f"# HELP {PREFIX}{name} {_help(help)}", f"# TYPE {PREFIX}{name} {kind}"]
             return blocks[name]
 
         build = Gauge("build_info", "The sidecar's version.", [({"version": self._version}, 1)])
@@ -438,7 +443,10 @@ class Writer:
                     os.fchmod(fd, 0o644)
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(fd, view) :]
+                    written = os.write(fd, view)
+                    if not written:  # trying again at once could spin forever
+                        raise OSError("a write made no progress")
+                    view = view[written:]
             finally:
                 os.close(fd)
             # Checked with the temporary file in place: a directory replaced after this

@@ -45,11 +45,12 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   §5.4 (`sidecar` or `both`).
 - `render(gauges) -> bytes`: the Prometheus text format, UTF-8, `# HELP` and `# TYPE` for
   every family, families and series in a stable order, a final newline, and no timestamps.
-  Label values escape `\`, `"` and newline.
+  Label values escape `\`, `"` and newline; `HELP` text escapes `\` and newline.
 - Gauges are not stored. The writer passes a snapshot to `render` each time, so a series that
   no longer applies (an unloaded model) is simply absent.
 - A NaN or infinite counter or histogram update is dropped: kept, it would spoil that series
-  until a restart. A NaN gauge is written as `NaN`.
+  until a restart. A NaN gauge is written as `NaN`. A negative counter increment is dropped
+  too: Prometheus reads a counter that falls as a reset.
 
 ### 2.2 `metrics.py`: the writer
 
@@ -69,8 +70,10 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
 - **Write.** Create `.seriatim_node.prom.<pid>.<random>.tmp` (the random part is the writer's own) with `O_CREAT | O_EXCL`, plus
   `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask (on POSIX),
   write, close, then `os.replace`. On Windows a `PermissionError` from the replace is retried
-  5 times, 100 ms apart. **Every failure path removes the temporary file**, so one full disk
-  doesn't block all later writes. The old, complete file stays.
+  5 times, 100 ms apart. A write that makes no progress fails. **Every failure path removes the
+  temporary file at the path it was created at**, so one full disk doesn't block all later
+  writes. The old, complete file stays. If the directory is renamed during a write, that file
+  stays in the renamed directory: it doesn't end in `.prom`, so the collector never reads it.
 - No `fsync`: the file is rewritten every 15 s.
 - The file calls run in a daemon thread of the writer's own, as the capacity sampler's do, so
   a hung directory stalls neither the event loop nor shutdown. While a write is running, no

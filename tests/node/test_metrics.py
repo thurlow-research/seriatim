@@ -3,7 +3,6 @@ writer. The writer runs against a real directory under `tmp_path`."""
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import errno
 import json
@@ -191,6 +190,47 @@ def test_a_nonfinite_update_is_dropped_and_the_file_still_renders(bad: float) ->
 def test_a_label_value_is_escaped() -> None:
     out = Registry('a\\b"c\nd').render([])
     assert b'{version="a\\\\b\\"c\\nd"} 1\n' in out
+
+
+@pytest.mark.td("MX2")
+def test_help_text_is_escaped() -> None:
+    registry = Registry("1")
+    registry.counter("c_total", "a\\b\nc")
+    assert b"# HELP seriatim_node_c_total a\\\\b\\nc\n" in registry.render([])
+
+
+@pytest.mark.td("MX2")
+def test_a_counter_never_falls() -> None:
+    registry = Registry("1")
+    registry.counter("c_total", "C.")
+    registry.inc("c_total", 3)
+    registry.inc("c_total", -1)
+    assert b"\nseriatim_node_c_total 3\n" in registry.render([])
+
+
+@pytest.mark.td("MN12")
+def test_a_write_that_makes_no_progress_fails_and_is_retried(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    def stuck(fd: int, data: bytes) -> int:
+        calls.append(fd)
+        assert len(calls) == 1, "the same bytes were tried again"
+        return 0
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "write", stuck)
+            await w.write(up=True)
+        assert [p.name for p in tmp_path.iterdir()] == [f".{NAME}.lock"]
+        await w.write(up=True)
+        await w.close(5)
+
+    anyio.run(main)
+    assert (tmp_path / NAME).exists()
+    assert [line["error"].split(":")[0] for line in lines(capsys)] == ["OSError"]
 
 
 @pytest.mark.td("MX2", "MX4")
@@ -655,12 +695,17 @@ def test_reads_during_repeated_writes_see_a_complete_file(tmp_path: Path) -> Non
     def read() -> None:
         last = b""
         while not stop.wait(0.001):  # a gap in which Windows lets the file be replaced
-            # Windows can refuse a read that meets the replace; a partial file is the failure.
-            with contextlib.suppress(PermissionError, FileNotFoundError):
+            try:
                 content = (tmp_path / NAME).read_bytes()
-                seen.add(content)
-                changes[0] += content != last
-                last = content
+            except PermissionError:  # Windows can refuse a read that meets the replace
+                continue
+            except FileNotFoundError:
+                if not POSIX:
+                    continue
+                content = b""  # the file was seeded, so a gap in publication is a failure
+            seen.add(content)
+            changes[0] += content != last
+            last = content
 
     async def main() -> None:
         w = writer(tmp_path, snapshot)
@@ -734,6 +779,9 @@ def test_a_directory_replaced_during_a_write_gets_nothing(
     anyio.run(main)
     assert not (directory / NAME).exists()
     assert lines(capsys)[0]["error"].startswith("FileNotFoundError")
+    # TD-slice-4d §2.2: the temporary file stays with the renamed directory, never a `.prom`.
+    left = [p.name for p in (tmp_path / "old").glob("*.tmp")]
+    assert len(left) == 1 and not (tmp_path / "old" / NAME).exists()
 
 
 @pytest.mark.td("MX9")
