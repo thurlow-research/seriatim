@@ -2,7 +2,7 @@
 
 This describes what the workflows on `main` do. The rules they enforce are in
 [SPEC](SPEC.md) §7 and §8; where the two disagree, the SPEC is the requirement and this page is
-wrong. Proposed changes are in [design/CI-runner-failover.md](design/CI-runner-failover.md).
+wrong. Proposed changes are in [design/ci-cd-integration.md](design/ci-cd-integration.md).
 
 ## Flow
 
