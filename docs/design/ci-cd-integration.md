@@ -139,7 +139,9 @@ raises a `pr-size` limit. Each must be red with no review and with the overseer'
 green after the maintainer approves and re-runs it, and red again after a new push.
 
 Ruleset changes, all the owner's: add `Data-only gate` and `threshold-check`; remove `gitleaks` and
-`security`. The approval changes have their own order (section 10).
+`security`, once `Data-only gate` is required and a throwaway pull request shows that it fails when a
+scanner fails; the pull request that moves those jobs updates SPEC, which requires both by name
+(§7.9 and the security scanners text). The approval changes have their own order (section 10).
 
 `ppe` stays a required check of its own until a cutover the maintainer approves. SPEC §8.3 and §7.9
 both require it by name, besides its place in `ci`. The cutover's pull request updates both
@@ -371,7 +373,7 @@ built and tested on each branch:
 | Prerequisite | Test |
 | --- | --- |
 | the ruleset requires the maintainer's approval of the last push, dismisses stale ones, and has no bypass | an unapproved promotion can't merge; a push after approval blocks it again; a direct push is refused |
-| the maintainer can complete a `prod` promotion when they were the last to push its head | with a `main` tip the maintainer pushed (for example by merging its pull request), open `main` → `prod` with auto-merge off and approve it: GitHub must offer the merge (don't press it) |
+| the maintainer can complete a `prod` promotion when they were the last to push its head | with a `main` tip the maintainer pushed (for example by merging its pull request), the App opens `main` → `prod` with auto-merge off, the other required checks are green, and the maintainer approves: GitHub must offer the merge (don't press it) |
 | `promotion-source` and `promotion-verified` are required | a fork, a wrong source branch and a commit without evidence are each refused |
 | only `deploy.yml` on that branch reaches its deploy runners | a throwaway workflow on another branch that asks for the runner gets none |
 | `deploy.yml` checks the merged pull request as today | a run for a commit that didn't come from one is refused |
