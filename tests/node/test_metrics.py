@@ -10,7 +10,9 @@ import os
 import stat
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -42,7 +44,10 @@ def samples(path: Path) -> dict[str, str]:
 
 
 def writer(
-    directory: Path, snapshot=None, clock: Clock | None = None, interval_s: float = 15
+    directory: Path,
+    snapshot: Callable[[bool], bytes] | None = None,
+    clock: Clock | None = None,
+    interval_s: float = 15,
 ) -> Writer:
     registry = Registry("1.2.3")
 
@@ -59,7 +64,7 @@ def writer(
     )
 
 
-def lines(capsys) -> list[dict]:
+def lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, str]]:
     return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
 
 
@@ -70,7 +75,7 @@ def settings_env(tmp_path: Path, **extra: str) -> dict[str, str]:
 
 
 @pytest.mark.td("MX2")
-def test_the_text_format_has_help_and_type_and_no_timestamps():
+def test_the_text_format_has_help_and_type_and_no_timestamps() -> None:
     registry = Registry("1.2.3")
     registry.counter("admissions_total", "A.", ["result"], {"result": ["busy", "acquired"]})
     registry.counter("errors_total", "E.", ["error_code"])
@@ -117,7 +122,7 @@ def test_the_text_format_has_help_and_type_and_no_timestamps():
 
 
 @pytest.mark.td("MX2")
-def test_a_typo_in_an_update_raises():
+def test_a_typo_in_an_update_raises() -> None:
     registry = Registry("1")
     registry.counter("c_total", "C.", ["k"], {"k": ["a"]})
     registry.histogram("h", "H.", [1])
@@ -139,13 +144,13 @@ def test_a_typo_in_an_update_raises():
 
 
 @pytest.mark.td("MN11")
-def test_a_label_value_is_escaped():
+def test_a_label_value_is_escaped() -> None:
     out = Registry('a\\b"c\nd').render([])
     assert b'{version="a\\\\b\\"c\\nd"} 1\n' in out
 
 
 @pytest.mark.td("MX2", "MX4")
-def test_a_write_leaves_one_complete_readable_file(tmp_path):
+def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
     (tmp_path / f".{NAME}.99999.tmp").write_bytes(b"left over")
     seen: list[str] = []
     real = os.replace
@@ -176,7 +181,9 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path):
         assert stat.S_IMODE((tmp_path / NAME).stat().st_mode) == 0o644
 
 
-def held_replace(failures: int):
+def held_replace(
+    failures: int,
+) -> tuple[Callable[[Path, Path], None], list[int], list[float]]:
     calls: list[int] = []
     waits: list[float] = []
 
@@ -190,7 +197,7 @@ def held_replace(failures: int):
 
 @pytest.mark.td("MX5")
 @pytest.mark.parametrize(("failures", "calls_made", "waits_made"), [(0, 1, 0), (5, 6, 5)])
-def test_windows_retries_a_held_replace(failures, calls_made, waits_made):
+def test_windows_retries_a_held_replace(failures: int, calls_made: int, waits_made: int) -> None:
     replace, calls, waits = held_replace(failures)
     metrics._replace(Path("a"), Path("b"), windows=True, replace=replace, sleep=waits.append)
     assert (len(calls), waits) == (calls_made, [0.1] * waits_made)
@@ -198,7 +205,7 @@ def test_windows_retries_a_held_replace(failures, calls_made, waits_made):
 
 @pytest.mark.td("MX5")
 @pytest.mark.parametrize(("windows", "calls_made"), [(True, 6), (False, 1)])
-def test_a_replace_that_stays_refused_raises(windows, calls_made):
+def test_a_replace_that_stays_refused_raises(windows: bool, calls_made: int) -> None:
     replace, calls, waits = held_replace(100)
     with pytest.raises(PermissionError):
         metrics._replace(Path("a"), Path("b"), windows=windows, replace=replace, sleep=waits.append)
@@ -206,11 +213,17 @@ def test_a_replace_that_stays_refused_raises(windows, calls_made):
 
 
 @pytest.mark.td("MX5")
-@pytest.mark.skipif(POSIX, reason="only Windows refuses to replace an open file")
-def test_a_file_held_open_keeps_the_old_complete_file(tmp_path, capsys):
+def test_a_file_held_open_keeps_the_old_complete_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(source: Path, target: Path) -> None:
+        raise PermissionError("held open")
+
     async def main() -> None:
         w = writer(tmp_path)
         await w.write(up=True)
+        if POSIX:  # only Windows refuses, by itself, to replace an open file
+            monkeypatch.setattr(os, "replace", refuse)
         with open(tmp_path / NAME, "rb") as held:
             old = held.read()
             await w.write(up=False)
@@ -222,7 +235,9 @@ def test_a_file_held_open_keeps_the_old_complete_file(tmp_path, capsys):
 
 
 @pytest.mark.td("MX6", "MN12")
-def test_a_missing_directory_warns_once_a_minute_and_then_recovers(tmp_path, capsys):
+def test_a_missing_directory_warns_once_a_minute_and_then_recovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     directory = tmp_path / "later"
     clock = Clock()
 
@@ -243,11 +258,13 @@ def test_a_missing_directory_warns_once_a_minute_and_then_recovers(tmp_path, cap
 
 
 @pytest.mark.td("MX6", "MN12")
-def test_a_failed_replace_removes_the_temporary_file(tmp_path, capsys, monkeypatch):
+def test_a_failed_replace_removes_the_temporary_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     real = os.replace
     failing = [True]
 
-    def replace(source, target):
+    def replace(source: Path, target: Path) -> None:
         if failing[0]:
             raise OSError("disk full")
         real(source, target)
@@ -268,7 +285,7 @@ def test_a_failed_replace_removes_the_temporary_file(tmp_path, capsys, monkeypat
 
 
 @pytest.mark.td("MX9")
-def test_a_second_writer_writes_nothing(tmp_path, capsys):
+def test_a_second_writer_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     async def main() -> None:
         first = writer(tmp_path)
         await first.write(up=True)
@@ -290,7 +307,9 @@ def test_a_second_writer_writes_nothing(tmp_path, capsys):
 
 
 @pytest.mark.td("MN12")
-def test_a_snapshot_that_raises_leaves_the_loop_running(tmp_path, capsys):
+def test_a_snapshot_that_raises_leaves_the_loop_running(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     calls: list[bool] = []
 
     def snapshot(up: bool) -> bytes:
@@ -313,12 +332,14 @@ def test_a_snapshot_that_raises_leaves_the_loop_running(tmp_path, capsys):
 
 
 @pytest.mark.td("MN12")
-def test_a_hung_write_holds_up_neither_shutdown_nor_a_second_write(tmp_path, monkeypatch):
+def test_a_hung_write_holds_up_neither_shutdown_nor_a_second_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     release = threading.Event()
     started: list[int] = []
     real = os.replace
 
-    def replace(source, target):
+    def replace(source: Path, target: Path) -> None:
         started.append(1)
         release.wait(10)
         real(source, target)
@@ -339,7 +360,9 @@ def test_a_hung_write_holds_up_neither_shutdown_nor_a_second_write(tmp_path, mon
 
 
 @pytest.mark.td("MN12")
-def test_a_last_write_that_hangs_is_waited_for_only_so_long(tmp_path, monkeypatch):
+def test_a_last_write_that_hangs_is_waited_for_only_so_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     release = threading.Event()
     monkeypatch.setattr(os, "replace", lambda source, target: release.wait(10))
 
@@ -352,7 +375,7 @@ def test_a_last_write_that_hangs_is_waited_for_only_so_long(tmp_path, monkeypatc
 
 
 @pytest.mark.td("MN1")
-def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path):
+def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path: Path) -> None:
     assert load_settings(settings_env(tmp_path)).metrics_textfile_dir is None
     directory = str(tmp_path)
     assert (
@@ -365,14 +388,15 @@ def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path):
 
 
 @pytest.mark.td("MN1")
-def test_unset_there_is_no_writer(tmp_path):
-    assert create_app(load_settings(settings_env(tmp_path)))._new_writer() is None
+def test_unset_there_is_no_writer(tmp_path: Path) -> None:
+    app: Any = create_app(load_settings(settings_env(tmp_path)))
+    assert app._new_writer() is None
 
 
 @pytest.mark.td("MN12")
 def test_a_temporary_file_that_could_not_be_removed_does_not_block_later_writes(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     temporary = tmp_path / f".{NAME}.{os.getpid()}.tmp"
 
     async def main() -> None:
@@ -388,7 +412,7 @@ def test_a_temporary_file_that_could_not_be_removed_does_not_block_later_writes(
 
 
 @pytest.mark.td("MX4")
-def test_reads_during_repeated_writes_see_a_complete_file(tmp_path):
+def test_reads_during_repeated_writes_see_a_complete_file(tmp_path: Path) -> None:
     payloads = [bytes([letter]) * 200_000 for letter in b"ab"]
     turn = [0]
 
@@ -430,14 +454,15 @@ class Exposure:
 
 @pytest.mark.td("MX6", "MN11")
 @pytest.mark.parametrize("present", [True, False])
-def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path, present):
+def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path: Path, present: bool) -> None:
     out = tmp_path / "collector"
     if present:
         out.mkdir()
     environ = settings_env(tmp_path, **{VAR: str(out)})
     environ["SERIATIM_NODE_ALLOW_UNAUTHENTICATED"] = "true"
     environ["SERIATIM_NODE_STATE_DIR"] = str(tmp_path / "state")
-    app = create_app(load_settings(environ), exposure=Exposure())
+    exposure: Any = Exposure()
+    app: Any = create_app(load_settings(environ), exposure=exposure)
 
     async def main() -> None:
         with anyio.fail_after(5):
@@ -458,7 +483,9 @@ def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path, present):
 
 
 @pytest.mark.td("MN1")
-def test_a_relative_directory_exits_2(tmp_path, monkeypatch, capsys):
+def test_a_relative_directory_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     for name, value in settings_env(tmp_path, **{VAR: "collector"}).items():
         monkeypatch.setenv(name, value)
     assert app_main([]) == 2
