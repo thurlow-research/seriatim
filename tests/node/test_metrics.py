@@ -444,7 +444,12 @@ def test_a_linked_lock_file_is_not_followed(
     target = tmp_path / "elsewhere"
     if target_exists:
         target.write_bytes(b"untouched")
-    (directory / f".{NAME}.lock").symlink_to(target)
+    try:
+        (directory / f".{NAME}.lock").symlink_to(target)
+    except OSError as e:  # Windows: only an elevated account or developer mode makes links
+        if getattr(e, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
+            raise
+        pytest.skip("this account cannot create symbolic links")
 
     async def main() -> None:
         w = writer(directory)
