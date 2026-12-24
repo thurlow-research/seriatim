@@ -113,10 +113,11 @@ maintainer as a required reviewer, so that human oversight scales. Changes to CI
 mergeable only by a ruleset bypass that the human code owner alone holds (being put in place).
 That bypass, with `ci-change-gate`, is what protects `ci`.
 
-A bypass skips **every** rule of its ruleset, not one check. So `ci-change-gate` goes in a
-ruleset of its own, with the human code owner's bypass; the other required checks and the review
-stay in the `main` ruleset, which that bypass doesn't cover. Then merging a CI change can't also
-skip a failed scan or test.
+The code owner uses the bypass only when the overseer has approved **and** they approve it
+themselves, and exercises judgement each time. GitHub doesn't enforce that pairing; it is the
+maintainer's rule. A bypass skips every rule of its ruleset, so they check the other results
+before using it. (Giving `ci-change-gate` a ruleset of its own would narrow what a bypass can
+skip; that is an option, not part of this design.)
 
 ## 4. Mutation
 
@@ -178,7 +179,7 @@ data-only lane are in place.
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
-| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass |
+| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass, after the overseer's approval and their own |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval; `promotion-source` |
 | No promotion App: `promotion-source` is a GitHub Actions check | not built | required, bound to GitHub Actions, run from `main`; approval as above |
 | `private-terms` is outside the data-only lane | it needs a secret, which rule 5 forbids | hosted runner; scanner from `main`; reads Git objects only; its own required check |
@@ -212,10 +213,9 @@ For the reviewers. None of these is worked around above without being named.
    these jobs move to single-use runners.
 2. **The secret in `private-terms`.** A required data-reading check that needs a secret fits no
    lane: rule 5 excludes it, and it isn't a release.
-3. **`ci-change-gate` and bypass.** It fails on purpose for CI changes, and the maintainer
-   bypasses it. Inside `Data-only gate`, or in the same ruleset as the other checks, that bypass
-   would also wave through a failed secret scan or test. It needs its own check in its own
-   ruleset.
+3. **`ci-change-gate` inside one gate.** It fails on purpose for CI changes, and the maintainer
+   bypasses it. Inside `Data-only gate`, the same red check would also stand for a failed secret
+   scan or lint, so it stays a check of its own.
 4. **PR-only jobs and "fails on any skipped job".** On `push` there is no pull request for
    `pr-size` or `test-quality`; the gate has to expect those skips.
 5. **The manual switch.** Today, unsetting `ENGSYS_VM_LABEL` sends CI to GitHub. A guard that
