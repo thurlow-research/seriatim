@@ -66,7 +66,7 @@ def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize("name", ["test", "test-quality-types", "td-test-ids"])
 @pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
 def test_the_tools_are_installed_only_after_the_index_refreshes(
     tmp_path: Path, name: str, failures: int, installed: bool
@@ -95,7 +95,6 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
     ("workflow", "name", "packages"),
     [
         ("ci.yml", "test", {"shellcheck"}),
-        ("ci.yml", "coverage", {"shellcheck"}),
         ("ci.yml", "test-quality-types", {"shellcheck"}),
         ("ci.yml", "td-test-ids", {"gh"}),
     ],
@@ -110,7 +109,7 @@ def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
     assert packages <= set(step["run"].split())
 
 
-@pytest.mark.parametrize("name", ["coverage", "test-quality-types"])
+@pytest.mark.parametrize("name", ["test-quality-types"])
 def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
     first, compose = jobs("ci.yml")[name]["steps"][:2]
     reference = jobs("ci.yml")["test"]["steps"][1]
@@ -123,3 +122,24 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
     """The workflow's `needs` and the script's expectation of them must not drift apart."""
     needs = {job: {"result": "success"} for job in jobs("ci.yml")[name]["needs"]}
     mutation.check_needs(needs, 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize(
+    ("combined", "branch", "branches", "passes"),
+    [(80, 80, 10, True), (79.9, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
+)
+def test_the_coverage_job_holds_both_gates(
+    tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
+) -> None:
+    totals = {
+        "percent_covered": combined,
+        "percent_branches_covered": branch,
+        "num_branches": branches,
+        "covered_branches": branches,
+    }
+    (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
+    step = jobs("ci.yml")["coverage"]["steps"][-1]["run"]
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(["bash", "-ec", step], env=env, check=False)
+    assert (done.returncode == 0) is passes

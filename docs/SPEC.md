@@ -3013,7 +3013,8 @@ command output, and never just says "tests pass".
 ### 8.1 Unit and component tests
 
 - **REQ-60. Coverage and platforms.**
-  - pytest on `ubuntu-latest`, with two coverage gates for each package:
+  - pytest on `ubuntu-latest`, with two coverage gates for each package, which the `coverage`
+    job reads from the report of the `test` job's Linux run:
     - **≥ 80 %** combined coverage (`--cov-branch --cov-fail-under=80`);
     - **≥ 80 %** branch coverage on its own, checked separately from `coverage json`.
   - The unit and component suites also run on `windows-latest` and `macos-latest`.
