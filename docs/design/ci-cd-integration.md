@@ -25,7 +25,7 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `suppressions` (lists new ones for the overseer) | data-only | `data-checks.yml` | PRT | data |
 | `Data-only gate` | control | `data-checks.yml` | PRT | hosted |
 | `private-terms` | holds a secret (section 7) | `private-terms.yml` | PRT, push | hosted |
-| `ci-change-gate` | control | `ci-change-gate.yml` | PRT into `main` | hosted |
+| `human-approval` (section 3; replaces `ci-change-gate`) | control | `human-approval.yml` | PRT into `main`, and on each review | hosted |
 | `private-terms-maintainer` (section 7) | holds a secret | its own, manual | dispatch | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
@@ -96,7 +96,7 @@ until it merges. These jobs read the pull request's head commit, not its test me
 | push to `main` | (not run) | the same without `test-quality-types` |
 
 A gate fails on an expected job that failed, was cancelled or is missing. `mutation-report` never
-gates. `private-terms`, `ci-change-gate` and `promotion-source` are required checks of their own.
+gates. `private-terms`, `human-approval` and `promotion-source` are required checks of their own.
 
 Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`.
 The new lane is tried with a real pull request from a fork before it is required; a dispatch
@@ -110,10 +110,17 @@ Changes that weaken or remove a gate, change deployment or promotion, change rep
 or rulesets, or cut a release are the maintainer's alone
 ([ruling A](https://github.com/thurlow-research/seriatim/issues/227#issuecomment-7646319943)).
 
-**CI/CD changes** merge only by a ruleset bypass that the human code owner alone holds (being put
-in place). Every other gate is green before the maintainer looks, and they use the bypass only
-when the overseer's review has passed (its approval, or for their own cases its recommendation)
-and they approve it themselves. That pairing is the maintainer's rule; GitHub doesn't enforce it.
+**The maintainer as required reviewer.** Two kinds of change need the maintainer's approval:
+one the overseer escalates, by adding the maintainer as a required reviewer, and one that touches
+a restricted file (below). Either merges normally once the maintainer approves. **The ruleset
+bypass is for emergencies only.**
+
+GitHub has no per-pull-request required reviewer: a requested review doesn't block. So a required
+check, `human-approval`, makes it binding. It fails when the pull request touches a restricted
+file, lowers a threshold, or has ever had the maintainer added by the overseer (so removing the
+request doesn't clear it), until the maintainer approves the current head. It runs from `main`
+and reads the pull request only through the API and Git objects. It replaces `ci-change-gate`.
+Until it exists, `ci-change-gate` still blocks and only a bypass gets past it.
 
 **Human attention is the scarcest resource.** The overseer and the human proxy arbitrate and
 approve, and escalate to the maintainer only what is risky. No rule here sends a change to the
@@ -121,7 +128,7 @@ maintainer that the overseer can judge.
 
 **Two controls, not one.** A path rule sends a narrow set of restricted files to the maintainer,
 so that the gates aren't protected only by the reviewer they constrain. The overseer escalates
-risky changes anywhere else. Restricted, and so merged only by the bypass:
+risky changes anywhere else. Restricted, and so needing the maintainer's approval:
 
 | Restricted | Why |
 | --- | --- |
@@ -135,13 +142,12 @@ To keep routine changes away from the maintainer, the gate settings move out of 
 into files of their own, and the data-only lane's tools get a lockfile of their own, so that an
 ordinary dependency update doesn't need a person. Until both are done, `pyproject.toml` and
 `uv.lock` are not restricted and the overseer reviews them. The same check fails a lowered
-threshold, and the bypass is the way through for a justified one.
+threshold; the maintainer's approval is the way through for a justified one.
 
 **The overseer as approver.** Its identity is separate from the author's. Its approval counts on
 `main` and never on `ppe` or `prod`, which require the code owner. No review, or an incomplete
-one, means no approval. Its review is the record. An escalation must block the merge until the
-maintainer clears it: asking for the maintainer as a reviewer doesn't block by itself while code
-owner review is off, so how it blocks is still to be settled.
+one, means no approval. Its review is the record. It escalates by adding the maintainer, which
+`human-approval` then enforces.
 
 `CODEOWNERS` stays `*`. It is what requires the maintainer on every promotion into `ppe` and
 `prod`, whatever files changed, so it is never narrowed to express the restricted list.
@@ -202,7 +208,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 | Apps | VM registrar and monitor App (engsys's); promotion App (section 8) |
 | Rulesets | section 3; `ppe` and `prod` as below; creation of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
-| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
+| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `human-approval.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
 | Secrets | release credentials in environments with required reviewers; others restricted by branch and workflow; `PRIVATE_TERMS` is a recorded exception (section 7) |
 
 **Promotion.** A check that only the promotion App can post verifies the head repository, that
@@ -210,10 +216,13 @@ the commit is `main`'s tip, and that commit's push run, attempt and every expect
 `prod` require it and block direct pushes, force pushes and deletion; only an administrator may
 bypass it, in an emergency, and the deployer verifies the evidence before it runs.
 
-**Deployments always need the human.** Iterative work reaches the maintainer only when the
-overseer or human proxy judges it risky (section 3); a deployment always does. The maintainer
-approves the promotion pull request into `ppe` or `prod` (code owner review is on there) and the
-environment before `deploy` or a release publishes (*in place*).
+**One pull request deploys.** A release to production is one pull request into `prod`. The
+maintainer's approval is the only one: the pull request then merges by itself, the update to
+`prod` starts the deploy runners on the servers, and they deploy. No environment approval
+follows. `ppe` works the same way. Iterative work reaches the maintainer only when the overseer
+or human proxy judges it risky; a deployment always does. To build: the pipeline behind this,
+including automatic merge on approval and removal of the environments' required reviewers (their
+branch restriction stays). Both are needed before a deploy runs without a second approval.
 
 **Release.** The release build verifies the tagged commit's CI evidence; publishing is behind an
 environment with required reviewers (*in place*); `ppe-mirror` dispatch is restricted.
@@ -224,9 +233,9 @@ The host runner stays stopped until the group restriction and the lane are in pl
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
-| No required code owner review | to scale human oversight (section 3) | writer approval with escalation; the maintainer's bypass for CI/CD |
+| No required code owner review | to scale human oversight (section 3) | writer approval with escalation; `human-approval` |
 | `private-terms` gives a repository secret to a `pull_request_target` job, outside the lane | it must run before a same-repository pull request merges | never for a fork (it fails, "maintainer scan needed"); scanner from `main`; pull request read as Git objects; one fixed public line, not even a count. Until the manual workflow exists, the maintainer scans locally and pushes a clean change to a branch here |
-| `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval |
+| `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; the maintainer's approval of the promotion pull request |
 | `ppe` is promoted from a `promote/ppe-*` branch, not `main` itself | the branch is built from `main`'s tree (SPEC §7.9) | the App check compares it with `main` |
 | `release` is hosted only | installers refuse other attestations (REQ-68a) | GitHub-hosted |
 | `ppe` stays hosted until a VM canary passes | its one VM run lost its runner, cause unknown | single-use either way |
@@ -236,7 +245,7 @@ The host runner stays stopped until the group restriction and the lane are in pl
 
 1. *Built:* `test-linux` with the coverage step; mutation after it.
 2. The fork refusal in `private-terms` (#512); later the maintainer's manual scan workflow.
-3. Settings (owner): the CI/CD bypass rule, fork approval
+3. The `human-approval` check, required in place of `ci-change-gate`. Settings (owner): fork approval
    confirmed, variables.
 4. The guard; an exact hosted image, after the VM image has moved to the same release; step
    conditions on `runner.os`.
@@ -253,6 +262,5 @@ The host runner stays stopped until the group restriction and the lane are in pl
 2. **Reviewers for every secret.** The secrets rule and row require them. That adds a human
    approval to every job that uses a secret; limit it to release credentials.
 
-Seriatim's own open decisions: whether the bypass gets a ruleset holding only `ci-change-gate`,
-so that it can't skip another check (reviewers recommend it); how an escalation blocks; and
-whether the promotion approval is enough, without the environment approval before `deploy`.
+Seriatim's own open question: whether a tag release (`release.yml`) keeps its environment
+approval, or is also covered by one pull request.
