@@ -426,9 +426,9 @@ def test_a_write_that_outlives_shutdown_releases_the_lock_when_it_ends(
         assert not (tmp_path / NAME).exists()
         release.set()
         join_writes()
-        third = writer(tmp_path)
-        await third.write(up=False)
-        assert b"seriatim_node_up 0\n" in (tmp_path / NAME).read_bytes()
+        third = writer(tmp_path, lambda up: b"third\n")  # what neither other writer writes
+        await third.write(up=True)
+        assert (tmp_path / NAME).read_bytes() == b"third\n"
         await third.close(5)
 
     anyio.run(main)

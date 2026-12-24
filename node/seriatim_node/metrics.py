@@ -231,9 +231,12 @@ def _open_lock(path: Path) -> int:
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
-    if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    try:
+        if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(errno.ELOOP, "the lock file is a link", str(path))
+    except BaseException:
         os.close(fd)
-        raise OSError(errno.ELOOP, "the lock file is a link", str(path))
+        raise
     return fd
 
 
@@ -280,13 +283,15 @@ class Writer:
         """One last write with `up` 0, waited for at most `timeout_s`, and the lock released:
         now, or by a write's thread that still runs, when it ends. The last write is skipped if
         an earlier one still runs, so an old `up` 1 never replaces a newer file."""
-        if not self._busy():
-            with anyio.move_on_after(timeout_s):
-                await self.write(up=False)
-        with self._release_guard:
-            self._closed = True
+        try:
             if not self._busy():
-                self._release()
+                with anyio.move_on_after(timeout_s):
+                    await self.write(up=False)
+        finally:  # also when the caller is cancelled
+            with self._release_guard:
+                self._closed = True
+                if not self._busy():
+                    self._release()
 
     def _release(self) -> None:
         if self._lock_fd is not None:

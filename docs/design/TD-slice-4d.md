@@ -67,7 +67,9 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
 - No `fsync`: the file is rewritten every 15 s.
 - The file calls run in a daemon thread of the writer's own, as the capacity sampler's do, so
   a hung directory stalls neither the event loop nor shutdown. While a write is running, no
-  other is started.
+  other is started. A write that outlives shutdown releases the lock when it ends.
+- The 15 s run from one write's start to the next; a write that takes longer is followed at
+  once.
 - **Failure.** Any `Exception` from the snapshot, the render or the file calls is logged at
   `WARNING`, at most once a minute, and the loop goes on. Nothing from the writer, the
   Ollama reader or the capacity task reaches the lifespan's task group, so none can cancel the
