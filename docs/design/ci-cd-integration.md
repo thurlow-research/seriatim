@@ -150,7 +150,9 @@ green after the maintainer approves and re-runs it, and red again after a new pu
    every job and prerequisite they have.
 2. The owner makes `Data-only gate` required. A throwaway pull request for each moved check
    (`lint`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality`, `gitleaks`,
-   `ignore-lint`, `bandit`, `pip-audit`, `trivy`) fails it and must fail `Data-only gate`.
+   `ignore-lint`, `bandit`, `pip-audit` on each platform, `trivy`) fails it and must fail
+   `Data-only gate`. A test also compares the gate's `needs` with the table above, which covers
+   `suppressions`.
 3. The owner removes the `gitleaks` and `security` required contexts.
 4. Only then does one pull request remove the old jobs from `ci` and the old workflows (but for
    the branch scan), updating SPEC §7.9 and §8.4, and the matching ADR-001 and TD references.
@@ -239,28 +241,33 @@ approval or an `Escalation hold:`. Requiring it would also need the overseer
 to review every pull request into `main`, including Dependabot's, forks' and ones from other
 sessions; today it reviews only the worker's.
 
-**Fork intake** (not built; until it is, a fork's pull request is refused and waits, and the
-maintainer isn't asked to stand in). **Decided:** nothing is imported. The fork's own pull request
+**Fork intake** (not built; from #512 on, a fork's pull request is refused and waits until it
+is, and the maintainer isn't asked to stand in. Until #512 merges, today's `private-terms`
+still scans a fork and can pass it; the repository has had none). **Decided:** intake takes no
+fork that changes a path under the team rule, because that rule requests the maintainer as soon
+as the pull request opens: it stays refused, and the overseer says so to the contributor; reply
+to overrule. **Decided:** nothing is imported. The fork's own pull request
 is what gets reviewed, scanned and merged, so its commits never become a branch here, and what
 merges is the approved head; reply to overrule. In order:
 
 1. The overseer's runner queues fork pull requests too. It reviews the head as data (Git
-   objects, running none of it), covering safe execution, `.github/` and everything the
-   workflows run.
+   objects, running none of it), covering safe execution of everything the workflows run; a
+   change under `.github/` or another team-rule path ends here.
 2. Findings go to the contributor as *request changes*. The maintainer isn't asked while any
    are open. A new push starts again here.
 3. On a clean head, the overseer's App approves the fork's held workflow runs (the setting in
    section 6), so this is no request to the maintainer. They run on single-use runners with a
    read-only token and no secret. A failed check goes back to the contributor.
-4. With CI green, the overseer posts its `Escalation hold:` and requests the maintainer. This
+4. With every required check but `private-terms` green, the overseer posts its `Escalation hold:` and requests the maintainer. This
    is the one time he is asked, and he approves that head.
-5. The overseer's App sees the approval and re-runs the refused `private-terms` run. The
-   workflow, from `main`, doesn't take the App's word: `private-terms-source`
+5. The overseer's App sees the approval and closes and reopens the pull request. **Decided:**
+   not a re-run, which would use the workflow and code of the first event and stops after 30
+   days; reply to overrule. The new run of the workflow, from `main`, doesn't take the App's word: `private-terms-source`
    (`pull-requests: read`) passes a fork only if the pull request's current head is the event's
    head, the overseer's latest decision on it is an approval or an `Escalation hold:`, and the
    maintainer's latest decision on it is an approval. Then the scan reads that head as Git
    objects, with `main`'s scanner.
-6. Green, the release helper dismisses the hold and the pull request merges under the ruleset,
+6. Green, the release helper dismisses the hold (on a fork it waits for this check) and the pull request merges under the ruleset,
    with no bypass. On a match the overseer closes it, giving only the fixed line. Nobody has to
    act; the encrypted report is there if the maintainer wants it.
 
@@ -273,8 +280,9 @@ Needed before it is enabled, none of it tested: the old `ci-change-gate` is gone
 the maintainer gets no review request before step 4, which needs `CODEOWNERS` narrowed, and a
 test that the team rule requests nobody when the pull request opens (if it does, intake isn't
 enabled); the overseer's App gets *Actions: read and write*, which also lets it dispatch,
-cancel and disable workflows; that App can approve a fork's run and re-run a
-`pull_request_target` run; and the re-run's check replaces the refusal on the fork's head. The
+cancel and disable workflows; that App can approve a fork's held runs, the new ones after a
+reopen included; a reopen by the App keeps both approvals and starts the run, whose check
+replaces the refusal on the fork's head; and the release helper learns the fork rule. The
 change that builds it updates SPEC REQ-63 (which #512 writes as "a fork is not scanned"),
 §7.9 and ADR-001 T17.
 
@@ -473,7 +481,10 @@ bypass turned off; `v*` tags are restricted from update and deletion as well as 
 rule that replaces it comes first.
 
 1. The approval pilot, steps 1 to 4 (section 10): owner settings only, no pull request. Also
-   the owner's settings: fork approval confirmed, variables.
+   the owner's settings: fork approval confirmed, variables. Then one pull request, mergeable
+   under the team rule, deletes the `ci-change-gate` workflow and script and updates SPEC §7.9
+   (which requires it by name, with its bypass, and code owner review on `main`) and the
+   matching ADR-001 and TD references.
 2. *Built in #510, not yet merged:* `test-linux` with the coverage step; mutation after it.
 3. The fork refusal in `private-terms` (#512); then its environment, job split and move to
    GitHub-hosted.
@@ -524,7 +535,8 @@ by GitHub's docs and are untested: check them on screen.
 3. **Test the native rules** (first table below). No fork and nothing from #512 is needed. The
    old gate is still required and also fails a change under `.github/` or `tools/ci/`, so read
    the merge box for **which** rule blocks: a case passes only if the rule named in the table is
-   listed as unmet, and clears when it is met even while `ci-change-gate` stays red.
+   listed as unmet, and clears when it is met even while `ci-change-gate` stays red. Where the
+   table names no rule, the case passes if `ci-change-gate` is the only unmet one.
 4. **Remove the old gate,** once step 3 passes. Ruleset `main` → *Require status checks to
    pass* → remove `ci-change-gate` → **Save changes**. From here on the maintainer approves only
    after the overseer's review of that head is complete (an approval or an `Escalation hold:`),
@@ -571,7 +583,9 @@ blocked:
 | With a finding | *request changes* to the contributor; still no request |
 | Clean | the overseer approves the held runs; after CI, its `Escalation hold:` and the request |
 | Maintainer approves | the scan runs on that head, the check turns green, the hold is dismissed, and merging is offered |
-| Re-run before his approval | still refused |
+| Closed and reopened before his approval | still refused |
+| Changes a team-rule path | the overseer tells the contributor it isn't taken; it stays refused |
+| Opened before intake was installed | the reopen after approval runs the current workflow and passes |
 | Push after his approval | refused again on the new head; the approval dismissed |
 
 ### Measures
