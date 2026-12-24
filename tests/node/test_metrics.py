@@ -4,9 +4,11 @@ writer. The writer runs against a real directory under `tmp_path`."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -73,6 +75,13 @@ def access_entries(path: Path) -> list[str]:
     """Windows: the file's access entries as icacls prints them."""
     rows = icacls(str(path)).replace(str(path), "").splitlines()
     return sorted(row.strip() for row in rows if ":(" in row)
+
+
+def saved_acl(path: Path) -> str:
+    """Windows: the file's access list as SDDL."""
+    saved = path.parent.parent / f"{path.parent.name}.acl"
+    icacls(str(path), "/save", str(saved))
+    return saved.read_text(encoding="utf-16")
 
 
 def join_writes() -> None:
@@ -203,8 +212,9 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
         (tmp_path / "plain").write_bytes(b"created in the directory the ordinary way")
         entries = access_entries(tmp_path / NAME)
         assert entries == access_entries(tmp_path / "plain")
-        assert any("Guests:(I)" in entry for entry in entries)
         assert all("(I)" in entry for entry in entries)
+        # The saved ACL is SDDL, the same in every language: `ID` is inherited, `BG` Guests
+        assert re.search(r"\(A;[A-Z]*ID[A-Z]*;[^)]*;;;BG\)", saved_acl(tmp_path / NAME))
 
 
 def held_replace(
@@ -352,6 +362,7 @@ def test_a_snapshot_that_raises_leaves_the_loop_running(
                 while not (tmp_path / NAME).exists():
                     await anyio.sleep(0.01)
             tasks.cancel_scope.cancel()
+        await w.close(5)
 
     anyio.run(main)
     assert [line["error"].split(":")[0] for line in lines(capsys)] == ["RuntimeError"]
@@ -463,6 +474,52 @@ def test_a_linked_lock_file_is_not_followed(
     assert [line["level"] for line in lines(capsys)] == ["WARNING"]
 
 
+@pytest.mark.td("MX6")
+@pytest.mark.skipif(POSIX, reason="only Windows opens the lock through a native handle")
+def test_the_lock_handle_is_closed_when_it_gets_no_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import msvcrt
+
+    def refuse(handle: int, flags: int) -> int:
+        raise OSError(errno.EMFILE, "too many open files")
+
+    monkeypatch.setattr(msvcrt, "open_osfhandle", refuse)
+    lock = tmp_path / f".{NAME}.lock"
+    with pytest.raises(OSError, match="too many open files"):
+        metrics._open_lock(lock)
+    lock.unlink()  # refused while a handle without FILE_SHARE_DELETE is open
+
+
+@pytest.mark.td("MN12")
+def test_a_lock_that_is_slow_to_close_does_not_hold_up_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    real = os.close
+    closers: list[int] = []
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        await w.write(up=True)
+        lock_fd = w._lock_fd
+
+        def close(fd: int) -> None:
+            if fd == lock_fd:
+                closers.append(threading.get_ident())
+                release.wait(10)
+            real(fd)
+
+        monkeypatch.setattr(os, "close", close)
+        with anyio.fail_after(5):
+            await w.close(0.2)
+        assert len(closers) == 1 and closers[0] != threading.get_ident()
+        release.set()
+        join_writes()
+
+    anyio.run(main)
+
+
 @pytest.mark.td("MX2")
 def test_the_next_write_is_timed_from_the_last_ones_start(tmp_path: Path) -> None:
     clock = Clock()
@@ -487,9 +544,11 @@ def test_the_next_write_is_timed_from_the_last_ones_start(tmp_path: Path) -> Non
                 while len(started) < len(takes):
                     await anyio.sleep(0.01)
             tasks.cancel_scope.cancel()
+        assert started == [0, 15, 30, 50]  # before the last write, which close() adds
+        takes.append(0.0)
+        await w.close(5)
 
     anyio.run(main)
-    assert started == [0, 15, 30, 50]
 
 
 @pytest.mark.td("MN1")

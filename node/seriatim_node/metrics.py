@@ -208,7 +208,8 @@ def _open_lock(path: Path) -> int:
     import msvcrt
     from ctypes import wintypes
 
-    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
     create.restype = wintypes.HANDLE
     create.argtypes = [
         wintypes.LPCWSTR,
@@ -230,7 +231,12 @@ def _open_lock(path: Path) -> int:
     )
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
-    fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR)  # from here the descriptor owns it
+    except BaseException:
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(handle)
+        raise
     try:
         if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise OSError(errno.ELOOP, "the lock file is a link", str(path))
@@ -280,23 +286,41 @@ class Writer:
             await self._sleep(max(0.0, started + self._interval_s - self._clock()))
 
     async def close(self, timeout_s: float) -> None:
-        """One last write with `up` 0, waited for at most `timeout_s`, and the lock released:
-        now, or by a write's thread that still runs, when it ends. The last write is skipped if
-        an earlier one still runs, so an old `up` 1 never replaces a newer file."""
+        """One last write with `up` 0 and the release of the lock, waited for at most
+        `timeout_s` together. A write's thread that still runs releases the lock when it ends.
+        The last write is skipped if an earlier one still runs, so an old `up` 1 never replaces
+        a newer file."""
+        deadline = anyio.current_time() + timeout_s
         try:
             if not self._busy():
-                with anyio.move_on_after(timeout_s):
+                with anyio.CancelScope(deadline=deadline):
                     await self.write(up=False)
         finally:  # also when the caller is cancelled
-            with self._release_guard:
-                self._closed = True
-                if not self._busy():
-                    self._release()
+            with anyio.CancelScope(deadline=deadline):
+                await self._release_in_thread()
 
-    def _release(self) -> None:
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+    async def _release_in_thread(self) -> None:
+        """Release the lock in a thread: closing a file on a stalled disk can block."""
+        with self._release_guard:
+            self._closed = True
+            fd = None if self._busy() else self._take_fd()
+        if fd is None:
+            return
+        loop = asyncio.get_running_loop()
+        done = anyio.Event()
+
+        def release() -> None:
+            os.close(fd)
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(done.set)
+
+        threading.Thread(target=release, name="seriatim-metrics", daemon=True).start()
+        await done.wait()
+
+    def _take_fd(self) -> int | None:
+        """The lock's descriptor, for the one caller that is to close it."""
+        fd, self._lock_fd = self._lock_fd, None
+        return fd
 
     def _busy(self) -> bool:
         return self._running is not None and not self._running.is_set()
@@ -340,8 +364,9 @@ class Writer:
             finally:
                 with self._release_guard:
                     finished.set()
-                    if self._closed:
-                        self._release()
+                    fd = self._take_fd() if self._closed else None
+                if fd is not None:  # outside the guard, which the event loop takes
+                    os.close(fd)
                 with contextlib.suppress(RuntimeError):  # the loop has closed
                     loop.call_soon_threadsafe(done.set)
 
