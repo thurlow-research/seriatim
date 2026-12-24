@@ -113,6 +113,11 @@ maintainer as a required reviewer, so that human oversight scales. Changes to CI
 mergeable only by a ruleset bypass that the human code owner alone holds (being put in place).
 That bypass, with `ci-change-gate`, is what protects `ci`.
 
+A bypass skips **every** rule of its ruleset, not one check. So `ci-change-gate` goes in a
+ruleset of its own, with the human code owner's bypass; the other required checks and the review
+stay in the `main` ruleset, which that bypass doesn't cover. Then merging a CI change can't also
+skip a failed scan or test.
+
 ## 4. Mutation
 
 *Deployment settings, not design:* the values suit today's host and GitHub's runners.
@@ -207,9 +212,10 @@ For the reviewers. None of these is worked around above without being named.
    these jobs move to single-use runners.
 2. **The secret in `private-terms`.** A required data-reading check that needs a secret fits no
    lane: rule 5 excludes it, and it isn't a release.
-3. **`ci-change-gate` inside one gate.** It fails on purpose for CI changes, and the maintainer
-   bypasses it. Inside `Data-only gate`, that bypass would also wave through a failed secret
-   scan or lint. It needs its own required check.
+3. **`ci-change-gate` and bypass.** It fails on purpose for CI changes, and the maintainer
+   bypasses it. Inside `Data-only gate`, or in the same ruleset as the other checks, that bypass
+   would also wave through a failed secret scan or test. It needs its own check in its own
+   ruleset.
 4. **PR-only jobs and "fails on any skipped job".** On `push` there is no pull request for
    `pr-size` or `test-quality`; the gate has to expect those skips.
 5. **The manual switch.** Today, unsetting `ENGSYS_VM_LABEL` sends CI to GitHub. A guard that
