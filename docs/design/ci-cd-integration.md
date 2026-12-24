@@ -21,9 +21,10 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `pr-size`, `test-quality` | data-only | `data-checks.yml` | PRT | data |
 | the same checks but the last two | ordinary, on reviewed code | `main-checks.yml` | push to `main`, weekly, dispatch | data |
 | `pip-audit` (Windows, macOS) | as the workflow | both of the above | both | hosted |
+| `suppressions` (lists new ones for the overseer) | data-only | `data-checks.yml` | PRT | data |
 | `Data-only gate` | control | `data-checks.yml` | PRT | hosted |
 | `private-terms` | holds a secret (section 7) | `private-terms.yml` | PRT, push | hosted |
-| `ci-change-gate` (CI changes and new suppressions) | control | `ci-change-gate.yml` | PRT into `main` | hosted |
+| `ci-change-gate` | control | `ci-change-gate.yml` | PRT into `main` | hosted |
 | `private-terms-maintainer` (section 7) | holds a secret | its own, manual | dispatch | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
@@ -63,19 +64,19 @@ Every job in `data-checks.yml` meets the rules the same way:
 
 | Job | Settings, and how the pull request's are ignored |
 | --- | --- |
-| `lint` | `--config` from `main`; `--no-cache`; `--no-respect-gitignore`; inline suppressions honoured, new ones reviewed (below) |
+| `lint` | `--config` from `main`; `--no-cache`; `--no-respect-gitignore`; inline suppressions honoured; new ones go to the overseer (below) |
 | `contract-lint` | `main`'s script and validator; a reference outside the file is refused **before** validation |
 | `ip-literals`, `pr-size`, `test-quality` | `main`'s scripts and baselines, over Git objects |
-| `gitleaks` | `--config` and ignore file from `main`; new allow comments reviewed (below) |
+| `gitleaks` | `--config` and ignore file from `main`; new allow comments go to the overseer (below) |
 | `ignore-lint` | `main`'s script; reads the pull request's exception file as data, to validate it |
-| `bandit` | settings and exceptions from `main`; new `nosec` comments reviewed (below) |
+| `bandit` | settings and exceptions from `main`; new `nosec` comments go to the overseer (below) |
 | `pip-audit` | a lock parser on `main` that refuses path, Git, URL and editable sources and index options |
 | `trivy` | `--config`, `--ignorefile` and `--secret-config` from `main` |
 
-**New suppressions.** Code owner review is off, so a person doesn't otherwise see a
-suppression in an ordinary file. `ci-change-gate` also lists every suppression a pull request
-adds (`noqa`, `nosec`, type-check ignores, coverage and mutation pragmas, secret-scan allow
-comments) and fails until the maintainer merges it by the bypass. Existing ones stay.
+**New suppressions.** A data-only job lists every suppression a pull request adds (`noqa`,
+`nosec`, type-check ignores, coverage and mutation pragmas, secret-scan allow comments). The
+list is for the overseer, which judges each and escalates the risky ones. It doesn't fail the
+pull request. Existing ones stay.
 
 Before a job moves, a hostile-input test proves each of these: for example that no settings or
 ignore file in the pull request is read, and no reference or link leaves it.
@@ -113,11 +114,15 @@ in place). Every other gate is green before the maintainer looks, and they use t
 when the overseer's review has passed (its approval, or for their own cases its recommendation)
 and they approve it themselves. That pairing is the maintainer's rule; GitHub doesn't enforce it.
 
-**What counts as CI/CD**, and so needs the bypass: `.github/`, `tools/ci/`, `deploy/`, `ppe/`,
-`tools/ppe_stage_node.py`, `tools/record_capacity.*`, `.gitleaks.toml`, `.security-ignore.toml`,
-every `pyproject.toml` and `conftest.py`, and the build constraints. `ci-change-gate` is to be
-widened to this list; it covers `.github/` and `tools/ci/` today, and already fails closed on an
-incomplete file list.
+**Human attention is the scarcest resource.** The overseer and the human proxy arbitrate and
+approve, and escalate to the maintainer only what is risky. No rule here sends a change to the
+maintainer that the overseer can judge.
+
+The bypass stays on what `ci-change-gate` covers today, `.github/` and `tools/ci/`. Other files
+can also change a check's result (`ppe/`, `.gitleaks.toml`, `.security-ignore.toml`, tool
+settings in `pyproject.toml`, `conftest.py`). The overseer reviews those and escalates a change
+that weakens a gate, which ruling A already reserves to the maintainer. The risk accepted: the
+overseer reads text the pull request's author wrote, and can be misled by it.
 
 ## 4. Mutation
 
@@ -205,7 +210,7 @@ The host runner stays stopped until the group restriction and the lane are in pl
 
 1. *Built:* `test-linux` with the coverage step; mutation after it.
 2. The fork refusal in `private-terms` (#512); later the maintainer's manual scan workflow.
-3. Settings (owner): the CI/CD bypass rule and the wider `ci-change-gate` list, fork approval
+3. Settings (owner): the CI/CD bypass rule, fork approval
    confirmed, variables.
 4. The guard; an exact hosted image, after the VM image has moved to the same release; step
    conditions on `runner.os`.
@@ -221,8 +226,10 @@ The host runner stays stopped until the group restriction and the lane are in pl
    for a same-repository pull request, but the job rules also say never to give a secret to a
    `pull_request_target` job, and to require reviewers for every secret. `private-terms` needs
    the first and not the second: a reviewer approving every run isn't workable. Please reconcile.
-2. **Code owner review.** The rulesets row still requires it. Seriatim uses the review in
-   section 3, with the bypass for protected files and new suppressions.
+2. **Human review by rule.** The rulesets row requires code owner approval, and the suppression
+   rule requires that a person review every new one. Both spend human attention on changes that
+   aren't risky. Seriatim uses the review in section 3, with the human bypass for `.github/` and
+   `tools/ci/` only. Please let an overseer review and escalate.
 3. **Policy scope.** The guidance's Actions policy covers the lane's workflows. `private-terms`,
    `ci-change-gate` and `promotion-source` also use `pull_request_target` and need the same
    allowance.
