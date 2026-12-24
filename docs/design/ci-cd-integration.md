@@ -98,7 +98,8 @@ until it merges. These jobs read the pull request's head commit, not its test me
 A gate fails on an expected job that failed, was cancelled or is missing. `mutation-report` never
 gates. `private-terms`, `human-approval` and `promotion-source` are required checks of their own.
 
-Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`.
+Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`;
+replace `ci-change-gate` with `human-approval`.
 The new lane is tried with a real pull request from a fork before it is required; a dispatch
 run doesn't prove it.
 
