@@ -1,246 +1,225 @@
 # How Seriatim follows the engsys CI/CD guidance
 
 Status: **proposed**, for review beside engsys's guidance (`docs/ci-cd.md`, engsys PR #39, at
-commit `332b2a5`). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built*, nothing
-here exists yet. Section 9 lists where the guidance doesn't fit Seriatim; read it first.
+commit `495c7f9`). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built* or *in
+place*, nothing here exists yet. Section 9 lists where the guidance doesn't fit Seriatim.
 
-Seriatim is a **public** repository in an organization. So unreviewed code runs only on
-single-use runners, reviewed code doesn't run on a persistent runner either, and fallback
-applies. No pool size is assumed anywhere in the workflows.
+Seriatim is a public repository in an organization. So a pull request's code never runs on a
+persistent runner, and fallback applies. No pool size is assumed in the workflows. Organization,
+account and runner group names belong in the private deployment inventory.
 
 ## 1. Every job
 
-**Runner names:** *code* is the guard's `code-runner` (VM pool; GitHub-hosted in a fallback).
+**Runners:** *code* is the guard's `code-runner` (VM pool; GitHub-hosted in a fallback).
 *Data* is `data-runner` (host pool; GitHub-hosted in a fallback). *Hosted* is always
-GitHub-hosted. New workflow files of the data-only lane are named `data-*.yml`.
+GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 
 | Job | Lane | Workflow | Events | Runner |
 | --- | --- | --- | --- | --- |
-| `Deployed configuration` (guard) | control | every workflow with lane jobs | that workflow's | hosted |
-| `lint` (ruff check and format) | data-only | `data-checks.yml` | `pull_request_target`, `push` | data |
-| `contract-lint` | data-only | `data-checks.yml` | same | data |
-| `ip-literals` | data-only | `data-checks.yml` | same | data |
-| `pr-size` | data-only | `data-checks.yml` | `pull_request_target` | data |
-| `test-quality` (static screen) | data-only | `data-checks.yml` | `pull_request_target` | data |
-| `gitleaks` | data-only | `data-checks.yml` | `pull_request_target`, `push`, weekly | data |
-| `ignore-lint` | data-only | `data-checks.yml` | same | data |
-| `bandit` | data-only | `data-checks.yml` | same | data |
-| `pip-audit` (Linux) | data-only | `data-checks.yml` | same | data |
-| `pip-audit` (Windows, macOS) | data-only | `data-checks.yml` | same | hosted |
-| `trivy` | data-only | `data-checks.yml` | same | data |
-| `Data-only gate` | control | `data-checks.yml` | same | hosted |
-| `private-terms` | control, holds a secret (section 7) | `private-terms.yml` | `pull_request_target`, `push` | hosted |
-| `ci-change-gate` | control: reads the file list through the API | `ci-change-gate.yml` | `pull_request_target` into `main` | hosted |
-| `promotion-source` | control: reads the pull request through the API | `promotion-source.yml` | `pull_request_target` into `ppe`, `prod` | hosted |
-| `package-build` (from `lint`) | code | `ci.yml` | `pull_request`, `push` | code |
-| `typecheck` | code: mypy plugins | `ci.yml` | same | code |
-| `test-linux`: tests, *coverage step*, mutation plan step | code | `ci.yml` | same | code |
-| `test` (Windows, macOS) | code | `ci.yml` | same | hosted |
-| `ppe` | code | `ci.yml` | same | code (section 7) |
-| `test-quality-types` | code | `ci.yml` | `pull_request` | code |
-| `mutation-shard` (several shards each) | code | `ci.yml` | `pull_request`, `push` | code |
-| `mutation` (merge) | report reader | `ci.yml` | same | hosted |
-| `mutation-report` | report reader | `ci.yml` | same | hosted |
-| `td-test-ids` | report reader | `ci.yml` | same | hosted |
-| `ci` (code-lane gate) | control | `ci.yml` | same | hosted |
-| `record` (Linux) | code | `record-capacity.yml` | `pull_request` (paths), dispatch | code |
-| `record` (Windows, macOS) | code | `record-capacity.yml` | same | hosted |
-| `checksums` | code: its steps are in a `pull_request` workflow | `record-capacity.yml` | same | code |
-| `plan`, `mirror` (`ppe-mirror`) | release: package write | `ppe-mirror.yml` | `push` to `main`, dispatch | hosted |
-| `build`, `publish` (release) | release | `release.yml` | tags `v*` | hosted |
-| `deploy` | release | `deploy.yml` | `push` to `ppe`, `prod` | dedicated (section 7) |
+| `Route (data)`, `Route (main checks)`, `Route (code)`, `Route (record)` | control | each workflow with lane jobs | that workflow's | hosted |
+| `lint`, `contract-lint`, `ip-literals`, `gitleaks`, `ignore-lint`, `bandit`, `pip-audit`, `trivy` | data-only | `data-checks.yml` | PRT | data |
+| `pr-size`, `test-quality` | data-only | `data-checks.yml` | PRT | data |
+| the same checks but the last two | ordinary, on reviewed code | `main-checks.yml` | push to `main`, weekly, dispatch | data |
+| `pip-audit` (Windows, macOS) | as the workflow | both of the above | both | hosted |
+| `Data-only gate` | control | `data-checks.yml` | PRT | hosted |
+| `private-terms` | holds a secret (section 7) | `private-terms.yml` | PRT, push | hosted |
+| `ci-change-gate` | control | `ci-change-gate.yml` | PRT into `main` | hosted |
+| `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
+| `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
+| `test-linux`: tests, then the *coverage step*, then the mutation plan step | code | `ci.yml` | PR, push | code |
+| `test` (Windows, macOS) | code | `ci.yml` | PR, push | hosted |
+| `ppe` | code | `ci.yml` | PR, push | hosted until a VM canary passes (section 7) |
+| `test-quality-types` | code | `ci.yml` | PR | code |
+| `mutation-shard` (several shards each) | code | `ci.yml` | PR, push | code |
+| `mutation` (merge), `mutation-report`, `td-test-ids` | report reader, logic from `main` | `ci.yml` | PR, push | hosted |
+| `ci` | control, the code lane's gate | `ci.yml` | PR, push | hosted |
+| `checksums`, `record` (Linux) | code | `record-capacity.yml` | PR (paths), dispatch | code |
+| `record` (Windows, macOS) | code | `record-capacity.yml` | PR (paths), dispatch | hosted |
+| `plan`, `mirror` (`ppe-mirror`) | release | `ppe-mirror.yml` | push to `main`, restricted dispatch | hosted |
+| `build`, `publish` | release | `release.yml` | protected `v*` tags | hosted |
+| `deploy` | release | `deploy.yml` | push to `ppe`, `prod` | dedicated (section 7) |
 
-The `security` and `secret-scan` workflows go away: their jobs move into `data-checks.yml`,
-including the weekly schedule. The weekly scans are data-only jobs, so they run on `data-runner`
-and never deploy.
+The `security` and `secret-scan` workflows go away into `data-checks.yml` and `main-checks.yml`.
+Jobs that run code stay on single-use runners on **every** event, `main` included (section 7).
 
-*Built:* coverage is a named step of `test-linux`, after the tests; `test` is Windows and macOS
-only; mutation starts only after `test-linux` passes.
+*Built:* coverage is a named step of `test-linux`; `test` is Windows and macOS only; mutation
+starts only after `test-linux` passes.
 
-## 2. The data-only jobs and the seven rules
+## 2. The data-only lane
 
-Rules 1, 4, 5, 6 and 7 are met the same way by every job in `data-checks.yml`:
+Every job in `data-checks.yml` meets the rules the same way:
 
-- **1, workflow from `main`:** `pull_request_target`.
-- **4, inert files:** a first step lists the pull request's tree with `git ls-tree -r` and fails
-  on mode 120000 (symlink) or 160000 (submodule). Only then are files checked out, with LFS and
-  filters off, into a directory apart from `main`'s.
-- **5, no authority:** `permissions: contents: read`, no secrets, `persist-credentials: false`.
-- **6, required:** `Data-only gate` needs every job of the workflow.
-- **7, policy:** section 6.
+| Rule | How |
+| --- | --- |
+| 1. workflow from `main` | PRT, with a concurrency group per pull request that cancels superseded runs |
+| 2. tools from `main` | `trusted/` checked out at the workflow's commit; packages only from `main`'s hash-pinned lock, no project installed; binaries checksum-pinned |
+| 3. settings from `main` | passed explicitly, discovery off (table below) |
+| 4. inert files | no checkout action: fetch the commit into a fresh repository with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`; refuse modes 120000 and 160000 from `git ls-tree -r`; write regular files only, without filters, text conversion or LFS; check again for links |
+| 5. no authority | `permissions: {}` for the workflow, `contents: read` per job; no secret, no environment |
+| 6. runner state out of reach | fresh home and temp directory, no cache, bounded and redacted output. Keeping job processes from the runner's registration depends on engsys's host sandbox, to be confirmed |
+| 7. required | `Data-only gate` |
+| 8. event policy | section 6 |
 
-Rules 2 (tools) and 3 (settings) per job. "Main" is a separate checkout of `main`; tools are the
-versions its lock or workflow pins; nothing runs from inside the pull request's tree.
+| Job | Settings, and how the pull request's are ignored |
+| --- | --- |
+| `lint` | `--config` from `main`; `--no-cache`; `--no-respect-gitignore`; `--ignore-noqa` (section 9) |
+| `contract-lint` | `main`'s script and validator; a reference outside the file is refused **before** validation |
+| `ip-literals`, `pr-size`, `test-quality` | `main`'s scripts and baselines, over Git objects |
+| `gitleaks` | `--config` and ignore file from `main`; inline allow comments ignored |
+| `ignore-lint` | `main`'s script; reads the pull request's exception file as data, to validate it |
+| `bandit` | settings from `main`; `--ignore-nosec` (section 9); exceptions from `main` |
+| `pip-audit` | a lock parser on `main` that refuses path, Git, URL and editable sources and index options |
+| `trivy` | `--config`, `--ignorefile` and `--secret-config` from `main` |
 
-| Job | Tool | Settings, and how the pull request's are ignored |
+Before a job moves, a hostile-input test proves each of these: for example that no settings or
+ignore file in the pull request is read, and no reference or link leaves it.
+
+The code lane also checks that `uv.lock` matches the project, for each supported platform.
+
+Because settings come from `main`, a pull request that changes one is judged by the old value
+until it merges. These jobs read the pull request's head commit, not its test merge.
+
+## 3. Gates and review
+
+| Event | `Data-only gate` expects | `ci` expects |
 | --- | --- | --- |
-| `lint` | ruff from main's lock | `--config` main's `pyproject.toml`, `--no-cache`; no discovery in the tree |
-| `contract-lint` | main's `contract_lint.py`, validator from main's lock | no settings; non-local `$ref`s refused **before** validation |
-| `ip-literals` | main's `ip_literals.py` | allowlist in main's script |
-| `pr-size` | main's `pr_size.py`, over Git objects | limits in main's script |
-| `test-quality` | main's `test_quality.py`, over Git objects | baseline from main |
-| `gitleaks` | checksum-pinned binary | `--config` main's `.gitleaks.toml`; ignore file from main |
-| `ignore-lint` | main's `security_ignore.py` | reads the tree's `.security-ignore.toml` as data, to validate it |
-| `bandit` | bandit from main's lock | `-c` and `--ini` from main; ignores from main's `.security-ignore.toml` |
-| `pip-audit` | pip-audit from main's lock | requirements from the tree's `uv.lock`, read by a parser on main (section 9) |
-| `trivy` | checksum-pinned binary | `--config` and `--ignorefile` from main; empty files if main has none |
+| PRT | every job of `data-checks.yml` | (not run) |
+| PR | (not run) | `Route (code)`, `package-build`, `typecheck`, `test-linux`, `test`, `ppe`, `test-quality-types`, `mutation`, `td-test-ids`; `mutation-shard` when the plan has mutants |
+| push to `main` | (not run) | the same without `test-quality-types` |
 
-Each tool's flag for ignoring the tree's own settings is to be **proven by a test** with a
-hostile configuration file before its job moves: for example that gitleaks then reads no
-`.gitleaksignore` and bandit no `.bandit` from the tree.
-
-Two changes in behaviour follow from rule 3: a pull request that adds a security exception or
-changes a lint setting is judged by `main`'s until it merges (SPEC REQ-63 changes); and these
-jobs read the pull request's head commit, not its test merge.
-
-## 3. Gates
-
-| Gate | Fails when | Required on |
-| --- | --- | --- |
-| `Data-only gate` | a lane job failed, was skipped or cancelled, or is missing. `pr-size` and `test-quality` are expected skips on `push` | `main` |
-| `ci` | a guard, code-lane or report-reader job failed, was skipped or cancelled, or is missing; `ppe` is one of them | `main` |
-| `private-terms` | the scan finds a term or can't run | `main` |
-| `ci-change-gate` | the pull request changes `.github/` or `tools/ci/` | `main` |
-| `promotion-source` | the promotion's source is wrong | `ppe`, `prod` |
-
-`ci-change-gate` and `private-terms` stay **outside** `Data-only gate` (section 9).
+A gate fails on an expected job that failed, was cancelled or is missing. `mutation-report` never
+gates. `private-terms`, `ci-change-gate` and `promotion-source` are required checks of their own.
 
 Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `security` and `ppe`.
+The new lane is tried with a real pull request from a fork before it is required; a dispatch
+run doesn't prove it.
 
-**Review is deliberately not code owner review.** `main` needs approval from someone with write
-access: the maintainer or the overseer bot. The overseer escalates a risky change by adding the
-maintainer as a required reviewer, so that human oversight scales. A change that weakens or
-removes a gate, changes deployment or promotion, changes repository settings or rulesets, or
-cuts a release is the maintainer's alone to approve and merge
+A gate's name can be imitated by another workflow, so gates stop mistakes; review stops attacks.
+
+**Review.** `main` needs approval from someone with write access: the maintainer or the overseer
+bot. The overseer escalates a risky change to the maintainer, so that human oversight scales.
+Changes that weaken or remove a gate, change deployment or promotion, change repository settings
+or rulesets, or cut a release are the maintainer's alone
 ([ruling A](https://github.com/thurlow-research/seriatim/issues/227#issuecomment-7646319943)).
-Changes to CI/CD are to be mergeable only by a ruleset bypass that the human code owner alone
-holds (being put in place). That bypass, with `ci-change-gate`, is what protects `ci`.
 
-Every other CI gate is green before the code owner looks at the change, so the only red check
-left is `ci-change-gate`. The code owner uses the bypass only when both of these hold, and
-exercises judgement each time:
+**CI/CD changes** merge only by a ruleset bypass that the human code owner alone holds (being put
+in place). Every other gate is green before the maintainer looks, and they use the bypass only
+when the overseer's review has passed (its approval, or for their own cases its recommendation)
+and they approve it themselves. That pairing is the maintainer's rule; GitHub doesn't enforce it.
 
-- **The overseer's review has passed.** That is its approval, or, for a change that is the
-  maintainer's alone to approve, its recommendation that the change is ready.
-- **The code owner approves it themselves.**
-
-GitHub doesn't enforce that pairing; it is the maintainer's rule. A bypass skips every rule of its ruleset, so they check the other results
-before using it. (Giving `ci-change-gate` a ruleset of its own would narrow what a bypass can
-skip; that is an option, not part of this design.)
+**What counts as CI/CD**, and so needs the bypass: `.github/`, `tools/ci/`, `deploy/`, `ppe/`,
+`tools/ppe_stage_node.py`, `tools/record_capacity.*`, `.gitleaks.toml`, `.security-ignore.toml`,
+every `pyproject.toml` and `conftest.py`, and the build constraints. `ci-change-gate` covers this
+list. It already fails closed on an incomplete file list.
 
 ## 4. Mutation
 
-*Deployment settings, not design:* the values suit today's host and GitHub's runners.
+*Starting settings, to be measured, not design:*
 
-| Variable | Initial value | Why |
+| Variable | Start | Why |
 | --- | --- | --- |
-| `ENGSYS_MUTATION_SHARDS_PER_JOB` | 4 | the VM's vCPUs |
+| `ENGSYS_MUTATION_SHARDS_PER_JOB` | 4 | from the VM's CPU and memory, until measured |
 | `ENGSYS_HOSTED_MUTATION_SHARDS_PER_JOB` | 4 | GitHub's Linux runner for public repositories |
-| `ENGSYS_MUTATION_MAX_JOBS` | 2 | keeps today's limit of 8 shards |
+| `ENGSYS_MUTATION_MAX_JOBS` | 2 | keeps today's 8 shards |
 | `ENGSYS_MUTATION_MIN_MUTANTS_PER_SHARD` | 150 | today's shard size |
 
-Changes to Seriatim: `tools/ci/mutation.py` takes these instead of its constants; the plan
-becomes a named step of `test-linux`, so `mutation-plan` goes; each shard in a job gets its own
-workspace and `MUTATION_MAX_CHILDREN=1`; the merge job checks every shard against the plan, as
-now. A shard then has a quarter of the cores it has today, so REQ-61's 60-minute limit must be
-measured again.
+As the guidance says: shards are mutants over the minimum, rounded down, at least one; no mutants
+means a verified empty plan and no job; each shard has its own workspace. The planner and the
+merge run `main`'s code, and the merge checks that every planned mutant has exactly one result
+from this run and attempt. `tools/ci/mutation.py` changes to match: it rounds up and has fixed
+limits today.
+
+A pull request's score only gates its merge; promotion relies on the push run. A shard may get a
+fraction of the cores it has today, so REQ-61's time limit is measured again, and every VM job's
+timeout stays below the VM's lifetime less its idle time.
 
 ## 5. Fallback
 
-The monitor runs on the monitoring host and follows the guidance's pool-down conditions and
-default thresholds. It lives with that host's configuration, not here.
+The monitor runs on the monitoring host, lives with that host's configuration, and follows the
+guidance's down conditions, thresholds, canaries and restart procedure.
 
-- **Signal:** it sets `ENGSYS_FALLBACK=true` and deletes it after `RECOVER_SEC` healthy. It
-  writes nothing else.
-- **Waiting runs:** at failover it finds this repository's runs with a job queued for a
-  self-hosted runner, cancels each, waits until it has completed, and re-runs **all** its jobs,
-  so the guard runs again. It re-runs only a run whose commit is still the pull request's head
-  or is on `main` (an old commit's re-run would cancel the newer one), and records what it
-  cancelled so a later pass can finish. A job already running finishes where it is.
-- **App:** used for nothing else, installed for this repository; key on the monitoring host,
-  readable only by the monitor's account.
+| Variable | Written by | Meaning |
+| --- | --- | --- |
+| `ENGSYS_FALLBACK` | the monitor | a pool is down |
+| `ENGSYS_FALLBACK_FORCE` | the maintainer | use GitHub regardless; the monitor never touches it |
 
-| Permission | Level |
-| --- | --- |
-| Repository variables | read and write |
-| Repository actions | read and write |
-| Organization self-hosted runners | read |
+- **Down:** the monitor sets `ENGSYS_FALLBACK=true` and restarts waiting runs.
+- **Restarting:** only this repository's check workflows, never release or deployment. It records
+  a run before cancelling it; cancels only a run with a job waiting for a self-hosted runner,
+  which also stops that run's running jobs; and re-runs all jobs only if the commit is still the
+  pull request's head or the branch's tip. Every step can be repeated.
+- **Recovery:** a canary on each pool must pass, and no down condition hold, before the variable
+  is deleted. The VM canary also gates moving `ppe` there, with its own run of `ppe`.
+- **App:** used for nothing else; repository variables and actions (read and write) and
+  organization self-hosted runners (read). Its key stays on the monitoring host.
 
-If the monitoring host is down nothing fails over. The owner accepts that.
+If the monitoring host is down nothing fails over. The maintainer accepts that.
 
 ## 6. Repository setup
 
 | Item | Seriatim |
 | --- | --- |
-| Actions variables | `ENGSYS_RUNNER_LABEL` and `ENGSYS_GITHUB_RUNNER_GROUP` (set); `ENGSYS_VM_RUNNER_GROUP` (set); `ENGSYS_VM_LABEL` (**unset today**, must be set before the guard lands); `ENGSYS_HOSTED_LABEL=ubuntu-26.04`; the four mutation variables. Retire `ENGSYS_MUTATION_SHARDS_PER_RUNNER`, `ENGSYS_RUNNER_OPERATORS`, `RUNNER_PROBE_CLIENT_ID` and `runner_route.py` (#490) |
-| Runner groups | VM group: this repository, public allowed, all workflows. Host group: this repository, restricted to `data-*.yml` at `refs/heads/main` |
-| VM pool enrollment | `thurlow-research/seriatim`, by the host operator (done) |
-| Apps | VM registrar (engsys's); monitor App (new); promotion and deployment Apps: none yet (section 7) |
-| Rulesets | section 3 |
-| Code owners | `CODEOWNERS` names the maintainer for everything; code owner review stays off (section 7) |
-| Actions settings | fork approval for all external contributors (to confirm); an Active Actions policy for `data-*.yml` allowing `pull_request_target`, `push`, `schedule`, `workflow_dispatch`, plus entries letting `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml` use `pull_request_target`; no secrets or write tokens for forks |
-| Secrets | move `PRIVATE_TERMS` to an environment limited to `main` |
+| Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables and `runner_route.py` (#490) |
+| Runner groups | host group: each of `data-checks.yml` and `main-checks.yml` listed exactly at `main`; never reusable; each host job fails on an unexpected event. VM group: this repository, all workflows |
+| VM pool enrollment | done |
+| Apps | VM registrar (engsys's); monitor App; promotion App (section 8) |
+| Rulesets | section 3; `ppe` and `prod` as below; creation of `v*` tags restricted (*in place*) |
+| Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
+| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
+| Secrets | environments with required reviewers; never a repository secret |
 
-The host runner is stopped today and is started again only when the group restriction and the
-data-only lane are in place.
+**Promotion.** A check that only the promotion App can post verifies the head repository, that
+the commit is `main`'s tip, and that commit's push run, attempt and every expected job. `ppe` and
+`prod` require it and block direct pushes, force pushes and deletion; only an administrator may
+bypass it, in an emergency, and the deployer verifies the evidence before it runs.
+
+**Release.** The release build verifies the tagged commit's CI evidence; publishing is behind an
+environment with required reviewers (*in place*); `ppe-mirror` dispatch is restricted.
+
+The host runner stays stopped until the group restriction and the lane are in place.
 
 ## 7. Exceptions
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
-| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass, after the overseer's review has passed and their own approval (section 3) |
-| `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval; `promotion-source` |
-| No promotion App: `promotion-source` is a GitHub Actions check | not built | required, bound to GitHub Actions, run from `main`; approval as above |
-| `private-terms` is outside the data-only lane | it needs a secret, which rule 5 forbids | hosted runner; scanner from `main`; reads Git objects only; its own required check |
-| `release` is hosted only, fallback or not | installers refuse other attestations (REQ-68a) | GitHub-hosted |
-| `ppe` stays hosted until a run has passed on a VM | its one VM run lost its runner, cause unknown | single-use either way |
-| Windows and macOS jobs are hosted | no such runners of ours | single-use. Later, real machines, which need their own design |
+| Code jobs on `main` run on the VM pool, not the host pool | the maintainer's rule: code under test runs on a VM; approval on `main` isn't always a human's | single-use runners |
+| No required code owner review | to scale human oversight (section 3) | writer approval with escalation; the maintainer's bypass for CI/CD |
+| `private-terms` is outside the lane | it needs a secret | open, section 9 |
+| `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval |
+| `ppe` is promoted from a `promote/ppe-*` branch, not `main` itself | the branch is built from `main`'s tree (SPEC §7.9) | the App check compares it with `main` |
+| `release` is hosted only | installers refuse other attestations (REQ-68a) | GitHub-hosted |
+| `ppe` stays hosted until a VM canary passes | its one VM run lost its runner, cause unknown | single-use either way |
+| Windows and macOS jobs are hosted | no such runners of ours yet | single-use. Real machines later need their own design |
 
-## 8. Changes from today, in order
+## 8. Order of work
 
 1. *Built:* `test-linux` with the coverage step; mutation after it.
-2. Settings (owner): variables, VM group, fork approval, the bypass rule for CI/CD changes.
-3. The guard, used by the code lane; pin `ubuntu-26.04`; step conditions use `runner.os`. The VM
-   image moves to 26.04 first, so both kinds of runner match.
-4. The data-only lane: policy, workflows and hostile-input tests. They take effect only once on
-   `main`, so they are proven by dispatch before anything depends on them.
-5. Ruleset changes, then remove `security`, `secret-scan` and the old jobs; restrict and start
-   the host runner.
+2. Settings (owner): the CI/CD bypass rule and the wider `ci-change-gate` list, fork approval
+   confirmed, variables.
+3. The guard; an exact hosted image, after the VM image has moved to the same release; step
+   conditions on `runner.os`.
+4. The data-only lane, its policy and hostile-input tests; a trial fork pull request; then the
+   rulesets, and the host runner.
+5. Promotion App, deployment branch rules, release evidence.
 6. Mutation layout.
-7. The monitor: alert only for a week, then act.
-
-Each step that touches `.github/` or `tools/ci/` needs the maintainer's merge bypass, with
-updates to SPEC §7.9 and §8.4, ADR-001 T17 and `tests/tools/test_ci_runners.py`.
+7. The monitor and canaries: alert only for a week, then act.
 
 ## 9. Where the guidance doesn't fit
 
-For the reviewers. None of these is worked around above without being named.
-
-1. **Reviewed code on a persistent runner.** "The rule" allows it only in a private repository.
-   But the data-only lane runs `main`'s own scripts (`contract_lint.py`, `pr_size.py` and
-   others) on the host pool of a public one. We read rule 2 as allowing that. Please say so, or
-   these jobs move to single-use runners.
-2. **The secret in `private-terms`.** A required data-reading check that needs a secret fits no
-   lane: rule 5 excludes it, and it isn't a release.
-3. **`ci-change-gate` inside one gate.** It fails on purpose for CI changes, and the maintainer
-   bypasses it. Inside `Data-only gate`, the same red check would also stand for a failed secret
-   scan or lint, so it stays a check of its own.
-4. **PR-only jobs and "fails on any skipped job".** On `push` there is no pull request for
-   `pr-size` or `test-quality`; the gate has to expect those skips.
-5. **The manual switch.** Today, unsetting `ENGSYS_VM_LABEL` sends CI to GitHub. A guard that
-   fails closed on a missing setting turns that into a broken run. And `ENGSYS_FALLBACK` set by
-   hand would be deleted by the monitor on recovery. The maintainer needs a switch the monitor
-   never touches: we propose that an unset label means "hosted", not an error.
-6. **Recovery without work.** Once failed over, the VM pool gets no jobs, so it looks healthy
-   even if it can't boot, and CI would flap. We propose a canary run before deleting the
-   variable.
-7. **`pip-audit` without `uv`.** Exporting requirements runs `uv` against the pull request's
-   files. We propose a parser of `uv.lock` on `main`; a shared one in engsys would be better.
-8. **The guard's code.** Is it engsys's to ship, or each repository's to write? It must come
-   from `main` either way.
-9. **Code owner review.** The guidance requires it and rests the code lane's gate on it.
-   Seriatim uses write-access approval with escalation, and a human-only bypass for CI/CD.
-10. **What counts as CI/CD.** `ci-change-gate` covers `.github/` and `tools/ci/`. CI also runs or
-    obeys files elsewhere: `ppe/`, `tools/ppe_stage_node.py`, `tools/record_capacity.*`,
-    `.gitleaks.toml`, `.security-ignore.toml` and the tool settings in `pyproject.toml`. A
-    change to these needs no bypass today. The rule being put in place should say which count.
+1. **A required check with a secret.** `private-terms` needs one. No `pull_request_target` job
+   may have a secret or environment, and running it only on push to `main` checks after the
+   merge. Open: the maintainer decides between that, a run a reviewer approves, or keeping the
+   job as it is outside the lane.
+2. **Code owner review.** The guidance requires it; Seriatim uses the review in section 3.
+3. **Ignoring inline suppressions.** Turning it on would report existing `noqa` and `nosec`
+   comments as findings. Seriatim must first move each to `main`'s settings or fix it, or the
+   guidance could accept suppressions that are already on `main`.
+4. **Code on `main`.** The guidance sends it to the host pool; section 7 keeps it on VMs.
+5. **Promotion from the default branch only.** `ppe` takes a promotion branch.
+6. **Policy scope.** The guidance describes the lane's workflows; three control workflows also
+   use `pull_request_target` and need the same allowance.
+7. **One bypass ruleset.** Reviewers ask for the bypass in a ruleset holding only the CI change
+   rule, so that it can't skip another check. The maintainer's procedure in section 3 covers this
+   by judgement. Open; the reviewers' form is recommended.
+8. **Names.** Workflows on `main` carry the VM group's name today; they stop once the guard
+   supplies it.
