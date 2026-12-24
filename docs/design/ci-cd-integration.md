@@ -1,7 +1,7 @@
 # How Seriatim follows the engsys CI/CD guidance
 
 Status: **proposed**, for review beside engsys's guidance (`docs/ci-cd.md`, engsys PR #39, at
-commit `28bc0cf`). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built* or *in
+commit `acb988f` and the review of it). What runs today is in [CI-CD.md](../CI-CD.md). Unless marked *built* or *in
 place*, nothing here exists yet. Section 9 lists where the guidance doesn't fit Seriatim.
 
 Seriatim is a public repository in an organization. So a pull request's code never runs on a
@@ -118,11 +118,32 @@ and they approve it themselves. That pairing is the maintainer's rule; GitHub do
 approve, and escalate to the maintainer only what is risky. No rule here sends a change to the
 maintainer that the overseer can judge.
 
-The bypass stays on what `ci-change-gate` covers today, `.github/` and `tools/ci/`. Other files
-can also change a check's result (`ppe/`, `.gitleaks.toml`, `.security-ignore.toml`, tool
-settings in `pyproject.toml`, `conftest.py`). The overseer reviews those and escalates a change
-that weakens a gate, which ruling A already reserves to the maintainer. The risk accepted: the
-overseer reads text the pull request's author wrote, and can be misled by it.
+**Two controls, not one.** A path rule sends a narrow set of restricted files to the maintainer,
+so that the gates aren't protected only by the reviewer they constrain. The overseer escalates
+risky changes anywhere else. Restricted, and so merged only by the bypass:
+
+| Restricted | Why |
+| --- | --- |
+| `.github/`, `tools/ci/` | workflows, gates, and the code that computes coverage and mutation results (covered today) |
+| `deploy/` | promotion and deployment |
+| `ppe/`, `tools/ppe_stage_node.py`, `tools/record_capacity.*` | code a gate runs |
+| the tools' settings and ignore files, including `.gitleaks.toml`, `.security-ignore.toml`, `tests/conftest.py` | what the gates read |
+| the lockfile of the data-only lane's tools | installed on a persistent runner |
+
+To keep routine changes away from the maintainer, the gate settings move out of `pyproject.toml`
+into files of their own, and the data-only lane's tools get a lockfile of their own, so that an
+ordinary dependency update doesn't need a person. Until both are done, `pyproject.toml` and
+`uv.lock` are not restricted and the overseer reviews them. The same check fails a lowered
+threshold, and the bypass is the way through for a justified one.
+
+**The overseer as approver.** Its identity is separate from the author's. Its approval counts on
+`main` and never on `ppe` or `prod`, which require the code owner. No review, or an incomplete
+one, means no approval. Its review is the record. An escalation must block the merge until the
+maintainer clears it: asking for the maintainer as a reviewer doesn't block by itself while code
+owner review is off, so how it blocks is still to be settled.
+
+`CODEOWNERS` stays `*`. It is what requires the maintainer on every promotion into `ppe` and
+`prod`, whatever files changed, so it is never narrowed to express the restricted list.
 
 ## 4. Mutation
 
@@ -181,7 +202,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 | Rulesets | section 3; `ppe` and `prod` as below; creation of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
 | Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
-| Secrets | environments with required reviewers, except `PRIVATE_TERMS` (section 7) |
+| Secrets | release credentials in environments with required reviewers; others restricted by branch and workflow; `PRIVATE_TERMS` is a recorded exception (section 7) |
 
 **Promotion.** A check that only the promotion App can post verifies the head repository, that
 the commit is `main`'s tip, and that commit's push run, attempt and every expected job. `ppe` and
@@ -202,7 +223,6 @@ The host runner stays stopped until the group restriction and the lane are in pl
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
-| Code jobs on `main` run on the VM pool, not the host pool | the maintainer's rule: code under test runs on a VM; approval on `main` isn't always a human's | single-use runners |
 | No required code owner review | to scale human oversight (section 3) | writer approval with escalation; the maintainer's bypass for CI/CD |
 | `private-terms` gives a repository secret to a `pull_request_target` job, outside the lane | it must run before a same-repository pull request merges | never for a fork (it fails, "maintainer scan needed"); scanner from `main`; pull request read as Git objects; one fixed public line, not even a count. Until the manual workflow exists, the maintainer scans locally and pushes a clean change to a branch here |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval |
@@ -227,17 +247,11 @@ The host runner stays stopped until the group restriction and the lane are in pl
 
 ## 9. Where the guidance still doesn't fit
 
-1. **A secret in a `pull_request_target` job.** The new fork rule lets a secret-holding job run
-   for a same-repository pull request, but the job rules also say never to give a secret to a
-   `pull_request_target` job, and to require reviewers for every secret. `private-terms` needs
-   the first and not the second: a reviewer approving every run isn't workable. Please reconcile.
-2. **Human review by rule.** The rulesets row requires code owner approval, and the suppression
-   rule requires that a person review every new one. Both spend human attention on changes that
-   aren't risky. Seriatim uses the review in section 3, with the human bypass for `.github/` and
-   `tools/ci/` only. Please let an overseer review and escalate.
-3. **Policy scope.** The guidance's Actions policy covers the lane's workflows. `private-terms`,
-   `ci-change-gate` and `promotion-source` also use `pull_request_target` and need the same
-   allowance.
+1. **Path rule.** The guidance says no path rule needs to force changes to a person. Seriatim
+   has one, as the review of the guidance asks: stricter, and narrow.
+2. **Reviewers for every secret.** The secrets rule and row require them. That adds a human
+   approval to every job that uses a secret; limit it to release credentials.
 
-Seriatim's own open decision: whether the bypass gets a ruleset holding only `ci-change-gate`,
-so that it can't skip another check. Reviewers recommend it.
+Seriatim's own open decisions: whether the bypass gets a ruleset holding only `ci-change-gate`,
+so that it can't skip another check (reviewers recommend it); how an escalation blocks; and
+whether the promotion approval is enough, without the environment approval before `deploy`.
