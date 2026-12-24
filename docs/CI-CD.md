@@ -34,7 +34,7 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `ci-change-gate` | pull requests into `main` (from `main`'s copy) | fails a change to `.github/` or `tools/ci/` | `ci-change-gate` |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
 | `record-capacity` | pull requests that touch the recording scripts, the node package, lock, manifests or this workflow; manual | runs the scripts on three systems | no |
-| `ppe-mirror` | pushes to `main` that change the pinned images or the mirror itself; manual | copies images to GHCR | no |
+| `ppe-mirror` | pushes to `main` that change `ppe/upstream/compose.yaml`, `tools/ci/ppe_mirror.py` or this workflow; manual, dispatched from `main` | copies images to GHCR | no |
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
 
@@ -54,7 +54,7 @@ reviewer, and a bypass is for emergencies only. The transition is proposed in dr
 | `typecheck` | `mypy --strict` | no |
 | `test-linux` | the unit and component suites on Linux, then 80 % combined and 80 % branch coverage | yes |
 | `test` | the same suites on Windows and macOS | yes |
-| `ppe` | behaviour tests against real micro-models in Docker Compose | yes |
+| `ppe` | behaviour tests against real micro-models in Docker Compose, then, on a pull request, three runs of each changed behaviour test | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
 | `mutation-shard` | runs the tests against each shard's mutants | yes |
@@ -64,7 +64,7 @@ reviewer, and a bypass is for emergencies only. The transition is proposed in dr
 | `ip-literals` | refuses disallowed IP addresses | no |
 | `pr-size` | at most 15 files and 150,000 bytes (lock files excluded) | no |
 | `test-quality` | static screen of changed tests | no |
-| `test-quality-types` | type check, and three runs of each changed test | yes |
+| `test-quality-types` | type check, and three runs of each changed test outside `tests/behaviour/` | yes |
 | `ci` | fails unless every job it needs passed; on a push to `main`, `pr-size`, `test-quality` and `test-quality-types` may be skipped | no |
 
 "No" still means the job may run a script from `tools/ci/`, which a pull request can change.
