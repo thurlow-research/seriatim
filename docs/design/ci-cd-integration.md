@@ -34,12 +34,12 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `threshold-check` (section 3) | control | `threshold-check.yml` | PRT into `main` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
 | `test-linux`: tests, then the *coverage step* | code | `ci.yml` | PR, push, weekly | code |
-| `mutation-plan` (after `test-linux`; never runs the pull request's code) | code, logic from `main` | `ci.yml` | PR, push, weekly | hosted |
+| `mutation-plan` (after `test-linux`; its own steps run no pull request code, see below) | code, planner from `main` | `ci.yml` | PR, push, weekly | hosted |
 | `test` (Windows, macOS) | code | `ci.yml` | PR, push | hosted |
 | `ppe` | code | `ci.yml` | PR, push | hosted until a VM canary passes (section 7) |
 | `test-quality-types` | code | `ci.yml` | PR | code |
 | `mutation-shard` (several shards each) | code | `ci.yml` | PR, push, weekly | code |
-| `mutation` (merge), `mutation-report`, `td-test-ids` | report reader, logic from `main` | `ci.yml` | PR, push (`mutation` also weekly) | hosted |
+| `mutation` (merge), `mutation-report`, `td-test-ids` | report reader, scripts from `main` (see below) | `ci.yml` | PR, push (`mutation` also weekly) | hosted |
 | `ci` | control, the code lane's gate | `ci.yml` | PR, push, weekly | hosted |
 | `checksums`, `record` (Linux) | code | `record-capacity.yml` | PR (paths), dispatch | code |
 | `record` (Windows, macOS) | code | `record-capacity.yml` | PR (paths), dispatch | hosted |
@@ -49,6 +49,10 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 
 The `security` and `secret-scan` workflows go away into `data-checks.yml` and `main-checks.yml`.
 Jobs that run code stay on single-use runners on **every** event, `main` included (section 7).
+*From `main`* names the script a job checks out, not its workflow. On `pull_request` the workflow
+file is the pull request's own, so one that changes `ci.yml` (a restricted path) can change what
+`mutation-plan` and the report readers run.
+
 Job names are unique across workflows: a `main-checks.yml` job ends in `(main)`, and each
 `pip-audit` job names its platform. `record-capacity.yml` is a tool run, filtered by path: it is
 in no gate and isn't required.
@@ -134,9 +138,13 @@ Before it is required, one test pull request lowers the coverage minimum by one 
 raises a `pr-size` limit. Each must be red with no review and with the overseer's approval only,
 green after the maintainer approves and re-runs it, and red again after a new push.
 
-Ruleset changes, all the owner's: add `Data-only gate` and `threshold-check`; remove `gitleaks`,
-`security` and `ppe`. The
-approval changes have their own order (section 10).
+Ruleset changes, all the owner's: add `Data-only gate` and `threshold-check`; remove `gitleaks` and
+`security`. The approval changes have their own order (section 10).
+
+`ppe` stays a required check of its own until a cutover the maintainer approves. SPEC §8.3 and §7.9
+both require it by name, besides its place in `ci`. The cutover's pull request updates both
+sections, and before the context is removed a throwaway pull request shows that a failed `ppe` job
+fails the required `ci`.
 The new lane is tried with a real pull request from a fork before it is required; a dispatch
 run doesn't prove it.
 
@@ -341,7 +349,8 @@ candidate it rebuilds must deploy.
 `ppe` and `prod` require the check, dismiss stale approvals, require
 approval of the last push, and block direct pushes, force pushes and deletion, with no bypass
 actor (as today); the deployer verifies the evidence before it runs. That the maintainer's
-approval still counts on a `prod` pull request whose head they pushed to `main` is untested.
+approval still counts on a `prod` pull request whose head they pushed to `main` is untested
+(a prerequisite below).
 
 **PPE before production.** REQ-70 stays: before approving the `prod` pull request, the maintainer
 confirms that its exact `main` commit was deployed to `ppe` and passed the smoke test. If `main`
@@ -362,10 +371,15 @@ built and tested on each branch:
 | Prerequisite | Test |
 | --- | --- |
 | the ruleset requires the maintainer's approval of the last push, dismisses stale ones, and has no bypass | an unapproved promotion can't merge; a push after approval blocks it again; a direct push is refused |
+| the maintainer can complete a `prod` promotion when they were the last to push its head | with a `main` tip the maintainer pushed (for example by merging its pull request), open `main` → `prod` with auto-merge off and approve it: GitHub must offer the merge (don't press it) |
 | `promotion-source` and `promotion-verified` are required | a fork, a wrong source branch and a commit without evidence are each refused |
 | only `deploy.yml` on that branch reaches its deploy runners | a throwaway workflow on another branch that asks for the runner gets none |
 | `deploy.yml` checks the merged pull request as today | a run for a commit that didn't come from one is refused |
 | the stale-candidate case above (`ppe` only) | as above |
+
+If GitHub blocks the maintainer's own approval in that case, the rollout stops there and the
+environment reviewers stay. A `promote/prod-*` branch that the promotion App pushes, so that the App
+is the last pusher, would then be designed and tested before the removal is tried again.
 
 The pull request that removes the reviewers also updates SPEC §7.8 (REQ-70, which names the
 environment approval) and §7.9's `ppe` and `prod` environment row, and ADR-001 D16, T17 and T21.
