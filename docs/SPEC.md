@@ -3724,8 +3724,8 @@ command output, and never just says "tests pass".
     - **What it does.** It scans the pull request's changes against a list of private terms
       (host names and personal names) held in a CI secret.
     - **A pull request from another repository** (a fork) is not scanned: the check fails
-      before the secret is read, and the maintainer checks the change. If the secret is
-      unavailable, the check fails; it never passes in that case.
+      before the secret is read, with "maintainer scan needed", and the maintainer scans the
+      change locally. If the secret is unavailable, the check fails; it never passes in that case.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and

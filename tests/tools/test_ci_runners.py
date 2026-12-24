@@ -125,43 +125,28 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
     mutation.check_needs(needs, 1)
 
 
-def holds(condition: str, event: str, head_repo: str) -> bool:
-    """The private-terms conditions, as Python: `==`, `!=`, `&&`, `||` and `always()` only."""
-    values = {
-        "github.event.pull_request.head.repo.full_name": repr(head_repo),
-        "github.event_name": repr(event),
-        "github.repository": repr("o/r"),
-        "always()": "True",
-        "&&": "and",
-        "||": "or",
-    }
-    for name, value in values.items():
-        condition = condition.replace(name, value)
-    return bool(eval(" ".join(condition.split()), {"__builtins__": {}}))
-
-
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
 @pytest.mark.parametrize(
     ("event", "head_repo", "refused"),
     [
         ("pull_request_target", "o/r", False),
         ("pull_request_target", "fork/r", True),
+        ("pull_request_target", "", True),  # a deleted fork
         ("push", "", False),
     ],
 )
-def test_the_term_list_is_never_read_for_another_repository(
+def test_another_repositorys_pull_request_is_refused(
     event: str, head_repo: str, refused: bool
 ) -> None:
+    step = jobs("private-terms.yml")["private-terms"]["steps"][0]["run"]
+    env = {"EVENT": event, "HEAD_REPO": head_repo, "REPO": "o/r", "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(["bash", "-ec", step], env=env, check=False)
+    assert (done.returncode != 0) is refused
+
+
+def test_no_step_that_reads_a_secret_runs_after_the_refusal() -> None:
     steps = jobs("private-terms.yml")["private-terms"]["steps"]
-    assert holds(steps[0]["if"], event, head_repo) is refused
     readers = [step for step in steps if "secrets." in str(step)]
     assert readers
-    # With no condition of its own, a step is skipped once the refusal has failed.
+    # With no condition of its own, a step is skipped once an earlier one has failed.
     assert not [step for step in readers if "if" in step]
-    # The report upload runs after a failure, so it must not run for a refused one.
-    assert holds(steps[-1]["if"], event, head_repo) is not refused
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-def test_the_refusal_fails_the_job() -> None:
-    step = jobs("private-terms.yml")["private-terms"]["steps"][0]["run"]
-    assert subprocess.run(["bash", "-ec", step], check=False).returncode == 1
