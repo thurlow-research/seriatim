@@ -148,20 +148,54 @@ def test_another_repositorys_pull_request_is_refused(
     # The step's own env expressions, resolved as GitHub would: each is one context value.
     env = {name: context[value.strip("${} ")] for name, value in step["env"].items()}
     done = subprocess.run(
-        ["bash", "-ec", step["run"]], env={**env, "PATH": "/usr/bin:/bin"}, check=False
+        ["bash", "-ec", step["run"]],
+        env={**env, "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # both reach the public job log
+        text=True,
+        check=False,
     )
     assert (done.returncode != 0) is refused
+    assert done.stdout == ("::error::maintainer scan needed\n" if refused else "")
+
+
+def mentions_secrets(node: object) -> bool:
+    """Whether any key or string under `node` names the `secrets` context, in any form."""
+    if isinstance(node, dict):
+        return any(mentions_secrets(item) for pair in node.items() for item in pair)
+    if isinstance(node, list):
+        return any(mentions_secrets(item) for item in node)
+    # Context names are case-insensitive, and `secrets['X']` has no `secrets.` in it.
+    return re.search(r"\bsecrets\b", str(node), re.IGNORECASE) is not None
+
+
+@pytest.mark.parametrize(
+    ("node", "found"),
+    [
+        ({"env": {"A": "${{ secrets.X }}"}}, True),
+        ({"env": {"A": "${{ secrets['X'] }}"}}, True),
+        ({"env": {"A": "${{ SECRETS.X }}"}}, True),
+        ({"run": "echo '${{ toJSON(secrets) }}'"}, True),
+        ({"run": "true\nsecrets"}, True),
+        ([{"if": "secrets['X'] != ''"}], True),
+        ({"secrets": "inherit"}, True),
+        ({"env": {"A": "${{ vars.X }}", "B": "${{ runner.temp }}"}}, False),
+    ],
+)
+def test_every_form_of_a_secret_reference_is_seen(node: object, found: bool) -> None:
+    assert mentions_secrets(node) is found
 
 
 def test_the_refusal_guards_every_use_of_a_secret() -> None:
     workflow = yaml.safe_load((WORKFLOWS / "private-terms.yml").read_text(encoding="utf-8"))
     assert list(workflow["jobs"]) == ["private-terms"]
-    assert "secrets." not in str({k: v for k, v in workflow.items() if k != "jobs"})
+    assert not mentions_secrets({k: v for k, v in workflow.items() if k != "jobs"})
     job = workflow["jobs"]["private-terms"]
-    assert "secrets." not in str({k: v for k, v in job.items() if k != "steps"})
+    assert not mentions_secrets({k: v for k, v in job.items() if k != "steps"})
     refusal, *later = job["steps"]
     assert set(refusal) == {"name", "id", "env", "run"}  # no `if`, no `continue-on-error`
-    readers = [step for step in later if "secrets." in str(step)]
+    assert not mentions_secrets(refusal)
+    readers = [step for step in later if mentions_secrets(step)]
     assert [step["name"] for step in readers] == ["Scan"]
     # With no condition of its own, a step is skipped once an earlier one has failed.
     assert "if" not in readers[0]
