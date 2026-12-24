@@ -48,6 +48,8 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   Label values escape `\`, `"` and newline.
 - Gauges are not stored. The writer passes a snapshot to `render` each time, so a series that
   no longer applies (an unloaded model) is simply absent.
+- A NaN or infinite counter or histogram update is dropped: kept, it would spoil that series
+  until a restart. A NaN gauge is written as `NaN`.
 
 ### 2.2 `metrics.py`: the writer
 
@@ -58,8 +60,13 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   (`app._held`), it logs one `ERROR` naming the file and writes nothing until the sidecar
   restarts. Any other `OSError` (no directory, no permission) is a failed write, retried at
   the next interval.
+- **Replaced directory.** The lock holds only for the file it was taken on. Each write checks
+  that the lock file at the directory's path is still that one, before creating the temporary
+  file and again before the replace. If it isn't at the start of a write, the writer releases
+  the old lock and takes the one there, or stops as above if another process holds it. If it
+  isn't before the replace, that write fails, and the next one changes locks.
 - With the lock held, it removes leftover `.seriatim_node.prom.*.tmp` files.
-- **Write.** Create `.seriatim_node.prom.<pid>.tmp` with `O_CREAT | O_EXCL`, plus
+- **Write.** Create `.seriatim_node.prom.<pid>.<random>.tmp` (the random part is the writer's own) with `O_CREAT | O_EXCL`, plus
   `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask (on POSIX),
   write, close, then `os.replace`. On Windows a `PermissionError` from the replace is retried
   5 times, 100 ms apart. **Every failure path removes the temporary file**, so one full disk
@@ -398,7 +405,7 @@ reach the host exporter sees which models the node runs and how much.
 | MX6 | a missing directory and a failing replace: serving is unaffected, one `WARNING` a minute | 67 |
 | MX7 | a `null` capacity figure and a failed `/api/ps` leave their series out | 67 |
 | MX8 | planted keys, key ids, client names, prompts and addresses never appear in the file | 67 |
-| MX9 | a second writer on one directory writes nothing and logs the `ERROR` | 67 |
+| MX9 | a second writer on one directory writes nothing and logs the `ERROR`; a replaced directory is written only under its own lock | 67 |
 | MN1 | unset: no file; a relative path exits 2 | 67 |
 | MN2 | each admission case of §2.3 counts once, with one `result`; a `num_ctx` refusal changes only `refused` | 67 |
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |

@@ -14,6 +14,7 @@ import errno
 import itertools
 import math
 import os
+import secrets
 import stat
 import sys
 import threading
@@ -66,6 +67,8 @@ class _Family:
 
 def _number(value: float) -> str:
     """`value` as the text format writes it: a whole number without a decimal point."""
+    if math.isnan(value):
+        return "NaN"
     if math.isinf(value):
         return "+Inf" if value > 0 else "-Inf"
     return str(int(value)) if value == int(value) else repr(float(value))
@@ -83,7 +86,8 @@ def _line(name: str, labels: Iterable[tuple[str, str]], value: float) -> str:
 class Registry:
     """The counters and histograms. Every method is synchronous and never awaits, and it is
     used on the event loop only, so it needs no lock. An update of an undeclared family, label
-    set or fixed label value raises, so a typo fails a test."""
+    set or fixed label value raises, so a typo fails a test. A NaN or infinite update is
+    dropped: kept, it would spoil its counter or sum until a restart."""
 
     def __init__(self, node_version: str) -> None:
         self._version = node_version
@@ -120,14 +124,19 @@ class Registry:
         family = self._families[name]
         if family.kind != "counter":
             raise ValueError(f"{name} is not a counter")
-        family.series.setdefault(family.key(labels), [0])[0] += amount
+        key = family.key(labels)
+        if math.isfinite(amount):
+            family.series.setdefault(key, [0])[0] += amount
 
     def observe(self, name: str, value: float, /, **labels: str) -> None:
         family = self._families[name]
         if family.kind != "histogram":
             raise ValueError(f"{name} is not a histogram")
         size = len(family.buckets)
-        series = family.series.setdefault(family.key(labels), [0] * (size + 2))
+        key = family.key(labels)
+        if not math.isfinite(value):
+            return
+        series = family.series.setdefault(key, [0] * (size + 2))
         for index, bound in enumerate(family.buckets):
             if value <= bound:
                 series[index] += 1
@@ -264,6 +273,8 @@ class Writer:
     ) -> None:
         self._directory = directory
         self._target = directory / NAME
+        # Unique to this writer, so one can never replace the target with another's file.
+        self._temporary = directory / f".{NAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         self._snapshot = snapshot
         self._clock = clock
         self._sleep = sleep
@@ -370,7 +381,8 @@ class Writer:
                     finished.set()
                     fd = self._take_fd() if self._closed else None
                 if fd is not None:  # outside the guard, which the event loop takes
-                    os.close(fd)
+                    with contextlib.suppress(OSError):  # as at shutdown: nothing to do
+                        os.close(fd)
                 with contextlib.suppress(RuntimeError):  # the loop has closed
                     loop.call_soon_threadsafe(done.set)
 
@@ -397,10 +409,25 @@ class Writer:
                 leftover.unlink()
         return True
 
+    def _holds_lock(self) -> bool:
+        """Whether the lock held is still on the lock file at the directory's path. It isn't
+        once the directory or that file has been replaced."""
+        assert self._lock_fd is not None
+        fd = _open_lock(self._directory / LOCK_NAME)
+        try:
+            return os.path.samestat(os.fstat(fd), os.fstat(self._lock_fd))
+        finally:
+            os.close(fd)
+
     def _write_file(self, data: bytes) -> None:
+        if self._lock_fd is not None and not self._holds_lock():
+            stale = self._take_fd()
+            assert stale is not None
+            with contextlib.suppress(OSError):
+                os.close(stale)
         if self._lock_fd is None and not self._take_lock():
             return
-        temporary = self._directory / f".{NAME}.{os.getpid()}.tmp"
+        temporary = self._temporary
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         temporary.unlink(missing_ok=True)  # one a failed write couldn't remove
@@ -414,6 +441,10 @@ class Writer:
                     view = view[os.write(fd, view) :]
             finally:
                 os.close(fd)
+            # Checked with the temporary file in place: a directory replaced after this
+            # doesn't hold that name, so the replace fails instead of publishing there.
+            if not self._holds_lock():
+                raise OSError("the directory was replaced during the write")
             _replace(temporary, self._target)
         except BaseException:  # or one full disk would block every later write
             with contextlib.suppress(OSError):

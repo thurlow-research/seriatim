@@ -27,7 +27,7 @@ from seriatim_node import __version__, metrics
 from seriatim_node.app import RequestLog, create_app
 from seriatim_node.app import main as app_main
 from seriatim_node.auth import new_key
-from seriatim_node.config import ConfigError, load_settings
+from seriatim_node.config import ConfigError, Settings, load_settings
 from seriatim_node.metrics import NAME, Gauge, Registry, Writer, liveness
 
 POSIX = sys.platform != "win32"
@@ -171,6 +171,20 @@ def test_a_typo_in_an_update_raises() -> None:
     with pytest.raises(ValueError):
         registry.render([Gauge("c_total", "clash", [])])
     assert [metrics._number(v) for v in (math.inf, -math.inf, 2.0)] == ["+Inf", "-Inf", "2"]
+
+
+@pytest.mark.td("MX2")
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_a_nonfinite_update_is_dropped_and_the_file_still_renders(bad: float) -> None:
+    registry = Registry("1")
+    registry.counter("c_total", "C.")
+    registry.histogram("h", "H.", [1])
+    registry.inc("c_total", bad)
+    registry.observe("h", bad)
+    registry.observe("h", 0.5)
+    out = registry.render([Gauge("g", "G.", [({}, math.nan)])]).decode().splitlines()
+    for row in ("c_total 0", "h_sum 0.5", "h_count 1", "g NaN"):
+        assert f"seriatim_node_{row}" in out
 
 
 @pytest.mark.td("MN11")
@@ -598,6 +612,8 @@ def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path: Path) ->
         with pytest.raises(ConfigError) as refused:
             load_settings(settings_env(tmp_path, **{VAR: relative}))
         assert str(refused.value).startswith(f"{VAR}:")
+        with pytest.raises(ValueError, match="not an absolute path"):  # built directly
+            Settings(metrics_textfile_dir=Path(relative))
 
 
 @pytest.mark.td("MN1")
@@ -610,18 +626,17 @@ def test_unset_there_is_no_writer(tmp_path: Path) -> None:
 def test_a_temporary_file_that_could_not_be_removed_does_not_block_later_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    temporary = tmp_path / f".{NAME}.{os.getpid()}.tmp"
-
     async def main() -> None:
         w = writer(tmp_path)
+        temporary = w._temporary
         await w.write(up=True)
         temporary.write_bytes(b"left by a write whose cleanup was refused")
         await w.write(up=False)
         await w.close(5)
+        assert not temporary.exists()
 
     anyio.run(main)
     assert b"seriatim_node_up 0\n" in (tmp_path / NAME).read_bytes()
-    assert not temporary.exists()
 
 
 @pytest.mark.td("MX4")
@@ -635,26 +650,165 @@ def test_reads_during_repeated_writes_see_a_complete_file(tmp_path: Path) -> Non
 
     stop = threading.Event()
     seen: set[bytes] = set()  # distinct contents only: a list of every read can fill memory
+    changes = [0]  # how often the reader saw one complete file give way to another
 
     def read() -> None:
+        last = b""
         while not stop.wait(0.001):  # a gap in which Windows lets the file be replaced
             # Windows can refuse a read that meets the replace; a partial file is the failure.
             with contextlib.suppress(PermissionError, FileNotFoundError):
-                seen.add((tmp_path / NAME).read_bytes())
+                content = (tmp_path / NAME).read_bytes()
+                seen.add(content)
+                changes[0] += content != last
+                last = content
 
     async def main() -> None:
         w = writer(tmp_path, snapshot)
         await w.write(up=True)
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        for _ in range(100):
-            await w.write(up=True)
-        stop.set()
-        reader.join(5)
+        try:
+            with anyio.fail_after(30):  # until the reader has watched many replacements
+                while changes[0] < 20:
+                    await w.write(up=True)
+                    await anyio.sleep(0.002)
+        finally:
+            stop.set()
+            reader.join(5)
+            await w.close(5)
+
+    anyio.run(main)
+    assert seen == set(payloads)
+
+
+@pytest.mark.td("MX9")
+@pytest.mark.skipif(not POSIX, reason="Windows refuses to rename a directory with an open file")
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_replaced_directory_is_written_only_under_its_own_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], taken: bool
+) -> None:
+    directory = tmp_path / "collector"
+    directory.mkdir()
+
+    async def main() -> None:
+        first = writer(directory, lambda up: b"first\n")
+        await first.write(up=True)
+        directory.rename(tmp_path / "old")
+        directory.mkdir()
+        second = writer(directory, lambda up: b"second\n")
+        if taken:
+            await second.write(up=True)
+        await first.write(up=True)
+        assert (directory / NAME).read_bytes() == (b"second\n" if taken else b"first\n")
+        if not taken:  # the first writer now holds the new directory's lock
+            await second.write(up=True)
+            assert (directory / NAME).read_bytes() == b"first\n"
+        await first.close(5)
+        await second.close(5)
+
+    anyio.run(main)
+    assert [line["level"] for line in lines(capsys)] == ["ERROR"]
+
+
+@pytest.mark.td("MX9")
+@pytest.mark.skipif(not POSIX, reason="Windows refuses to rename a directory with an open file")
+def test_a_directory_replaced_during_a_write_gets_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "collector"
+    directory.mkdir()
+    real = os.replace
+
+    def swap(source: Path, target: Path) -> None:
+        directory.rename(tmp_path / "old")  # after the last check, before the replace
+        directory.mkdir()
+        real(source, target)
+
+    async def main() -> None:
+        w = writer(directory)
+        monkeypatch.setattr(os, "replace", swap)
+        await w.write(up=True)
+        await w.close(0)
+        join_writes()
+
+    anyio.run(main)
+    assert not (directory / NAME).exists()
+    assert lines(capsys)[0]["error"].startswith("FileNotFoundError")
+
+
+@pytest.mark.td("MX9")
+@pytest.mark.skipif(not POSIX, reason="Windows refuses to rename a directory with an open file")
+def test_a_directory_replaced_before_the_temporary_file_is_created_gets_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "collector"
+    directory.mkdir()
+
+    async def main() -> None:
+        w = writer(directory, lambda up: b"mine\n")
+        await w.write(up=True)
+        (directory / NAME).unlink()
+        holds = w._holds_lock
+
+        def swap_after_the_first_check() -> bool:
+            held = holds()
+            monkeypatch.setattr(w, "_holds_lock", holds)
+            directory.rename(tmp_path / "old")
+            directory.mkdir()
+            return held
+
+        monkeypatch.setattr(w, "_holds_lock", swap_after_the_first_check)
+        await w.write(up=True)
+        assert [p.name for p in directory.iterdir()] == [f".{NAME}.lock"]
+        await w.write(up=True)  # under the new directory's lock
+        assert (directory / NAME).read_bytes() == b"mine\n"
         await w.close(5)
 
     anyio.run(main)
-    assert seen and seen <= set(payloads)
+    assert [line["level"] for line in lines(capsys)] == ["WARNING"]
+
+
+@pytest.mark.td("MN12")
+def test_a_late_release_that_fails_to_close_is_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    real_replace, real_close = os.replace, os.close
+    uncaught: list[object] = []
+    failed: list[int] = []
+    entered = threading.Event()
+
+    def replace(source: Path, target: Path) -> None:
+        entered.set()
+        release.wait(10)
+        real_replace(source, target)
+
+    async def main() -> None:
+        w = writer(tmp_path)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(lambda: w.write(up=True))
+            with anyio.fail_after(5):
+                while not entered.is_set():  # the write holds the lock by now
+                    await anyio.sleep(0.01)
+            tasks.cancel_scope.cancel()
+        await w.close(0.2)
+        lock_fd = w._lock_fd
+
+        def close(fd: int) -> None:
+            real_close(fd)
+            if fd == lock_fd:
+                failed.append(fd)
+                raise OSError(errno.EIO, "close failed")
+
+        monkeypatch.setattr(os, "close", close)
+        release.set()
+        join_writes()
+        assert failed == [lock_fd]
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(threading, "excepthook", uncaught.append)
+    anyio.run(main)
+    assert not uncaught
 
 
 class Exposure:

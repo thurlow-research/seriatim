@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from . import auth, probe_raw, state
@@ -60,7 +60,6 @@ ALLOW_WITH_KEYS_WARNING = ALLOW_VAR + "=true: test mode only; keys are enforced"
 FIXTURE_NEEDS_ALLOW = f"{FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
 PROBE_FIXTURE_VAR = "SERIATIM_NODE_PROBE_FIXTURE"
 PROBE_FIXTURE_NEEDS_ALLOW = f"{PROBE_FIXTURE_VAR}: allowed only with {ALLOW_VAR}=true"
-METRICS_VAR = "SERIATIM_NODE_METRICS_TEXTFILE_DIR"
 VISIBLE_VAR = "SERIATIM_NODE_CUDA_VISIBLE_DEVICES"
 SERVICE_VAR = "SERIATIM_NODE_OLLAMA_SERVICE"
 NO_KEYS = (
@@ -156,6 +155,13 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
     )
+
+    @field_validator("metrics_textfile_dir")
+    @classmethod
+    def _absolute(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError(f"{str(value)!r} is not an absolute path")
+        return value
 
     def limits(self) -> Limits | None:
         """The `num_ctx` limits, or None when none are configured, so nothing is checked
@@ -296,10 +302,6 @@ def load_settings(environ: Mapping[str, str] = os.environ) -> Settings:
         raise ConfigError(FIXTURE_NEEDS_ALLOW)
     if not settings.allow_unauthenticated and settings.probe_fixture is not None:
         raise ConfigError(PROBE_FIXTURE_NEEDS_ALLOW)
-
-    metrics_dir = settings.metrics_textfile_dir
-    if metrics_dir is not None and not metrics_dir.is_absolute():
-        raise ConfigError(f"{METRICS_VAR}: {str(metrics_dir)!r} is not an absolute path")
 
     # 6a. The capacity settings (TD-slice-4b §2.6): the service's name and the visible devices.
     check_capacity(settings)

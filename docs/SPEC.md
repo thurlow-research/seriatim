@@ -2005,8 +2005,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Writing.** Every 15 s, and at shutdown, the file is written atomically: a temporary
     file in the same directory, then a rename. The collector therefore never reads half a
     file.
-    - **The temporary name** is `.<file>.<pid>.tmp`. It doesn't end in `.prom`, so the
-      collector never reads it, and it is unique to the writer.
+    - **The temporary name** is `.<file>.<pid>.<random>.tmp`. It doesn't end in `.prom`, so
+      the collector never reads it. The random part makes it unique to the writer, even where
+      two processes have the same pid (two containers).
     - **No sample timestamps.** `node_exporter` rejects a whole file that has them.
       Freshness is the value of `metrics_timestamp_seconds`.
     - **On Windows** a reader can hold the file open. The rename is retried up to 5 times,
