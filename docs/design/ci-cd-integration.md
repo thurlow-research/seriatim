@@ -188,6 +188,11 @@ the commit is `main`'s tip, and that commit's push run, attempt and every expect
 `prod` require it and block direct pushes, force pushes and deletion; only an administrator may
 bypass it, in an emergency, and the deployer verifies the evidence before it runs.
 
+**Deployments always need the human.** Iterative work reaches the maintainer only when the
+overseer or human proxy judges it risky (section 3); a deployment always does. The maintainer
+approves the promotion pull request into `ppe` or `prod` (code owner review is on there) and the
+environment before `deploy` or a release publishes (*in place*).
+
 **Release.** The release build verifies the tagged commit's CI evidence; publishing is behind an
 environment with required reviewers (*in place*); `ppe-mirror` dispatch is restricted.
 
