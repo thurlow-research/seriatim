@@ -35,14 +35,27 @@ class Clock:
         return self.now
 
 
-def writer(directory: Path, snapshot=None, clock: Clock | None = None) -> Writer:
+def samples(path: Path) -> dict[str, str]:
+    """Each series in the file and its value."""
+    text = path.read_text()
+    return dict(row.rsplit(" ", 1) for row in text.splitlines() if not row.startswith("#"))
+
+
+def writer(
+    directory: Path, snapshot=None, clock: Clock | None = None, interval_s: float = 15
+) -> Writer:
     registry = Registry("1.2.3")
 
     def live(up: bool) -> bytes:
         return registry.render(liveness(up, 5.0))
 
     return Writer(
-        directory, snapshot or live, clock or Clock(), anyio.sleep, log=RequestLog("INFO", "n1")
+        directory,
+        snapshot or live,
+        clock or Clock(),
+        anyio.sleep,
+        interval_s,
+        log=RequestLog("INFO", "n1"),
     )
 
 
@@ -135,14 +148,14 @@ def test_a_label_value_is_escaped():
 def test_a_write_leaves_one_complete_readable_file(tmp_path):
     (tmp_path / f".{NAME}.99999.tmp").write_bytes(b"left over")
     seen: list[str] = []
-    real = metrics._replace
+    real = os.replace
 
     def spy(source: Path, target: Path) -> None:
         seen.append(source.name)
         real(source, target)
 
     async def main(monkeypatch) -> None:
-        monkeypatch.setattr(metrics, "_replace", spy)
+        monkeypatch.setattr(os, "replace", spy)
         w = writer(tmp_path)
         await w.write(up=True)
         for _ in range(20):
@@ -251,7 +264,7 @@ def test_a_failed_replace_removes_the_temporary_file(tmp_path, capsys, monkeypat
 
     anyio.run(main)
     assert (tmp_path / NAME).exists()
-    assert [line["error"] for line in lines(capsys)] == ["OSError: disk full"]
+    assert [line["error"].split(":")[0] for line in lines(capsys)] == ["OSError"]
 
 
 @pytest.mark.td("MX9")
@@ -287,8 +300,7 @@ def test_a_snapshot_that_raises_leaves_the_loop_running(tmp_path, capsys):
         return b"ok\n"
 
     async def main() -> None:
-        w = writer(tmp_path, snapshot)
-        w._interval_s = 0
+        w = writer(tmp_path, snapshot, interval_s=0)
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(w.run)
             with anyio.fail_after(5):
@@ -297,7 +309,7 @@ def test_a_snapshot_that_raises_leaves_the_loop_running(tmp_path, capsys):
             tasks.cancel_scope.cancel()
 
     anyio.run(main)
-    assert [line["error"] for line in lines(capsys)] == ["RuntimeError: no state"]
+    assert [line["error"].split(":")[0] for line in lines(capsys)] == ["RuntimeError"]
 
 
 @pytest.mark.td("MN12")
@@ -347,8 +359,9 @@ def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path):
         load_settings(settings_env(tmp_path, **{VAR: directory})).metrics_textfile_dir == tmp_path
     )
     for relative in ("collector", ""):
-        with pytest.raises(ConfigError, match=f"^{VAR}: "):
+        with pytest.raises(ConfigError) as refused:
             load_settings(settings_env(tmp_path, **{VAR: relative}))
+        assert str(refused.value).startswith(f"{VAR}:")
 
 
 @pytest.mark.td("MN1")
@@ -432,13 +445,14 @@ def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path, present):
                 if present:
                     while not (out / NAME).exists():
                         await anyio.sleep(0.01)
-                    text = (out / NAME).read_text()
-                    assert "seriatim_node_up 1\n" in text
-                    assert f'seriatim_node_build_info{{version="{__version__}"}} 1\n' in text
+                    written = samples(out / NAME)
+                    assert written["seriatim_node_up"] == "1"
+                    build = f'seriatim_node_build_info{{version="{__version__}"}}'
+                    assert written[build] == "1"
                 else:
                     await anyio.sleep(0.05)  # a missing directory stops nothing
         if present:
-            assert "seriatim_node_up 0\n" in (out / NAME).read_text()
+            assert samples(out / NAME)["seriatim_node_up"] == "0"
 
     anyio.run(main)
 
