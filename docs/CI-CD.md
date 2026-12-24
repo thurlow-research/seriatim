@@ -38,9 +38,8 @@ reviews it and merges with a bypass (SPEC §7.9).
 | --- | --- | --- |
 | `lint` | ruff, format check, hash-pinned package build | no |
 | `typecheck` | `mypy --strict` | no |
-| `test-linux` | the unit and component suites on Linux, measuring coverage | yes |
+| `test-linux` | the unit and component suites on Linux, then 80 % combined and 80 % branch coverage | yes |
 | `test` | the same suites on Windows and macOS | yes |
-| `coverage` | holds 80 % combined and 80 % branch coverage, from `test-linux`'s report | no |
 | `ppe` | behaviour tests against real micro-models in Docker Compose | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
@@ -57,16 +56,15 @@ reviews it and merges with a bypass (SPEC §7.9).
 "No" still means the job may run a script from `tools/ci/`, which a pull request can change.
 `ci-change-gate` is what stops such a change from reaching `main` unreviewed.
 
-`test-linux` measures coverage, so the suite runs once on Linux; a red `coverage` means the
-numbers are too low, not that a test failed.
+`test-linux` runs the suite once and then checks coverage in a step of its own, so a low number
+shows as that step failing, not as a test.
 
 ### Order
 
 Only these jobs wait for others; every other job can run at the same time:
 
-- `coverage` after `test-linux`
 - `td-test-ids` after `test-linux`, `test` and `ppe`
-- `mutation-plan` after `coverage`, then `mutation-shard`, `mutation` and `mutation-report`
+- `mutation-plan` after `test-linux`, then `mutation-shard`, `mutation` and `mutation-report`
 - `ci` and `security` after the jobs they roll up
 
 Mutation waits for the Linux tests and coverage because its shards are the costliest jobs and

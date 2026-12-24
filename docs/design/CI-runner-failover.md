@@ -6,15 +6,16 @@ behaviour is in [CI-CD.md](../CI-CD.md). It follows engsys's CI/CD contract (eng
 
 ## Goals
 
-1. Run Linux jobs on our own runners, and no pull request's job on a persistent one.
+1. Run Linux jobs on our own runners, and nothing a pull request can change on a persistent one.
 2. Move CI to GitHub-hosted runners by itself when ours can't take jobs, and back again.
 3. Never override a maintainer who switched our runners off.
 
 ## 1. Routing
 
 A pull request controls its own workflow files. A pull request job on a persistent runner could
-therefore run anything its author writes, even if the job on `main` only reads files. So pull
-request jobs run on single-use runners only: a VM, or GitHub-hosted during a fallback.
+therefore run anything its author writes, even if the job on `main` only reads files. So jobs in
+a pull request's own workflows run on single-use runners only. A job that only reads the pull
+request's files may use the host runner if it comes from `main` (the data-only lane, below).
 
 The first matching row wins.
 
@@ -24,26 +25,69 @@ The first matching row wins.
 | 2 | `deploy` | the environment's own runner (SPEC §7.8) |
 | 3 | Windows and macOS legs | GitHub-hosted, until we have our own |
 | 4 | Linux job while the fallback variable is set, or the VM label is unset | GitHub-hosted |
-| 5 | any `pull_request` job | VM |
-| 6 | weekly scheduled scans | VM; they never deploy |
-| 7 | a default-branch job listed for the host runner | host runner |
-| 8 | anything else | VM |
+| 5 | the data-only lane (`pull_request_target`, from `main`) | host runner |
+| 6 | `pull_request`: a job that only reads the run's own reports | GitHub-hosted |
+| 7 | any other `pull_request` job | VM |
+| 8 | weekly scheduled scans | VM; they never deploy |
+| 9 | a default-branch job listed for the host runner | host runner |
+| 10 | anything else | VM |
 
 A guard job, on a GitHub-hosted runner, is the single place routing happens. It reads the
 variables and gives every other job its `runs-on`. It doesn't look for idle runners, since VMs
-exist only once jobs queue. Job and check names don't change, so rulesets don't either.
+exist only once jobs queue. A fallback changes no job or check name, so rulesets don't change
+with it.
 
 ### The host runner
 
-Only default-branch jobs may use it. Its runner group admits only the reviewed workflow files as
-they are on `main`, so a pull request can't route itself there. That restriction, not the guard,
-is what keeps it safe, because a pull request can edit the guard's caller. Verify it with a
-throwaway workflow before re-enabling the runner, which is currently stopped.
+It runs default-branch workflows only. Its runner group admits only the reviewed workflow files
+as they are on `main`, so a pull request can't route itself there. That restriction, not the
+guard, is what keeps it safe. It is currently stopped.
+
+### The data-only lane
+
+A job that only reads a pull request's files is safe on the host runner only if the pull request
+can't change the job. So these run in `pull_request_target` workflows, loaded from `main`:
+`lint` and format, `gitleaks`, `bandit`, the dependency audit, `trivy`, `contract-lint`,
+`ip-literals`, `pr-size`, `test-quality`, `private-terms` and `ci-change-gate`.
+
+Every lane workflow follows these rules:
+
+- `permissions: contents: read`, and no secrets except the one `private-terms` needs.
+- Before anything else, list the pull request's tree from git objects (`git ls-tree -r`) and
+  refuse it if it holds a symlink (mode 120000) or a submodule (160000). A scanner that follows
+  a link could print a host file, such as the runner's credentials, into a public log.
+- Check out with LFS off.
+- Call each tool directly, at the version `main`'s lock pins, with `main`'s configuration and
+  ignore files passed explicitly (for ruff, `--isolated` or `--config`). A configuration file in
+  the pull request must never be picked up.
+- Run nothing from the pull request's tree, `uv` included: `uv run` builds the project. Scripts
+  come from `main`'s checkout, in a directory apart from the pull request's files.
+
+So a pull request that changes a tool's configuration or an ignore entry is judged by `main`'s,
+and the change takes effect once merged.
+
+One always-run job, `Data-only gate`, fails unless every lane job passed. The ruleset requires
+it (a maintainer change). The pull request can't edit its job list, so it is stronger than `ci`.
+
+**Actions policy.** GitHub restricts `pull_request_target` on public repositories unless an
+Actions policy allows it, and keeps a policy an organization already had. The policy lists every
+lane workflow by path, or by a pattern such as `.github/workflows/data-*.yml`, for
+`pull_request_target` only.
+
+The remaining risk is a parser bug in one of the tools, triggered by a hostile file. The host
+runner has no root, a restricted network and its own user.
+
+### Jobs that stay in the pull request's workflow
+
+`ci`, the `mutation` merge, `mutation-report` and `td-test-ids` read reports the pull request's
+own run produced. They run on GitHub-hosted runners, which are single-use. They gate merging
+only. `typecheck` runs on a VM, because mypy's configuration can load plugins. `lint`'s package
+build runs code, so it moves to a VM job.
 
 ### Static checks and coverage
 
 Each static check stays its own job, so a failure names its cause. The suite runs once on Linux
-(`test-linux`) and `coverage` judges its report (built).
+(`test-linux`), and a named step after the tests checks coverage (built).
 
 ### Every job runs on both kinds of runner
 
@@ -57,7 +101,7 @@ running a pull request's code on one needs its own design first.
 
 ## 2. Mutation layout
 
-Mutation starts only after `test-linux` and `coverage` pass (built). The rest is planned.
+Mutation starts only after `test-linux` passes, coverage included (built). The rest is planned.
 
 Keep: shards of about 150 mutants, never one job per mutant; changed functions only on pull
 requests; and the `mutation` merge job, which always runs when there is a plan and checks every
@@ -137,9 +181,10 @@ branch can use, so no pull request can read it.
 
 ## 5. Rollout
 
-1. Coverage from the test run's report, and mutation after it (built).
+1. Coverage checked in `test-linux`, and mutation after it (built).
 2. Several shards per job, with counts from configuration.
-3. The guard, the routing table, and pull request jobs off the host runner.
+3. The guard, the routing table, the data-only lane with its gate, its Actions policy and the
+   required check, then the host runner again.
 4. The monitor, its App and environment, and the canary; alert only for a week.
 5. Set the VM label again, after confirming that **Require approval for all external
    contributors** is on for fork pull requests (SPEC §7.9).
@@ -149,12 +194,7 @@ updates to SPEC §7.9, ADR-001 T17 and `tests/tools/test_ci_runners.py`.
 
 ## Open points
 
-- **Coverage job.** engsys asks for coverage in the test job; the maintainer chose a separate
-  job for clearer failures. Built as a separate job.
-- **`pull_request_target` gates** (`private-terms`, `ci-change-gate`, `promotion-source`). Their
-  definition comes from `main`, so a pull request can't rewrite them, and they could count as
-  default-branch jobs. Until agreed, row 7 doesn't list them.
-- **Time on the VMs.** Moving every pull request job to the VMs puts many seconds-long jobs, each
-  needing a fresh VM, onto a small pool.
+- **Report readers on GitHub.** The maintainer wants every Linux job on our own runners; rows
+  5 and 6 put `ci`, the mutation merge and `td-test-ids` on GitHub-hosted ones.
 - **Where the monitor runs.** A workflow on GitHub can't read the host's telemetry; a monitor on
   our own monitoring host can, but is another system to keep running.

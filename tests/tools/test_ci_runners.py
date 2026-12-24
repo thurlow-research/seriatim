@@ -129,7 +129,7 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
     ("combined", "branch", "branches", "passes"),
     [(80, 80, 10, True), (79.9, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
 )
-def test_the_coverage_job_holds_both_gates(
+def test_the_coverage_step_holds_both_gates(
     tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
 ) -> None:
     totals = {
@@ -139,7 +139,7 @@ def test_the_coverage_job_holds_both_gates(
         "covered_branches": branches,
     }
     (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
-    step = jobs("ci.yml")["coverage"]["steps"][-1]["run"]
+    step = jobs("ci.yml")["test-linux"]["steps"][-1]["run"]
     env = {"RUNNER_TEMP": str(tmp_path), "PATH": "/usr/bin:/bin"}
     done = subprocess.run(["bash", "-ec", step], env=env, check=False)
     assert (done.returncode == 0) is passes
@@ -147,6 +147,5 @@ def test_the_coverage_job_holds_both_gates(
 
 def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
     found = jobs("ci.yml")
-    assert found["coverage"]["needs"] == "test-linux"
-    assert found["mutation-plan"]["needs"] == "coverage"
+    assert found["mutation-plan"]["needs"] == "test-linux"
     assert found["test"]["strategy"]["matrix"]["os"] == ["windows-latest", "macos-latest"]

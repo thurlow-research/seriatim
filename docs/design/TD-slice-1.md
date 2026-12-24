@@ -1766,7 +1766,7 @@ A log line, one per request:
   - **The CI workflow** `ci.yml`, with these jobs:
     - `lint`;
     - `test-linux`, and `test` (matrix: windows, macos);
-    - `coverage` (ubuntu, `--cov-fail-under=80`);
+    - coverage in `test-linux`, a named step (both 80 % gates);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `test-quality` (#325, #431): the test-file screen, pull requests only;
