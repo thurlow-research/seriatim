@@ -159,7 +159,7 @@ def test_a_write_leaves_one_complete_readable_file(tmp_path: Path) -> None:
         seen.append(source.name)
         real(source, target)
 
-    async def main(monkeypatch) -> None:
+    async def main(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(os, "replace", spy)
         w = writer(tmp_path)
         await w.write(up=True)
