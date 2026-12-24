@@ -1,0 +1,125 @@
+"""Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
+
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml  # type: ignore[import-untyped]
+
+ROOT = Path(__file__).parents[2]
+_SPEC = importlib.util.spec_from_file_location("mutation_gate", ROOT / "tools/ci/mutation.py")
+assert _SPEC is not None and _SPEC.loader is not None
+mutation = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(mutation)
+WORKFLOWS = ROOT / ".github/workflows"
+ROUTE = (
+    "vars.ENGSYS_VM_LABEL && fromJSON(format("
+    """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
+)
+VM = "${{ " + ROUTE + " }}"
+MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
+# release.yml stays hosted: installers refuse an attestation from a self-hosted runner
+# (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
+# ppe-mirror.yml and promotion-source.yml move in the stacked pull request (the 15-file limit).
+ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml", "promotion-source.yml"}
+
+
+def jobs(name: str) -> dict[str, Any]:
+    loaded: dict[str, Any] = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    found: dict[str, Any] = loaded["jobs"]
+    return found
+
+
+ROUTED = [
+    (path.name, job)
+    for path in sorted(WORKFLOWS.glob("*.yml"))
+    if path.name not in ELSEWHERE
+    for job in jobs(path.name)
+    if (path.name, job) != ("ci.yml", "ppe")  # hosted: no run of it has passed on a VM
+]
+
+
+@pytest.mark.parametrize(("workflow", "name"), ROUTED)
+def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name: str) -> None:
+    job = jobs(workflow)[name]
+    systems = job.get("strategy", {}).get("matrix", {}).get("os")
+    assert job["runs-on"] == (MATRIX if systems else VM)
+    assert 0 < job["timeout-minutes"] < 350  # a VM lives 360 minutes, waiting included
+
+
+def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
+    assert jobs("ci.yml")["ppe"]["runs-on"] == "ubuntu-latest"
+
+
+@pytest.mark.parametrize("label", ["vm", 'a "quoted" label', "back\\slash"])
+def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
+    """`format` and `str.format` share `{{`, `}}` and `{0}`; `toJSON` is `json.dumps` here."""
+    found = re.search(r"format\('(.*)', toJSON\(vars\.ENGSYS_VM_LABEL\)\)", ROUTE)
+    assert found is not None
+    selector = json.loads(found.group(1).format(json.dumps(label)))
+    assert selector == {"group": "engsys-vm", "labels": label}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
+def test_the_tools_are_installed_only_after_the_index_refreshes(
+    tmp_path: Path, name: str, failures: int, installed: bool
+) -> None:
+    stubs = f"""
+    sleep() {{ :; }}
+    sudo() {{
+      case " $* " in
+        *" update --error-on=any "*) echo x >> tries; [ "$(wc -l < tries)" -gt {failures} ];;
+        *" update "*) ;;  # plain `update` exits 0 even when a fetch fails
+        *) echo "$*" >> installs ;;
+      esac
+    }}
+    """
+    step = jobs("ci.yml")[name]["steps"][0]["run"]
+    done = subprocess.run(["bash", "-ec", stubs + step], cwd=tmp_path, check=False)
+    assert (done.returncode == 0) is installed
+    assert (tmp_path / "installs").exists() is installed
+
+
+def test_release_jobs_stay_on_github_hosted_runners() -> None:
+    assert {job["runs-on"] for job in jobs("release.yml").values()} == {"ubuntu-latest"}
+
+
+@pytest.mark.parametrize(
+    ("workflow", "name", "packages"),
+    [
+        ("ci.yml", "test", {"shellcheck"}),
+        ("ci.yml", "coverage", {"shellcheck"}),
+        ("ci.yml", "test-quality-types", {"shellcheck"}),
+        ("ci.yml", "td-test-ids", {"gh"}),
+    ],
+)
+def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
+    workflow: str, name: str, packages: set[str]
+) -> None:
+    step = jobs(workflow)[name]["steps"][0]
+    hosted_has_them = "runner.environment == 'self-hosted'"
+    linux = "runner.os == 'Linux' && " if name == "test" else ""  # the other legs have neither
+    assert step["if"] == linux + hosted_has_them
+    assert packages <= set(step["run"].split())
+
+
+@pytest.mark.parametrize("name", ["coverage", "test-quality-types"])
+def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
+    first, compose = jobs("ci.yml")[name]["steps"][:2]
+    reference = jobs("ci.yml")["test"]["steps"][1]
+    assert compose["if"] == first["if"]
+    assert compose["run"] == reference["run"]
+
+
+@pytest.mark.parametrize("name", ["mutation", "mutation-report"])
+def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
+    """The workflow's `needs` and the script's expectation of them must not drift apart."""
+    needs = {job: {"result": "success"} for job in jobs("ci.yml")[name]["needs"]}
+    mutation.check_needs(needs, 1)

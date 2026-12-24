@@ -1,7 +1,6 @@
 # CI change gate (#469). Fails a pull request into main that changes `.github/` or `tools/ci/`,
-# so a change to the CI definition reaches main, where the self-hosted host runner runs it,
-# only after an explicit maintainer review and ruleset bypass. Required on main as
-# `ci-change-gate`.
+# so a change to the CI definition reaches main only after an explicit maintainer review
+# and ruleset bypass. Required on main as `ci-change-gate`.
 #
 # pull_request_target runs this file, and the script it checks out, from main (GITHUB_SHA),
 # never from the pull request, so a pull request can't edit the gate to pass. The pull
@@ -22,7 +21,7 @@ permissions:
 jobs:
   ci-change-gate:
     name: ci-change-gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Check out the gate from main
