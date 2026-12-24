@@ -19,7 +19,7 @@ controls: its tests, its scripts, its package build or its dependencies' install
 
 | Job | Runner | Note |
 | --- | --- | --- |
-| `test` (Linux, measures coverage) | VM | also takes `lint`'s package build check |
+| `test-linux` (measures coverage) | VM | also takes `lint`'s package build check |
 | `ppe` | VM, once a run has passed there | runs the product |
 | `test-quality-types` | VM | runs changed tests |
 | `mutation-plan`, `mutation-shard` | VM | run the package's tooling and tests |
@@ -56,7 +56,8 @@ The host runner is currently stopped. It was paused while pull request code coul
 
 ### Capacity
 
-The VMs run 2 jobs at once. A pull request with no mutants needs about 8 VM minutes for tests,
+The VMs run 2 jobs at once. Mutation starts only after `test-linux` and `coverage`, so a pull
+request that fails them uses no VM on shards, and one that passes starts mutation later. A pull request with no mutants needs about 8 VM minutes for tests,
 5 for `ppe` and a few short jobs, so roughly 9 to 11 minutes on 2 VMs. Mutation can add up to 8
 shards of up to 60 minutes each, which is 4 rounds. If that proves too slow, raise the VM limit
 or run the shards side by side in one job; both need timing data first. These are estimates from
@@ -174,7 +175,8 @@ and the canary workflow.
 
 ## 3. Rollout
 
-1. Give `coverage` the test run's report instead of running the suite again.
+1. Give `coverage` the test run's report instead of running the suite again, and start mutation
+   only after both.
 2. Verify the runner group behaviour above with a throwaway workflow.
 3. Move the host jobs into `main`-pinned workflows, and re-enable the host runner.
 4. Add the failover variables to `runs-on`, and the canary workflow.

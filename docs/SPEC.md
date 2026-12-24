@@ -3014,7 +3014,7 @@ command output, and never just says "tests pass".
 
 - **REQ-60. Coverage and platforms.**
   - pytest on `ubuntu-latest`, with two coverage gates for each package, which the `coverage`
-    job reads from the report of the `test` job's Linux run:
+    job reads from the report of the `test-linux` job:
     - **≥ 80 %** combined coverage (`--cov-branch --cov-fail-under=80`);
     - **≥ 80 %** branch coverage on its own, checked separately from `coverage json`.
   - The unit and component suites also run on `windows-latest` and `macos-latest`.
@@ -3956,14 +3956,17 @@ command output, and never just says "tests pass".
     the document chooses for itself, so a 3.0 contract fails. Every `$ref` must resolve.
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
-  `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
+  `typecheck`, `test-linux`, `test` (Windows and macOS), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
   `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
   (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
+  **Order.** `coverage` waits for `test-linux`, and `mutation-plan` for `coverage`, so nothing
+  is mutated until both have passed; `mutation` is then skipped too, and `ci` fails.
+
   **Mutation's own jobs** (#239). `mutation-plan` and `mutation-shard` feed `mutation`; `ci`
-  doesn't list them, because `mutation` always runs and fails unless `mutation-plan`
+  doesn't list them, because `mutation` runs unless `mutation-plan` was skipped, and fails unless `mutation-plan`
   succeeded and the shards succeeded. The one exception: a plan with no mutants starts no
   shards, so `mutation-shard` is skipped and `mutation` passes with its notice.
 

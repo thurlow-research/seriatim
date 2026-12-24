@@ -1765,7 +1765,7 @@ A log line, one per request:
     (#10).
   - **The CI workflow** `ci.yml`, with these jobs:
     - `lint`;
-    - `test` (matrix: ubuntu, windows, macos);
+    - `test-linux`, and `test` (matrix: windows, macos);
     - `coverage` (ubuntu, `--cov-fail-under=80`);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
