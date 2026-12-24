@@ -138,15 +138,30 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
 def test_another_repositorys_pull_request_is_refused(
     event: str, head_repo: str, refused: bool
 ) -> None:
-    step = jobs("private-terms.yml")["private-terms"]["steps"][0]["run"]
-    env = {"EVENT": event, "HEAD_REPO": head_repo, "REPO": "o/r", "PATH": "/usr/bin:/bin"}
-    done = subprocess.run(["bash", "-ec", step], env=env, check=False)
+    context = {
+        "github.event_name": event,
+        "github.event.pull_request.head.repo.full_name": head_repo,
+        "github.event.pull_request.base.repo.full_name": "o/r",
+        "github.repository": "o/r",
+    }
+    step = jobs("private-terms.yml")["private-terms"]["steps"][0]
+    # The step's own env expressions, resolved as GitHub would: each is one context value.
+    env = {name: context[value.strip("${} ")] for name, value in step["env"].items()}
+    done = subprocess.run(
+        ["bash", "-ec", step["run"]], env={**env, "PATH": "/usr/bin:/bin"}, check=False
+    )
     assert (done.returncode != 0) is refused
 
 
-def test_no_step_that_reads_a_secret_runs_after_the_refusal() -> None:
-    steps = jobs("private-terms.yml")["private-terms"]["steps"]
-    readers = [step for step in steps if "secrets." in str(step)]
-    assert readers
+def test_the_refusal_guards_every_use_of_a_secret() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "private-terms.yml").read_text(encoding="utf-8"))
+    assert list(workflow["jobs"]) == ["private-terms"]
+    assert "secrets." not in str({k: v for k, v in workflow.items() if k != "jobs"})
+    job = workflow["jobs"]["private-terms"]
+    assert "secrets." not in str({k: v for k, v in job.items() if k != "steps"})
+    refusal, *later = job["steps"]
+    assert set(refusal) == {"name", "id", "env", "run"}  # no `if`, no `continue-on-error`
+    readers = [step for step in later if "secrets." in str(step)]
+    assert [step["name"] for step in readers] == ["Scan"]
     # With no condition of its own, a step is skipped once an earlier one has failed.
-    assert not [step for step in readers if "if" in step]
+    assert "if" not in readers[0]

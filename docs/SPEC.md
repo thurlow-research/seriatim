@@ -3724,8 +3724,9 @@ command output, and never just says "tests pass".
     - **What it does.** It scans the pull request's changes against a list of private terms
       (host names and personal names) held in a CI secret.
     - **A pull request from another repository** (a fork) is not scanned: the check fails
-      before the secret is read, with "maintainer scan needed", and the maintainer scans the
-      change locally. If the secret is unavailable, the check fails; it never passes in that case.
+      before any step is given the secret, with "maintainer scan needed". The maintainer scans
+      the change locally and, if it is clean, pushes its commits to a branch here and opens the
+      pull request from that. If the secret is unavailable, the check fails; it never passes in that case.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and
@@ -3803,7 +3804,8 @@ command output, and never just says "tests pass".
     - **What it reports.**
       - **Publicly** (the check result, the job log and the summary): only "Private-terms
         check failed. The maintainer can decrypt the report artifact." No file, line, count or term, and
-        the output is the same for one match as for many. Workflow logs and artifacts of a
+        the output is the same for one match as for many. A refused pull request says only
+        "maintainer scan needed". Workflow logs and artifacts of a
         public repository are readable by anyone, so they get nothing more.
       - **For the maintainer:** the match locations are encrypted to the maintainer's
         public key (an `age` recipient kept as a repository variable) and uploaded as an
@@ -3813,7 +3815,7 @@ command output, and never just says "tests pass".
           occurrences are listed separately, with the phrase that covered each, so the
           maintainer can check that an exception is not hiding a real leak. Suppressed
           occurrences alone do not fail the check.
-        - **No size signal.** The artifact is uploaded on every run, pass or fail, under a
+        - **No size signal.** The artifact is uploaded on every scanned run, pass or fail, under a
           fixed name. Its plaintext is padded to a fixed 64 KiB before encryption; a
           longer report is cut short, with a note that says so.
         - **No plaintext leak.** The plaintext exists only in memory and is never written
@@ -3829,8 +3831,8 @@ command output, and never just says "tests pass".
           release's sigsum transparency-log proof, so it proves only that the binary hasn't
           changed since it was pinned.
     - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor could
-      in principle learn whether one candidate name is on the list by opening a pull request
-      that contains it. That is accepted for three reasons:
+      who can push a branch here could in principle learn whether one candidate name is on the
+      list by opening a pull request that contains it; a fork gets no result. That is accepted for three reasons:
       - each probe costs a public pull request, which the maintainer sees;
       - each probe tests one guess and reveals nothing else;
       - hiding the result altogether would mean the check cannot block a leak.

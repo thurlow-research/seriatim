@@ -1780,8 +1780,8 @@ A log line, one per request:
       `Enforced: yes`. P1 to P7 run in the `ppe` job,
       not in the `test` leg; from S0b, `td-test-ids` also reads that job's JUnit
       (`junit-ppe`, SPEC REQ-63);
-    - `private-terms` (S0a part 1b), in its own workflow, as SPEC REQ-63 specifies for pull
-      requests from forks.
+    - `private-terms` (S0a part 1b), in its own workflow, as SPEC REQ-63 specifies, including its
+      refusal of pull requests from forks.
   - **The mutation job** (`tools/ci/mutation.py`).
     - It finds the changed files with `git diff --name-only --diff-filter=d <base>...HEAD --
       ':(glob)node/**/*.py' ':(glob)gateway/**/*.py'`. With none, it passes with a notice.
