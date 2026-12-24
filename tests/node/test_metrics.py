@@ -748,16 +748,17 @@ def test_a_directory_replaced_before_the_temporary_file_is_created_gets_nothing(
         w = writer(directory, lambda up: b"mine\n")
         await w.write(up=True)
         (directory / NAME).unlink()
-        holds = w._holds_lock
+        real = os.open
+        swaps = [True]
 
-        def swap_after_the_first_check() -> bool:
-            held = holds()
-            monkeypatch.setattr(w, "_holds_lock", holds)
-            directory.rename(tmp_path / "old")
-            directory.mkdir()
-            return held
+        def swap_then_open(path: Path, flags: int, mode: int = 0o777) -> int:
+            if swaps and str(path).endswith(".tmp"):  # after the first check
+                swaps.pop()
+                directory.rename(tmp_path / "old")
+                directory.mkdir()
+            return real(path, flags, mode)
 
-        monkeypatch.setattr(w, "_holds_lock", swap_after_the_first_check)
+        monkeypatch.setattr(os, "open", swap_then_open)
         await w.write(up=True)
         assert [p.name for p in directory.iterdir()] == [f".{NAME}.lock"]
         await w.write(up=True)  # under the new directory's lock
