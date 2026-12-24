@@ -613,7 +613,7 @@ def test_the_setting_is_unset_by_default_and_must_be_absolute(tmp_path: Path) ->
             load_settings(settings_env(tmp_path, **{VAR: relative}))
         assert str(refused.value).startswith(f"{VAR}:")
         with pytest.raises(ValueError, match="not an absolute path"):  # built directly
-            Settings(metrics_textfile_dir=Path(relative))
+            Settings.model_validate({"metrics_textfile_dir": relative})
 
 
 @pytest.mark.td("MN1")
