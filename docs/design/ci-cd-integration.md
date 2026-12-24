@@ -128,28 +128,27 @@ Files outside the two patterns that can change a gate's result (`ppe/`, `tools/p
 `deploy/` are the overseer's to judge and to hold.
 
 **The `overseer-approval` status.** Without it the maintainer's approval alone would satisfy both
-the team rule and the one-approval count.
+the team rule and the one-approval count. Its contract:
 
-- **Who posts it:** the overseer's App, from the overseer's own runner, never a workflow. The
-  ruleset accepts it only from that App, so a workflow job of the same name doesn't count (GitHub
-  docs; untested here).
-- **It passes only when** the overseer's latest review approves the current head, and, if the
-  pull request was escalated, the maintainer's latest review approves that same head. Escalated
-  means any overseer review on it ever started `Escalation hold:` (a dismissed one still counts),
-  or it comes from a fork.
-- **Otherwise it doesn't:** a new push has no status; a missing review, an unreadable or partial
-  review list, or a head shared by two open pull requests into `main` leaves it pending.
-- **Permission:** the App needs *Commit statuses: read and write*. It has neither that nor
-  *Checks* today.
-- **Refresh:** a script in the overseer's runner, with no model, recomputes it for every open
-  pull request into `main` on each run (every 15 minutes) and posts on the head. So it turns
-  green within 15 minutes of the maintainer's approval.
-- **Order of approvals:** for a held pull request the maintainer approves, then the overseer
-  releases its hold and posts its own approval. Its tool refuses to approve deployment changes
-  today, and has to allow that once the maintainer has approved.
-- **Limit:** the worker's and the overseer's keys are readable by the same user account on the
-  runner host, so this stops workflows, not a compromised worker. Running the overseer under its
-  own account closes that.
+- **Name:** `overseer-approval`, a commit status on the pull request's head.
+- **Posted by:** the overseer's App, from the overseer's runner, by code and never by the model;
+  never a workflow. The ruleset accepts it only from that App, so a workflow job of the same name
+  doesn't count (GitHub docs; untested here). The App needs *Commit statuses: read and write*.
+- **Passes only when** the overseer's latest review approves the current head and names it, and,
+  if the pull request was escalated, the maintainer's latest review approves that same head.
+  Escalated means any overseer review on it ever started `Escalation hold:` (a dismissed one still
+  counts), or it comes from a fork.
+- **Otherwise it doesn't:** a new push has no status; a missing or incomplete review, or a head
+  shared by two open pull requests into `main`, leaves it pending; an error replaces an earlier
+  pass with a failure.
+- **Refresh:** every 15 minutes, so it turns green that soon after the maintainer's approval.
+- **If the runner is down,** nothing new passes and pull requests wait. Restart it: the status is
+  recomputed from the reviews, so nothing is lost. Only in an emergency does the maintainer merge
+  by bypass, and records why.
+- **Limits:** a status belongs to a commit, so a second pull request on an approved commit shows
+  its pass until the next run. And the overseer's model and the worker run under the same user
+  account as the App key, so this stops workflows and accidents, not a process that reads the key.
+  A separate account for the runner's code closes that.
 
 **Before it is required,** the overseer must review every pull request into `main`, including
 Dependabot's, forks' and ones from other sessions. Today it reviews only the worker's, so the
@@ -301,8 +300,8 @@ by GitHub's docs and are untested: check them on screen.
    `ci-change-gate` → **Save changes**. From here until step 5 the maintainer approves only after
    the overseer has, since nothing enforces that.
 5. **The overseer status.**
-   1. Its code is built and tested in its own pull request, and the overseer reviews every pull
-      request into `main`.
+   1. Its code, which lives with the overseer's tooling and not in this repository, is reviewed,
+      installed and tested, and the overseer reviews every pull request into `main`.
    2. `https://github.com/organizations/thurlow-research/settings/apps/seriatim-overseer/permissions`
       → *Repository permissions* → **Commit statuses: Read and write** → **Save changes**.
    3. `https://github.com/organizations/thurlow-research/settings/installations` →
