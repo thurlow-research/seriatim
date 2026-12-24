@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -146,9 +147,16 @@ def test_another_repositorys_pull_request_is_refused(
     }
     step = jobs("private-terms.yml")["private-terms"]["steps"][0]
     # The step's own env expressions, resolved as GitHub would: each is one context value.
-    env = {name: context[value.strip("${} ")] for name, value in step["env"].items()}
+    env = {}
+    for name, value in step["env"].items():
+        # Without the whole `${{ }}` wrapper, Actions passes the text itself.
+        expression = re.fullmatch(r"\$\{\{ ([\w.]+) \}\}", value)
+        assert expression is not None, value
+        env[name] = context[expression.group(1)]
+    bash = shutil.which("bash")  # found on the developer's PATH, not the child's
+    assert bash is not None
     done = subprocess.run(
-        ["bash", "-ec", step["run"]],
+        [bash, "-ec", step["run"]],
         env={**env, "PATH": "/usr/bin:/bin"},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,  # both reach the public job log

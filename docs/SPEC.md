@@ -3725,8 +3725,12 @@ command output, and never just says "tests pass".
       (host names and personal names) held in a CI secret.
     - **A pull request from another repository** (a fork) is not scanned: the check fails
       before any step is given the secret, with "maintainer scan needed". The maintainer scans
-      the change locally and, if it is clean, pushes its commits to a branch here and opens the
-      pull request from that. If the secret is unavailable, the check fails; it never passes in that case.
+      the change locally. A clean scan says nothing about whether the code is safe to run, and
+      workflows from a branch here can run before any pull request review. So the maintainer
+      also reviews the code and every CI definition it changes (`.github/` and what the workflows
+      run) for safe execution. Only then does the maintainer push its commits to a branch here
+      and open the pull request from that. If the secret is unavailable, the check fails; it
+      never passes in that case.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and
