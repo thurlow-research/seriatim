@@ -136,8 +136,10 @@ timeout stays below the VM's lifetime less its idle time.
 
 ## 5. Fallback
 
-The monitor runs on the monitoring host, lives with that host's configuration, and follows the
-guidance's down conditions, thresholds, canaries and restart procedure.
+The monitor is a platform component that engsys builds and runs on the monitoring host, for
+every repository that falls back. It follows the guidance's down conditions, thresholds, canaries
+and restart procedure. Seriatim doesn't build it. Seriatim's part is to install its App, run
+every job through the guard, and provide the check workflows and canary it may restart or start.
 
 | Variable | Written by | Meaning |
 | --- | --- | --- |
@@ -151,8 +153,9 @@ guidance's down conditions, thresholds, canaries and restart procedure.
   pull request's head or the branch's tip. Every step can be repeated.
 - **Recovery:** a canary on each pool must pass, and no down condition hold, before the variable
   is deleted. The VM canary also gates moving `ppe` there, with its own run of `ppe`.
-- **App:** used for nothing else; repository variables and actions (read and write) and
-  organization self-hosted runners (read). Its key stays on the monitoring host.
+- **App:** engsys's monitor App, installed on this repository: repository variables and actions
+  (read and write) and organization self-hosted runners (read). Its key stays on the monitoring
+  host.
 
 If the monitoring host is down nothing fails over. The maintainer accepts that.
 
@@ -163,7 +166,7 @@ If the monitoring host is down nothing fails over. The maintainer accepts that.
 | Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables and `runner_route.py` (#490) |
 | Runner groups | host group: each of `data-checks.yml` and `main-checks.yml` listed exactly at `main`; never reusable; each host job fails on an unexpected event. VM group: this repository, all workflows |
 | VM pool enrollment | done |
-| Apps | VM registrar (engsys's); monitor App; promotion App (section 8) |
+| Apps | VM registrar and monitor App (engsys's); promotion App (section 8) |
 | Rulesets | section 3; `ppe` and `prod` as below; creation of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
 | Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy allowing only `pull_request_target` for `data-checks.yml`, `private-terms.yml`, `ci-change-gate.yml` and `promotion-source.yml`, each by exact path; no secrets or write tokens for forks |
@@ -203,7 +206,7 @@ The host runner stays stopped until the group restriction and the lane are in pl
    rulesets, and the host runner.
 5. Promotion App, deployment branch rules, release evidence.
 6. Mutation layout.
-7. The monitor and canaries: alert only for a week, then act.
+7. engsys's monitor, with Seriatim's canaries: alert only for a week, then act.
 
 ## 9. Where the guidance doesn't fit
 
