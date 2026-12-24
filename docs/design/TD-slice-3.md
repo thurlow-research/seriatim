@@ -15,7 +15,7 @@ Enforced: yes
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S3's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
 **last** one, S3-4, set this line to `yes`, so every ID of §8 must now have a passing test:
-N1 to N10 in the `test` job, P8 and P9 in the `ppe` job.)
+N1 to N10 in `test-linux` and `test`, P8 and P9 in the `ppe` job.)
 
 **Implements:**
 - SPEC REQ-8: the per-pattern limit, the overlap check, and the strict inspection;

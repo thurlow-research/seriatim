@@ -17,8 +17,8 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   row in another table, elsewhere, in a fenced block or in an HTML comment doesn't count; the
   ADR must keep to the Markdown subset REQ-63 gives, or the check fails). For an enforced TD,
   every ID needs a passing test; for one that isn't, the job prints a notice.
-- **Discharge by execution.** IDs are read from every JUnit file given: in CI, the ubuntu
-  `test` leg's (`junit-test-ubuntu`) and the `ppe` job's (`junit-ppe`), from the same run.
+- **Discharge by execution.** IDs are read from every JUnit file given: in CI, the
+  `test-linux` job's (`junit-test-ubuntu`) and the `ppe` job's (`junit-ppe`), from the same run.
   Tests declare IDs with `@pytest.mark.td("H14")`, and `tests/conftest.py` records them as
   `td` properties. Only a test case with no `failure`, `error` or `skipped` element discharges
   its IDs, so a skipped, xfailed or uncollected test leaves them unresolved. A missing, empty

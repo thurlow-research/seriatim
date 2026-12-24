@@ -145,6 +145,16 @@ def test_the_coverage_step_holds_both_gates(
     assert (done.returncode == 0) is passes
 
 
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
+def test_every_needed_job_is_declared(workflow: str) -> None:
+    """Actions rejects the whole workflow, and runs no job, when `needs` names a missing one."""
+    found = jobs(workflow)
+    for name, job in found.items():
+        needs = job.get("needs", [])
+        wanted = {needs} if isinstance(needs, str) else set(needs)
+        assert wanted <= found.keys(), name
+
+
 def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
     found = jobs("ci.yml")
     assert found["mutation-plan"]["needs"] == "test-linux"

@@ -109,14 +109,22 @@ Ruleset changes, all the owner's: add `Data-only gate`; remove `gitleaks`, `secu
 
 **Review is deliberately not code owner review.** `main` needs approval from someone with write
 access: the maintainer or the overseer bot. The overseer escalates a risky change by adding the
-maintainer as a required reviewer, so that human oversight scales. Changes to CI/CD are to be
-mergeable only by a ruleset bypass that the human code owner alone holds (being put in place).
-That bypass, with `ci-change-gate`, is what protects `ci`.
+maintainer as a required reviewer, so that human oversight scales. A change that weakens or
+removes a gate, changes deployment or promotion, changes repository settings or rulesets, or
+cuts a release is the maintainer's alone to approve and merge
+([ruling A](https://github.com/thurlow-research/seriatim/issues/227#issuecomment-7646319943)).
+Changes to CI/CD are to be mergeable only by a ruleset bypass that the human code owner alone
+holds (being put in place). That bypass, with `ci-change-gate`, is what protects `ci`.
 
 Every other CI gate is green before the code owner looks at the change, so the only red check
-left is `ci-change-gate`. The code owner uses the bypass only when the overseer has approved **and** they approve it
-themselves, and exercises judgement each time. GitHub doesn't enforce that pairing; it is the
-maintainer's rule. A bypass skips every rule of its ruleset, so they check the other results
+left is `ci-change-gate`. The code owner uses the bypass only when both of these hold, and
+exercises judgement each time:
+
+- **The overseer's review has passed.** That is its approval, or, for a change that is the
+  maintainer's alone to approve, its recommendation that the change is ready.
+- **The code owner approves it themselves.**
+
+GitHub doesn't enforce that pairing; it is the maintainer's rule. A bypass skips every rule of its ruleset, so they check the other results
 before using it. (Giving `ci-change-gate` a ruleset of its own would narrow what a bypass can
 skip; that is an option, not part of this design.)
 
@@ -180,7 +188,7 @@ data-only lane are in place.
 
 | Exception | Reason | Replacement control |
 | --- | --- | --- |
-| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass, after the overseer's approval and their own |
+| No required code owner review | to scale human oversight (section 3) | approval by a writer; the overseer escalates risky changes; CI/CD changes merge only by the human code owner's bypass, after the overseer's review has passed and their own approval (section 3) |
 | `deploy` runs on a persistent runner from `ppe` and `prod` | interim deployment (SPEC §7.8) | its own runner and group per environment, restricted to `deploy.yml` on that branch; environment approval; `promotion-source` |
 | No promotion App: `promotion-source` is a GitHub Actions check | not built | required, bound to GitHub Actions, run from `main`; approval as above |
 | `private-terms` is outside the data-only lane | it needs a secret, which rule 5 forbids | hosted runner; scanner from `main`; reads Git objects only; its own required check |

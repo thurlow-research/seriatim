@@ -3015,7 +3015,7 @@ command output, and never just says "tests pass".
 - **REQ-60. Coverage and platforms.**
   - pytest on `ubuntu-latest`, with two coverage gates for each package, checked by a named
     step of the `test-linux` job after the tests:
-    - **≥ 80 %** combined coverage (`--cov-branch --cov-fail-under=80`);
+    - **≥ 80 %** combined coverage (`percent_covered` from `coverage json`, measured with `--cov-branch`);
     - **≥ 80 %** branch coverage on its own, checked separately from `coverage json`.
   - The unit and component suites also run on `windows-latest` and `macos-latest`.
   - **Test-scenario IDs are part of the test contract.** Each slice's TD lists its test
@@ -3619,7 +3619,7 @@ command output, and never just says "tests pass".
       any indent, quote or list marker, so they hold in a list or quote too.
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
-      `tests/conftest.py`: the ubuntu `test` leg
+      `tests/conftest.py`: the `test-linux` job
       (artifact `junit-test-ubuntu`) and the `ppe` job (artifact `junit-ppe`, the PPE
       behaviour tests, so P1–P7 can be discharged from S1). The windows and macos `test`
       legs upload theirs too (`junit-test-windows-latest`, `junit-test-macos-latest`, also
@@ -3956,7 +3956,7 @@ command output, and never just says "tests pass".
     the document chooses for itself, so a 3.0 contract fails. Every `$ref` must resolve.
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
-  `typecheck`, `test-linux`, `test` (Windows and macOS), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
+  `typecheck`, `test-linux`, `test` (Windows and macOS), `ppe` (S0b; §8.3), `td-test-ids`,
   `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
   (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset

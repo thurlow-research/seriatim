@@ -736,7 +736,7 @@ jobs:
   ci:
     if: always()
     needs:
-      [lint, typecheck, test-linux, test, ppe, td-test-ids, coverage, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
+      [lint, typecheck, test-linux, test, ppe, td-test-ids, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
     runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
