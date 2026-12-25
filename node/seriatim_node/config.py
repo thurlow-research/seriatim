@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from . import auth, probe_raw, state
@@ -149,10 +149,19 @@ class Settings(BaseSettings):
     # TD-slice-4c §2.3, §6 (S4c-3d): while red, the unloader re-reads `/api/ps` this often,
     # and its retry delay doubles up to it.
     unload_recheck_s: float = Field(30, ge=5, le=3600)
+    # TD-slice-4d §4: the textfile collector's directory; unset, no metrics file is written.
+    metrics_textfile_dir: Path | None = None
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
     )
+
+    @field_validator("metrics_textfile_dir")
+    @classmethod
+    def _absolute(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError(f"{str(value)!r} is not an absolute path")
+        return value
 
     def limits(self) -> Limits | None:
         """The `num_ctx` limits, or None when none are configured, so nothing is checked

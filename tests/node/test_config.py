@@ -104,6 +104,7 @@ def test_defaults():
         "probe_fixture": None,
         "other_use_warn_share": 0.10,  # TD-slice-4c §6
         "unload_recheck_s": 30,  # TD-slice-4c §6 (S4c-3d)
+        "metrics_textfile_dir": None,  # TD-slice-4d §4
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"

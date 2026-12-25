@@ -1,0 +1,460 @@
+"""The sidecar's metrics file (SPEC REQ-67; TD-slice-4d §2.1, §2.2).
+
+`Registry` holds the counters and histograms and renders the Prometheus text format. `Writer`
+replaces `seriatim_node.prom` in the textfile collector's directory every 15 s. The sidecar
+opens no port and adds no route for this, and nothing here may stop it serving: every failure
+of a write is logged and the loop goes on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import itertools
+import math
+import os
+import secrets
+import stat
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import anyio
+
+from seriatim_node.app import RequestLog, _held, _lock
+
+PREFIX = "seriatim_node_"
+NAME = "seriatim_node.prom"
+LOCK_NAME = f".{NAME}.lock"
+INTERVAL_S = 15.0  # REQ-67's, not a setting
+WARN_EVERY_S = 60.0
+REPLACE_RETRIES = 5  # Windows only: a reader that holds the file refuses the replace
+REPLACE_WAIT_S = 0.1
+
+
+@dataclass(frozen=True)
+class Gauge:
+    """One gauge family as it is now. A series whose value is None is left out, and gauges are
+    never stored, so one that no longer applies is simply absent."""
+
+    name: str  # without the prefix
+    help: str
+    samples: Sequence[tuple[Mapping[str, str], float | None]]
+
+
+@dataclass
+class _Family:
+    help: str
+    kind: str  # "counter" or "histogram"
+    labels: tuple[str, ...]
+    fixed: Mapping[str, Sequence[str]]
+    buckets: tuple[float, ...] = ()
+    # A counter's value, or a histogram's count in each bucket, then its sum and its count.
+    series: dict[tuple[str, ...], list[float]] = field(default_factory=dict)
+
+    def key(self, values: Mapping[str, str]) -> tuple[str, ...]:
+        if set(values) != set(self.labels):
+            raise ValueError(f"the labels are {self.labels}, not {tuple(sorted(values))}")
+        for label, allowed in self.fixed.items():
+            if values[label] not in allowed:
+                raise ValueError(f"{label} cannot be {values[label]!r}")
+        return tuple(values[label] for label in self.labels)
+
+
+def _number(value: float) -> str:
+    """`value` as the text format writes it: a whole number without a decimal point."""
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return str(int(value)) if value == int(value) else repr(float(value))
+
+
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _help(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def _line(name: str, labels: Iterable[tuple[str, str]], value: float) -> str:
+    pairs = ",".join(f'{label}="{_escape(text)}"' for label, text in labels)
+    return f"{name}{{{pairs}}} {_number(value)}" if pairs else f"{name} {_number(value)}"
+
+
+class Registry:
+    """The counters and histograms. Every method is synchronous and never awaits, and it is
+    used on the event loop only, so it needs no lock. An update of an undeclared family, label
+    set or fixed label value raises, so a typo fails a test. A NaN or infinite update is
+    dropped (kept, it would spoil its counter or sum until a restart), as is a negative counter
+    increment (Prometheus reads a counter that falls as a reset)."""
+
+    def __init__(self, node_version: str) -> None:
+        self._version = node_version
+        self._families: dict[str, _Family] = {}
+
+    def _declare(self, name: str, family: _Family) -> None:
+        if name in self._families:
+            raise ValueError(f"{name} is already declared")
+        self._families[name] = family
+
+    def counter(
+        self,
+        name: str,
+        help: str,
+        labels: Sequence[str] = (),
+        fixed: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        """Declare a counter. One whose label values are all fixed (or that has no label)
+        starts at 0 for every value, so `rate()` works from the first event."""
+        fixed = fixed or {}
+        family = _Family(help, "counter", tuple(labels), fixed)
+        self._declare(name, family)
+        if set(fixed) == set(labels):
+            for values in itertools.product(*(fixed[label] for label in labels)):
+                family.series[values] = [0]
+
+    def histogram(
+        self, name: str, help: str, buckets: Sequence[float], labels: Sequence[str] = ()
+    ) -> None:
+        """Declare a histogram with these upper bounds; `+Inf` is added."""
+        self._declare(name, _Family(help, "histogram", tuple(labels), {}, tuple(buckets)))
+
+    def inc(self, name: str, amount: float = 1, /, **labels: str) -> None:
+        family = self._families[name]
+        if family.kind != "counter":
+            raise ValueError(f"{name} is not a counter")
+        key = family.key(labels)
+        if math.isfinite(amount) and amount >= 0:
+            family.series.setdefault(key, [0])[0] += amount
+
+    def observe(self, name: str, value: float, /, **labels: str) -> None:
+        family = self._families[name]
+        if family.kind != "histogram":
+            raise ValueError(f"{name} is not a histogram")
+        size = len(family.buckets)
+        key = family.key(labels)
+        if not math.isfinite(value):
+            return
+        series = family.series.setdefault(key, [0] * (size + 2))
+        for index, bound in enumerate(family.buckets):
+            if value <= bound:
+                series[index] += 1
+                break
+        series[size] += value
+        series[size + 1] += 1
+
+    def render(self, gauges: Iterable[Gauge]) -> bytes:
+        """The Prometheus text format: `# HELP` and `# TYPE` for every family, families and
+        series in a stable order, a final newline and no timestamps. `build_info` is added."""
+        blocks: dict[str, list[str]] = {}
+
+        def block(name: str, help: str, kind: str) -> list[str]:
+            if name in blocks:
+                raise ValueError(f"{name} appears twice")
+            blocks[name] = [f"# HELP {PREFIX}{name} {_help(help)}", f"# TYPE {PREFIX}{name} {kind}"]
+            return blocks[name]
+
+        build = Gauge("build_info", "The sidecar's version.", [({"version": self._version}, 1)])
+        for gauge in (build, *gauges):
+            lines = block(gauge.name, gauge.help, "gauge")
+            for labels, value in sorted(gauge.samples, key=lambda s: sorted(s[0].items())):
+                if value is not None:
+                    lines.append(_line(PREFIX + gauge.name, labels.items(), value))
+        for name, family in self._families.items():
+            lines = block(name, family.help, family.kind)
+            full = PREFIX + name
+            for key, series in sorted(family.series.items()):
+                pairs = list(zip(family.labels, key, strict=True))
+                if family.kind == "counter":
+                    lines.append(_line(full, pairs, series[0]))
+                    continue
+                total: float = 0
+                for bound, count in zip(family.buckets, series, strict=False):
+                    total += count
+                    le = ("le", _number(bound))
+                    lines.append(_line(f"{full}_bucket", [*pairs, le], total))
+                lines.append(_line(f"{full}_bucket", [*pairs, ("le", "+Inf")], series[-1]))
+                lines.append(_line(f"{full}_sum", pairs, series[-2]))
+                lines.append(_line(f"{full}_count", pairs, series[-1]))
+        return "".join(line + "\n" for name in sorted(blocks) for line in blocks[name]).encode()
+
+
+def liveness(up: bool, now: float) -> list[Gauge]:
+    """The two gauges that tell a live sidecar from a stopped one or a dead writer."""
+    return [
+        Gauge("up", "1 while the sidecar runs, 0 once it has shut down.", [({}, int(up))]),
+        Gauge("metrics_timestamp_seconds", "When this file was written.", [({}, now)]),
+    ]
+
+
+def _replace(
+    source: Path,
+    target: Path,
+    *,
+    windows: bool = sys.platform == "win32",
+    replace: Callable[[Path, Path], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """`os.replace`; on Windows a `PermissionError` is retried 5 times, 100 ms apart."""
+    replace = replace or os.replace
+    for _ in range(REPLACE_RETRIES if windows else 0):
+        try:
+            replace(source, target)
+            return
+        except PermissionError:
+            sleep(REPLACE_WAIT_S)
+    replace(source, target)
+
+
+def _open_lock(path: Path) -> int:
+    """The lock file's descriptor, never opened through a link (TD-slice-4d §2.2). Windows has
+    no `O_NOFOLLOW`: `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its target, and
+    that is then refused."""
+    if sys.platform != "win32":
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    handle = create(
+        str(path),
+        0xC0000000,  # GENERIC_READ | GENERIC_WRITE
+        0x3,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        None,
+        4,  # OPEN_ALWAYS
+        0x00200080,  # FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR)  # from here the descriptor owns it
+    except BaseException:
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(handle)
+        raise
+    try:
+        if os.fstat(fd).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(errno.ELOOP, "the lock file is a link", str(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class Writer:
+    """Writes `snapshot(up)` to `directory` every `interval_s`, under an exclusive lock, so two
+    sidecars never share the file. The snapshot is taken on the event loop; the file calls run
+    in a daemon thread, so a hung directory stalls neither the loop nor shutdown, and while one
+    write runs no other starts."""
+
+    def __init__(
+        self,
+        directory: Path,
+        snapshot: Callable[[bool], bytes],
+        clock: Callable[[], float],
+        sleep: Callable[[float], Awaitable[None]],
+        interval_s: float = INTERVAL_S,
+        *,
+        log: RequestLog,
+    ) -> None:
+        self._directory = directory
+        self._target = directory / NAME
+        # Unique to this writer, so one can never replace the target with another's file.
+        self._temporary = directory / f".{NAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        self._snapshot = snapshot
+        self._clock = clock
+        self._sleep = sleep
+        self._interval_s = interval_s
+        self._log = log
+        self._lock_fd: int | None = None
+        self._locked_out = False  # another process holds the lock: nothing until a restart
+        self._running: threading.Event | None = None  # set when the last write's thread ends
+        self._closed = False
+        self._release_guard = threading.Lock()  # close() against the end of a write's thread
+        self._warned_at = -math.inf
+
+    async def run(self) -> None:
+        while True:
+            started = self._clock()
+            await self.write(up=True)
+            if self._locked_out:
+                return
+            # From one start to the next; a write that overruns is followed at once.
+            await self._sleep(max(0.0, started + self._interval_s - self._clock()))
+
+    async def close(self, timeout_s: float) -> None:
+        """One last write with `up` 0 and the release of the lock, waited for at most
+        `timeout_s` together. A write's thread that still runs releases the lock when it ends.
+        The last write is skipped if an earlier one still runs, so an old `up` 1 never replaces
+        a newer file."""
+        deadline = anyio.current_time() + timeout_s
+        try:
+            if not self._busy():
+                with anyio.CancelScope(deadline=deadline):
+                    await self.write(up=False)
+        finally:  # also when the caller is cancelled
+            with anyio.CancelScope(deadline=deadline):
+                await self._release_in_thread()
+
+    async def _release_in_thread(self) -> None:
+        """Release the lock in a thread: closing a file on a stalled disk can block."""
+        with self._release_guard:
+            self._closed = True
+            fd = None if self._busy() else self._take_fd()
+        if fd is None:
+            return
+        loop = asyncio.get_running_loop()
+        done = anyio.Event()
+
+        def release() -> None:
+            with contextlib.suppress(OSError):  # nothing to do, and `done` must still be set
+                os.close(fd)
+            with contextlib.suppress(RuntimeError):  # the loop has closed
+                loop.call_soon_threadsafe(done.set)
+
+        try:
+            threading.Thread(target=release, name="seriatim-metrics", daemon=True).start()
+        except RuntimeError:  # no thread: the process's exit releases it, and nothing blocks
+            return
+        await done.wait()
+
+    def _take_fd(self) -> int | None:
+        """The lock's descriptor, for the one caller that is to close it."""
+        fd, self._lock_fd = self._lock_fd, None
+        return fd
+
+    def _busy(self) -> bool:
+        return self._running is not None and not self._running.is_set()
+
+    async def write(self, *, up: bool) -> None:
+        """One write. It never raises for a failed one."""
+        if self._busy() or self._locked_out:
+            return
+        try:
+            error = await self._in_thread(self._snapshot(up))
+        except Exception as exc:  # the snapshot, the render, or no thread
+            error = exc
+        with contextlib.suppress(Exception):  # a line that can't be written stops nothing
+            if self._locked_out:
+                self._log.event(
+                    "metrics",
+                    level="ERROR",
+                    file=str(self._target),
+                    error="another process writes this file; none is written until restart",
+                )
+            elif error is not None and self._clock() - self._warned_at >= WARN_EVERY_S:
+                self._warned_at = self._clock()
+                self._log.event(
+                    "metrics",
+                    level="WARNING",
+                    file=str(self._target),
+                    error=f"{type(error).__name__}: {error}",
+                )
+
+    async def _in_thread(self, data: bytes) -> Exception | None:
+        loop = asyncio.get_running_loop()
+        finished = threading.Event()
+        done = anyio.Event()
+        failed: list[Exception] = []
+
+        def work() -> None:
+            try:
+                self._write_file(data)
+            except Exception as exc:
+                failed.append(exc)
+            finally:
+                with self._release_guard:
+                    finished.set()
+                    fd = self._take_fd() if self._closed else None
+                if fd is not None:  # outside the guard, which the event loop takes
+                    with contextlib.suppress(OSError):  # as at shutdown: nothing to do
+                        os.close(fd)
+                with contextlib.suppress(RuntimeError):  # the loop has closed
+                    loop.call_soon_threadsafe(done.set)
+
+        threading.Thread(target=work, name="seriatim-metrics", daemon=True).start()
+        self._running = finished
+        await done.wait()
+        return failed[0] if failed else None
+
+    def _take_lock(self) -> bool:
+        """The lock, and the temporary files an earlier sidecar left removed. False if another
+        process holds it; any other failure raises, and the next write tries again."""
+        fd = _open_lock(self._directory / LOCK_NAME)
+        try:
+            _lock(fd)
+        except OSError as e:
+            os.close(fd)
+            if not _held(e):
+                raise
+            self._locked_out = True
+            return False
+        self._lock_fd = fd
+        for leftover in self._directory.glob(f".{NAME}.*.tmp"):
+            with contextlib.suppress(OSError):  # one that won't go doesn't stop the writes
+                leftover.unlink()
+        return True
+
+    def _holds_lock(self) -> bool:
+        """Whether the lock held is still on the lock file at the directory's path. It isn't
+        once the directory or that file has been replaced."""
+        assert self._lock_fd is not None
+        fd = _open_lock(self._directory / LOCK_NAME)
+        try:
+            return os.path.samestat(os.fstat(fd), os.fstat(self._lock_fd))
+        finally:
+            os.close(fd)
+
+    def _write_file(self, data: bytes) -> None:
+        if self._lock_fd is not None and not self._holds_lock():
+            stale = self._take_fd()
+            assert stale is not None
+            with contextlib.suppress(OSError):
+                os.close(stale)
+        if self._lock_fd is None and not self._take_lock():
+            return
+        temporary = self._temporary
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        temporary.unlink(missing_ok=True)  # one a failed write couldn't remove
+        fd = os.open(temporary, flags, 0o644)
+        try:
+            try:
+                if sys.platform != "win32":  # whatever the umask
+                    os.fchmod(fd, 0o644)
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if not written:  # trying again at once could spin forever
+                        raise OSError("a write made no progress")
+                    view = view[written:]
+            finally:
+                os.close(fd)
+            # Checked with the temporary file in place: a directory replaced after this
+            # doesn't hold that name, so the replace fails instead of publishing there.
+            if not self._holds_lock():
+                raise OSError("the directory was replaced during the write")
+            _replace(temporary, self._target)
+        except BaseException:  # or one full disk would block every later write
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+            raise
