@@ -10,7 +10,8 @@ Enforced: yes
 (The `td-test-ids` check, SPEC REQ-63, reads this line. S4a's code ships as the PRs in §9.
 Each PR marks the tests of the IDs its §9 row gives it with `@pytest.mark.td("<ID>")`. The
 **last** one, S4a-5, set this line to `yes`, so every ID of §8 must now have a passing test:
-X1 to X9 and ST1 to ST5 in the `test` job, P10 and P11 in the `ppe` job.)
+X1 to X9 and ST1 to ST5 run in `test-linux` and `test`, P10 and P11 in the `ppe` job; IDs are
+discharged from the `test-linux` and `ppe` reports only.)
 
 **Revision 2** records those rulings and answers #148's pre-review
 (issuecomment-7444376370), as review fixes, not rulings: the code block ruff formats (§2.4);

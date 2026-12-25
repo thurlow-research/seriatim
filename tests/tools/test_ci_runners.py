@@ -41,7 +41,8 @@ ROUTED = [
     for path in sorted(WORKFLOWS.glob("*.yml"))
     if path.name not in ELSEWHERE
     for job in jobs(path.name)
-    if (path.name, job) != ("ci.yml", "ppe")  # hosted: no run of it has passed on a VM
+    # The ppe is hosted: no run of it has passed on a VM. `test` is Windows and macOS only.
+    if (path.name, job) not in {("ci.yml", "ppe"), ("ci.yml", "test")}
 ]
 
 
@@ -67,7 +68,7 @@ def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize("name", ["test-linux", "test-quality-types", "td-test-ids"])
 @pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
 def test_the_tools_are_installed_only_after_the_index_refreshes(
     tmp_path: Path, name: str, failures: int, installed: bool
@@ -95,8 +96,7 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
 @pytest.mark.parametrize(
     ("workflow", "name", "packages"),
     [
-        ("ci.yml", "test", {"shellcheck"}),
-        ("ci.yml", "coverage", {"shellcheck"}),
+        ("ci.yml", "test-linux", {"shellcheck"}),
         ("ci.yml", "test-quality-types", {"shellcheck"}),
         ("ci.yml", "td-test-ids", {"gh"}),
     ],
@@ -106,15 +106,14 @@ def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
 ) -> None:
     step = jobs(workflow)[name]["steps"][0]
     hosted_has_them = "runner.environment == 'self-hosted'"
-    linux = "runner.os == 'Linux' && " if name == "test" else ""  # the other legs have neither
-    assert step["if"] == linux + hosted_has_them
+    assert step["if"] == hosted_has_them
     assert packages <= set(step["run"].split())
 
 
-@pytest.mark.parametrize("name", ["coverage", "test-quality-types"])
+@pytest.mark.parametrize("name", ["test-quality-types"])
 def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
     first, compose = jobs("ci.yml")[name]["steps"][:2]
-    reference = jobs("ci.yml")["test"]["steps"][1]
+    reference = jobs("ci.yml")["test-linux"]["steps"][1]
     assert compose["if"] == first["if"]
     assert compose["run"] == reference["run"]
 
@@ -127,6 +126,52 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize(
+    ("combined", "branch", "branches", "passes"),
+    [(80, 80, 10, True), (79.996, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
+)
+def test_the_coverage_step_holds_both_gates(
+    tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
+) -> None:
+    totals = {
+        "percent_covered": combined,
+        "percent_branches_covered": branch,
+        "num_branches": branches,
+        "covered_branches": branches,
+    }
+    (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
+    step = jobs("ci.yml")["test-linux"]["steps"][-1]["run"]
+    bash = shutil.which("bash")
+    assert bash is not None
+    # The step runs `python3`; make that this interpreter, however the developer's is installed.
+    (tmp_path / "python3").symlink_to(sys.executable)
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path)}
+    done = subprocess.run([bash, "-ec", step], env=env, check=False, capture_output=True, text=True)
+    assert (done.returncode == 0) is passes, done.stderr
+    # Unrounded, or 79.996 shows as 80.00 beside "below 80 %".
+    # With no branches measured, the step stops before it prints.
+    line = f"combined coverage {combined} %, branch coverage {branch} %"
+    assert done.stdout.count(line) == min(branches, 1)
+
+
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
+def test_every_needed_job_is_declared(workflow: str) -> None:
+    """Actions rejects the whole workflow, and runs no job, when `needs` names a missing one."""
+    found = jobs(workflow)
+    for name, job in found.items():
+        needs = job.get("needs", [])
+        wanted = {needs} if isinstance(needs, str) else set(needs)
+        assert wanted <= found.keys(), name
+
+
+def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
+    found = jobs("ci.yml")
+    assert found["mutation-plan"]["needs"] == "test-linux"
+    assert found["test"]["strategy"]["matrix"]["os"] == ["windows-latest", "macos-latest"]
+    # Or the two legs run somewhere else.
+    assert found["test"]["runs-on"] == "${{ matrix.os }}"  # quality-ok: workflow text #509
+
+
 @pytest.mark.parametrize(
     ("event", "head_repo", "refused"),
     [
