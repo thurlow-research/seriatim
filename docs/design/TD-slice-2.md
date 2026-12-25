@@ -839,7 +839,7 @@ committed. The http tests write their `[[keys]]` file under `tmp_path`.
 ### 8.1 Quality gates for this slice (CI output quoted in each PR)
 
 As TD-slice-1 §8.7:
-- **Coverage.** At least 80 % combined and 80 % branch, from the `coverage` job.
+- **Coverage.** At least 80 % combined and 80 % branch, from the `test-linux` job.
 - **Mutation.** `mutmut` on the changed files under `node/` (`auth.py`, and `config.py`,
   `gate.py`, `app.py` and `proxy.py` where a PR changes them), at least 75 %, with each
   survivor explained. `Keyring.match`'s "no early exit" is what A2's call count kills: a

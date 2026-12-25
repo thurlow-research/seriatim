@@ -1646,9 +1646,9 @@ tests and `Enforced: yes`.
 
 ### 8.7 Quality gates for this slice (CI output quoted in the PR)
 
-- **Coverage.** `pytest --cov=seriatim_node --cov-branch --cov-fail-under=80`, plus a
-  separate check of the branch percentage alone (from `coverage json`, `totals.percent_branches_covered`
-  ≥ 80), with the output.
+- **Coverage.** `pytest --cov=seriatim_node --cov-branch --cov-report=json`, then two checks of the
+  report, each ≥ 80: `totals.percent_covered` (combined) and `totals.percent_branches_covered`
+  (branches alone), with the output.
 - **Mutation.** `mutmut run` on the changed files (`config.py`, `gate.py`, `proxy.py` and
   `app.py`), with a score of at least 75 % (SPEC REQ-61). This was S1's rule; since #240
   a pull request mutates only its changed functions and main its changed files whole
@@ -1765,20 +1765,20 @@ A log line, one per request:
     (#10).
   - **The CI workflow** `ci.yml`, with these jobs:
     - `lint`;
-    - `test` (matrix: ubuntu, windows, macos);
-    - `coverage` (ubuntu, `--cov-fail-under=80`);
+    - `test-linux`, and `test` (matrix: windows, macos);
+    - coverage in `test-linux`, a named step (both 80 % gates);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `test-quality` (#325, #431): the test-file screen, pull requests only;
     - `test-quality-types` (#325 part 2, #392): mypy (judged per diagnostic against a validated
       baseline) and a 3-run flake guard over the changed tests, pull requests only; the `ppe`
       job runs the same guard over the changed `tests/behaviour/` tests;
-    - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
+    - `td-test-ids` (S0a part 1b): it reads the `test-linux` job's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
       `Enforced: no` it prints a notice. S1 is a PR series (§9): each PR marks the tests for
       its §9 IDs with `@pytest.mark.td("<ID>")`, and the last one, S1-14, sets
       `Enforced: yes`. P1 to P7 run in the `ppe` job,
-      not in the `test` leg; from S0b, `td-test-ids` also reads that job's JUnit
+      not in `test-linux`; from S0b, `td-test-ids` also reads that job's JUnit
       (`junit-ppe`, SPEC REQ-63);
     - `private-terms` (S0a part 1b), in its own workflow, as SPEC REQ-63 specifies, including its
       refusal of pull requests from forks.
