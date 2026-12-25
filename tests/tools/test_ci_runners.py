@@ -170,3 +170,85 @@ def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
     assert found["test"]["strategy"]["matrix"]["os"] == ["windows-latest", "macos-latest"]
     # Or the two legs run somewhere else.
     assert found["test"]["runs-on"] == "${{ matrix.os }}"  # quality-ok: workflow text #509
+
+
+@pytest.mark.parametrize(
+    ("event", "head_repo", "refused"),
+    [
+        ("pull_request_target", "o/r", False),
+        ("pull_request_target", "fork/r", True),
+        ("pull_request_target", "", True),  # a deleted fork
+        ("push", "", False),
+    ],
+)
+def test_another_repositorys_pull_request_is_refused(
+    event: str, head_repo: str, refused: bool
+) -> None:
+    context = {
+        "github.event_name": event,
+        "github.event.pull_request.head.repo.full_name": head_repo,
+        "github.event.pull_request.base.repo.full_name": "o/r",
+        "github.repository": "o/r",
+    }
+    step = jobs("private-terms.yml")["private-terms"]["steps"][0]
+    # The step's own env expressions, resolved as GitHub would: each is one context value.
+    env = {}
+    for name, value in step["env"].items():
+        # Without the whole `${{ }}` wrapper, Actions passes the text itself.
+        expression = re.fullmatch(r"\$\{\{ ([\w.]+) \}\}", value)
+        assert expression is not None, value
+        env[name] = context[expression.group(1)]
+    bash = shutil.which("bash")  # found on the developer's PATH, not the child's
+    assert bash is not None
+    done = subprocess.run(
+        [bash, "-ec", step["run"]],
+        env={**env, "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # both reach the public job log
+        text=True,
+        check=False,
+    )
+    assert (done.returncode != 0) is refused
+    assert done.stdout == ("::error::maintainer scan needed\n" if refused else "")
+
+
+def mentions_secrets(node: object) -> bool:
+    """Whether any key or string under `node` names the `secrets` context, in any form."""
+    if isinstance(node, dict):
+        return any(mentions_secrets(item) for pair in node.items() for item in pair)
+    if isinstance(node, list):
+        return any(mentions_secrets(item) for item in node)
+    # Context names are case-insensitive, and `secrets['X']` has no `secrets.` in it.
+    return re.search(r"\bsecrets\b", str(node), re.IGNORECASE) is not None
+
+
+@pytest.mark.parametrize(
+    ("node", "found"),
+    [
+        ({"env": {"A": "${{ secrets.X }}"}}, True),
+        ({"env": {"A": "${{ secrets['X'] }}"}}, True),
+        ({"env": {"A": "${{ SECRETS.X }}"}}, True),
+        ({"run": "echo '${{ toJSON(secrets) }}'"}, True),
+        ({"run": "true\nsecrets"}, True),
+        ([{"if": "secrets['X'] != ''"}], True),
+        ({"secrets": "inherit"}, True),
+        ({"env": {"A": "${{ vars.X }}", "B": "${{ runner.temp }}"}}, False),
+    ],
+)
+def test_every_form_of_a_secret_reference_is_seen(node: object, found: bool) -> None:
+    assert mentions_secrets(node) is found
+
+
+def test_the_refusal_guards_every_use_of_a_secret() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "private-terms.yml").read_text(encoding="utf-8"))
+    assert list(workflow["jobs"]) == ["private-terms"]
+    assert not mentions_secrets({k: v for k, v in workflow.items() if k != "jobs"})
+    job = workflow["jobs"]["private-terms"]
+    assert not mentions_secrets({k: v for k, v in job.items() if k != "steps"})
+    refusal, *later = job["steps"]
+    assert set(refusal) == {"name", "id", "env", "run"}  # no `if`, no `continue-on-error`
+    assert not mentions_secrets(refusal)
+    readers = [step for step in later if mentions_secrets(step)]
+    assert [step["name"] for step in readers] == ["Scan"]
+    # With no condition of its own, a step is skipped once an earlier one has failed.
+    assert "if" not in readers[0]

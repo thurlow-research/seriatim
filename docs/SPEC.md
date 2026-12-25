@@ -3724,9 +3724,31 @@ command output, and never just says "tests pass".
   - **the private-terms check.**
     - **What it does.** It scans the pull request's changes against a list of private terms
       (host names and personal names) held in a CI secret.
-    - **Fork pull requests** get the same check, because the workflow and the secret come
-      from `main`. If the secret is unavailable, the check fails; it never passes in that
-      case.
+    - **A pull request from another repository** (a fork) is not scanned: the check fails
+      before any step is given the secret, with "maintainer scan needed". That is fixed text and
+      asks nobody to act: the pull request stays refused and waits, and isn't handed to the
+      maintainer. If the secret is unavailable, the check fails; it never passes in that case.
+    - **Accepting a fork's change is not built yet** (its design is tracked in #514). Until it
+      is, a fork's change is not accepted. The flow must guarantee that:
+      - the overseer reviews the pull request first, reading it as data and running none of it,
+        and covering safe execution, including `.github/` and everything the workflows run;
+      - findings go to the contributor, and the maintainer isn't asked or notified while any
+        are open. For a private-terms match the contributor gets only the fixed failure line, and
+        the design says who handles the match;
+      - the maintainer acts once, at the end: every fork pull request needs his approval, on a
+        head the overseer has reviewed and found clean. Approving a fork's workflow run (§7.9)
+        must not become a second or earlier request to him;
+      - what is imported and merged is exactly the approved head; a new push needs a new review
+        and approval;
+      - he does no manual steps: tooling or a bot does the private-terms scan and any import to
+        a branch here;
+      - it merges without a bypass. `ci-change-gate` (§7.9) fails a change to CI paths and asks
+        for one, so the design has to settle that; until then its message doesn't apply to a
+        fork's pull request, which waits;
+      - an imported change can't run as this repository's own before that approval. A fork's
+        commits on a branch here let its workflows run with this repository's rights, possibly
+        with its secrets in reach, so the design says what stops that, or imports only after the
+        approval, without asking him to approve twice.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and
@@ -3804,7 +3826,8 @@ command output, and never just says "tests pass".
     - **What it reports.**
       - **Publicly** (the check result, the job log and the summary): only "Private-terms
         check failed. The maintainer can decrypt the report artifact." No file, line, count or term, and
-        the output is the same for one match as for many. Workflow logs and artifacts of a
+        the output is the same for one match as for many. A refused pull request says only
+        "maintainer scan needed". Workflow logs and artifacts of a
         public repository are readable by anyone, so they get nothing more.
       - **For the maintainer:** the match locations are encrypted to the maintainer's
         public key (an `age` recipient kept as a repository variable) and uploaded as an
@@ -3814,7 +3837,7 @@ command output, and never just says "tests pass".
           occurrences are listed separately, with the phrase that covered each, so the
           maintainer can check that an exception is not hiding a real leak. Suppressed
           occurrences alone do not fail the check.
-        - **No size signal.** The artifact is uploaded on every run, pass or fail, under a
+        - **No size signal.** The artifact is uploaded on every scanned run, pass or fail, under a
           fixed name. Its plaintext is padded to a fixed 64 KiB before encryption; a
           longer report is cut short, with a note that says so.
         - **No plaintext leak.** The plaintext exists only in memory and is never written
@@ -3829,9 +3852,9 @@ command output, and never just says "tests pass".
           That checksum was recorded from the release asset, without verifying the
           release's sigsum transparency-log proof, so it proves only that the binary hasn't
           changed since it was pinned.
-    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor could
-      in principle learn whether one candidate name is on the list by opening a pull request
-      that contains it. That is accepted for three reasons:
+    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor
+      who can push a branch here could in principle learn whether one candidate name is on the
+      list by opening a pull request that contains it; a fork gets no result. That is accepted for three reasons:
       - each probe costs a public pull request, which the maintainer sees;
       - each probe tests one guess and reveals nothing else;
       - hiding the result altogether would mean the check cannot block a leak.
