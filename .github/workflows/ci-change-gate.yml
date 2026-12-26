@@ -21,7 +21,7 @@ permissions:
 jobs:
   ci-change-gate:
     name: ci-change-gate
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Check out the gate from main

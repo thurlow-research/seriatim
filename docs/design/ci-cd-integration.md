@@ -71,6 +71,10 @@ in no gate and isn't required.
 `ENGSYS_VM_LABEL` is set (SPEC §7.9). The table gives the target. The change that moves them to
 GitHub-hosted updates SPEC §7.9's runner group row and ADR-001 T17.
 
+*Built (#527):* every job that the VM pool takes runs on GitHub-hosted runners instead for a pull
+request from another repository, or with a missing head repository (SPEC §7.9). This is a routing
+rule in each `runs-on`, not the guard described here, and a fork's edited workflow can bypass it.
+
 *Built in #510, not yet merged:* coverage is a named step of `test-linux`; `test` is Windows and macOS only; mutation
 starts only after `test-linux` passes.
 

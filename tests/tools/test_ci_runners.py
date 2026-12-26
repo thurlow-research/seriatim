@@ -19,7 +19,8 @@ mutation = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
-    "vars.ENGSYS_VM_LABEL && fromJSON(format("
+    "vars.ENGSYS_VM_LABEL && (!github.event.pull_request || "
+    "github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format("
     """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
 )
 VM = "${{ " + ROUTE + " }}"
@@ -51,6 +52,57 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
     systems = job.get("strategy", {}).get("matrix", {}).get("os")
     assert job["runs-on"] == (MATRIX if systems else VM)
     assert 0 < job["timeout-minutes"] < 350  # a VM lives 360 minutes, waiting included
+
+
+def evaluate(expression: str, context: dict[str, object]) -> object:
+    """A `runs-on` expression as GitHub evaluates it, for the operators the routes use.
+
+    Python's `and`, `or` and `not` return what `&&`, `||` and `!` do. A missing property
+    is null, as on GitHub.
+    """
+
+    def lookup(path: str) -> object:
+        found: object = context
+        for part in path.split("."):
+            found = found.get(part) if isinstance(found, dict) else None
+        return found
+
+    body = expression.removeprefix("${{ ").removesuffix(" }}")
+    body = body.replace("&&", " and ").replace("||", " or ").replace("!github", " not github")
+    body = re.sub(r"\b(?:github|matrix|vars)(?:\.\w+)+", r"lookup('\g<0>')", body)
+    functions = {"format": str.format, "toJSON": json.dumps, "fromJSON": json.loads}
+    return eval(body, {"__builtins__": {}, "lookup": lookup, **functions})  # noqa: S307
+
+
+def pull_request(head: str | None) -> dict[str, object]:
+    repo = None if head is None else {"full_name": head}
+    return {"pull_request": {"head": {"repo": repo}}}
+
+
+@pytest.mark.parametrize(("workflow", "name"), ROUTED)
+@pytest.mark.parametrize(
+    ("event", "pooled"),
+    [
+        (pull_request("o/r"), True),
+        (pull_request("fork/r"), False),
+        (pull_request(None), False),  # a deleted fork
+        ({}, True),  # a push, schedule or dispatch
+    ],
+    ids=["same-repository", "fork", "missing-head-repository", "push"],
+)
+def test_only_this_repositorys_runs_reach_the_vm_pool(
+    workflow: str, name: str, event: dict[str, object], pooled: bool
+) -> None:
+    context: dict[str, object] = {
+        "github": {"repository": "o/r", "event": event},
+        "vars": {"ENGSYS_VM_LABEL": "vm"},
+        "matrix": {"os": "ubuntu-latest"},
+    }
+    chosen = evaluate(jobs(workflow)[name]["runs-on"], context)
+    assert chosen == ({"group": "engsys-vm", "labels": "vm"} if pooled else "ubuntu-latest")
+    # With the variable unset (empty, to an expression), every run is hosted.
+    context["vars"] = {"ENGSYS_VM_LABEL": ""}
+    assert evaluate(jobs(workflow)[name]["runs-on"], context) == "ubuntu-latest"
 
 
 def test_the_ppe_stays_on_a_github_hosted_runner() -> None:

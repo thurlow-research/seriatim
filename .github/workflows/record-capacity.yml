@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   checksums:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -74,7 +74,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest') || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest') || matrix.os }}
     timeout-minutes: 20
     env:
       SHA: ${{ github.event.pull_request.head.sha || github.sha }}
