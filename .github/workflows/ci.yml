@@ -4,8 +4,8 @@
 # a run: line uses is runner.temp, the runner's own path, never event or user data.
 # Linux jobs, here and in the other workflows, run on single-use VMs, one per job, in the runner
 # group engsys-vm under the label ENGSYS_VM_LABEL (SPEC §7.9); unset, they run on GitHub's
-# ubuntu-latest. Not moved: ppe here, release.yml (REQ-68a), deploy.yml, ppe-mirror.yml and
-# promotion-source.yml. The VM image is minimal: a job installs what else it needs.
+# ubuntu-latest. Not moved: ppe here, release.yml (REQ-68a) and deploy.yml.
+# The VM image is minimal: a job installs what else it needs.
 name: ci
 
 on:

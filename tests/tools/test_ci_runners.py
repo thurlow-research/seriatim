@@ -26,8 +26,7 @@ VM = "${{ " + ROUTE + " }}"
 MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
-# ppe-mirror.yml and promotion-source.yml move in the stacked pull request (the 15-file limit).
-ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml", "promotion-source.yml"}
+ELSEWHERE = {"release.yml", "deploy.yml"}
 
 
 def jobs(name: str) -> dict[str, Any]:
@@ -68,10 +67,18 @@ def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize("name", ["test-linux", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize(
+    ("workflow", "name"),
+    [
+        ("ci.yml", "test-linux"),
+        ("ci.yml", "test-quality-types"),
+        ("ci.yml", "td-test-ids"),
+        ("ppe-mirror.yml", "mirror"),
+    ],
+)
 @pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
 def test_the_tools_are_installed_only_after_the_index_refreshes(
-    tmp_path: Path, name: str, failures: int, installed: bool
+    tmp_path: Path, workflow: str, name: str, failures: int, installed: bool
 ) -> None:
     stubs = f"""
     sleep() {{ :; }}
@@ -83,7 +90,7 @@ def test_the_tools_are_installed_only_after_the_index_refreshes(
       esac
     }}
     """
-    step = jobs("ci.yml")[name]["steps"][0]["run"]
+    step = jobs(workflow)[name]["steps"][0]["run"]
     done = subprocess.run(["bash", "-ec", stubs + step], cwd=tmp_path, check=False)
     assert (done.returncode == 0) is installed
     assert (tmp_path / "installs").exists() is installed
@@ -99,6 +106,7 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
         ("ci.yml", "test-linux", {"shellcheck"}),
         ("ci.yml", "test-quality-types", {"shellcheck"}),
         ("ci.yml", "td-test-ids", {"gh"}),
+        ("ppe-mirror.yml", "mirror", {"skopeo"}),
     ],
 )
 def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
