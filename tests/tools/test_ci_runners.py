@@ -1,11 +1,13 @@
 """Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
 
+import ast
 import importlib.util
 import json
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -57,8 +59,8 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
 def evaluate(expression: str, context: dict[str, object]) -> object:
     """A `runs-on` expression as GitHub evaluates it, for the operators the routes use.
 
-    Python's `and`, `or` and `not` return what `&&`, `||` and `!` do. A missing property
-    is null, as on GitHub.
+    It is read as Python, whose `and`, `or` and `not` return what `&&`, `||` and `!` do.
+    A missing property is null, as on GitHub.
     """
 
     def lookup(path: str) -> object:
@@ -70,8 +72,34 @@ def evaluate(expression: str, context: dict[str, object]) -> object:
     body = expression.removeprefix("${{ ").removesuffix(" }}")
     body = body.replace("&&", " and ").replace("||", " or ").replace("!github", " not github")
     body = re.sub(r"\b(?:github|matrix|vars)(?:\.\w+)+", r"lookup('\g<0>')", body)
-    functions = {"format": str.format, "toJSON": json.dumps, "fromJSON": json.loads}
-    return eval(body, {"__builtins__": {}, "lookup": lookup, **functions})  # noqa: S307
+    functions: dict[str, Callable[..., object]] = {
+        "lookup": lookup,
+        "format": str.format,
+        "toJSON": json.dumps,
+        "fromJSON": json.loads,
+    }
+
+    def value(node: ast.expr) -> object:
+        match node:
+            case ast.Constant():
+                return node.value
+            case ast.BoolOp():
+                # `and` stops at the first falsy operand, `or` at the first truthy one.
+                stops_at = isinstance(node.op, ast.Or)
+                for operand in node.values:
+                    found = value(operand)
+                    if bool(found) is stops_at:
+                        break
+                return found
+            case ast.UnaryOp(op=ast.Not()):
+                return not value(node.operand)
+            case ast.Compare(ops=[ast.Eq()], comparators=[right]):
+                return value(node.left) == value(right)
+            case ast.Call(func=ast.Name(id=function)):
+                return functions[function](*map(value, node.args))
+        raise AssertionError(f"unmodelled operator: {ast.dump(node)}")
+
+    return value(ast.parse(body.strip(), mode="eval").body)
 
 
 def pull_request(head: str | None) -> dict[str, object]:
