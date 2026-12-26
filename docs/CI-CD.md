@@ -96,7 +96,8 @@ Linux jobs choose their runner from the repository Actions variable `ENGSYS_VM_L
 
 A pull request from another repository, or with a missing head repository, runs every job on
 GitHub-hosted runners, whatever the variable says. A fork's edited workflow can still name the
-pool, so check a fork's workflow and CI paths before you approve its run.
+pool, so check a fork's workflow and CI paths before you approve its run. A member's fork runs
+without that approval.
 
 `ppe`, `release` and `deploy` don't use the variable. Windows and macOS jobs always run on
 GitHub-hosted runners.
