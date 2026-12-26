@@ -39,7 +39,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -68,7 +68,7 @@ jobs:
 
   # SPEC REQ-63: mypy --strict on the sidecar package ([tool.mypy] in pyproject.toml; #124).
   typecheck:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -84,7 +84,7 @@ jobs:
   # The Linux unit and component suite, a job of its own so that mutation, which needs the tests
   # and coverage, waits for it alone and not for the Windows and macOS legs (SPEC REQ-60).
   test-linux:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # A GitHub-hosted runner has both; the tests use them.
@@ -366,7 +366,7 @@ jobs:
   td-test-ids:
     if: always()
     needs: [test-linux, test, ppe]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -429,7 +429,7 @@ jobs:
   # Linux tests and coverage have passed.
   mutation-plan:
     needs: test-linux
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 15
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
@@ -475,7 +475,7 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 60  # the required work's own limit, as it was (REQ-61); the report fits inside it
     steps:
       - name: Note when this job's limit falls
@@ -558,7 +558,7 @@ jobs:
     # Skipped with its plan, when the tests or coverage failed; `ci` fails on a skip.
     if: always() && needs.mutation-plan.result != 'skipped'
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -591,7 +591,7 @@ jobs:
   mutation-report:
     if: always() && needs.mutation-shard.result == 'success'
     needs: [mutation-plan, mutation-shard]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     continue-on-error: true
     timeout-minutes: 10
     steps:
@@ -632,7 +632,7 @@ jobs:
           retention-days: 7
 
   contract-lint:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -646,7 +646,7 @@ jobs:
       - run: uv run --frozen python -I tools/ci/contract_lint.py
 
   ip-literals:
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -656,7 +656,7 @@ jobs:
 
   pr-size:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -672,7 +672,7 @@ jobs:
   # SPEC REQ-63: the test-quality screen over the test files a PR adds or edits (#325).
   test-quality:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -688,7 +688,7 @@ jobs:
   # SPEC REQ-63: the type check and 3-run flake guard over the test files a PR adds or edits (#392).
   test-quality-types:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       # The changed tests may use either; a GitHub-hosted runner has both.
@@ -738,7 +738,7 @@ jobs:
     if: always()
     needs:
       [lint, typecheck, test-linux, test, ppe, td-test-ids, mutation, contract-lint, ip-literals, pr-size, test-quality, test-quality-types]
-    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
+    runs-on: ${{ vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Every CI job passed

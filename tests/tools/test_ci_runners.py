@@ -21,7 +21,7 @@ mutation = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
-    "vars.ENGSYS_VM_LABEL && (!github.event.pull_request || "
+    "vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || "
     "github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format("
     """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
 )
@@ -60,7 +60,7 @@ def evaluate(expression: str, context: dict[str, object]) -> object:
     """A `runs-on` expression as GitHub evaluates it, for the operators the routes use.
 
     It is read as Python, whose `and`, `or` and `not` return what `&&`, `||` and `!` do.
-    A missing property is null, as on GitHub.
+    A missing property is null, and strings compare without case, as on GitHub.
     """
 
     def lookup(path: str) -> object:
@@ -70,14 +70,20 @@ def evaluate(expression: str, context: dict[str, object]) -> object:
         return found
 
     body = expression.removeprefix("${{ ").removesuffix(" }}")
-    body = body.replace("&&", " and ").replace("||", " or ").replace("!github", " not github")
+    body = (
+        body.replace("&&", " and ").replace("||", " or ").replace("!startsWith", " not startsWith")
+    )
     body = re.sub(r"\b(?:github|matrix|vars)(?:\.\w+)+", r"lookup('\g<0>')", body)
     functions: dict[str, Callable[..., object]] = {
         "lookup": lookup,
         "format": str.format,
         "toJSON": json.dumps,
         "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: str(text).lower().startswith(str(prefix).lower()),
     }
+
+    def fold(found: object) -> object:
+        return found.lower() if isinstance(found, str) else found
 
     def value(node: ast.expr) -> object:
         match node:
@@ -94,7 +100,7 @@ def evaluate(expression: str, context: dict[str, object]) -> object:
             case ast.UnaryOp(op=ast.Not()):
                 return not value(node.operand)
             case ast.Compare(ops=[ast.Eq()], comparators=[right]):
-                return value(node.left) == value(right)
+                return fold(value(node.left)) == fold(value(right))
             case ast.Call(func=ast.Name(id=function)):
                 return functions[function](*map(value, node.args))
         raise AssertionError(f"unmodelled operator: {ast.dump(node)}")
@@ -109,20 +115,28 @@ def pull_request(head: str | None) -> dict[str, object]:
 
 @pytest.mark.parametrize(("workflow", "name"), ROUTED)
 @pytest.mark.parametrize(
-    ("event", "pooled"),
+    ("event_name", "event", "pooled"),
     [
-        (pull_request("o/r"), True),
-        (pull_request("fork/r"), False),
-        (pull_request(None), False),  # a deleted fork
-        ({}, True),  # a push, schedule or dispatch
+        *[
+            pytest.param(kind, event, pooled, id=f"{kind}-{case}")
+            for kind in ("pull_request", "pull_request_target")
+            for case, event, pooled in [
+                ("same-repository", pull_request("o/r"), True),
+                ("same-repository-other-case", pull_request("O/R"), True),
+                ("fork", pull_request("fork/r"), False),
+                ("missing-head-repository", pull_request(None), False),  # a deleted fork
+                ("missing-pull-request", {}, False),
+            ]
+        ],
+        *[pytest.param(kind, {}, True, id=kind) for kind in ("push", "schedule")],
+        pytest.param("workflow_dispatch", {}, True, id="workflow_dispatch"),
     ],
-    ids=["same-repository", "fork", "missing-head-repository", "push"],
 )
 def test_only_this_repositorys_runs_reach_the_vm_pool(
-    workflow: str, name: str, event: dict[str, object], pooled: bool
+    workflow: str, name: str, event_name: str, event: dict[str, object], pooled: bool
 ) -> None:
     context: dict[str, object] = {
-        "github": {"repository": "o/r", "event": event},
+        "github": {"repository": "o/r", "event_name": event_name, "event": event},
         "vars": {"ENGSYS_VM_LABEL": "vm"},
         "matrix": {"os": "ubuntu-latest"},
     }
