@@ -1,11 +1,13 @@
 """Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
 
+import ast
 import importlib.util
 import json
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,8 @@ mutation = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
-    "vars.ENGSYS_VM_LABEL && fromJSON(format("
+    "vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || "
+    "github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format("
     """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
 )
 VM = "${{ " + ROUTE + " }}"
@@ -51,6 +54,97 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
     systems = job.get("strategy", {}).get("matrix", {}).get("os")
     assert job["runs-on"] == (MATRIX if systems else VM)
     assert 0 < job["timeout-minutes"] < 350  # a VM lives 360 minutes, waiting included
+
+
+def evaluate(expression: str, context: dict[str, object]) -> object:
+    """A `runs-on` expression as GitHub evaluates it, for the operators the routes use.
+
+    It is read as Python, whose `and`, `or` and `not` return what `&&`, `||` and `!` do.
+    A missing property is null, and strings compare without case, as on GitHub.
+    """
+
+    def lookup(path: str) -> object:
+        found: object = context
+        for part in path.split("."):
+            found = found.get(part) if isinstance(found, dict) else None
+        return found
+
+    body = expression.removeprefix("${{ ").removesuffix(" }}")
+    body = (
+        body.replace("&&", " and ").replace("||", " or ").replace("!startsWith", " not startsWith")
+    )
+    body = re.sub(r"\b(?:github|matrix|vars)(?:\.\w+)+", r"lookup('\g<0>')", body)
+    functions: dict[str, Callable[..., object]] = {
+        "lookup": lookup,
+        "format": str.format,
+        "toJSON": json.dumps,
+        "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: str(text).lower().startswith(str(prefix).lower()),
+    }
+
+    def fold(found: object) -> object:
+        return found.lower() if isinstance(found, str) else found
+
+    def value(node: ast.expr) -> object:
+        match node:
+            case ast.Constant():
+                return node.value
+            case ast.BoolOp():
+                # `and` stops at the first falsy operand, `or` at the first truthy one.
+                stops_at = isinstance(node.op, ast.Or)
+                for operand in node.values:
+                    found = value(operand)
+                    if bool(found) is stops_at:
+                        break
+                return found
+            case ast.UnaryOp(op=ast.Not()):
+                return not value(node.operand)
+            case ast.Compare(ops=[ast.Eq()], comparators=[right]):
+                return fold(value(node.left)) == fold(value(right))
+            case ast.Call(func=ast.Name(id=function)):
+                return functions[function](*map(value, node.args))
+        raise AssertionError(f"unmodelled operator: {ast.dump(node)}")
+
+    return value(ast.parse(body.strip(), mode="eval").body)
+
+
+def pull_request(head: str | None) -> dict[str, object]:
+    repo = None if head is None else {"full_name": head}
+    return {"pull_request": {"head": {"repo": repo}}}
+
+
+@pytest.mark.parametrize(("workflow", "name"), ROUTED)
+@pytest.mark.parametrize(
+    ("event_name", "event", "pooled"),
+    [
+        *[
+            pytest.param(kind, event, pooled, id=f"{kind}-{case}")
+            for kind in ("pull_request", "pull_request_target")
+            for case, event, pooled in [
+                ("same-repository", pull_request("o/r"), True),
+                ("same-repository-other-case", pull_request("O/R"), True),
+                ("fork", pull_request("fork/r"), False),
+                ("missing-head-repository", pull_request(None), False),  # a deleted fork
+                ("missing-pull-request", {}, False),
+            ]
+        ],
+        *[pytest.param(kind, {}, True, id=kind) for kind in ("push", "schedule")],
+        pytest.param("workflow_dispatch", {}, True, id="workflow_dispatch"),
+    ],
+)
+def test_only_this_repositorys_runs_reach_the_vm_pool(
+    workflow: str, name: str, event_name: str, event: dict[str, object], pooled: bool
+) -> None:
+    context: dict[str, object] = {
+        "github": {"repository": "o/r", "event_name": event_name, "event": event},
+        "vars": {"ENGSYS_VM_LABEL": "vm"},
+        "matrix": {"os": "ubuntu-latest"},
+    }
+    chosen = evaluate(jobs(workflow)[name]["runs-on"], context)
+    assert chosen == ({"group": "engsys-vm", "labels": "vm"} if pooled else "ubuntu-latest")
+    # With the variable unset (empty, to an expression), every run is hosted.
+    context["vars"] = {"ENGSYS_VM_LABEL": ""}
+    assert evaluate(jobs(workflow)[name]["runs-on"], context) == "ubuntu-latest"
 
 
 def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
