@@ -94,7 +94,8 @@ Linux jobs choose their runner from the repository Actions variable `ENGSYS_VM_L
 - **set:** a single-use VM in the organization runner group `engsys-vm`, one job per VM;
 - **unset:** a GitHub-hosted `ubuntu-latest`.
 
-A pull request from another repository, or with a missing head repository, runs every job on
+A pull request from another repository, or with a missing head repository (a pull request event
+with no pull request in its payload included), runs every job on
 GitHub-hosted runners, whatever the variable says. A fork's edited workflow can still name the
 pool, so check a fork's workflow and CI paths before you approve its run. A member's fork runs
 without that approval.

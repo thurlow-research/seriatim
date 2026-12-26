@@ -1836,8 +1836,9 @@ A log line, one per request:
         still binds every report to it.
       - **Where the shards run.** While `ENGSYS_VM_LABEL` is set, each shard of the matrix
         runs on its own single-use virtual machine in the group `engsys-vm`; unset, and for a
-        pull request from another repository (#527), each runs on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way, until
-        a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
+        pull request from another repository or with a missing head repository (#527), each
+        runs on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way,
+        until a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
         (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
         from the workflow.
       - In CI the plan decides "no mutants": a package whose files generate none. The
