@@ -2058,7 +2058,7 @@ A log line, one per request:
   - **`ppe/compose.yaml`**, with these services (each image pulled from the PPE's GHCR mirror,
     `ghcr.io/thurlow-research/<name>`, at the Docker Hub image's tag and digest, #333):
     - `ollama-a`: `ollama/ollama:0.40.24` (0.40.16 when this TD was written; moved by #118,
-      #198 and #507), with env `OLLAMA_HOST=127.0.0.1:11435`, `OLLAMA_NUM_PARALLEL=1` and
+      #198, #360 and #507), with env `OLLAMA_HOST=127.0.0.1:11435`, `OLLAMA_NUM_PARALLEL=1` and
       `OLLAMA_CONTEXT_LENGTH=2048`, and a debug port published
       on loopback only, through a small `socat` helper, for direct comparison;
     - `cap-a`: tcpdump in `ollama-a`'s network namespace, with the filter
