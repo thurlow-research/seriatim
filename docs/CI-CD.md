@@ -94,8 +94,14 @@ Linux jobs choose their runner from the repository Actions variable `ENGSYS_VM_L
 - **set:** a single-use VM in the organization runner group `engsys-vm`, one job per VM;
 - **unset:** a GitHub-hosted `ubuntu-latest`.
 
-`ppe`, `release`, `deploy`, `ppe-mirror` and `promotion-source` don't use the variable. Windows
-and macOS jobs always run on GitHub-hosted runners.
+A pull request from another repository, or with a missing head repository (a pull request event
+with no pull request in its payload included), runs every job on
+GitHub-hosted runners, whatever the variable says. A fork's edited workflow can still name the
+pool, so check a fork's workflow and CI paths before you approve its run. A member's fork runs
+without that approval.
+
+`ppe`, `release` and `deploy` don't use the variable. Windows and macOS jobs always run on
+GitHub-hosted runners.
 
 **The variable is a manual switch. Nothing fails over by itself.** If the pool is down while the
 variable is set, jobs stay queued, and GitHub fails them after 24 hours.
