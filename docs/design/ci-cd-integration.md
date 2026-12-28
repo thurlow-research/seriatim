@@ -403,7 +403,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 
 | Item | Seriatim |
 | --- | --- |
-| Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables and `runner_route.py` (#490) |
+| Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables; `runner_route.py` is removed (#490) |
 | Runner groups | host group: each of `data-checks.yml` and `main-checks.yml` listed exactly at `main`; never reusable; each host job fails on an unexpected event. VM group: this repository, all workflows |
 | VM pool enrollment | done |
 | Apps | VM registrar and monitor App (engsys's); the overseer's App (section 3); promotion App (section 8) |

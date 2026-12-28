@@ -1840,7 +1840,8 @@ A log line, one per request:
         runs on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way,
         until a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
         (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
-        from the workflow.
+        from the workflow, and its tools (`tools/ci/runner_route.py`, `tools/ci/mutation_pool.py`
+        and the `MUTATION_MAX_CHILDREN` option only they set) from the repository (#490).
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped
