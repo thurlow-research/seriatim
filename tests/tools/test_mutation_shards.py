@@ -650,7 +650,17 @@ def test_main_merge_scores_against_the_refs_minimum(
     (repo / "ci").mkdir(parents=True)
     gates = repo / "ci" / "gates.toml"
     gates.write_text(f"[thresholds]\nmutation = {committed}\n")
-    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    git = [
+        "git",
+        "-C",
+        str(repo),
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ]
     for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "gates"]):
         subprocess.run([*git, *arguments], check=True)
     gates.write_text("[thresholds]\nmutation = 1\n")  # the worktree is not what --gates-ref reads

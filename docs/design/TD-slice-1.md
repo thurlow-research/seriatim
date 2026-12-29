@@ -1308,7 +1308,7 @@ keys `ppe/ppe up` generates and without `ALLOW_UNAUTHENTICATED`; `LOCK_DIR`, `ID
 
 ## 8. Tests to write (exact)
 
-Each test names the requirement it proves. All run in CI on `ubuntu-latest`. The non-PPE tests
+Each test names the requirement it proves. All run in CI on `ubuntu-26.04`. The non-PPE tests
 also run on `windows-latest` and `macos-latest`.
 
 ### 8.1 `test_config.py`
@@ -1839,7 +1839,7 @@ A log line, one per request:
       - **Where the shards run.** While `ENGSYS_VM_LABEL` is set, each shard of the matrix
         runs on its own single-use virtual machine in the group `engsys-vm`; unset, and for a
         pull request from another repository or with a missing head repository (#527), each
-        runs on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way,
+        runs on `ubuntu-26.04`. The required `ppe` job stays on `ubuntu-26.04` either way,
         until a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
         (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
         from the workflow, and its tools (`tools/ci/runner_route.py`, `tools/ci/mutation_pool.py`

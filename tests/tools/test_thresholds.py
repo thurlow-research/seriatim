@@ -126,7 +126,17 @@ def test_a_removed_file_counts_as_lowered(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the checker runs on Linux")
 def test_the_extracted_copy_is_the_commits_own(tmp_path: Path) -> None:
-    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    git = [
+        "git",
+        "-C",
+        str(tmp_path),
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ]
     subprocess.run([*git, "init", "-q"], check=True)
     (tmp_path / "ci").mkdir()
     gates(tmp_path / "ci/gates.toml", coverage=81)
