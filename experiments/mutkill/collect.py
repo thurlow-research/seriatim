@@ -92,7 +92,7 @@ def collect(
 ) -> dict[str, Any]:
     """Run mutmut over ``modules`` of ``root``'s commit and write the survivors.
 
-    ``gate_of`` gives the mutation gate of a tree and ``run`` starts the two child processes.
+    ``gate_of`` gives the mutation gate of a tree and ``run`` starts the child processes.
     """
     root, out = root.resolve(), out.resolve()
     commit = clean_commit(root)
@@ -105,6 +105,8 @@ def collect(
         tree = Path(scratch) / "tree"
         _git(root, "clone", "--quiet", "--no-checkout", str(root), str(tree))
         _git(tree, "checkout", "--quiet", "--detach", commit)
+        # A new clone has no environment: install the dev tools (mutmut, pytest) as CI does.
+        run(["uv", "sync", "--locked"], cwd=tree, check=True)
         # The gate's paths are relative to the tree it runs in.
         with contextlib.chdir(tree):
             codes, listed = _mutate(files, gate_of(tree), run)

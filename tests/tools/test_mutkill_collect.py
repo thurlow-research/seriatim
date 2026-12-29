@@ -66,7 +66,7 @@ def gate_of(_tree: Path) -> Any:
 
 
 class Mutmut:
-    """Stands in for both child processes: the mutation run and the survivor listing."""
+    """Stands in for the child processes: the sync, the mutation run and the survivor listing."""
 
     def __init__(self, codes: dict[str, int | None], diffs: dict[str, str]) -> None:
         self.codes = codes
@@ -74,9 +74,14 @@ class Mutmut:
         self.configured = ""
         self.environment: dict[str, str] = {}
         self.during_run: Callable[[], None] = lambda: None
+        self.synced: list[Path] = []
 
     def __call__(self, command: list[str], cwd: Path, **options: Any) -> Any:
+        if command[:2] == ["uv", "sync"]:
+            self.synced.append(cwd)
+            return SimpleNamespace()
         if command[-1] == "run":
+            assert self.synced == [Path.cwd()], "the clone has no dev tools until it is synced"
             self.environment = options["env"]
             self.during_run()
             self.configured = (cwd / "pyproject.toml").read_text(encoding="utf-8")
