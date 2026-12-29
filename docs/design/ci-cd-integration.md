@@ -31,7 +31,7 @@ GitHub-hosted. *PR* is `pull_request`; *PRT* is `pull_request_target`.
 | `Main checks gate` | control | `main-checks.yml` | push to `main`, weekly, dispatch | hosted |
 | `gitleaks (branches)`, not required | code | `secret-scan.yml` | push to any branch but `main`, and tags | hosted |
 | `promotion-source` | control | `promotion-source.yml` | PRT into `ppe`, `prod` | hosted |
-| `threshold-check` (section 3) | control | `threshold-check.yml` | PRT into `main` | hosted |
+| `Threshold changes` (section 3) | control | `data-checks.yml` | PRT into `main` | hosted |
 | `package-build`, `typecheck` | code | `ci.yml` | PR, push | code |
 | `test-linux`: tests, then the *coverage step* | code | `ci.yml` | PR, push, weekly | code |
 | `mutation-plan` (after `test-linux`; its own steps run no pull request code, see below) | code, planner from `main` | `ci.yml` | PR, push, weekly | hosted |
@@ -144,24 +144,31 @@ Each gate lists the jobs it waits for in its own `needs`, and never itself.
 A gate runs with `if: always()` and requires `success` from every expected job and matrix entry:
 failed, cancelled, skipped or missing fails it. The one skip allowed is `mutation-shard` after a
 verified empty plan. `mutation-report` never gates. `private-terms`, `promotion-source` and
-`threshold-check` are required checks of their own. The promotion App verifies `Main checks gate`
+`Threshold changes` are required checks of their own. The promotion App verifies `Main checks gate`
 for the commit `ppe` or `prod` takes.
 
 **The threshold check.** Judging with `main`'s thresholds keeps them in force during a pull
 request, but doesn't show that a proposed lower one would take effect after merge.
-`threshold-check` does. It runs `main`'s code, reads the pull request's gate settings as Git
-objects, compares them with those at the merge base, and fails if any threshold is loosened (a
-minimum lowered or a maximum raised) or removed, a baseline of allowed findings grows, or the
+`Threshold changes` does. It runs `main`'s code, reads the pull request's gate settings as Git
+objects, compares them with `main`'s, and fails if the pull request loosens one (a minimum
+lowered or a maximum raised, counting only values it changed from the merge base) or removes it, a baseline of allowed findings grows, or the
 settings can't be read. The thresholds are combined and branch coverage and the mutation score
 (minimums), and the `pr-size` limits (maximums); the baselines are `test-quality`'s. Today some are
-written into `ci.yml`, `mutation.py` and `pr_size.py`; they move into a gate settings file under
-`tools/ci/` first. A failure clears only when
+written into `pr_size.py`; the coverage and mutation minimums are in the gate settings file,
+`ci/gates.toml`, and the rest move into it. A failure clears only when
 the maintainer's latest decision (defined below) approves the current head. An approval doesn't re-run a
 `pull_request_target` workflow, so the maintainer then re-runs the job. It reads the pull
 request's current head and reviews (`pull-requests: read`), and fails if that head isn't the
 event's. A check run belongs to a commit, so a pass could show on a second pull request on the
-same commit. The settings file and baselines are under `tools/ci/**`, so the team rule still
-requires the maintainer on each pull request that changes them.
+same commit. The settings file and the baselines (under `tools/ci/**`) are among the team rule's
+paths, so it still requires the maintainer on each pull request that changes them.
+
+**Interim (#544).** The job is in `data-checks.yml`, is not yet required, and compares the two
+minimums only; the maximums, the baselines and the check that the event's head is still the
+current one are not built. The scoring jobs read `ci/gates.toml`
+from the commit under test (`GITHUB_SHA`), which on a pull request is the test merge, so a change
+to a minimum applies to that pull request's own run. Scoring a pull request with `main`'s values
+is the planned follow-on. Until then the team rule is what keeps a lowered minimum out.
 
 Before it is required, one test pull request lowers the coverage minimum by one point and another
 raises a `pr-size` limit. Each must be red with no review and with the overseer's approval only,
@@ -183,7 +190,7 @@ green after the maintainer approves and re-runs it, and red again after a new pu
 4. Only then does one pull request remove the old jobs from `ci` and the old workflows (but for
    the branch scan), updating SPEC §7.9 and §8.4, and the matching ADR-001 and TD references.
 
-`threshold-check` is added to the required checks after its own test (above). The approval
+`Threshold changes` is added to the required checks after its own test (above). The approval
 changes have their own order (section 10).
 
 `ppe` stays a required check of its own until a cutover the maintainer approves. SPEC §8.3 and §7.9
@@ -206,7 +213,7 @@ is the scarcest resource.
 
 | Control | What it does | State |
 | --- | --- | --- |
-| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | *in place* (2026-12-29) |
+| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**`, `ci/gates.toml` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | *in place* (2026-12-29) |
 | Overseer's hold | an escalation: a *request changes* review starting `Escalation hold:`, plus a review request to the maintainer. Released when the maintainer approves the head | *in place*, not yet exercised |
 | Fork hold | the overseer holds **every** pull request from a fork once its review is clean, because a path rule can't catch a malicious change elsewhere, such as in `uv.lock` | to build (fork intake, below): the overseer reviews only the worker's pull requests today |
 | Restricted dismissals | only the maintainer and the overseer's App can dismiss a review | *in place* (2026-12-29), with the human proxy's App also on the list |
@@ -354,7 +361,8 @@ from this run and attempt. `tools/ci/mutation.py` changes to match: it rounds up
 limits today.
 
 The plan is computed from Git objects by `main`'s planner, in a job that never ran the pull
-request's code (true while `ci.yml`, a restricted path, is unchanged: a pull request's own copy of it runs), and coverage thresholds are read from `main`. The results themselves still come
+request's code (true while `ci.yml`, a restricted path, is unchanged: a pull request's own copy of it runs), and coverage thresholds are read from `main` (planned; until then, from the test merge,
+section 3). The results themselves still come
 from jobs that ran that code: in-job coverage and mutation gates catch mistakes, not attacks.
 Review is what stops those. A result collector isolated from the tests, which the mutation
 contract requires before a score authorizes anything, is not designed yet.
@@ -386,7 +394,7 @@ provides the five things it asks of a repository:
 | public | yes |
 | the monitor's App installed | the owner installs it |
 | a guard that reads both fallback variables, with the two hosted settings | section 6 |
-| check jobs that pass on GitHub-hosted runners | shown for `ppe` and the Windows and macOS jobs, which run there today, and for the Linux checks before they moved to the VM pool. New jobs (the data-only lane, `mutation-plan`, `threshold-check`) are unproven. `deploy` keeps its dedicated runners and has no fallback |
+| check jobs that pass on GitHub-hosted runners | shown for `ppe` and the Windows and macOS jobs, which run there today, and for the Linux checks before they moved to the VM pool. New jobs (the data-only lane, `mutation-plan`, `Threshold changes`) are unproven. `deploy` keeps its dedicated runners and has no fallback |
 | check workflows the monitor may restart | `ci.yml`, `data-checks.yml`, `main-checks.yml`, `record-capacity.yml` |
 
 No release, deployment or promotion workflow is on that list (`ppe-mirror`, `release`,
@@ -411,7 +419,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 | Apps | VM registrar and monitor App (engsys's); the overseer's App (section 3); promotion App (section 8) |
 | Rulesets | section 3; `ppe` and `prod` as below; `promote-branches` moves its one bypass actor from the worker's App to the promotion App; creation, update and deletion of `v*` tags restricted (*in place*) |
 | Code owners | `CODEOWNERS` names the maintainer for everything (*in place*) |
-| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy naming each file by exact path with exactly its events: `pull_request_target` for `data-checks.yml`, `promotion-source.yml` and `threshold-check.yml`, and `pull_request_target` and `push` for `private-terms.yml`; no secrets or write tokens for forks |
+| Actions settings | fork approval for all external contributors, **confirmed before the guard lands**; an Active policy naming each file by exact path with exactly its events: `pull_request_target` for `data-checks.yml`, `promotion-source.yml`, and `pull_request_target` and `push` for `private-terms.yml`; no secrets or write tokens for forks |
 | Secrets | release credentials in environments with required reviewers. `PRIVATE_TERMS` moves from a repository secret to an environment limited to `main`, without reviewers. That limits the branch, **not the workflow** (below) |
 
 **`private-terms` jobs.** A first job with no secret and no environment refuses a fork. The scan
@@ -425,7 +433,7 @@ moves it updates SPEC §7.9's runner group row and ADR-001 T17.
 in it names a workflow. So **any** workflow that runs on `main` and names the environment gets the
 secret, whatever its event; the Actions policy limits events per file, not environments. The trust
 boundary is the workflow files on `main` and the scripts its jobs run, and the control is their
-review: the team rule requires the maintainer for `.github/**` and `tools/ci/**` (in place before
+review: the team rule requires the maintainer for `.github/**`, `tools/ci/**` and `ci/gates.toml` (in place before
 the secret moves, section 8), and the overseer reviews them. Before the real value moves in, a dummy
 secret under **another name**, read by a separate probe step, tests the boundary, so the live scan
 keeps its terms. The repository secret is deleted once the real value has moved and been used.
@@ -561,7 +569,7 @@ rule that replaces it comes first.
    GitHub-hosted.
 4. The guard; an exact hosted image, after the VM image has moved to the same release; step
    conditions on `runner.os`.
-5. The gate settings file and `threshold-check` with its test (section 3). The data-only lane,
+5. The gate settings file and `Threshold changes` with its test (section 3). The data-only lane,
    its policy and hostile-input tests; a trial fork pull request; then the checks cutover
    (section 3); then the owner adds the host inputs to the team rule, and, once section 6's
    conditions hold, the host runner.
@@ -598,8 +606,8 @@ by GitHub's docs and are untested: check them on screen.
    2. Repository → **Settings** → **Collaborators & teams** → **Add teams** → the team → role
       **Write**† → add.
    3. **Settings** → **Rulesets** → `main` → under *Require a pull request before merging*, the
-      required-reviewers option† → **Reviewer:** the team; file patterns `.github/**` and
-      `tools/ci/**`; 1 approval → **Save changes**.
+      required-reviewers option† → **Reviewer:** the team; file patterns `.github/**`,
+      `tools/ci/**` and `ci/gates.toml`; 1 approval → **Save changes**.
 2. **Dismissals.** Same ruleset and section → restrict who can dismiss pull request reviews† →
    add yourself and `seriatim-overseer` → **Save changes**. If the App can't be added, stop:
    the overseer couldn't release its holds.

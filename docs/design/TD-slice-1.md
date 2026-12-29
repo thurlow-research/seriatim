@@ -1647,10 +1647,10 @@ tests and `Enforced: yes`.
 ### 8.7 Quality gates for this slice (CI output quoted in the PR)
 
 - **Coverage.** `pytest --cov=seriatim_node --cov-branch --cov-report=json`, then two checks of the
-  report, each ≥ 80: `totals.percent_covered` (combined) and `totals.percent_branches_covered`
+  report, each at or above `coverage` in `ci/gates.toml` (today 80): `totals.percent_covered` (combined) and `totals.percent_branches_covered`
   (branches alone), with the output.
 - **Mutation.** `mutmut run` on the changed files (`config.py`, `gate.py`, `proxy.py` and
-  `app.py`), with a score of at least 75 % (SPEC REQ-61). This was S1's rule; since #240
+  `app.py`), with a score of at least `mutation` in `ci/gates.toml` (today 75 %; SPEC REQ-61). This was S1's rule; since #240
   a pull request mutates only its changed functions and main its changed files whole
   (Appendix B, "Scope"). The PR lists each survivor, with one
   line on why it is equivalent or which test was added.
@@ -1766,7 +1766,8 @@ A log line, one per request:
   - **The CI workflow** `ci.yml`, with these jobs:
     - `lint`;
     - `test-linux`, and `test` (matrix: windows, macos);
-    - coverage in `test-linux`, a named step (both 80 % gates);
+    - coverage in `test-linux`, a named step (both gates at `coverage` in `ci/gates.toml`, today
+      80 %; a change to that file needs the team's approval, SPEC §7.9);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `test-quality` (#325, #431): the test-file screen, pull requests only;
@@ -1809,7 +1810,8 @@ A log line, one per request:
       fails, so does new code no test covers.
     - It fails if the export is missing or malformed, has missing or unexpected keys or a
       non-integer field, reports an interrupted run, or has categories that don't add up to
-      its total (unchecked mutants), or if the score is below 75 %.
+      its total (unchecked mutants), or if the score is below `mutation` in `ci/gates.toml`
+      (today 75 %).
     - **Sharded in CI (#239).** CI runs the same gate as three jobs. The score, the
       threshold and every rule above are unchanged; `mutation.py --base` still runs it on one
       machine, always in the files scope (below). It scores a different set of mutants from a

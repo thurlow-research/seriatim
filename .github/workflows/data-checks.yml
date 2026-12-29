@@ -1,0 +1,54 @@
+# PR file checks (SPEC §7.9). pull_request_target runs this file, and the checker it checks
+# out, from main, never from the pull request. Nothing from the pull request is run or checked
+# out: its ci/gates.toml is read from git objects. Event values reach steps only through env:.
+# Hosted: the job holds a token. A re-run after an approval clears a failure.
+name: PR file checks
+
+on:
+  pull_request_target:
+    branches: [main]
+    # edited covers a pull request retargeted to main without a new commit.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: data-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  thresholds:
+    name: Threshold changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read gates.toml at the merge base and at the head, as data
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --no-recurse-submodules origin "$BASE" "$HEAD"
+          merge_base=$(git merge-base "$BASE" "$HEAD")
+          python3 -I tools/ci/thresholds.py --extract-base "$merge_base" \
+            --git-dir .git --output "$RUNNER_TEMP/base-gates.toml"
+          python3 -I tools/ci/thresholds.py --extract-base "$HEAD" \
+            --git-dir .git --output "$RUNNER_TEMP/head-gates.toml"
+      - name: Fail if a threshold is lowered without a maintainer's approval
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ENGSYS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ENGSYS_PULL_NUMBER: ${{ github.event.pull_request.number }}
+          ENGSYS_THRESHOLD_APPROVERS: ${{ vars.ENGSYS_THRESHOLD_APPROVERS }}
+        run: >-
+          python3 -I tools/ci/thresholds.py --trusted ci/gates.toml
+          --subject "$RUNNER_TEMP/head-gates.toml" --base "$RUNNER_TEMP/base-gates.toml"

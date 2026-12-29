@@ -32,7 +32,7 @@ For each package directory (node/, and gateway/ from S7) that has changed Python
 sets `[tool.mutmut] only_mutate` in that package's pyproject.toml to those files, runs
 `mutmut run` and `mutmut export-cicd-stats` there, and scores the export:
 
-    score = (killed + timeout) / (total - skipped)        must be >= 75 %
+    score = (killed + timeout) / (total - skipped)    at least `mutation` in ci/gates.toml
 
 Per-mutant timeouts count as killed (ruled). Survivors, mutants with no covering test,
 suspicious mutants and segfaults count against the score. A missing, malformed or
@@ -67,7 +67,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-THRESHOLD = 0.75
+GATES = Path(__file__).resolve().parents[2] / "ci" / "gates.toml"
 # The shard count is a fixed cost model, never read from env, labels or config: one shard per
 # MUTANTS_PER_SHARD mutants (below that a shard's fixed cost, setup and mutmut's own test-stats
 # run, dominates), at most SHARDS_MAX.
@@ -110,6 +110,36 @@ MUTANT_SUFFIX_RE = re.compile(r"__mutmut_[0-9]+$")
 
 class GateError(Exception):
     """The gate fails; the message says why."""
+
+
+def minimum_score(ref: str | None = None) -> int:
+    """The lowest passing mutation score, in whole percent, from ci/gates.toml (REQ-61).
+
+    With ``ref``, the commit's own copy is read from Git, which is the text the threshold check
+    compares: a checkout filter, or a test that wrote to the file, can't change it.
+    """
+    try:
+        if ref is None:
+            data = GATES.read_bytes()
+        else:
+            data = subprocess.run(
+                ["git", "-C", str(GATES.parents[1]), "cat-file", "blob", f"{ref}:ci/gates.toml"],
+                check=True,
+                capture_output=True,
+            ).stdout
+        # Bytes, not text mode: every reader must refuse the same files (bare CR line ends).
+        value = tomllib.loads(data.decode("utf-8"))["thresholds"]["mutation"]
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        ValueError,  # bad UTF-8 or TOML, and an integer too long to convert
+        KeyError,
+        TypeError,
+    ) as error:
+        raise GateError("ci/gates.toml has no readable mutation threshold") from error
+    if type(value) is not int or not 1 <= value <= 100:
+        raise GateError("the mutation threshold must be a whole percentage from 1 to 100")
+    return value
 
 
 def score(stats: object) -> tuple[float, int]:
@@ -1418,6 +1448,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", help="the commit to diff against")
     ap.add_argument("--run", help="this workflow run, as <run id>.<attempt>")
     ap.add_argument("--plan-file", type=Path)
+    ap.add_argument("--gates-ref", help="read ci/gates.toml from this commit (CI)")
     ap.add_argument("--out", type=Path)
     ap.add_argument(
         "--job-end", type=float, help="epoch seconds the report must end by (--shard-report)"
@@ -1488,16 +1519,22 @@ def main(argv: list[str] | None = None) -> int:
     except GateError as e:
         print(f"::error::mutation gate: {e}")
         return 1
+    try:
+        minimum = minimum_score(a.gates_ref)
+    except GateError as e:
+        print(f"::error::mutation gate: {e}")
+        return 1
+    threshold = minimum / 100
     ok = True
     for name, (value, scored) in results.items():
         if scored == 0:
             print(f"::notice::{name}: no mutants to score (none in scope, or every one skipped)")
             continue
-        verdict = "ok" if value >= THRESHOLD else "below 75 %"
+        verdict = "ok" if value >= threshold else f"below {minimum} %"
         print(f"{name}: mutation score {value:.1%} of {scored} mutants ({verdict})")
-        ok = ok and value >= THRESHOLD
+        ok = ok and value >= threshold
     if not ok:
-        print("::error::mutation score below 75 % (SPEC REQ-61)")
+        print(f"::error::mutation score below {minimum} % (SPEC REQ-61)")
     return 0 if ok else 1
 
 

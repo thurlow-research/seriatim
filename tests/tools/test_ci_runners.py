@@ -44,7 +44,9 @@ ROUTED = [
     if path.name not in ELSEWHERE
     for job in jobs(path.name)
     # The ppe is hosted: no run of it has passed on a VM. `test` is Windows and macOS only.
-    if (path.name, job) not in {("ci.yml", "ppe"), ("ci.yml", "test")}
+    # `thresholds` helps decide a merge and holds a token: hosted by design.
+    if (path.name, job)
+    not in {("ci.yml", "ppe"), ("ci.yml", "test"), ("data-checks.yml", "thresholds")}
 ]
 
 
@@ -235,14 +237,10 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
     mutation.check_needs(needs, 1)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize(
-    ("combined", "branch", "branches", "passes"),
-    [(80, 80, 10, True), (79.996, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
-)
-def test_the_coverage_step_holds_both_gates(
-    tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
-) -> None:
+def coverage_step(
+    tmp_path: Path, committed: bytes, combined: float, branch: float, branches: int
+) -> subprocess.CompletedProcess[str]:
+    """Run test-linux's coverage step on a commit of its own whose gates.toml is ``committed``."""
     totals = {
         "percent_covered": combined,
         "percent_branches_covered": branch,
@@ -255,13 +253,68 @@ def test_the_coverage_step_holds_both_gates(
     assert bash is not None
     # The step runs `python3`; make that this interpreter, however the developer's is installed.
     (tmp_path / "python3").symlink_to(sys.executable)
-    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path)}
-    done = subprocess.run([bash, "-ec", step], env=env, check=False, capture_output=True, text=True)
+    git = shutil.which("git")
+    assert git is not None
+    (tmp_path / "git").symlink_to(git)
+    # A repository of its own: the step reads the minimum from the commit, not the file.
+    repo = tmp_path / "repo"
+    (repo / "ci").mkdir(parents=True)
+    (repo / "ci/gates.toml").write_bytes(committed)
+    command = [
+        git,
+        "-C",
+        str(repo),
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ]
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "gates"]):
+        subprocess.run([*command, *arguments], check=True)
+    (repo / "ci/gates.toml").write_text("[thresholds]\ncoverage = 1\n", encoding="utf-8")
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path), "GITHUB_SHA": "HEAD"}
+    return subprocess.run(
+        [bash, "-ec", step], cwd=repo, env=env, check=False, capture_output=True, text=True
+    )
+
+
+# Minimums other than 80, so a step that ignored the file would get some of these wrong.
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize(
+    ("minimum", "combined", "branch", "branches", "passes"),
+    [
+        (90, 90, 90, 10, True),
+        (90, 89.996, 95, 10, False),
+        (90, 95, 89.9, 10, False),
+        (60, 60, 60, 10, True),
+        (60, 100, 100, 0, False),
+    ],
+)
+def test_the_coverage_step_holds_both_gates(
+    tmp_path: Path, minimum: int, combined: float, branch: float, branches: int, passes: bool
+) -> None:
+    committed = f"[thresholds]\ncoverage = {minimum}\n".encode()
+    done = coverage_step(tmp_path, committed, combined, branch, branches)
     assert (done.returncode == 0) is passes, done.stderr
     # Unrounded, or 79.996 shows as 80.00 beside "below 80 %".
     # With no branches measured, the step stops before it prints.
     line = f"combined coverage {combined} %, branch coverage {branch} %"
     assert done.stdout.count(line) == min(branches, 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize(
+    "committed",
+    [b"", b"thresholds = 1\n", b"[thresholds]\rcoverage = 80\r", b"\xff"],
+)
+def test_the_coverage_step_names_an_unreadable_threshold(tmp_path: Path, committed: bytes) -> None:
+    done = coverage_step(tmp_path, committed, 100, 100, 10)
+    assert done.returncode != 0
+    assert done.stderr.strip() == (  # quality-ok: the log line #544
+        "::error::ci/gates.toml has no readable coverage threshold"
+    )
 
 
 @pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
