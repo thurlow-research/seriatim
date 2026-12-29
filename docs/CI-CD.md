@@ -8,7 +8,7 @@ wrong. Proposed changes are in draft
 ## Flow
 
 ```
-pull request ──> ci, security, secret-scan, private-terms, ci-change-gate ──> merge to main
+pull request ──> ci, security, secret-scan, private-terms ──> merge to main
 main ──> ci, security, secret-scan, private-terms again
 tag vX.Y.Z[-rc.N] ──> release: build ──> maintainer approval ──> publish
 branch ──> promotion pull request ──> ppe           (to test a branch before it merges)
@@ -31,20 +31,17 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `security` | pull requests, pushes to `main`, Mondays | `ignore-lint`, `bandit`, `pip-audit` (three systems), `trivy` | `security` |
 | `secret-scan` | every push, pull requests, Mondays | `gitleaks`, full history | `gitleaks` |
 | `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
-| `ci-change-gate` | pull requests into `main` (from `main`'s copy) | fails a change to `.github/` or `tools/ci/` | `ci-change-gate` |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
 | `record-capacity` | pull requests that touch the recording scripts, the node package, lock, manifests or this workflow; manual | runs the scripts on three systems | no |
 | `ppe-mirror` | pushes to `main` that change `ppe/upstream/compose.yaml`, `tools/ci/ppe_mirror.py` or this workflow; manual, dispatched from `main` | copies images to GHCR | no |
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
 
-A pull request that changes the CI definition fails `ci-change-gate` by design. The
-[`main` ruleset](https://github.com/thurlow-research/seriatim/rules/27341402) requires that
-check and names no reviewers by path, so **today** such a pull request merges only by a ruleset
-bypass, after the maintainer's review (SPEC §7.9). That is a current block, not the policy: by
-the maintainer's ruling of 2026-12-24, where their approval is needed they are a required
-reviewer, and a bypass is for emergencies only. The transition is proposed in draft
-[#514](https://github.com/thurlow-research/seriatim/pull/514).
+A pull request that changes `.github/` or `tools/ci/` needs an approval from the
+`seriatim-maintainers` team. The
+[`main` ruleset](https://github.com/thurlow-research/seriatim/rules/27341402) requires it
+(SPEC §7.9). The ruleset does not check the order of reviews, so the maintainer approves such a
+pull request only after the overseer has reviewed its latest commit.
 
 ### The `ci` jobs
 
@@ -68,7 +65,8 @@ reviewer, and a bypass is for emergencies only. The transition is proposed in dr
 | `ci` | fails unless every job it needs passed; on a push to `main`, `pr-size`, `test-quality` and `test-quality-types` may be skipped | no |
 
 "No" still means the job may run a script from `tools/ci/`, which a pull request can change.
-`ci-change-gate` is what stops such a change from reaching `main` unreviewed.
+The team rule on `.github/` and `tools/ci/` is what stops such a change from reaching `main`
+unreviewed.
 
 `test-linux` runs the suite once and then checks coverage in a step of its own, so a low number
 shows as that step failing, not as a test.
