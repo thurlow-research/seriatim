@@ -22,7 +22,6 @@
  "seriatim_node.host.xǁRealHostǁ_read_ps__mutmut_11": "equivalent: headers=None and headers={} give a client the same headers",
  "seriatim_node.app.x_new_client__mutmut_16": "equivalent: without headers={} the client has the same default headers",
  "seriatim_node.proxy.x_body_stream__mutmut_19": "equivalent: a missing body is now None instead of empty bytes, and the chunk is only yielded when true",
- "seriatim_node.app.xǁ_Dispatcherǁ_status__mutmut_3": "equivalent: the assert differs only when a private method is called before the lifespan has run",
  "seriatim_node.host.xǁRealHostǁ__init____mutmut_9": "equivalent: _busy is only read in a truth test",
  "seriatim_node.app.xǁ_Dispatcherǁ_switch__mutmut_251": "equivalent: the argument removed, level=\"INFO\", is the default of emit"
 }
