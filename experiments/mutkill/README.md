@@ -335,3 +335,18 @@ runs" and changes none of it). `sandbox.py` holds it:
 - **In CI:** the tests that start a real sandbox skip on a host without `bwrap` and such a cgroup.
   CI gives them both with `tools/ci/in_own_cgroup.sh`, on Linux only, and there they must run.
   They are also run under `systemd-run` on the experiment's host before the first model call.
+
+**2026-12-29: how the bindings are watched, before any model call** (it fills in "Bindings while the
+test runs"). `bindings.py` holds it:
+
+- **The module's own writes:** a change is the module's own only if some thread has just run a
+  `global` store or delete of that name, in code compiled with the module's body. This is narrower
+  than "the module's own code ran last": a write the module makes another way (through `globals()`,
+  say) is rejected, as is a native function a test hands the module to call. None of the sampled
+  modules writes its globals another way.
+- **Functions:** a name bound to a function, class or module when the import ends is not protected.
+  A callable object of another kind (a `functools.partial`, say) is.
+- **The word to the harness:** the recorder sends `rebound` for each name, and then `bindings`,
+  which says whether the watching lasted to the end. A run with such a name is `rebound`, not a
+  kill, and uses the attempt. A run without that last word, or one whose module was imported before
+  the watching began, is `unobserved`. A second import after a failed one counts as a second import.
