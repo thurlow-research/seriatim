@@ -5,6 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 
 import pytest
 
@@ -83,7 +84,7 @@ def test_a_malformed_review_is_still_refused(tmp_path: Path, entry: object) -> N
         thresholds.ThresholdError,
         match="unexpected review",  # quality-ok: the refusal #544
     ):
-        run(tmp_path, 85, [entry])
+        run(tmp_path, 85, [cast("dict[str, object]", entry)])
 
 
 def test_an_invalid_values_key_is_not_echoed(tmp_path: Path) -> None:

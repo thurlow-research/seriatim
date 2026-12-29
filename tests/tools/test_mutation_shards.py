@@ -456,7 +456,8 @@ def test_merge_sums_the_shards_per_package(two_shards):
     plan, pf, frags = two_shards
     put(frags, 0, fragment(plan, 0))
     s1 = {
-        p: counts(killed=len(ns) - 1, survived=1, total=len(ns))
+        p: dict.fromkeys(mutation.EXPECTED_KEYS, 0)
+        | {"killed": len(ns) - 1, "survived": 1, "total": len(ns)}
         for p, ns in plan["shards"][1].items()
     }
     put(frags, 1, fragment(plan, 1, s1))
@@ -629,12 +630,18 @@ def test_main_merge(two_shards, monkeypatch, capsys):
 # One mutant of each package survives: node scores 4/5 and gateway 2/3, 66.7 %.
 @pytest.mark.parametrize(("committed", "code"), [(66, 0), (67, 1)])
 def test_main_merge_scores_against_the_refs_minimum(
-    two_shards, tmp_path, monkeypatch, capsys, committed, code
-):
+    two_shards: tuple[dict, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    committed: int,
+    code: int,
+) -> None:
     plan, pf, frags = two_shards
     put(frags, 0, fragment(plan, 0))
     s1 = {
-        p: counts(killed=len(ns) - 1, survived=1, total=len(ns))
+        p: dict.fromkeys(mutation.EXPECTED_KEYS, 0)
+        | {"killed": len(ns) - 1, "survived": 1, "total": len(ns)}
         for p, ns in plan["shards"][1].items()
     }
     put(frags, 1, fragment(plan, 1, s1))
