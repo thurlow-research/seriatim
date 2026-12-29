@@ -265,3 +265,22 @@ change, and records its commit. The run is made in a disposable clone of that co
 local files can't change the pool, and the output appears only when it is complete. A survivor is a mutant that the tool itself reports as `survived`: one that timed out or
 crashed is not in the pool. The run is refused if a mutant never ran or a survivor has no diff.
 Its record also holds each module's mutant count and how many ended with each exit code.
+
+**2026-12-29: the survivor run and the draw, before any model call** (they record how "Sample" was
+carried out and change none of it).
+
+- **Run:** `collect_run.json` holds the record `collect.py` wrote: 453 survivors at the commit it
+  names.
+- **Hung mutants:** the mutation tool limits a mutant's processor time, not its wall-clock time, so
+  a mutant that waits forever never ends. Four of `exposure`'s had run over 20 minutes using no
+  processor time; the run could not finish, and they were ended by hand with `SIGXCPU`, the signal
+  the tool's own limit sends. The tool counts them as timed out, so they are not in the pool. They
+  are four of the 11 mutants with exit code -24.
+- **Draw:** `sample.json` holds the 60 sampled mutants, in the seeded order, and those set aside.
+  `set_aside.json` is the hand-judged input.
+- **Who judged:** the set-aside reasons were written by the model that builds Seriatim (a Claude
+  model), not by a person. Sonnet is one of the arms, so a person should check the reasons before
+  the first model call.
+- **What counted as equivalent:** the program does nothing different. A value only a test reaching
+  into private state could see, which every reader treats alike, does not count, and neither does
+  how a library was called when it then behaves the same. A mutant in doubt stays in the sample.
