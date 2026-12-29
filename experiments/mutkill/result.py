@@ -5,7 +5,7 @@ The supervisor gives ``classify`` what it saw of the test's process (``Observed`
 ``recorder.py`` sent.  A run is one of, the first that applies:
 
 * ``infra``, ``timeout``, ``crash``: what the supervisor saw, whatever was sent;
-* ``unobserved``: messages missing, repeated, out of order or at odds with the exit status;
+* ``unobserved``: messages dropped, missing, repeated, out of order or at odds with the exit status;
 * ``test_error``, ``pytest_error``, ``no_tests``;
 * ``failed``: a test fails in its call phase;
 * ``passed``: every test passes;
@@ -32,6 +32,7 @@ class Observed:
     infra: bool = False
     timed_out: bool = False
     hit_limit: bool = False  # the memory or the process limit
+    lost: bool = False  # some of what the run sent was dropped
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,7 @@ def classify(seen: Observed, sent: bytes) -> Run:
         return Run("timeout")
     if seen.hit_limit or not 0 <= seen.exit_status <= 5:
         return Run("crash")
-    report = _read(sent, seen.exit_status)
+    report = None if seen.lost else _read(sent, seen.exit_status)
     if report is None:
         return Run("unobserved")
     return _outcome(report, seen.exit_status)

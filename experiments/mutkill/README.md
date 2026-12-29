@@ -310,3 +310,28 @@ Neither is a kill, and either uses the attempt. Also:
   test asks for while it runs, in the call phase, so their errors are failures there.
 - The test that fails on the mutant must also run, and pass, in all 3 runs on the original: a test
   that only the mutated code defines, or names, is not a kill.
+
+**2026-12-29: how the sandbox is built, before any model call** (it fills in "Where a generated test
+runs" and changes none of it). `sandbox.py` holds it:
+
+- **Sandbox:** `bwrap`, Linux only. Of the host's files it shows `/usr`, the interpreter with its
+  standard library and packages, and what the harness mounts, all read-only. Nothing else in the
+  interpreter's prefix is shown, since a prefix may be shared and hold private files; an
+  interpreter that needs more does not start. The scratch directory is held in memory.
+- **Limits:** each run has its own cgroup, with 2 GiB of memory and no swap (the scratch directory
+  counts towards it) and 256 processes and threads. The supervisor reads the cgroup's own counters
+  to see that a limit was hit. It needs a delegated cgroup to itself
+  (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one, or without a
+  trial sandbox that starts.
+- **Keys:** a run can use none of the kernel's keys: a seccomp filter refuses the three key calls,
+  and calls made another way. Each run also starts with a new, empty session keyring. The harness
+  runs nothing if a key call in its trial run is not refused.
+- **Lost or stuck:** a run that sends more than 8 MiB of messages is `unobserved`. A run that has
+  not ended 10 seconds after it was killed is `infra`, and if its cgroup cannot be removed the
+  harness stops. A command that cannot be started is `infra`.
+- **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
+  `bwrap` itself, with no limit hit, came from outside the run and is `infra`, and so is a memory
+  kill while the run was within its own limit.
+- **In CI:** the tests that start a real sandbox skip on a host without `bwrap` and such a cgroup.
+  CI gives them both with `tools/ci/in_own_cgroup.sh`, on Linux only, and there they must run.
+  They are also run under `systemd-run` on the experiment's host before the first model call.
