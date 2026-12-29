@@ -1,0 +1,108 @@
+"""The thresholds in ci/gates.toml and the check that guards them (SPEC §7.9)."""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+ROOT = Path(__file__).parents[2]
+HEAD = "a" * 40
+ENVIRON = {
+    "GITHUB_REPOSITORY": "o/r",
+    "ENGSYS_HEAD_SHA": HEAD,
+    "ENGSYS_PULL_NUMBER": "7",
+    "ENGSYS_THRESHOLD_APPROVERS": "Maintainer",
+}
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"tools/ci/{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+thresholds = load("thresholds")
+mutation = load("mutation")
+
+
+def gates(path: Path, coverage: int = 80, mutation_score: int = 75) -> Path:
+    path.write_text(f"[thresholds]\ncoverage = {coverage}\nmutation = {mutation_score}\n")
+    return path
+
+
+def review(state: str, login: str = "maintainer", commit: str = HEAD) -> dict[str, object]:
+    return {"user": {"login": login}, "state": state, "commit_id": commit}
+
+
+def run(tmp_path: Path, coverage: int, reviews: list[dict[str, object]]) -> int:
+    trusted = gates(tmp_path / "trusted.toml")
+    subject = gates(tmp_path / "subject.toml", coverage=coverage)
+    base = gates(tmp_path / "base.toml")
+    result: int = thresholds.check(trusted, subject, ENVIRON, lambda *_: reviews, base=base)
+    return result
+
+
+@pytest.mark.parametrize("coverage", [80, 90])
+def test_a_kept_or_raised_threshold_needs_no_approval(tmp_path: Path, coverage: int) -> None:
+    assert run(tmp_path, coverage, []) == 0
+
+
+@pytest.mark.parametrize(
+    ("reviews", "result"),
+    [
+        ([], 1),
+        ([review("APPROVED")], 0),
+        ([review("APPROVED", commit="b" * 40)], 1),
+        ([review("APPROVED", login="someone")], 1),
+        ([review("APPROVED"), review("DISMISSED")], 1),
+    ],
+)
+def test_a_lowered_threshold_needs_the_maintainers_approval_of_the_head(
+    tmp_path: Path, reviews: list[dict[str, object]], result: int
+) -> None:
+    assert run(tmp_path, 79, reviews) == result
+
+
+def test_a_removed_file_counts_as_lowered(tmp_path: Path) -> None:
+    trusted = gates(tmp_path / "trusted.toml")
+    found = thresholds.check(
+        trusted, tmp_path / "absent.toml", ENVIRON, lambda *_: [], base=trusted
+    )
+    assert found == 1
+
+
+def test_the_extracted_copy_is_the_commits_own(tmp_path: Path) -> None:
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (tmp_path / "ci").mkdir()
+    gates(tmp_path / "ci/gates.toml", coverage=81)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "gates"], check=True)
+    commit = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    gates(tmp_path / "ci/gates.toml", coverage=1)  # the worktree is not what is read
+    output = tmp_path / "out.toml"
+    assert thresholds.extract_base(tmp_path / ".git", commit, output)
+    assert thresholds.thresholds(output) == {"coverage": 81, "mutation": 75}
+
+
+def test_the_repositorys_own_file_is_valid_for_both_readers() -> None:
+    found = thresholds.thresholds(ROOT / "ci/gates.toml")
+    assert found is not None and set(found) == {"coverage", "mutation"}
+    assert mutation.minimum_score() == found["mutation"]
+
+
+@pytest.mark.parametrize("text", ["", "[thresholds]\nmutation = 0\n", "[thresholds]\n"])
+def test_the_mutation_gate_refuses_an_unusable_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    path = tmp_path / "gates.toml"
+    path.write_text(text)
+    monkeypatch.setattr(mutation, "GATES", path)
+    with pytest.raises(mutation.GateError):
+        mutation.minimum_score()

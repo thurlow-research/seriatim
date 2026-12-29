@@ -32,7 +32,7 @@ For each package directory (node/, and gateway/ from S7) that has changed Python
 sets `[tool.mutmut] only_mutate` in that package's pyproject.toml to those files, runs
 `mutmut run` and `mutmut export-cicd-stats` there, and scores the export:
 
-    score = (killed + timeout) / (total - skipped)        must be >= 75 %
+    score = (killed + timeout) / (total - skipped)    at least `mutation` in ci/gates.toml
 
 Per-mutant timeouts count as killed (ruled). Survivors, mutants with no covering test,
 suspicious mutants and segfaults count against the score. A missing, malformed or
@@ -67,7 +67,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-THRESHOLD = 0.75
+GATES = Path(__file__).resolve().parents[2] / "ci" / "gates.toml"
 # The shard count is a fixed cost model, never read from env, labels or config: one shard per
 # MUTANTS_PER_SHARD mutants (below that a shard's fixed cost, setup and mutmut's own test-stats
 # run, dominates), at most SHARDS_MAX.
@@ -110,6 +110,17 @@ MUTANT_SUFFIX_RE = re.compile(r"__mutmut_[0-9]+$")
 
 class GateError(Exception):
     """The gate fails; the message says why."""
+
+
+def minimum_score() -> int:
+    """The lowest passing mutation score, in whole percent, from ci/gates.toml (REQ-61)."""
+    try:
+        value = tomllib.loads(GATES.read_text(encoding="utf-8"))["thresholds"]["mutation"]
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as error:
+        raise GateError("ci/gates.toml has no readable mutation threshold") from error
+    if type(value) is not int or not 1 <= value <= 100:
+        raise GateError("the mutation threshold must be a whole percentage from 1 to 100")
+    return value
 
 
 def score(stats: object) -> tuple[float, int]:
@@ -1488,16 +1499,22 @@ def main(argv: list[str] | None = None) -> int:
     except GateError as e:
         print(f"::error::mutation gate: {e}")
         return 1
+    try:
+        minimum = minimum_score()
+    except GateError as e:
+        print(f"::error::mutation gate: {e}")
+        return 1
+    threshold = minimum / 100
     ok = True
     for name, (value, scored) in results.items():
         if scored == 0:
             print(f"::notice::{name}: no mutants to score (none in scope, or every one skipped)")
             continue
-        verdict = "ok" if value >= THRESHOLD else "below 75 %"
+        verdict = "ok" if value >= threshold else f"below {minimum} %"
         print(f"{name}: mutation score {value:.1%} of {scored} mutants ({verdict})")
-        ok = ok and value >= THRESHOLD
+        ok = ok and value >= threshold
     if not ok:
-        print("::error::mutation score below 75 % (SPEC REQ-61)")
+        print(f"::error::mutation score below {minimum} % (SPEC REQ-61)")
     return 0 if ok else 1
 
 

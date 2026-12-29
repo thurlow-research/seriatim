@@ -1,0 +1,5 @@
+# Quality gate minimums, in whole percent (SPEC REQ-60, REQ-61). `Threshold changes` fails a
+# pull request that lowers or removes one until a maintainer approves its current head.
+[thresholds]
+coverage = 80
+mutation = 75

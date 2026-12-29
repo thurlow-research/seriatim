@@ -44,7 +44,9 @@ ROUTED = [
     if path.name not in ELSEWHERE
     for job in jobs(path.name)
     # The ppe is hosted: no run of it has passed on a VM. `test` is Windows and macOS only.
-    if (path.name, job) not in {("ci.yml", "ppe"), ("ci.yml", "test")}
+    # `thresholds` helps decide a merge and holds a token: hosted by design.
+    if (path.name, job)
+    not in {("ci.yml", "ppe"), ("ci.yml", "test"), ("data-checks.yml", "thresholds")}
 ]
 
 

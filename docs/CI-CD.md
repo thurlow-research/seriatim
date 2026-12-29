@@ -31,6 +31,7 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `security` | pull requests, pushes to `main`, Mondays | `ignore-lint`, `bandit`, `pip-audit` (three systems), `trivy` | `security` |
 | `secret-scan` | every push, pull requests, Mondays | `gitleaks`, full history | `gitleaks` |
 | `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
+| `PR file checks` | pull requests into `main` (from `main`'s copy) | `Threshold changes`, below | not yet |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
 | `record-capacity` | pull requests that touch the recording scripts, the node package, lock, manifests or this workflow; manual | runs the scripts on three systems | no |
 | `ppe-mirror` | pushes to `main` that change `ppe/upstream/compose.yaml`, `tools/ci/ppe_mirror.py` or this workflow; manual, dispatched from `main` | copies images to GHCR | no |
@@ -43,19 +44,26 @@ A pull request that changes `.github/` or `tools/ci/` needs an approval from the
 (SPEC §7.9). The ruleset does not check the order of reviews, so the maintainer approves such a
 pull request only after the overseer has reviewed its latest commit.
 
+### Thresholds
+
+The minimum coverage and mutation score are in [`ci/gates.toml`](../ci/gates.toml). `Threshold
+changes` fails a pull request that lowers or removes one until a login listed in the repository
+variable `ENGSYS_THRESHOLD_APPROVERS` approves its current head; then re-run the job. It is not a
+required check yet, so it shows red without blocking a merge.
+
 ### The `ci` jobs
 
 | Job | What it does | Runs the product or its tests? |
 | --- | --- | --- |
 | `lint` | ruff, format check, hash-pinned package build | no |
 | `typecheck` | `mypy --strict` | no |
-| `test-linux` | the unit and component suites on Linux, then 80 % combined and 80 % branch coverage | yes |
+| `test-linux` | the unit and component suites on Linux, then combined and branch coverage at or above the [threshold](#thresholds) | yes |
 | `test` | the same suites on Windows and macOS | yes |
 | `ppe` | behaviour tests against real micro-models in Docker Compose, then, on a pull request, three runs of each changed behaviour test | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
 | `mutation-shard` | runs the tests against each shard's mutants | yes |
-| `mutation` | merges the shard counts; fails below 75 % | no |
+| `mutation` | merges the shard counts; fails below the [threshold](#thresholds) | no |
 | `mutation-report` | lists surviving mutants; never fails the run | no |
 | `contract-lint` | validates the API contract | no |
 | `ip-literals` | refuses disallowed IP addresses | no |
