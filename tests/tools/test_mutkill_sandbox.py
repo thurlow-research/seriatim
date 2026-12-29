@@ -53,23 +53,65 @@ def test_the_command_shows_only_usr_and_the_mounts() -> None:
     assert names == ["TMPDIR", "CI"]
 
 
+STDLIB = f"lib/python{sys.version_info.major}.{sys.version_info.minor}"
+
+
 def test_a_linked_interpreter_is_mounted_under_both_names(tmp_path: Path) -> None:
-    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / STDLIB).mkdir(parents=True)
     (tmp_path / "link").symlink_to("real")
     mounts = sandbox.interpreter_mounts([str(tmp_path / "link"), "/usr/local"])
     real = (tmp_path / "real").resolve()
-    assert mounts == [(real, str(tmp_path / "link")), (real, str(real))]
+    assert mounts == [
+        (real / STDLIB, str(tmp_path / "link" / STDLIB)),
+        (real / STDLIB, str(real / STDLIB)),
+    ]
+
+
+def shared_prefix(root: Path) -> Path:
+    """A prefix laid out as ``~/.local`` is: an interpreter beside someone's own files."""
+    for name in (STDLIB, "bin", "share/keyrings", "lib/other"):
+        (root / name).mkdir(parents=True)
+    for name in ("pyvenv.cfg", "bin/python3", "bin/python-secrets", "share/keyrings/private",
+                 "lib/other/private", "private"):  # fmt: skip
+        (root / name).write_text("", encoding="utf-8")
+    (root / "bin/python").symlink_to("python3")
+    return root.resolve()
+
+
+def test_only_the_runtime_is_mounted_from_a_shared_prefix(tmp_path: Path) -> None:
+    prefix = shared_prefix(tmp_path / "local")
+    mounts = sandbox.interpreter_mounts([str(prefix)])
+    shown = sorted(str(Path(target).relative_to(prefix)) for _, target in mounts)
+    assert shown == ["bin/python", "bin/python3", STDLIB, "pyvenv.cfg"]
+    command = sandbox.bwrap_command(mounts, {}, 1000)
+    link = command.index(str(prefix / "bin/python"))
+    assert command[link - 2 : link] == ["--symlink", "python3"]
+
+
+def test_a_run_sees_nothing_else_in_a_shared_prefix(cgroups: Any, tmp_path: Path) -> None:
+    prefix = shared_prefix(tmp_path / "local")
+    private = [prefix / "private", prefix / "share/keyrings/private", prefix / "bin/python-secrets"]
+    source = (
+        "import os\n"
+        f"assert os.path.exists({str(prefix / 'bin/python')!r})\n"
+        f"for path in {[str(path) for path in private]!r}:\n"
+        "    assert not os.path.exists(path), path\n"
+    )
+    seen = python(cgroups, source, mounts=sandbox.interpreter_mounts([str(prefix)]))
+    assert seen.exit_status == 0, seen.output
 
 
 def test_a_link_through_another_directory_does_not_mount_it(tmp_path: Path) -> None:
     for name in ("python/bin", "local/bin", "venv/bin"):
         (tmp_path / name).mkdir(parents=True)
     (tmp_path / "python/bin/python").write_text("", encoding="utf-8")
+    (tmp_path / "venv/pyvenv.cfg").write_text("", encoding="utf-8")
     (tmp_path / "local/bin/python").symlink_to(tmp_path / "python/bin/python")
     (tmp_path / "venv/bin/python").symlink_to(tmp_path / "local/bin/python")
     prefixes = [str(tmp_path / "venv"), str(tmp_path / "python")]
     mounts = sandbox.interpreter_mounts(prefixes, str(tmp_path / "venv/bin/python"))
-    assert [Path(target).name for _, target in mounts] == ["python", "venv"]
+    shown = [str(Path(target).relative_to(tmp_path.resolve())) for _, target in mounts]
+    assert shown == ["python/bin/python", "venv/bin/python", "venv/pyvenv.cfg"]
 
 
 def test_a_prefix_that_holds_the_home_directory_is_refused() -> None:

@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import selectors
 import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -200,8 +202,25 @@ def interpreter_mounts(
         # A link and its target are both mounted, since either may be named.
         for name in (prefix, str(real)):
             if not Path(name).is_relative_to("/usr"):
-                found[name] = real
+                for part in _runtime_files(real):
+                    found[str(Path(name) / part)] = real / part
     return [(source, name) for name, source in sorted(found.items())]
+
+
+def _runtime_files(prefix: Path) -> list[Path]:
+    """What Python runs from in a prefix.  The rest is not mounted: a prefix may be shared, as
+    ``~/.local`` is, and hold private files."""
+    stdlib = Path(sysconfig.get_path("stdlib")).name  # "python3.13"
+    wanted = [Path("pyvenv.cfg")]
+    for lib in {"lib", sys.platlibdir}:
+        wanted += [Path(lib, stdlib), Path(lib, f"{stdlib.replace('.', '')}.zip")]
+        wanted += [path.relative_to(prefix) for path in prefix.glob(f"{lib}/libpython*")]
+    wanted += [
+        path.relative_to(prefix)
+        for path in prefix.glob("bin/python*")
+        if re.fullmatch(r"python(\d+(\.\d+)?t?)?", path.name)
+    ]
+    return [part for part in wanted if (prefix / part).exists()]
 
 
 def _linked_prefixes(executable: str) -> list[str]:
@@ -223,7 +242,11 @@ def bwrap_command(
         command += ["--symlink", f"usr/{name}", f"/{name}"]
     command += ["--proc", "/proc", "--dev", "/dev"]
     for source, target in mounts:
-        command += ["--ro-bind", str(source), target]
+        # A link stays a link: a virtual environment's interpreter finds its libraries through it.
+        if source.is_symlink():
+            command += ["--symlink", str(source.readlink()), target]
+        else:
+            command += ["--ro-bind", str(source), target]
     command += ["--size", str(scratch_bytes), "--tmpfs", SCRATCH]
     command += ["--remount-ro", "/dev", "--remount-ro", "/", "--chdir", SCRATCH]
     for name, value in {"TMPDIR": SCRATCH, **env}.items():

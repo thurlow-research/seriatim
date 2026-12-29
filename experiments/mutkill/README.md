@@ -315,7 +315,9 @@ Neither is a kill, and either uses the attempt. Also:
 runs" and changes none of it). `sandbox.py` holds it:
 
 - **Sandbox:** `bwrap`, Linux only. Of the host's files it shows `/usr`, the interpreter with its
-  packages, and what the harness mounts, all read-only. The scratch directory is held in memory.
+  standard library and packages, and what the harness mounts, all read-only. Nothing else in the
+  interpreter's prefix is shown, since a prefix may be shared and hold private files; an
+  interpreter that needs more does not start. The scratch directory is held in memory.
 - **Limits:** each run has its own cgroup, with 2 GiB of memory and no swap (the scratch directory
   counts towards it) and 256 processes and threads. The supervisor reads the cgroup's own counters
   to see that a limit was hit. It needs a delegated cgroup to itself
