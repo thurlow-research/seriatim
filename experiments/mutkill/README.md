@@ -341,6 +341,13 @@ test runs"). `bindings.py` holds it:
 
 - **The module's code on other names:** code equal to the module's that starts with globals other
   than the module's (its source run again, a function rebuilt over a copy) is rejected too.
+- **The first import:** it is watched as it runs, so a name that other code rebinds before the
+  import ends (a circular import, say) is rejected. A run whose tests pass or fail without the
+  module's import having been watched is `unobserved`.
+- **Threads:** while another thread is running, a change to a name the module has just stored
+  cannot be told from that thread's write, and the run is `unobserved`.
+- **When the watching ends:** at pytest's last cleanup, after every session-finish hook. The
+  names rebound are sent then, not as they happen; a run that never gets there does not count.
 - **What the watching cannot see, left to the reading of accepted files:** `sys.monitoring` is off
   inside its own callbacks, so a signal handler, timer or finalizer that runs there goes unwatched.
   A file that writes to the module under test from one is invalid.
@@ -348,8 +355,9 @@ test runs"). `bindings.py` holds it:
   from the sampled modules' own tests timed under the recorder, and recorded here before the first
   call. An exception raised inside a callback (at the recursion limit, or by a signal handler that
   lands there) leaves the run `unobserved`, as "fails closed" says.
-- **The module's own writes:** a change is the module's own only if some thread has just run a
-  `global` store or delete of that name, in code compiled with the module's body. This is narrower
+- **The module's own writes:** a change is the module's own only if the thread that sees it has
+  just run a `global` store or delete of that name, in code compiled with the module's body (during
+  the import, a store by the body itself too). This is narrower
   than "the module's own code ran last": a write the module makes another way (through `globals()`,
   say) is rejected, as is a native function a test hands the module to call. None of the sampled
   modules writes its globals another way.

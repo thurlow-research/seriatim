@@ -6,7 +6,8 @@ The supervisor gives ``classify`` what it saw of the test's process (``Observed`
 
 * ``infra``, ``timeout``, ``crash``: what the supervisor saw, whatever was sent;
 * ``unobserved``: messages dropped, missing, repeated, out of order or at odds with the exit status,
-  or the module's bindings not watched to the end;
+  or the module's bindings not watched to the end; or tests that ran to a result without the
+  module's import having been watched;
 * ``rebound``: something other than the module under test rebound one of its names;
 * ``test_error``, ``pytest_error``, ``no_tests``;
 * ``failed``: a test fails in its call phase;
@@ -54,6 +55,7 @@ class _Report:
     subtests: frozenset[str] = frozenset()  # subtest outcomes waiting for their phase's report
     fixture_failed: bool = False  # a subtest failed in a fixture phase that never reported
     rebound: bool = False
+    loaded: bool = False  # the module under test was imported, and watched
 
 
 def classify(seen: Observed, sent: bytes) -> Run:
@@ -102,7 +104,7 @@ def _report(messages: list[Any], exit_status: int) -> _Report | None:
     if not body or body[-1]["event"] != "bindings" or not _field(body[-1], "intact", bool):
         return None
     collected: list[str] | None = None
-    report = _Report([], {}, 0)
+    report = _Report([], {}, 0, loaded=_field(body[-1], "loaded", bool))
     for message in body[:-1]:
         event = message["event"]
         if event == "rebound":
@@ -220,6 +222,9 @@ def _outcome(report: _Report, exit_status: int) -> Run:
         return Run("pytest_error")
     if not any(when == "call" for _, when in reports):
         return Run("no_tests")
+    # Only here, so that a run whose import failed still says how.
+    if not report.loaded:
+        return Run("unobserved")
     if exit_status == 1:
         return Run(
             "failed", frozenset(test for (test, _), (o, _) in reports.items() if o == "failed")

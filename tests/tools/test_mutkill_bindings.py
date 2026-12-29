@@ -64,18 +64,20 @@ def fails(fake):
 HEAD = "import importlib, sys\nimport under_test as mod\n\n"
 
 
-def run(tmp_path: Path, source: str, conftest: str = "") -> tuple[str, set[str]]:
+def run(
+    tmp_path: Path, source: str, conftest: str = "", module: str = UNDER_TEST, target: str = ""
+) -> tuple[str, set[str]]:
     """What a run of ``source`` counts as, and the names seen rebound."""
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "other.py").write_text("BLANKS = (' ',)\n", encoding="utf-8")
-    (tmp_path / "under_test.py").write_text(UNDER_TEST, encoding="utf-8")
+    (tmp_path / "under_test.py").write_text(module, encoding="utf-8")
     (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
     (tmp_path / FILE).write_text(source, encoding="utf-8")
     pipe = tmp_path / "pipe"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST", "COV_"))}
     env["PYTHONPATH"] = os.pathsep.join((str(HERE), str(tmp_path)))
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["MUTKILL_MODULE"] = str(tmp_path / "under_test.py")
+    env["MUTKILL_MODULE"] = str(tmp_path / (target or "under_test.py"))
     with pipe.open("wb") as sink:
         env["MUTKILL_PIPE_FD"] = str(sink.fileno())
         command = [sys.executable, "-m", "pytest", "-p", "recorder", "-p", "no:cacheprovider", FILE]
@@ -196,12 +198,89 @@ def test_monitoring_left_off_is_unobserved(tmp_path: Path, lines: tuple[str, ...
         [],
         [{"event": "bindings", "intact": False}],
         [{"event": "bindings", "intact": 1}],
-        [{"event": "bindings", "intact": True}, {"event": "rebound", "name": "LIMIT"}],
+        [{"event": "bindings", "intact": True, "loaded": True}, {"event": "rebound", "name": "L"}],
+        [{"event": "bindings", "intact": True}],
     ],
-    ids=["no word", "not whole", "not a flag", "not the last"],
+    ids=["no word", "not whole", "not a flag", "not the last", "no word on the import"],
 )
 def test_a_run_not_watched_to_the_end_is_unobserved(tail: list[dict[str, Any]]) -> None:
     whole = [{"event": "start"}, *tail, {"event": "finish", "exitstatus": 5}]
     whole.insert(1, {"event": "collected", "nodeids": []})
     sent = b"".join(json.dumps({"seq": n, **m}).encode() + b"\n" for n, m in enumerate(whole))
     assert result.classify(result.Observed(5), sent).kind == "unobserved"
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "helper.touch()",
+        "helper.touch()\nLIMIT = 1",
+        "def build():\n    helper.touch()\n\nbuild()",
+    ],
+    ids=["from a call", "put back before the import ends", "from the module's own function"],
+)
+def test_a_rebinding_during_the_import_is_seen(tmp_path: Path, init: str) -> None:
+    (tmp_path / "helper.py").write_text(
+        "import sys\n\ndef touch():\n    sys.modules['under_test'].LIMIT = 9\n", encoding="utf-8"
+    )
+    module = f"import helper\n\nLIMIT = 1\n{init}\n"
+    assert run(tmp_path, body("mod.LIMIT"), module=module) == ("rebound", {"LIMIT"})
+
+
+def test_the_import_may_bind_a_name_again(tmp_path: Path) -> None:
+    module = (
+        "LIMIT = 1\nLIMIT += 1\n\n"
+        "class Config:\n    LIMIT = 5\n\n"
+        "for LIMIT in (2, 3):\n    pass\n\n"
+        "def grow():\n    global LIMIT\n    LIMIT += 1\n\n"
+        "grow()\n"
+    )
+    assert run(tmp_path, body("assert mod.LIMIT == 4"), module=module) == ("passed", set())
+
+
+@pytest.mark.parametrize("target", ["nothing.py", "other.py"], ids=["no such file", "not it"])
+def test_a_run_that_never_imports_the_module_does_not_pass(tmp_path: Path, target: str) -> None:
+    source = "def test_a():\n    pass\n"
+    assert run(tmp_path, source, target=target) == ("unobserved", set())
+
+
+def test_a_failed_import_still_says_how(tmp_path: Path) -> None:
+    assert run(tmp_path, body("pass"), module="LIMIT = 1\nraise KeyError\n")[0] == "test_error"
+
+
+def test_a_write_beside_another_thread_is_unobserved(tmp_path: Path) -> None:
+    source = body(
+        "import threading",
+        "done = threading.Event()",
+        "t = threading.Thread(target=done.wait)",
+        "t.start()",
+        "mod.bump()",
+        "done.set()",
+        "t.join()",
+    )
+    assert run(tmp_path, source)[0] == "unobserved"
+
+
+def test_rebinding_from_several_threads_is_reported(tmp_path: Path) -> None:
+    source = body(
+        "import threading, warnings",
+        "def work():",
+        "    for i in range(20):",
+        "        mod.LIMIT = i + 2",
+        "        warnings.warn('x')",
+        "ts = [threading.Thread(target=work) for _ in range(4)]",
+        "[t.start() for t in ts]",
+        "[t.join() for t in ts]",
+    )
+    assert run(tmp_path, source) == ("rebound", {"LIMIT"})
+
+
+def test_work_after_session_finish_is_watched(tmp_path: Path) -> None:
+    conftest = (
+        "import pytest, under_test\n\n"
+        "@pytest.hookimpl(wrapper=True)\n"
+        "def pytest_sessionfinish(session):\n"
+        "    yield\n"
+        "    under_test.LIMIT = 9\n"
+    )
+    assert run(tmp_path, body("pass"), conftest=conftest) == ("rebound", {"LIMIT"})

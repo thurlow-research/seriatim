@@ -5,7 +5,9 @@ The protected names are those the imported module binds to anything but a functi
 module, and those a ``global`` statement names.  ``sys.monitoring`` compares the objects they are
 bound to at every instruction, call, return and raise, in every thread.  A change counts as the
 module's own only if some thread has just run a ``global`` store or delete of that name, in the
-module's own code.  Running the module's body again is a rebinding too.
+module's own code.  With other threads running, such a change cannot be told from another's write,
+so the watching is not whole.  The first import is watched as it runs.  Running the module's body
+again is a rebinding too.
 
 It runs in the test's process, so nothing here is proof against the test.
 """
@@ -32,6 +34,7 @@ MISSING = object()
 IMPORTS = frozenset(
     "__name__ __doc__ __package__ __loader__ __spec__ __file__ __cached__ __builtins__".split()
 )
+CODE_TYPES = (types.FunctionType, types.BuiltinFunctionType, type, types.ModuleType)
 EVENTS = sys.monitoring.events
 # C_RETURN and C_RAISE come with CALL, and cannot be asked for alone.
 ASKED = (
@@ -56,23 +59,27 @@ def _codes(code: types.CodeType) -> Iterator[types.CodeType]:
 
 
 class Watcher:
-    """``report`` is told each protected name that something other than the module rebinds."""
+    """``rebound`` holds each protected name that something other than the module rebinds."""
 
-    def __init__(self, path: str, report: Callable[[str], None]) -> None:
+    def __init__(self, path: str) -> None:
         self.path = os.path.realpath(path)
-        self.report = report
+        # Keys only, in the order seen.  Sent after the watching, so no callback takes a send lock.
+        self.rebound: dict[str, None] = {}
+        self.loaded = False  # the import ended, and the names it bound are watched
         self.broken = False
         self.loading: types.CodeType | None = None
         self.seen = False  # the module's body has started
         self.namespace: dict[str, Any] = {}
         self.names: tuple[str, ...] = ()
         self.values: list[Any] = []
+        self.before: dict[str, Any] = {}  # while the body runs: what each name was last bound to
+        self.declared: set[str] = set()  # the names a ``global`` statement names
+        self.replaced: list[tuple[str, Any]] = []  # names another rebound while the body ran
         self.own: dict[int, types.CodeType] = {}  # held, so that no other code gets its id
         self.copies: set[types.CodeType] = set()  # equal code is the module's, wherever compiled
         self.function_names: set[str] = set()  # a cheap test before the code is compared
         self.stores: dict[tuple[int, int], str] = {}  # (code id, offset): the global it writes
         self.last: dict[int, tuple[int, int] | None] = {}  # by thread: its last instruction
-        self.told: set[str] = set()
         self.lock = threading.Lock()
         self.callbacks = self._callbacks()
 
@@ -87,11 +94,15 @@ class Watcher:
 
     def close(self) -> bool:
         """Stop watching; False if the watching was not whole to the end."""
-        self._check()
-        intact = not self.broken and sys.monitoring.get_tool(TOOL) == NAME
-        if sys.monitoring.get_tool(TOOL) is not None:
-            intact = intact and sys.monitoring.get_events(TOOL) == ASKED
+        held = sys.monitoring.get_tool(TOOL) is not None
+        intact = sys.monitoring.get_tool(TOOL) == NAME
+        if held:
+            intact = sys.monitoring.get_events(TOOL) == ASKED and intact
+            # Before the last check, which would otherwise run itself and wait on its own lock.
             sys.monitoring.set_events(TOOL, 0)
+        self._guard(self._check)
+        intact = intact and not self.broken
+        if held:
             for event, callback in self.callbacks.items():
                 intact = sys.monitoring.register_callback(TOOL, event, None) is callback and intact
             sys.monitoring.free_tool_id(TOOL)
@@ -110,13 +121,13 @@ class Watcher:
                 frame = sys._getframe(1)
                 self._guard(lambda: self._code_started(code, frame.f_globals))
             if code.co_name == "<module>":
-                self._guard(lambda: self._body_started(code))
+                module = sys._getframe(1)
+                self._guard(lambda: self._body_started(code, module.f_globals))
 
         def returned(code: types.CodeType, offset: int, value: object) -> None:
             self._event(None)
             if code is self.loading:
-                frame = sys._getframe(1)
-                self._guard(lambda: self._snapshot(code, frame.f_globals))
+                self._guard(self._snapshot)
 
         callbacks: dict[int, Callable[..., None]] = dict.fromkeys(
             (
@@ -152,56 +163,79 @@ class Watcher:
         return map(self.namespace.get, self.names, repeat(MISSING))
 
     def _check(self) -> None:
-        if all(map(is_, self._now(), self.values)):
+        if self.loading is None:
+            if all(map(is_, self._now(), self.values)):
+                return
+            with self.lock:
+                # Read the values before the writes: another thread may store between the two.
+                for index, value in enumerate(list(self._now())):
+                    if value is not self.values[index]:
+                        self.values[index] = value
+                        if self._foreign(self.names[index]):
+                            self.rebound[self.names[index]] = None
+            return
+        before = self.before
+        bound = map(self.namespace.get, before, repeat(MISSING))
+        if len(self.namespace) == len(before) and all(map(is_, bound, before.values())):
             return
         with self.lock:
-            # Read the values before the writes: another thread may store between the two.
-            now = list(self._now())
-            # The names whose ``global`` write some thread has just run, in the module's code.
-            written = {self.stores.get(ran) for ran in list(self.last.values()) if ran}
-            for index, value in enumerate(now):
-                if value is not self.values[index]:
-                    self.values[index] = value
-                    if self.names[index] not in written:
-                        self._tell(self.names[index])
+            before, self.before = self.before, self.namespace.copy()
+            for name, old in before.items():
+                if self.before.get(name, MISSING) is not old and self._foreign(name):
+                    self.replaced.append((name, old))
 
-    def _tell(self, name: str) -> None:
-        if name not in self.told:
-            self.told.add(name)
-            self.report(name)
+    def _foreign(self, name: str) -> bool:
+        """Whether a change to ``name`` is not the module's own; unclear with other threads."""
+        writers = {
+            thread
+            for thread, ran in list(self.last.items())
+            if ran and self.stores.get(ran) == name
+        }
+        if writers and len(sys._current_frames()) > 1:
+            self.broken = True  # any of them may have written the value that is there now
+            return False
+        return threading.get_ident() not in writers
 
     def _code_started(self, code: types.CodeType, namespace: dict[str, Any]) -> None:
         """The module's logic run on a copy of its names is as good as rebinding them."""
         if namespace is not self.namespace and code in self.copies:
-            self._tell(COPY)
+            self.rebound[COPY] = None
 
-    def _body_started(self, code: types.CodeType) -> None:
+    def _body_started(self, code: types.CodeType, namespace: dict[str, Any]) -> None:
         if os.path.realpath(code.co_filename) != self.path:
             return
         if self.seen:
-            self._tell(RELOAD)
-        else:
-            self.seen, self.loading = True, code
-
-    def _snapshot(self, body: types.CodeType, namespace: dict[str, Any]) -> None:
+            self.rebound[RELOAD] = None
+            return
+        self.seen = True
         with open(self.path, "rb") as source:
             tree = ast.parse(source.read())
         globals_ = (node for node in ast.walk(tree) if isinstance(node, ast.Global))
-        declared = {name for node in globals_ for name in node.names}
-        code_types = (types.FunctionType, types.BuiltinFunctionType, type, types.ModuleType)
+        self.declared = {name for node in globals_ for name in node.names}
+        for each in _codes(code):
+            self.own[id(each)] = each
+            self.copies.add(each)
+            self.function_names.add(each.co_name)
+            # The body binds the module's names by name too; a class's body binds its own.
+            writes = ("STORE_GLOBAL", "DELETE_GLOBAL")
+            if each is code:
+                writes += ("STORE_NAME", "DELETE_NAME")
+            for item in dis.get_instructions(each):
+                if item.opname in writes:
+                    self.stores[(id(each), item.offset)] = item.argval
+        self.namespace, self.before = namespace, namespace.copy()
+        self.loading = code
+
+    def _snapshot(self) -> None:
         data = {
             name
-            for name, value in list(namespace.items())
-            if name not in IMPORTS and not isinstance(value, code_types)
+            for name, value in list(self.namespace.items())
+            if name not in IMPORTS and not isinstance(value, CODE_TYPES)
         }
-        for code in _codes(body):
-            self.own[id(code)] = code
-            self.copies.add(code)
-            self.function_names.add(code.co_name)
-            for item in dis.get_instructions(code):
-                if item.opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
-                    self.stores[(id(code), item.offset)] = item.argval
-        names = tuple(sorted(data | declared))
-        self.values = [namespace.get(name, MISSING) for name in names]
-        self.namespace, self.names = namespace, names
-        self.loading = None
+        names = tuple(sorted(data | self.declared))
+        for name, old in self.replaced:
+            if name not in IMPORTS and (name in names or not isinstance(old, CODE_TYPES)):
+                self.rebound[name] = None
+        self.values = [self.namespace.get(name, MISSING) for name in names]
+        self.names = names
+        self.loading, self.loaded = None, True
