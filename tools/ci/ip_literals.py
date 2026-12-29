@@ -352,3 +352,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+# pilot test of the main ruleset; never merged
