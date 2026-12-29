@@ -165,15 +165,15 @@ def failed(*tests: str) -> Any:
 
 
 def test_a_kill_needs_one_test_failing_in_all_runs_and_passing_runs() -> None:
-    ran = result.Run("passed", passed=frozenset({f"{FILE}::a", f"{FILE}::b"}))
+    ran = result.Run("passed", passed=frozenset({f"{FILE}::test_one", f"{FILE}::test_two"}))
     passed = [ran] * 3
-    one = failed(f"{FILE}::a", f"{FILE}::b")
-    assert result.is_kill(FILE, [one, failed(f"{FILE}::a"), one], passed)
-    assert not result.is_kill(FILE, [one, failed(f"{FILE}::c"), one], passed)
+    one = failed(f"{FILE}::test_one", f"{FILE}::test_two")
+    assert result.is_kill(FILE, [one, failed(f"{FILE}::test_one"), one], passed)
+    assert not result.is_kill(FILE, [one, failed(f"{FILE}::test_three"), one], passed)
     assert not result.is_kill(FILE, [failed("test_old.py::a")] * 3, passed)
     assert not result.is_kill(FILE, [one, one, result.Run("timeout")], passed)
     assert not result.is_kill(FILE, [one] * 3, [*passed[:2], result.Run("not_passed")])
     assert not result.is_kill(FILE, [one] * 2, passed)
     assert not result.is_kill(FILE, [one] * 3, passed[:2])
     # A test that the original never ran has not been shown to pass on it.
-    assert not result.is_kill(FILE, [failed(f"{FILE}::c")] * 3, passed)
+    assert not result.is_kill(FILE, [failed(f"{FILE}::test_three")] * 3, passed)
