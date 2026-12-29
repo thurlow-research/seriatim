@@ -23,10 +23,10 @@ WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
     "vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || "
     "github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format("
-    """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
+    """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-26.04'"""
 )
 VM = "${{ " + ROUTE + " }}"
-MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
+MATRIX = "${{ matrix.os == 'ubuntu-26.04' && (" + ROUTE + ") || matrix.os }}"
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
 ELSEWHERE = {"release.yml", "deploy.yml"}
@@ -138,17 +138,17 @@ def test_only_this_repositorys_runs_reach_the_vm_pool(
     context: dict[str, object] = {
         "github": {"repository": "o/r", "event_name": event_name, "event": event},
         "vars": {"ENGSYS_VM_LABEL": "vm"},
-        "matrix": {"os": "ubuntu-latest"},
+        "matrix": {"os": "ubuntu-26.04"},
     }
     chosen = evaluate(jobs(workflow)[name]["runs-on"], context)
-    assert chosen == ({"group": "engsys-vm", "labels": "vm"} if pooled else "ubuntu-latest")
+    assert chosen == ({"group": "engsys-vm", "labels": "vm"} if pooled else "ubuntu-26.04")
     # With the variable unset (empty, to an expression), every run is hosted.
     context["vars"] = {"ENGSYS_VM_LABEL": ""}
-    assert evaluate(jobs(workflow)[name]["runs-on"], context) == "ubuntu-latest"
+    assert evaluate(jobs(workflow)[name]["runs-on"], context) == "ubuntu-26.04"
 
 
 def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
-    assert jobs("ci.yml")["ppe"]["runs-on"] == "ubuntu-latest"
+    assert jobs("ci.yml")["ppe"]["runs-on"] == "ubuntu-26.04"
 
 
 @pytest.mark.parametrize("label", ["vm", 'a "quoted" label', "back\\slash"])
@@ -191,7 +191,15 @@ def test_the_tools_are_installed_only_after_the_index_refreshes(
 
 
 def test_release_jobs_stay_on_github_hosted_runners() -> None:
-    assert {job["runs-on"] for job in jobs("release.yml").values()} == {"ubuntu-latest"}
+    assert {job["runs-on"] for job in jobs("release.yml").values()} == {"ubuntu-26.04"}
+
+
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.y*ml")))
+def test_every_ubuntu_label_is_the_pinned_release(workflow: str) -> None:
+    """SPEC §7.9: hosted Linux jobs stay on the development host's Ubuntu release."""
+    for name, job in jobs(workflow).items():
+        where = [job.get("runs-on"), job.get("strategy", {}).get("matrix")]
+        assert set(re.findall(r"ubuntu-[\w.]+", json.dumps(where))) <= {"ubuntu-26.04"}, name
 
 
 @pytest.mark.parametrize(
