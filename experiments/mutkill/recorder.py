@@ -2,8 +2,8 @@
 "What counts as a result").
 
 It writes one JSON object a line to the pipe whose descriptor ``MUTKILL_PIPE_FD`` holds, as each
-thing happens: ``start``, ``collect_error``, ``collected``, one ``report`` per test phase and
-``finish``.  ``seq`` counts them from 0.  ``result.py`` reads them.
+thing happens: ``start``, ``collect_error``, ``collected``, one ``report`` per test phase, one
+``subtest`` per subtest and ``finish``.  ``seq`` counts them from 0.  ``result.py`` reads them.
 
 It runs in the test's own process, so nothing here is proof against the test (README.md, "Where a
 generated test runs").
@@ -41,8 +41,9 @@ class Recorder:
         self.send("collected", nodeids=[item.nodeid for item in session.items])
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        # A subtest has its test's nodeid and "call" phase, beside the test's own report.
         self.send(
-            "report",
+            "subtest" if isinstance(report, pytest.SubtestReport) else "report",
             nodeid=report.nodeid,
             when=report.when,
             outcome=report.outcome,

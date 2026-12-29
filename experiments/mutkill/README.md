@@ -299,4 +299,10 @@ carried out and change none of it).
 pipe; `result.py` classes the run and says whether the six runs make a kill. Two cases the text
 above doesn't name: a run in which nothing fails but a test is skipped or xfailed is `not_passed`,
 and an exit status the reports don't explain (exit 1 with no failure, say) is `unobserved`.
-Neither is a kill, and either uses the attempt.
+Neither is a kill, and either uses the attempt. Also:
+
+- A test whose subtest fails has failed, and one whose subtest is skipped has not passed.
+- The phase pytest reports decides. It reports `TestCase.setUp` and `tearDown`, and a fixture the
+  test asks for while it runs, in the call phase, so their errors are failures there.
+- The test that fails on the mutant must also run, and pass, in all 3 runs on the original: a test
+  that only the mutated code defines, or names, is not a kill.

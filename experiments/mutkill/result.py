@@ -38,6 +38,7 @@ class Observed:
 class Run:
     kind: str
     failed: frozenset[str] = frozenset()  # the tests that fail in their call phase
+    passed: frozenset[str] = frozenset()  # the tests that pass in a run of kind "passed"
 
 
 @dataclass
@@ -45,6 +46,7 @@ class _Report:
     collected: list[str]
     reports: dict[tuple[str, str], tuple[str, bool]]  # (test, phase): (outcome, xfail)
     collect_errors: int
+    subtests: dict[str, set[str]]  # test: the outcomes of its subtests
 
 
 def classify(seen: Observed, sent: bytes) -> Run:
@@ -80,7 +82,7 @@ def _report(messages: list[Any], exit_status: int) -> _Report | None:
     if last["exitstatus"] != exit_status:
         return None
     collected: list[str] | None = None
-    report = _Report([], {}, 0)
+    report = _Report([], {}, 0, {})
     for message in body:
         event = message["event"]
         if event == "collect_error" and collected is None:
@@ -88,6 +90,9 @@ def _report(messages: list[Any], exit_status: int) -> _Report | None:
         elif event == "collected" and collected is None:
             collected = list(message["nodeids"])
             if len(set(collected)) != len(collected):
+                return None
+        elif event == "subtest" and collected is not None:
+            if not _add_subtest(report, message):
                 return None
         elif event == "report" and collected is not None:
             if not _add(report, collected, message):
@@ -112,8 +117,22 @@ def _add(report: _Report, collected: Sequence[str], message: Any) -> bool:
     following = {(): "setup", ("setup",): "call" if set_up else "teardown"}
     following[("setup", "call")] = "teardown"
     in_order = following.get(done) == when
+    if when == "call":
+        # Any failed or skipped subtest decides, whatever the test's own report says.
+        inner = report.subtests.get(nodeid, set())
+        outcome = next((o for o in ("failed", "skipped") if o in inner or o == outcome), outcome)
     report.reports[(nodeid, when)] = (outcome, bool(message["xfail"]))
     return in_order
+
+
+def _add_subtest(report: _Report, message: Any) -> bool:
+    """Add a subtest's report; False unless its test is between setup and its call report."""
+    nodeid, outcome = message["nodeid"], message["outcome"]
+    done = [phase for test, phase in report.reports if test == nodeid]
+    if message["when"] != "call" or done != ["setup"] or outcome not in OUTCOMES:
+        return False
+    report.subtests.setdefault(nodeid, set()).add(outcome)
+    return report.reports[(nodeid, "setup")][0] == "passed"
 
 
 def _failed(report: _Report) -> bool:
@@ -147,14 +166,18 @@ def _outcome(report: _Report, exit_status: int) -> Run:
             "failed", frozenset(test for (test, _), (o, _) in reports.items() if o == "failed")
         )
     every = all(outcome == "passed" and not xfail for outcome, xfail in reports.values())
-    return Run("passed" if every else "not_passed")
+    if not every:
+        return Run("not_passed")
+    return Run("passed", passed=frozenset(test for test, when in reports if when == "call"))
 
 
 def is_kill(test_file: str, mutant: Sequence[Run], original: Sequence[Run]) -> bool:
-    """One test of ``test_file`` fails in all 3 mutant runs, and all 3 original runs pass."""
+    """One test of ``test_file`` fails in all 3 mutant runs and passes in all 3 original runs."""
     if len(mutant) != RUNS or len(original) != RUNS:
         return False
     if any(run.kind != "failed" for run in mutant) or any(run.kind != "passed" for run in original):
         return False
-    every = mutant[0].failed.intersection(*(run.failed for run in mutant[1:]))
+    every = mutant[0].failed.intersection(
+        *(run.failed for run in mutant[1:]), *(run.passed for run in original)
+    )
     return any(test.startswith(f"{test_file}::") for test in every)

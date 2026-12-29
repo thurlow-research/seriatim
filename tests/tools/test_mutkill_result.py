@@ -47,6 +47,12 @@ def pytest_run(tmp_path: Path, source: str) -> tuple[int, bytes]:
 
 FIXTURE = "import pytest\n\n@pytest.fixture\ndef broken():\n    "
 
+SUBTESTS = "import pytest\n\ndef test_a(subtests):\n    with subtests.test():\n        {}\n"
+UNITTEST = (
+    "import unittest\n\nclass TestA(unittest.TestCase):\n    def setUp(self):\n        {}\n\n"
+    "    def test_a(self):\n        with self.subTest():\n            {}\n"
+)
+
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the harness passes the pipe by descriptor")
 @pytest.mark.parametrize(
@@ -70,6 +76,13 @@ FIXTURE = "import pytest\n\n@pytest.fixture\ndef broken():\n    "
         ("import pytest\n\ndef test_a():\n    pytest.exit('stop', returncode=0)\n", "unobserved"),
         ("import os\n\ndef test_a():\n    os._exit(0)\n", "unobserved"),
         ("import os\n\ndef test_a():\n    os._exit(7)\n", "crash"),
+        (SUBTESTS.format("pass"), "passed"),
+        (SUBTESTS.format("assert False"), "failed"),
+        (SUBTESTS.format("pytest.skip()"), "not_passed"),
+        (UNITTEST.format("pass", "self.assertTrue(True)"), "passed"),
+        (UNITTEST.format("pass", "self.assertTrue(False)"), "failed"),
+        # pytest reports TestCase.setUp in the call phase, so it is a failure, not an error.
+        (UNITTEST.format("raise OSError", "pass"), "failed"),
     ],
 )
 def test_real_runs(tmp_path: Path, source: str, kind: str) -> None:
@@ -152,7 +165,8 @@ def failed(*tests: str) -> Any:
 
 
 def test_a_kill_needs_one_test_failing_in_all_runs_and_passing_runs() -> None:
-    passed = [result.Run("passed")] * 3
+    ran = result.Run("passed", passed=frozenset({f"{FILE}::a", f"{FILE}::b"}))
+    passed = [ran] * 3
     one = failed(f"{FILE}::a", f"{FILE}::b")
     assert result.is_kill(FILE, [one, failed(f"{FILE}::a"), one], passed)
     assert not result.is_kill(FILE, [one, failed(f"{FILE}::c"), one], passed)
@@ -161,3 +175,5 @@ def test_a_kill_needs_one_test_failing_in_all_runs_and_passing_runs() -> None:
     assert not result.is_kill(FILE, [one] * 3, [*passed[:2], result.Run("not_passed")])
     assert not result.is_kill(FILE, [one] * 2, passed)
     assert not result.is_kill(FILE, [one] * 3, passed[:2])
+    # A test that the original never ran has not been shown to pass on it.
+    assert not result.is_kill(FILE, [failed(f"{FILE}::c")] * 3, passed)
