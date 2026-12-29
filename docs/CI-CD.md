@@ -90,7 +90,7 @@ A newer push to a pull request cancels its `ci` run. Runs on `main` are never ca
 Linux jobs choose their runner from the repository Actions variable `ENGSYS_VM_LABEL`:
 
 - **set:** a single-use VM in the organization runner group `engsys-vm`, one job per VM;
-- **unset:** a GitHub-hosted `ubuntu-latest`.
+- **unset:** a GitHub-hosted `ubuntu-26.04`.
 
 A pull request from another repository, or with a missing head repository (a pull request event
 with no pull request in its payload included), runs every job on
