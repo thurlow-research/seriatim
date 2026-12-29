@@ -243,4 +243,14 @@ hand-check table and the decision.
 
 ## Amendments
 
-None.
+**2026-12-29: the module list, the seed and the draw, registered before the sample** (they fill in
+"Sample" above and change none of it). `sample.py` holds all three:
+
+- **Modules:** `admin`, `app`, `apple`, `exposure`, `host`, `probe_raw`, `proxy` and `status`. The
+  2026-12-15/16 round ran the mutation tool on `auth`, `capacity`, `capture`, `config`, `gate`,
+  `num_ctx`, `nvidia` and `state`, so those are out, `auth` and `gate` included although none of
+  their survivors was in its 30.
+- **Seed:** 335. Mutants are ordered by the SHA-256 of `<seed>:<name>`, so setting one aside moves
+  no other.
+- **Not killable:** besides equivalent and message-only mutants, one in a branch Linux never takes
+  (`platform-unreachable` in `tools/ci/survivors.py`) is set aside, since the harness runs there.
