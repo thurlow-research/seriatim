@@ -19,9 +19,11 @@ fi
 sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
 
 # Root makes the scope and hands its cgroup to this user, who then runs the command.
-# sudo replaces PATH and HOME, so both are passed on by hand.
+# sudo-rs (Ubuntu 26.04) ignores a bare --preserve-env, so every variable is named.  sudo replaces
+# PATH and HOME all the same, so both are passed on by hand.
+names=$(compgen -e | paste -sd, -)
 # shellcheck disable=SC2016  # the inner shell expands these
-exec sudo --preserve-env systemd-run --scope --quiet --collect -p Delegate=yes -- \
+exec sudo --preserve-env="$names" systemd-run --scope --quiet --collect -p Delegate=yes -- \
   sh -c 'group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
     chown -R "$SUDO_UID:$SUDO_GID" "$group"
     path=$1 home=$2
