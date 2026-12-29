@@ -1,14 +1,16 @@
 """Tests for the mutkill experiment's sandbox (#335; experiments/mutkill).
 
 The runs in a real sandbox need bwrap and a cgroup the test run has to itself, so they skip without
-them.  To run them:
+them.  CI gives them both (tools/ci/in_own_cgroup.sh).  To run them by hand:
 
     systemd-run --user --scope -p Delegate=yes python -m pytest <this file>
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -99,8 +101,23 @@ def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
         sandbox.Cgroups(tmp_path / "absent")
 
 
+def move_bystanders(root: Path) -> None:
+    """Move the other processes of this run's cgroup aside: a supervisor must be alone in its own."""
+    aside = root / f"bystanders-{os.getpid()}"
+    aside.mkdir()
+    for pid in (root / "cgroup.procs").read_text().split():
+        if int(pid) != os.getpid():
+            with contextlib.suppress(ProcessLookupError):  # it ended in the meantime
+                (aside / "cgroup.procs").write_text(pid)
+
+
 @pytest.fixture(scope="module")
 def cgroups() -> Any:
+    # Set by tools/ci/in_own_cgroup.sh.  There the cgroup is this run's to rearrange, and a
+    # sandbox that cannot be built is a failure, not a skip.
+    if os.environ.get("MUTKILL_CI_CGROUP"):
+        move_bystanders(sandbox._own_cgroup())
+        return sandbox.Cgroups()
     if not shutil.which("bwrap"):
         pytest.skip("no bwrap")
     try:

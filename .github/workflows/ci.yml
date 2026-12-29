@@ -154,6 +154,12 @@ jobs:
           if branch < 80:
               sys.exit("::error::node branch coverage below 80 % (SPEC REQ-60)")
           PY
+      # The suite above skips the real-sandbox tests of the mutkill experiment: they need a
+      # cgroup of their own.  Here they run, and a sandbox that cannot be built fails (#335).
+      - name: mutkill sandbox tests
+        run: >-
+          bash tools/ci/in_own_cgroup.sh
+          uv run --frozen pytest tests/tools/test_mutkill_sandbox.py
 
   test:
     strategy:
@@ -729,8 +735,9 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # 15 of the job's 20 minutes, for the script's every subprocess together: checkout and
         # `uv sync` come first, and the budget ends the check with its own message before Actions
-        # cancels the job.
+        # cancels the job.  The wrapper lets changed sandbox tests run rather than skip (#335).
         run: >-
+          bash tools/ci/in_own_cgroup.sh
           uv run --frozen python tools/ci/test_quality_types.py
           --base "$BASE_SHA" --head "$HEAD_SHA" --budget 900
 

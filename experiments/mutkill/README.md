@@ -324,5 +324,6 @@ runs" and changes none of it). `sandbox.py` holds it:
 - **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
   `bwrap` itself, with no limit hit, came from outside the run and is `infra`, and so is a memory
   kill while the run was within its own limit.
-- **Not covered by CI:** the tests that start a real sandbox skip on a host without `bwrap` and such
-  a cgroup. They are run under `systemd-run` before the first model call.
+- **In CI:** the tests that start a real sandbox skip on a host without `bwrap` and such a cgroup.
+  CI gives them both with `tools/ci/in_own_cgroup.sh`, on Linux only, and there they must run.
+  They are also run under `systemd-run` on the experiment's host before the first model call.
