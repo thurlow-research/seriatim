@@ -137,16 +137,14 @@ def source_reader(root: Path, commit: str) -> Callable[[str], str]:
 
 
 def _string_lines(source: str) -> set[int]:
-    """The lines that start inside a string: their leading spaces are the string's own."""
+    """The lines that start in a string's text: their leading spaces are the string's own.
+
+    The code inside an f-string's braces is code, and is dedented like any other line.
+    """
     inside: set[int] = set()
-    opened: list[int] = []
     for token in tokenize.generate_tokens(io.StringIO(source, newline=None).readline):
         kind = tokenize.tok_name[token.type]
-        if kind == "FSTRING_START":
-            opened.append(token.start[0])
-        elif kind == "FSTRING_END":
-            inside.update(range(opened.pop() + 1, token.end[0] + 1))
-        elif kind == "STRING":
+        if kind in ("STRING", "FSTRING_MIDDLE"):
             inside.update(range(token.start[0] + 1, token.end[0] + 1))
     return inside
 
@@ -157,8 +155,10 @@ def _is_outside(line: str, indent: int) -> bool:
     return not rest or (rest.startswith("#") and len(line) - len(rest) <= indent)
 
 
-def function_texts(source: str, name: str, lines_of: Callable[[str], list[str]]) -> list[list[str]]:
-    """The lines mutmut diffs for the mutant ``name``: each definition of its function, alone.
+def function_text(source: str, name: str, lines_of: Callable[[str], list[str]]) -> list[str]:
+    """The lines mutmut diffs for the mutant ``name``: its function, alone.
+
+    A name defined twice is refused: a diff could fit the definition mutmut did not read.
 
     mutmut renders the function by itself (the comments above it included, dedented, stripped),
     so a hunk's line numbers count from the function and not from the file.
@@ -171,31 +171,35 @@ def function_texts(source: str, name: str, lines_of: Callable[[str], list[str]])
         owner, wanted = None, key.removeprefix("x_")
     body = ast.parse(source).body
     if owner is not None:
-        body = [n for c in body if isinstance(c, ast.ClassDef) and c.name == owner for n in c.body]
+        classes = [c for c in body if isinstance(c, ast.ClassDef) and c.name == owner]
+        if len(classes) > 1:
+            raise ValueError(f"{name}: class {owner} is defined more than once")
+        body = [n for c in classes for n in c.body]
+    found = [
+        n
+        for n in body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == wanted
+    ]
+    if len(found) != 1:
+        raise ValueError(f"{name}: the recorded commit defines it {len(found)} times, not once")
+    node = found[0]
     lines = lines_of(source)
     verbatim = _string_lines(source)
-    texts = []
-    for node in body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != wanted:
-            continue
-        first = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
-        while first and _is_outside(lines[first - 1], node.col_offset):
-            first -= 1
-        last = node.end_lineno or node.lineno
-        while last < len(lines):
-            rest = lines[last].lstrip()
-            if rest and not (
-                rest.startswith("#") and len(lines[last]) - len(rest) > node.col_offset
-            ):
-                break
-            last += 1
-        indent = " " * node.col_offset
-        dedented = [
-            line if number in verbatim else line.removeprefix(indent)
-            for number, line in enumerate(lines[first:last], start=first + 1)
-        ]
-        texts.append(lines_of("\n".join(dedented).strip()))
-    return texts
+    first = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
+    while first and _is_outside(lines[first - 1], node.col_offset):
+        first -= 1
+    last = node.end_lineno or node.lineno
+    while last < len(lines):
+        rest = lines[last].lstrip()
+        if rest and not (rest.startswith("#") and len(lines[last]) - len(rest) > node.col_offset):
+            break
+        last += 1
+    indent = " " * node.col_offset
+    dedented = [
+        line if number in verbatim else line.removeprefix(indent)
+        for number, line in enumerate(lines[first:last], start=first + 1)
+    ]
+    return lines_of("\n".join(dedented).strip())
 
 
 def hunks(diff: str, tool: Any) -> list[tuple[int, list[str]]]:
@@ -244,10 +248,12 @@ def fit_checker(read: Callable[[str], str]) -> Callable[[Mutant], None]:
             parsed = hunks(mutant.diff, tool)
         except ValueError as error:
             raise ValueError(f"{mutant.name}: {error}") from error
-        for text in function_texts(source, mutant.name, tool._lines):
-            if all(0 < n and text[n - 1 : n - 1 + len(old)] == old for n, old in parsed):
-                return
-        raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
+        text = function_text(source, mutant.name, tool._lines)
+        # An empty old side slices equal at any offset, so its position is bounded too.
+        if not all(
+            0 < n <= len(text) + 1 and text[n - 1 : n - 1 + len(old)] == old for n, old in parsed
+        ):
+            raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
 
     return check
 

@@ -184,6 +184,9 @@ def test_a_commit_the_repository_does_not_hold_is_refused(tmp_path: Path, commit
         ("x_missing", VALUE),
         ("x_f", ""),
         ("x_f", "@@ -5,2 +5 @@\n-    return n + 1\n"),
+        # insertions past the end of the five-line function
+        ("x_f", "@@ -6,0 +7 @@\n+    n += 1\n"),
+        ("x_f", "@@ -99,0 +100 @@\n+    n += 1\n"),
     ],
 )
 def test_a_diff_from_another_revision_is_refused(tmp_path: Path, function: str, diff: str) -> None:
@@ -202,6 +205,9 @@ def test_a_diff_from_another_revision_is_refused(tmp_path: Path, function: str, 
             "x_f",
             "@@ -5 +5,2 @@\n+    n += 1\n     return n + 1\n",
         ),
+        # insertions before the first line and right after the last
+        ("x_f", "@@ -0,0 +1 @@\n+# new\n"),
+        ("x_f", "@@ -5,0 +6 @@\n+    n += 1\n"),
         # a method, and a line holding a Unicode line separator
         ("xǁCǁh", '@@ -2,2 +2,2 @@\n     a = "\u2028"\n-    return 2\n+    return 3\n'),
     ],
@@ -212,6 +218,24 @@ def test_a_diff_that_fits_its_function_is_accepted(
     root, commit = tree(tmp_path)
     check = sample.fit_checker(sample.source_reader(root, commit))
     assert check(sample.Mutant(f"seriatim_node.proxy.{function}__mutmut_1", diff)) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "source"),
+    [
+        ("x_f", "def f():\n    return 1\n\n\ndef f():\n    return 2\n"),
+        ("xǁCǁh", "class C:\n    def h(self):\n        return 2\n" * 2),
+        (
+            "xǁCǁh",
+            "class C:\n    def h(self):\n        return 1\n\n    def h(self):\n        return 2\n",
+        ),
+    ],
+)
+def test_a_name_defined_twice_is_refused(key: str, source: str) -> None:
+    check = sample.fit_checker({"proxy": source}.__getitem__)
+    diff = "@@ -2 +2 @@\n-    return 2\n+    return 3\n"
+    with pytest.raises(ValueError, match="once"):
+        check(sample.Mutant(f"seriatim_node.proxy.{key}__mutmut_1", diff))
 
 
 @pytest.mark.parametrize("aside", ["{}", '{"seriatim_node.proxy.x_g__mutmut_1": "equivalent"}'])
@@ -228,14 +252,60 @@ def test_a_stale_diff_outside_the_sample_is_refused_too(
     assert not (tmp_path / "out.json").exists()
 
 
+def mutmut_diffs(module: str, source: str, every: int) -> list[Any]:
+    """Every ``every``-th mutant mutmut makes of ``source``, with its diff as mutmut prints it."""
+    from mutmut.mutation.diff_apply import read_mutant_function, read_original_function
+    from mutmut.mutation.file_mutation import mutate_file_contents
+
+    path = f"node/seriatim_node/{module}.py"
+    mutated = mutate_file_contents(path, source)
+    parsed = libcst.parse_module(mutated.code)
+    made = []
+    for key in mutated.mutant_names[::every]:
+        name = f"seriatim_node.{module}.{key}"
+        functions = (read_original_function(parsed, name), read_mutant_function(parsed, name))
+        before, after = (libcst.Module([f]).code.strip().split("\n") for f in functions)
+        diff = "\n".join(unified_diff(before, after, path, path, lineterm=""))  # as mutmut
+        made.append(sample.Mutant(name, diff))
+    return made
+
+
+# A method whose f-string holds both literal lines and code continued inside the braces.
+MULTILINE = (
+    "class C:\n"
+    "    def h(self, value):\n"
+    '        text = f"""literal\n'
+    "  kept {value +\n"
+    "            1} and {\n"
+    "            value - 2\n"
+    "        }\n"
+    '          kept too"""\n'
+    "        return text\n"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="mutmut does not run on Windows")
+def test_mutmuts_diffs_of_a_multiline_fstring_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mutmut.configuration import reset_config
+
+    monkeypatch.chdir(ROOT / "node")  # where mutmut's configuration is
+    reset_config()
+    check = sample.fit_checker({"proxy": MULTILINE}.__getitem__)
+
+    made = mutmut_diffs("proxy", MULTILINE, 1)
+
+    reset_config()
+    assert made
+    for mutant in made:
+        assert check(mutant) is None
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="mutmut does not run on Windows")
 def test_every_diff_mutmut_makes_of_the_sampled_modules_fits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The sampler rebuilds mutmut's per-function text; mutmut's own mutants must all fit it."""
     from mutmut.configuration import reset_config
-    from mutmut.mutation.diff_apply import read_mutant_function, read_original_function
-    from mutmut.mutation.file_mutation import mutate_file_contents
 
     monkeypatch.chdir(ROOT / "node")  # where mutmut's configuration is
     reset_config()
@@ -243,17 +313,9 @@ def test_every_diff_mutmut_makes_of_the_sampled_modules_fits(
     for module in sample.MODULES:
         source = (ROOT / "node" / "seriatim_node" / f"{module}.py").read_text(encoding="utf-8")
         check = sample.fit_checker({module: source}.__getitem__)
-        path = f"node/seriatim_node/{module}.py"
-        mutated = mutate_file_contents(path, source)
-        parsed = libcst.parse_module(mutated.code)
-        for index, key in enumerate(mutated.mutant_names):
-            if index % 25:  # a sample from every module, to keep the test short
-                continue
-            name = f"seriatim_node.{module}.{key}"
-            functions = (read_original_function(parsed, name), read_mutant_function(parsed, name))
-            before, after = (libcst.Module([f]).code.strip().split("\n") for f in functions)
-            diff = "\n".join(unified_diff(before, after, path, path, lineterm=""))  # as mutmut
-            assert check(sample.Mutant(name, diff)) is None
+        # a sample from every module, to keep the test short
+        for mutant in mutmut_diffs(module, source, 25):
+            assert check(mutant) is None
             checked += 1
     reset_config()
     assert checked > 50
