@@ -194,12 +194,12 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
     assert {job["runs-on"] for job in jobs("release.yml").values()} == {"ubuntu-26.04"}
 
 
-@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
-def test_no_job_names_the_moving_linux_label(workflow: str) -> None:
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.y*ml")))
+def test_every_ubuntu_label_is_the_pinned_release(workflow: str) -> None:
     """SPEC §7.9: hosted Linux jobs stay on the development host's Ubuntu release."""
     for name, job in jobs(workflow).items():
         where = [job.get("runs-on"), job.get("strategy", {}).get("matrix")]
-        assert "ubuntu-latest" not in json.dumps(where), name
+        assert set(re.findall(r"ubuntu-[\w.]+", json.dumps(where))) <= {"ubuntu-26.04"}, name
 
 
 @pytest.mark.parametrize(
