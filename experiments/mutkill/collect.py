@@ -2,9 +2,10 @@
 
     collect.py --root <clean checkout> <out-dir>
 
-``<checkout>`` must have no uncommitted change, so that the commit it records is the source the
-mutants are made from.  mutmut runs through the mutation gate's own tools (``tools/ci``), in the
-checkout.  ``<out-dir>`` must be new or empty, and outside the checkout.  It receives:
+``<checkout>`` must have no uncommitted change.  mutmut runs through the mutation gate's own tools
+(``tools/ci``) in a disposable clone of its commit, so ignored local files can't change the
+survivors and the run never writes to the checkout.  ``<out-dir>`` must be new or empty, and
+outside the checkout.  It appears only when it holds the whole of:
 
 * ``survivors/<n>.json``: one ``{"name": ..., "diff": ...}`` per surviving mutant, the input of
   ``sample.py``;
@@ -14,6 +15,7 @@ checkout.  ``<out-dir>`` must be new or empty, and outside the checkout.  It rec
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -76,45 +78,36 @@ def survivor_files(listed: Sequence[dict[str, str]], out: Path) -> None:
         (out / f"{number:05d}.json").write_text(json.dumps(doc) + "\n", encoding="utf-8")
 
 
+def load_gate(tree: Path) -> Any:
+    """The mutation gate of ``tree``: its helpers are then that tree's too."""
+    return _load(tree / "tools" / "ci" / "mutation.py")
+
+
 def collect(
     root: Path,
     out: Path,
     modules: Sequence[str],
-    gate: Any,
+    gate_of: Callable[[Path], Any] = load_gate,
     run: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
-    """Run mutmut over ``modules`` and write the survivors.
+    """Run mutmut over ``modules`` of ``root``'s commit and write the survivors.
 
-    ``gate`` is ``tools/ci/mutation.py`` and ``run`` starts the two child processes.  The working
-    directory must be ``root``: the gate's paths are relative to it.
+    ``gate_of`` gives the mutation gate of a tree and ``run`` starts the two child processes.
     """
+    root, out = root.resolve(), out.resolve()
     commit = clean_commit(root)
-    if out.resolve().is_relative_to(root.resolve()):
+    if out.is_relative_to(root):
         raise ValueError(f"{out} is inside the checkout")
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"{out} is not empty")
-    pdir = Path(PACKAGE)
     files = [f"seriatim_node/{m}.py" for m in modules]
-    pyproject = pdir / "pyproject.toml"
-    original = pyproject.read_bytes()
-    try:
-        pyproject.write_text(
-            gate.set_only_mutate(original.decode("utf-8"), files), encoding="utf-8"
-        )
-        with gate.staged(pdir):
-            command = ["uv", "run", "--frozen", "mutmut", "run"]
-            # As the gate runs it: CI's timing bounds (tests/node/harness.py), and no extra
-            # pytest options from the shell.
-            env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
-            run(command, cwd=pdir, check=True, env={**env, "CI": "true"})
-            codes = exit_codes(pdir, files)
-            listed = _survivors(pdir, files, codes, gate, run)
-    finally:
-        pyproject.write_bytes(original)
-    if clean_commit(root) != commit:
-        raise ValueError("the checkout's commit changed during the run")
-    out.mkdir(parents=True, exist_ok=True)
-    survivor_files(listed, out / "survivors")
+    with tempfile.TemporaryDirectory() as scratch:
+        tree = Path(scratch) / "tree"
+        _git(root, "clone", "--quiet", "--no-checkout", str(root), str(tree))
+        _git(tree, "checkout", "--quiet", "--detach", commit)
+        # The gate's paths are relative to the tree it runs in.
+        with contextlib.chdir(tree):
+            codes, listed = _mutate(files, gate_of(tree), run)
     doc = {
         "commit": commit,
         "modules": {
@@ -126,8 +119,38 @@ def collect(
             for m, f in zip(modules, files, strict=True)
         },
     }
-    (out / "run.json").write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    publish(out, listed, doc)
     return doc
+
+
+def publish(out: Path, listed: Sequence[dict[str, str]], doc: dict[str, Any]) -> None:
+    """Write the export beside ``out`` and move it there whole, so a partial one is never seen."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}.") as beside:
+        export = Path(beside) / "export"
+        export.mkdir()
+        survivor_files(listed, export / "survivors")
+        (export / "run.json").write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        if out.exists():
+            out.rmdir()
+        export.rename(out)
+
+
+def _mutate(
+    files: list[str], gate: Any, run: Callable[..., Any]
+) -> tuple[dict[str, dict[str, int]], list[dict[str, str]]]:
+    pdir = Path(PACKAGE)
+    pyproject = pdir / "pyproject.toml"
+    configured = gate.set_only_mutate(pyproject.read_text(encoding="utf-8"), files)
+    pyproject.write_text(configured, encoding="utf-8")
+    with gate.staged(pdir):
+        command = ["uv", "run", "--frozen", "mutmut", "run"]
+        # As the gate runs it: CI's timing bounds (tests/node/harness.py), and no extra
+        # pytest options from the shell.
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        run(command, cwd=pdir, check=True, env={**env, "CI": "true"})
+        codes = exit_codes(pdir, files)
+        return codes, _survivors(pdir, files, codes, gate, run)
 
 
 def _survivors(
@@ -154,11 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("out", type=Path)
     args = parser.parse_args(argv)
-    root, out = args.root.resolve(), args.out.resolve()
-    gate = _load(root / "tools" / "ci" / "mutation.py")
     modules = _load(Path(__file__).resolve().parent / "sample.py").MODULES
-    os.chdir(root)
-    doc = collect(root, out, modules, gate)
+    doc = collect(args.root, args.out, modules)
     for module, found in doc["modules"].items():
         print(f"{module}: {found['survivors']} survivors of {found['mutants']}")
     return 0
