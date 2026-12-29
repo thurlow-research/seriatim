@@ -271,16 +271,22 @@ carried out and change none of it).
 
 - **Run:** `collect_run.json` holds the record `collect.py` wrote: 453 survivors at the commit it
   names.
-- **Hung mutants:** the mutation tool limits a mutant's processor time, not its wall-clock time, so
-  a mutant that waits forever never ends. Four of `exposure`'s had run over 20 minutes using no
-  processor time; the run could not finish, and they were ended by hand with `SIGXCPU`, the signal
-  the tool's own limit sends. The tool counts them as timed out, so they are not in the pool. They
-  are four of the 11 mutants with exit code -24.
+- **Hung mutants:** four mutants, `exposure.x__list_in_daemon` 1, 12, 13 and 16, had run over 20
+  minutes using no processor time, and the run was waiting on them. They were ended by hand with
+  `SIGXCPU`, the signal the tool's own time limits send. The tool's wall-clock limit is 15 times
+  (the mutant's estimated test time + 1 s); whether it had passed for these four is not known. The
+  tool counts them as timed out, so they are not in the pool. They are four of the 11 mutants with
+  exit code -24.
+- **Message text:** `tools/ci/survivors.py` classes only some changes of wording as message-only,
+  so the sample holds mutants that change nothing but the text of a message. They stay, as
+  registered; the screen's W1 rejects many of the tests that would compare that wording.
 - **Draw:** `sample.json` holds the 60 sampled mutants, in the seeded order, and those set aside.
   `set_aside.json` is the hand-judged input.
 - **Who judged:** the set-aside reasons were written by the model that builds Seriatim (a Claude
   model), not by a person. Sonnet is one of the arms, so a person should check the reasons before
   the first model call.
-- **What counted as equivalent:** the program does nothing different. A value only a test reaching
-  into private state could see, which every reader treats alike, does not count, and neither does
+- **What counted as equivalent:** nothing can tell the two apart through a module-level function (a
+  helper included), a public method or a public attribute. A mutant that such a call or read could
+  detect stays, even if only with a state the program never makes. A difference seen only through a
+  private method or private state, which every reader treats alike, does not count, and neither does
   how a library was called when it then behaves the same. A mutant in doubt stays in the sample.

@@ -55,7 +55,6 @@
   "seriatim_node.probe_raw.x_parse_inventory__mutmut_34",
   "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_71",
   "seriatim_node.app.x__switch_body__mutmut_26",
-  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_status__mutmut_3",
   "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_234",
   "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_22",
   "seriatim_node.admin.x\u01c1AdminSwitch\u01c1start__mutmut_27",
@@ -71,8 +70,9 @@
   "seriatim_node.app.x\u01c1_Dispatcher\u01c1__init____mutmut_11",
   "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_42",
   "seriatim_node.app.x\u01c1_Dispatcher\u01c1_new_sampler__mutmut_36",
-  "seriatim_node.proxy.x_body_stream__mutmut_19",
-  "seriatim_node.proxy.x__error_reply__mutmut_16"
+  "seriatim_node.proxy.x__error_reply__mutmut_16",
+  "seriatim_node.admin.x__unload_error__mutmut_2",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_49"
  ],
  "set_aside": [
   {
@@ -89,7 +89,7 @@
   },
   {
    "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_write__mutmut_12",
-   "reason": "equivalent: written only ever reaches truth tests, so None acts as False"
+   "reason": "equivalent: written reaches only truth tests, directly or as the disk_changed it is stored in, so None acts as False"
   },
   {
    "name": "seriatim_node.host.x\u01c1RealHost\u01c1_read_ps__mutmut_30",
@@ -121,7 +121,7 @@
   },
   {
    "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_write__mutmut_39",
-   "reason": "equivalent: written only ever reaches truth tests, so None acts as False"
+   "reason": "equivalent: written reaches only truth tests, directly or as the disk_changed it is stored in, so None acts as False"
   },
   {
    "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_health__mutmut_70",
@@ -134,6 +134,10 @@
   {
    "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_note_departure__mutmut_8",
    "reason": "equivalent: the extra size-0 entries are only in the stored listing, which is only the larger side of a subset test against listings that hold none"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_status__mutmut_3",
+   "reason": "equivalent: the assert differs only when a private method is called before the lifespan has run"
   },
   {
    "name": "seriatim_node.proxy.x\u01c1Proxy\u01c1_exchange__mutmut_172",
@@ -166,6 +170,18 @@
   {
    "name": "seriatim_node.app.x_new_client__mutmut_16",
    "reason": "equivalent: without headers={} the client has the same default headers"
+  },
+  {
+   "name": "seriatim_node.proxy.x_body_stream__mutmut_19",
+   "reason": "equivalent: a missing body is now None instead of empty bytes, and the chunk is only yielded when true"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1__init____mutmut_9",
+   "reason": "equivalent: _busy is only read in a truth test"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_251",
+   "reason": "equivalent: the argument removed, level=\"INFO\", is the default of emit"
   }
  ]
 }
