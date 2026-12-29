@@ -141,10 +141,12 @@ jobs:
       - name: node, combined and branch coverage (ci/gates.toml)
         run: |
           python3 -I - "$RUNNER_TEMP/coverage-node.json" <<'PY'
-          import json, sys, tomllib
+          import json, os, subprocess, sys, tomllib
           totals = json.load(open(sys.argv[1]))["totals"]
-          with open("ci/gates.toml", "rb") as gates:
-              minimum = tomllib.load(gates)["thresholds"]["coverage"]
+          # The commit's own copy: the tests that just ran could have rewritten the file.
+          blob = ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":ci/gates.toml"]
+          gates = subprocess.check_output(blob).decode("utf-8")
+          minimum = tomllib.loads(gates)["thresholds"]["coverage"]
           if type(minimum) is not int or not 1 <= minimum <= 100:
               sys.exit("::error::ci/gates.toml coverage must be a whole percentage from 1 to 100")
           if totals["num_branches"] == 0:
@@ -586,6 +588,7 @@ jobs:
         run: >-
           python3 -I tools/ci/mutation.py --merge "$RUNNER_TEMP/shards"
           --plan-file "$RUNNER_TEMP/plan/mutation-plan.json" --run "$RUN" --scope "$SCOPE"
+          --gates-ref "$GITHUB_SHA"
 
   # The survivor report (#324), a job of its own that the ci rollup does not need: the
   # `mutation` job above scores without it, so nothing here (a missing artifact, a malformed

@@ -38,7 +38,7 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `release` | tags `v*` | `build`, `publish` | no |
 | `deploy` | pushes to `ppe` or `prod` | `deploy`, on that environment's runner | no |
 
-A pull request that changes `.github/` or `tools/ci/` needs an approval from the
+A pull request that changes `.github/`, `tools/ci/` or `ci/gates.toml` needs an approval from the
 `seriatim-maintainers` team. The
 [`main` ruleset](https://github.com/thurlow-research/seriatim/rules/27341402) requires it
 (SPEC §7.9). The ruleset does not check the order of reviews, so the maintainer approves such a

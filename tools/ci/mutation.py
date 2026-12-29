@@ -112,11 +112,32 @@ class GateError(Exception):
     """The gate fails; the message says why."""
 
 
-def minimum_score() -> int:
-    """The lowest passing mutation score, in whole percent, from ci/gates.toml (REQ-61)."""
+def minimum_score(ref: str | None = None) -> int:
+    """The lowest passing mutation score, in whole percent, from ci/gates.toml (REQ-61).
+
+    With ``ref``, the commit's own copy is read from Git, which is the text the threshold check
+    compares: a checkout filter, or a test that wrote to the file, can't change it.
+    """
     try:
-        value = tomllib.loads(GATES.read_text(encoding="utf-8"))["thresholds"]["mutation"]
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as error:
+        if ref is None:
+            text = GATES.read_text(encoding="utf-8")
+        else:
+            text = subprocess.run(
+                ["git", "-C", str(GATES.parents[1]), "cat-file", "blob", f"{ref}:ci/gates.toml"],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            ).stdout
+        value = tomllib.loads(text)["thresholds"]["mutation"]
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+    ) as error:
         raise GateError("ci/gates.toml has no readable mutation threshold") from error
     if type(value) is not int or not 1 <= value <= 100:
         raise GateError("the mutation threshold must be a whole percentage from 1 to 100")
@@ -1429,6 +1450,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", help="the commit to diff against")
     ap.add_argument("--run", help="this workflow run, as <run id>.<attempt>")
     ap.add_argument("--plan-file", type=Path)
+    ap.add_argument("--gates-ref", help="read ci/gates.toml from this commit (CI)")
     ap.add_argument("--out", type=Path)
     ap.add_argument(
         "--job-end", type=float, help="epoch seconds the report must end by (--shard-report)"
@@ -1500,7 +1522,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"::error::mutation gate: {e}")
         return 1
     try:
-        minimum = minimum_score()
+        minimum = minimum_score(a.gates_ref)
     except GateError as e:
         print(f"::error::mutation gate: {e}")
         return 1

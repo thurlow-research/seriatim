@@ -1,6 +1,7 @@
 """The thresholds in ci/gates.toml and the check that guards them (SPEC §7.9)."""
 
 import importlib.util
+import os
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -75,6 +76,7 @@ def test_a_removed_file_counts_as_lowered(tmp_path: Path) -> None:
     assert found == 1
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the checker runs on Linux")
 def test_the_extracted_copy_is_the_commits_own(tmp_path: Path) -> None:
     git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.com"]
     subprocess.run([*git, "init", "-q"], check=True)

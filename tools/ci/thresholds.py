@@ -1,6 +1,7 @@
 """Fail a pull request that lowers or removes a gate threshold, unless a maintainer approved it.
 
-Copied unchanged, but for this paragraph, from engsys ``ci/thresholds.py``
+Copied from engsys ``ci/thresholds.py``, changed only in this paragraph and in the form of the
+``nosec`` comments,
 (MIT License, Copyright (c) 2026 Teneo Group LLC). Keep it in step with engsys.
 
 It compares ``ci/gates.toml`` in the pull request with the default branch's copy. A
@@ -99,7 +100,7 @@ def git_environment() -> dict[str, str]:
 
 def git_output(git_dir: Path, *args: str) -> bytes:
     try:
-        result = subprocess.run(  # nosec B603 B607 - fixed git arguments, no shell
+        result = subprocess.run(  # nosec B603, B607 # fixed git arguments, no shell
             ("git", "--git-dir", str(git_dir), *args),
             env=git_environment(),
             check=True,
@@ -147,7 +148,7 @@ def github(token: str) -> Fetch:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
+        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310 # fixed https API host
             return json.load(response)
 
     return fetch

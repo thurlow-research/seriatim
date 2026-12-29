@@ -1,6 +1,6 @@
 """Classify the surviving mutants of a mutation run (issue #324).
 
-Report only: nothing here changes the score or the 75 % threshold.  A survivor
+Report only: nothing here changes the score or its threshold.  A survivor
 is exactly one of:
 
 - ``message-only``: the mutant changes one line, a ``raise``, ``.problem(`` or

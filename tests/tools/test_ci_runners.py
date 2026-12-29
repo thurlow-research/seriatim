@@ -249,8 +249,21 @@ def test_the_coverage_step_holds_both_gates(
     assert bash is not None
     # The step runs `python3`; make that this interpreter, however the developer's is installed.
     (tmp_path / "python3").symlink_to(sys.executable)
-    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path)}
-    done = subprocess.run([bash, "-ec", step], env=env, check=False, capture_output=True, text=True)
+    git = shutil.which("git")
+    assert git is not None
+    (tmp_path / "git").symlink_to(git)
+    # A repository of its own: the step reads the minimum from the commit, not the file.
+    repo = tmp_path / "repo"
+    (repo / "ci").mkdir(parents=True)
+    (repo / "ci/gates.toml").write_text("[thresholds]\ncoverage = 80\n", encoding="utf-8")
+    command = [git, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "gates"]):
+        subprocess.run([*command, *arguments], check=True)
+    (repo / "ci/gates.toml").write_text("[thresholds]\ncoverage = 1\n", encoding="utf-8")
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path), "GITHUB_SHA": "HEAD"}
+    done = subprocess.run(
+        [bash, "-ec", step], cwd=repo, env=env, check=False, capture_output=True, text=True
+    )
     assert (done.returncode == 0) is passes, done.stderr
     # Unrounded, or 79.996 shows as 80.00 beside "below 80 %".
     # With no branches measured, the step stops before it prints.
