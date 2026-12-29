@@ -2899,7 +2899,7 @@ before S12. It is temporary.
         creates anything.
 
       So every workflow that can run on a `ppe` promotion pull request is one of `main`'s,
-      which passed code-owner review. A `prod` promotion's tree is a `main` commit's. Where
+      which passed `main`'s review rules. A `prod` promotion's tree is a `main` commit's. Where
       the organisation can require a workflow by rule (an organisation-required workflow),
       that is stronger still, and §7.9 prefers it.
   - **The deploy workflow** (`.github/workflows/deploy.yml`) runs only on `push` to `ppe` or
@@ -2984,7 +2984,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 
 | setting | value | from |
 |---|---|---|
-| Ruleset `main` | pull request with 1 approval and code-owner review; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b and, from #431, `test-quality` and, from #392, `test-quality-types`, pull-request-only subchecks that a push to `main` may skip; the ruleset's contexts are unchanged), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires) and `ci-change-gate` (#469; the workflow of that name, below), each added by the PR that introduces it | now, extended per slice |
+| Ruleset `main` | pull request with 1 approval, which a new push dismisses, and not from the last pusher; an approval from the `seriatim-maintainers` team for a change under `.github/` or `tools/ci/`; no force push, no deletion; required checks, each bound to **GitHub Actions** and named by job: `gitleaks` (workflow `secret-scan`; applied), then `ci` (S0a part 1; applied; it includes `td-test-ids` from part 1b and, from #431, `test-quality` and, from #392, `test-quality-types`, pull-request-only subchecks that a push to `main` may skip; the ruleset's contexts are unchanged), `private-terms` (S0a part 1b; applied after its canary run, #19), `security` (S0a part 2; the roll-up of `security.yml`) and `ppe` (S0b; a job in `ci.yml`, so `ci` already includes it, and also required by its own name, as §8.3 requires), each added by the PR that introduces it | now, extended per slice |
 | Default branch | `main`, and it stays `main`: `pull_request_target` workflows run from it, so changing it would change which `promotion-source` runs. `promotion-source` fails if the event reports another default branch | now |
 | Ruleset `deploy-branches` (targets `ppe`, `prod`; already active) | changes by pull request only, with the code owner's approval after the last push (CODEOWNERS has a catch-all `*` entry for the maintainer, so every promotion needs that approval); stale approvals dismissed; threads resolved; merge commits only; no force push, no deletion; an empty bypass list, so no App, `seriatim-worker` included, can bypass it | interim deploy |
 | Rulesets `deploy-checks-ppe` and `deploy-checks-prod` | require the check `promotion-source`, bound to the **GitHub Actions** app, so no other integration can report it. **"Require branches to be up to date before merging" is on for `ppe` only** (`deploy-checks-ppe`, strict), so a promotion built on an older `ppe` tip can't merge and is rebuilt instead. `deploy-checks-prod` is not strict: every merge adds a merge commit to `prod` that `main` never has, so a strict rule would leave every later `main` → `prod` pull request behind. Where the organisation supports it, also an organisation-required workflow pinned to `promotion-source.yml` on `main`, which no branch workflow can stand in for | interim deploy |
@@ -2992,8 +2992,9 @@ The maintainer applies these settings; each slice's pull request says which rows
 | Environments `ppe`, `prod` | the maintainer as required reviewer; deployment branches limited to `ppe` and `prod` respectively; no secrets | interim deploy |
 | `seriatim-worker` App | `contents: write` and `pull-requests: write`. GitHub can't limit an App to a branch prefix, so its reach is bounded by the rulesets: it can't push `main`, `ppe`, `prod` or a `v*` tag. It is a bypass actor only on `promote-branches`, so that it alone makes promotion branches. It pushes working branches and `promote/ppe-*`, and opens pull requests. Its key never sits in Actions secrets; tokens are minted per use, outside the repository | interim deploy |
 | Fork pull request workflows | "Require approval for all external contributors". It does not cover members of the repository or organisation, so it adds to the runner-group limits and does not replace them | now |
-| CI change gate (#469) | the workflow `ci-change-gate`, run by `pull_request_target` for pull requests into `main`, fails a pull request that changes `.github/` or `tools/ci/`, so a change to the CI definition reaches `main` only after a maintainer has reviewed it and merged it with a bypass. GitHub runs that workflow from `main`, never from the pull request, so the pull request can't edit the workflow or the script; it checks out `main` only, reads the pull request through the REST API with `pull-requests: read`, and runs none of the pull request's code. It makes two checks, either of which fails it: the file list (a path, or the path a file was renamed from, under a protected prefix, case ignored), and the trees (the pull request's test-merge commit must have the event's head commit as its second parent, and its `.github` and `tools/ci` trees must equal its first parent's by SHA, which also catches a merge that undoes a CI change and leaves no file in the list). It fails closed: an API error, an answer of the wrong shape, a list shorter than the event's count or at GitHub's 3000-file cap, a count of 0, and a test-merge commit that is missing, stale or in conflict after six tries all fail it. **Setting** (the maintainer's): `ci-change-gate`, bound to **GitHub Actions**, as a required check on the `main` ruleset (auto-merge waits only on required checks), and a pull-request bypass for the administrator role there. That bypass is the ruleset's, so it lets the administrator merge past any required check, not this one alone; the gate adds a deliberate stop and a visible red check, not a second approval. **Limits:** (a) a same-repository branch can carry its own workflow that reports a passing check named `ci-change-gate` beside the real one, and whether GitHub then counts the real failure is not established (it needs a probe on a throwaway pull request); a check bound to the Actions app does not tell the two apart, so the control that holds is who can push a branch (write access) and the review of a maintainer; (b) it covers the CI definition only: other merged code (tests, the lockfile, the build backend) also runs in CI, under the ordinary review boundary; (c) Dependabot's workflow updates need the bypass too, and a pull request open when the check becomes required has no result until its next event | now |
-| CI runner group (Linux CI) | one organisation runner group, `engsys-vm`, limited to this repository, with public repositories allowed. Its runners are virtual machines that each take one job and are then destroyed, at most 2 at once (other jobs wait in GitHub's queue), with a 360-minute lifetime that includes up to 10 minutes waiting for the job. The job user has passwordless `sudo` and Docker. Outbound traffic is limited to HTTP/HTTPS to public addresses and DNS to the configured resolvers. The Linux jobs of `ci` (but `ppe`), `security`, `secret-scan`, `private-terms`, `ci-change-gate` and `record-capacity` run there, on the events that trigger each workflow: `runs-on` names the group `engsys-vm` and the label in the variable `ENGSYS_VM_LABEL`, so a runner outside the group with that label is never chosen, and is `ubuntu-latest` while the variable is unset, so deleting it returns those jobs to GitHub-hosted runners with no code change. `ppe` stays on `ubuntu-latest` until a run of it passes on a VM, and `promotion-source` and `ppe-mirror` are not moved yet. The image is minimal, so a job installs the other tools it needs when `runner.environment` is `self-hosted`. Windows and macOS jobs and `release.yml` (REQ-68a refuses a self-hosted attestation) stay on GitHub-hosted runners; `deploy.yml` uses the deployment runners below. A fork's own code reaches the machines only after approval (the fork setting above). That setting does not cover `pull_request_target`, which runs `main`'s code without approval: `private-terms` for a pull request into any branch, `ci-change-gate` for one into `main`, and `promotion-source` (on GitHub-hosted runners) for one into `ppe` or `prod`; so an outsider's pull requests can occupy the pool and delay checks | now |
+| Changes to the CI definition | the `main` ruleset requires an approval from the `seriatim-maintainers` team for a pull request that changes `.github/` or `tools/ci/`. GitHub applies the rule, so a pull request can't edit it. It replaces the `ci-change-gate` workflow (#469). **Settings** (the maintainer's): the team, with the Write role; the ruleset's required reviewer for those paths, 1 approval; only the maintainer and the overseer and proxy Apps can dismiss a review; a bypass is for emergencies only. **Limits:** (a) the rule does not check the order of reviews, so the maintainer approves only after the overseer has reviewed the latest commit; (b) it covers the CI definition only: other merged code (tests, the lockfile, the build backend) also runs in CI, under the ordinary review boundary; (c) the overseer's review is not required, so the maintainer's approval alone satisfies the rule and the approval count; (d) the team is the maintainer only, so a pull request that changes these paths and that the maintainer opened or pushed last can't merge without a bypass: the worker's App opens them; (e) Dependabot's workflow updates need the team approval too, and the overseer reviews only the worker's pull requests today; (f) not tested: a merge that undoes a CI change, a rename out of a protected path, and a change list too long for GitHub to return | now |
+| OS release (policy) | Seriatim's OS version is locked to the development host's: CI's Linux machines run the Ubuntu release that host runs, LTS releases only, with updates and point releases applied. They move when the development host moves, not before. **Met on the VM pool:** a job log of 2026-12-23 shows its image on Ubuntu 26.04, the development host's release. **Not yet met on GitHub-hosted runners:** jobs on `ubuntu-latest` (`ppe`, `release.yml`, every routed job while `ENGSYS_VM_LABEL` is unset, and every routed job of another repository's pull request) move whenever GitHub moves that label; pinning them is a separate change | VM pool: now; GitHub-hosted: once pinned |
+| CI runner group (Linux CI) | one organisation runner group, `engsys-vm`, limited to this repository, with public repositories allowed. Its runners are virtual machines that each take one job and are then destroyed, at most 2 at once (other jobs wait in GitHub's queue), with a 360-minute lifetime that includes up to 10 minutes waiting for the job. The job user has passwordless `sudo` and Docker. Outbound traffic is limited to HTTP/HTTPS to public addresses and DNS to the configured resolvers. The Linux jobs of `ci` (but `ppe`), `security`, `secret-scan`, `private-terms`, `promotion-source`, `ppe-mirror` and `record-capacity` run there, on the events that trigger each workflow (`promotion-source` only for pull requests into `ppe` or `prod`; `ppe-mirror` only for a push to `main` that changes its inputs, or a dispatch from `main`): `runs-on` names the group `engsys-vm` and the label in the variable `ENGSYS_VM_LABEL`, so a runner outside the group with that label is never chosen, and is `ubuntu-latest` while the variable is unset, so deleting it returns those jobs to GitHub-hosted runners with no code change. `ppe` stays on `ubuntu-latest` until a run of it passes on a VM. The image is minimal, so a job installs the other tools it needs when `runner.environment` is `self-hosted`. Windows and macOS jobs and `release.yml` (REQ-68a refuses a self-hosted attestation) stay on GitHub-hosted runners; `deploy.yml` uses the deployment runners below. **Two lanes (#527):** pushes, schedules, dispatches and this repository's own pull requests use the pool; a pull request from another repository, or whose head repository is missing (a pull request event with no pull request in its payload included), runs every job on GitHub-hosted runners, `private-terms` and `promotion-source` (on `pull_request_target`, without fork approval) included. Check names are the same in both lanes, and the lane skips no job. **Limit:** a `pull_request` run uses the pull request's own workflow files, so a fork can edit a `runs-on` or add a workflow that names the pool. Routing does not stop that: the control is that an external contributor's fork runs wait for approval (the fork setting above), and the approver checks its workflow and CI paths first. A member's fork runs do not wait, so for those nothing but the fork's own routing keeps them off the pool. The `pull_request_target` workflows come from `main`, so a fork can't edit their routes. **Decided:** the runner group is not also restricted to named workflows, because that restriction needs each workflow pinned to a ref, and this repository's own pull requests run at their merge refs; reply on #527 to overrule | now |
 | Self-hosted runners | one per host, labelled `seriatim-ppe` or `seriatim-prod`. **Two organisation runner groups**, each limited to this repository: the PPE group only to `thurlow-research/seriatim/.github/workflows/deploy.yml@refs/heads/ppe`, the production group only to `…/deploy.yml@refs/heads/prod`. Labels route jobs; groups authorise them. One group for both refs would let a `ppe` promotion run a job on the production runner. The groups are created once `deploy.yml` exists on those refs. Each runner: a non-administrator service account with no access to unrelated credentials or clones; ephemeral or just-in-time where practical; registered only to its group | interim deploy |
 | Tag ruleset `tags-create` (`refs/tags/v*`) | restrict creations; the maintainer is the only bypass actor. A ruleset's bypass list covers all its rules, so this ruleset holds only this rule | S0a; applied |
 | Tag ruleset `tags-immutable` (`refs/tags/v*`) | restrict updates and deletions, block force pushes; an **empty** bypass list, so nobody, the maintainer included, can move or delete a published tag | S0a; applied |
@@ -3014,8 +3015,9 @@ command output, and never just says "tests pass".
 ### 8.1 Unit and component tests
 
 - **REQ-60. Coverage and platforms.**
-  - pytest on `ubuntu-latest`, with two coverage gates for each package:
-    - **≥ 80 %** combined coverage (`--cov-branch --cov-fail-under=80`);
+  - pytest on `ubuntu-latest`, with two coverage gates for each package, checked by a named
+    step of the `test-linux` job after the tests:
+    - **≥ 80 %** combined coverage (`percent_covered` from `coverage json`, measured with `--cov-branch`);
     - **≥ 80 %** branch coverage on its own, checked separately from `coverage json`.
   - The unit and component suites also run on `windows-latest` and `macos-latest`.
   - **Test-scenario IDs are part of the test contract.** Each slice's TD lists its test
@@ -3619,18 +3621,18 @@ command output, and never just says "tests pass".
       any indent, quote or list marker, so they hold in a list or quote too.
     - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
       (`--junitxml`), with each test's `td` IDs recorded as properties by
-      `tests/conftest.py`: the ubuntu `test` leg
+      `tests/conftest.py`: the `test-linux` job
       (artifact `junit-test-ubuntu`) and the `ppe` job (artifact `junit-ppe`, the PPE
       behaviour tests, so P1–P7 can be discharged from S1). The windows and macos `test`
       legs upload theirs too (`junit-test-windows-latest`, `junit-test-macos-latest`, also
       when the tests fail, if pytest ran), for per-test timings only; `td-test-ids` never
-      reads them. `td-test-ids` has `needs: [test, ppe]` and downloads exactly
+      reads them. `td-test-ids` has `needs: [test-linux, test, ppe]` and downloads exactly
       `junit-test-ubuntu` and `junit-ppe` from the same run, never another workflow's
       results. An ID counts only through a test case with no failure, error or skip;
       skipped, xfailed (`xfail_strict` is on) and uncollected tests leave it unresolved. A
       missing, empty or malformed JUnit file fails, each one on its own; it never means
       "nothing to check".
-      **It fails closed:** if `test` or `ppe` failed, was cancelled or was skipped, or either
+      **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or either
       report is missing, empty or malformed, `td-test-ids` fails, even while every TD says
       `Enforced: no`. It never counts fewer IDs instead. A test that names an ID absent from
       every TD fails.
@@ -3724,9 +3726,30 @@ command output, and never just says "tests pass".
   - **the private-terms check.**
     - **What it does.** It scans the pull request's changes against a list of private terms
       (host names and personal names) held in a CI secret.
-    - **Fork pull requests** get the same check, because the workflow and the secret come
-      from `main`. If the secret is unavailable, the check fails; it never passes in that
-      case.
+    - **A pull request from another repository** (a fork) is not scanned: the check fails
+      before any step is given the secret, with "maintainer scan needed". That is fixed text and
+      asks nobody to act: the pull request stays refused and waits, and isn't handed to the
+      maintainer. If the secret is unavailable, the check fails; it never passes in that case.
+    - **Accepting a fork's change is not built yet** (its design is in `docs/design/ci-cd-integration.md`). Until it
+      is, a fork's change is not accepted. The flow must guarantee that:
+      - the overseer reviews the pull request first, reading it as data and running none of it,
+        and covering safe execution, including `.github/` and everything the workflows run;
+      - findings go to the contributor, and the maintainer isn't asked or notified while any
+        are open. For a private-terms match the contributor gets only the fixed failure line, and
+        the design says who handles the match;
+      - the maintainer acts once, at the end: every fork pull request needs his approval, on a
+        head the overseer has reviewed and found clean. Approving a fork's workflow run (§7.9)
+        must not become a second or earlier request to him;
+      - what is imported and merged is exactly the approved head; a new push needs a new review
+        and approval;
+      - he does no manual steps: tooling or a bot does the private-terms scan and any import to
+        a branch here;
+      - it merges without a bypass. A change to CI paths needs the team approval of §7.9, so the
+        design says how that fits the one approval at the end;
+      - an imported change can't run as this repository's own before that approval. A fork's
+        commits on a branch here let its workflows run with this repository's rights, possibly
+        with its secrets in reach, so the design says what stops that, or imports only after the
+        approval, without asking him to approve twice.
     - **It also runs on every push to `main`,** scanning the whole tree at the pushed
       commit, and every pushed commit's metadata (the commits after the previous tip).
     - **Matching.** Each non-blank line of the secret is one rule. Matching is on bytes and
@@ -3804,7 +3827,8 @@ command output, and never just says "tests pass".
     - **What it reports.**
       - **Publicly** (the check result, the job log and the summary): only "Private-terms
         check failed. The maintainer can decrypt the report artifact." No file, line, count or term, and
-        the output is the same for one match as for many. Workflow logs and artifacts of a
+        the output is the same for one match as for many. A refused pull request says only
+        "maintainer scan needed". Workflow logs and artifacts of a
         public repository are readable by anyone, so they get nothing more.
       - **For the maintainer:** the match locations are encrypted to the maintainer's
         public key (an `age` recipient kept as a repository variable) and uploaded as an
@@ -3814,7 +3838,7 @@ command output, and never just says "tests pass".
           occurrences are listed separately, with the phrase that covered each, so the
           maintainer can check that an exception is not hiding a real leak. Suppressed
           occurrences alone do not fail the check.
-        - **No size signal.** The artifact is uploaded on every run, pass or fail, under a
+        - **No size signal.** The artifact is uploaded on every scanned run, pass or fail, under a
           fixed name. Its plaintext is padded to a fixed 64 KiB before encryption; a
           longer report is cut short, with a note that says so.
         - **No plaintext leak.** The plaintext exists only in memory and is never written
@@ -3829,9 +3853,9 @@ command output, and never just says "tests pass".
           That checksum was recorded from the release asset, without verifying the
           release's sigsum transparency-log proof, so it proves only that the binary hasn't
           changed since it was pinned.
-    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor could
-      in principle learn whether one candidate name is on the list by opening a pull request
-      that contains it. That is accepted for three reasons:
+    - **The accepted trade-off.** Pass or fail is still a one-bit signal. A contributor
+      who can push a branch here could in principle learn whether one candidate name is on the
+      list by opening a pull request that contains it; a fork gets no result. That is accepted for three reasons:
       - each probe costs a public pull request, which the maintainer sees;
       - each probe tests one guess and reveals nothing else;
       - hiding the result altogether would mean the check cannot block a leak.
@@ -3956,14 +3980,18 @@ command output, and never just says "tests pass".
     the document chooses for itself, so a 3.0 contract fails. Every `$ref` must resolve.
 
   **Check names.** Rulesets match a check by its job name. `ci.yml`'s jobs are `lint`,
-  `typecheck`, `test` (one per operating system), `ppe` (S0b; §8.3), `td-test-ids`, `coverage`,
+  `typecheck`, `test-linux`, `test` (Windows and macOS), `ppe` (S0b; §8.3), `td-test-ids`,
   `mutation`, `contract-lint`, `ip-literals`, `pr-size`, `test-quality` and `test-quality-types`, and its roll-up job **`ci`**
   fails unless every one of them passed
   (`pr-size`, `test-quality` and `test-quality-types` may be skipped on a push to `main`, where there's no pull request). The ruleset
   requires `ci`, not the individual jobs.
 
+  **Order.** `mutation-plan` waits for `test-linux` (tests and coverage), so nothing is mutated
+  until both have passed. If `test-linux` fails, `mutation-plan` and so `mutation` are skipped,
+  and `ci` fails.
+
   **Mutation's own jobs** (#239). `mutation-plan` and `mutation-shard` feed `mutation`; `ci`
-  doesn't list them, because `mutation` always runs and fails unless `mutation-plan`
+  doesn't list them, because `mutation` runs unless `mutation-plan` was skipped, and fails unless `mutation-plan`
   succeeded and the shards succeeded. The one exception: a plan with no mutants starts no
   shards, so `mutation-shard` is skipped and `mutation` passes with its notice.
 
@@ -4002,7 +4030,7 @@ command output, and never just says "tests pass".
 ### 8.5 Review
 
 Each slice is reviewed independently before it merges, by a reviewer who is not its author.
-The maintainer approves and merges.
+The maintainer approves promotions, changes under `.github/` or `tools/ci/`, and escalations. Another pull request into `main` needs one approval (§7.9).
 
 ## 9. Rulings (2026-11-16)
 

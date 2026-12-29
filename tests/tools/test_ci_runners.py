@@ -1,10 +1,13 @@
 """Where CI's jobs run (SPEC §7.9): Linux jobs in the single-use VM runner group."""
 
+import ast
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,15 +21,15 @@ mutation = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mutation)
 WORKFLOWS = ROOT / ".github/workflows"
 ROUTE = (
-    "vars.ENGSYS_VM_LABEL && fromJSON(format("
+    "vars.ENGSYS_VM_LABEL && (!startsWith(github.event_name, 'pull_request') || "
+    "github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format("
     """'{{"group":"engsys-vm","labels":{0}}}', toJSON(vars.ENGSYS_VM_LABEL))) || 'ubuntu-latest'"""
 )
 VM = "${{ " + ROUTE + " }}"
 MATRIX = "${{ matrix.os == 'ubuntu-latest' && (" + ROUTE + ") || matrix.os }}"
 # release.yml stays hosted: installers refuse an attestation from a self-hosted runner
 # (REQ-68a). deploy.yml runs on the deployment hosts' own runners (§7.8).
-# ppe-mirror.yml and promotion-source.yml move in the stacked pull request (the 15-file limit).
-ELSEWHERE = {"release.yml", "deploy.yml", "ppe-mirror.yml", "promotion-source.yml"}
+ELSEWHERE = {"release.yml", "deploy.yml"}
 
 
 def jobs(name: str) -> dict[str, Any]:
@@ -40,7 +43,8 @@ ROUTED = [
     for path in sorted(WORKFLOWS.glob("*.yml"))
     if path.name not in ELSEWHERE
     for job in jobs(path.name)
-    if (path.name, job) != ("ci.yml", "ppe")  # hosted: no run of it has passed on a VM
+    # The ppe is hosted: no run of it has passed on a VM. `test` is Windows and macOS only.
+    if (path.name, job) not in {("ci.yml", "ppe"), ("ci.yml", "test")}
 ]
 
 
@@ -50,6 +54,97 @@ def test_a_linux_job_runs_on_the_vm_label_with_a_time_limit(workflow: str, name:
     systems = job.get("strategy", {}).get("matrix", {}).get("os")
     assert job["runs-on"] == (MATRIX if systems else VM)
     assert 0 < job["timeout-minutes"] < 350  # a VM lives 360 minutes, waiting included
+
+
+def evaluate(expression: str, context: dict[str, object]) -> object:
+    """A `runs-on` expression as GitHub evaluates it, for the operators the routes use.
+
+    It is read as Python, whose `and`, `or` and `not` return what `&&`, `||` and `!` do.
+    A missing property is null, and strings compare without case, as on GitHub.
+    """
+
+    def lookup(path: str) -> object:
+        found: object = context
+        for part in path.split("."):
+            found = found.get(part) if isinstance(found, dict) else None
+        return found
+
+    body = expression.removeprefix("${{ ").removesuffix(" }}")
+    body = (
+        body.replace("&&", " and ").replace("||", " or ").replace("!startsWith", " not startsWith")
+    )
+    body = re.sub(r"\b(?:github|matrix|vars)(?:\.\w+)+", r"lookup('\g<0>')", body)
+    functions: dict[str, Callable[..., object]] = {
+        "lookup": lookup,
+        "format": str.format,
+        "toJSON": json.dumps,
+        "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: str(text).lower().startswith(str(prefix).lower()),
+    }
+
+    def fold(found: object) -> object:
+        return found.lower() if isinstance(found, str) else found
+
+    def value(node: ast.expr) -> object:
+        match node:
+            case ast.Constant():
+                return node.value
+            case ast.BoolOp():
+                # `and` stops at the first falsy operand, `or` at the first truthy one.
+                stops_at = isinstance(node.op, ast.Or)
+                for operand in node.values:
+                    found = value(operand)
+                    if bool(found) is stops_at:
+                        break
+                return found
+            case ast.UnaryOp(op=ast.Not()):
+                return not value(node.operand)
+            case ast.Compare(ops=[ast.Eq()], comparators=[right]):
+                return fold(value(node.left)) == fold(value(right))
+            case ast.Call(func=ast.Name(id=function)):
+                return functions[function](*map(value, node.args))
+        raise AssertionError(f"unmodelled operator: {ast.dump(node)}")
+
+    return value(ast.parse(body.strip(), mode="eval").body)
+
+
+def pull_request(head: str | None) -> dict[str, object]:
+    repo = None if head is None else {"full_name": head}
+    return {"pull_request": {"head": {"repo": repo}}}
+
+
+@pytest.mark.parametrize(("workflow", "name"), ROUTED)
+@pytest.mark.parametrize(
+    ("event_name", "event", "pooled"),
+    [
+        *[
+            pytest.param(kind, event, pooled, id=f"{kind}-{case}")
+            for kind in ("pull_request", "pull_request_target")
+            for case, event, pooled in [
+                ("same-repository", pull_request("o/r"), True),
+                ("same-repository-other-case", pull_request("O/R"), True),
+                ("fork", pull_request("fork/r"), False),
+                ("missing-head-repository", pull_request(None), False),  # a deleted fork
+                ("missing-pull-request", {}, False),
+            ]
+        ],
+        *[pytest.param(kind, {}, True, id=kind) for kind in ("push", "schedule")],
+        pytest.param("workflow_dispatch", {}, True, id="workflow_dispatch"),
+    ],
+)
+def test_only_this_repositorys_runs_reach_the_vm_pool(
+    workflow: str, name: str, event_name: str, event: dict[str, object], pooled: bool
+) -> None:
+    context: dict[str, object] = {
+        "github": {"repository": "o/r", "event_name": event_name, "event": event},
+        "vars": {"ENGSYS_VM_LABEL": "vm"},
+        "matrix": {"os": "ubuntu-latest"},
+    }
+    chosen = evaluate(jobs(workflow)[name]["runs-on"], context)
+    assert chosen == ({"group": "engsys-vm", "labels": "vm"} if pooled else "ubuntu-latest")
+    # With the variable unset (empty, to an expression), every run is hosted.
+    context["vars"] = {"ENGSYS_VM_LABEL": ""}
+    assert evaluate(jobs(workflow)[name]["runs-on"], context) == "ubuntu-latest"
 
 
 def test_the_ppe_stays_on_a_github_hosted_runner() -> None:
@@ -66,10 +161,18 @@ def test_the_label_is_a_json_value_in_the_group_selector(label: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
-@pytest.mark.parametrize("name", ["test", "coverage", "test-quality-types", "td-test-ids"])
+@pytest.mark.parametrize(
+    ("workflow", "name"),
+    [
+        ("ci.yml", "test-linux"),
+        ("ci.yml", "test-quality-types"),
+        ("ci.yml", "td-test-ids"),
+        ("ppe-mirror.yml", "mirror"),
+    ],
+)
 @pytest.mark.parametrize(("failures", "installed"), [(0, True), (5, True), (6, False)])
 def test_the_tools_are_installed_only_after_the_index_refreshes(
-    tmp_path: Path, name: str, failures: int, installed: bool
+    tmp_path: Path, workflow: str, name: str, failures: int, installed: bool
 ) -> None:
     stubs = f"""
     sleep() {{ :; }}
@@ -81,7 +184,7 @@ def test_the_tools_are_installed_only_after_the_index_refreshes(
       esac
     }}
     """
-    step = jobs("ci.yml")[name]["steps"][0]["run"]
+    step = jobs(workflow)[name]["steps"][0]["run"]
     done = subprocess.run(["bash", "-ec", stubs + step], cwd=tmp_path, check=False)
     assert (done.returncode == 0) is installed
     assert (tmp_path / "installs").exists() is installed
@@ -94,10 +197,10 @@ def test_release_jobs_stay_on_github_hosted_runners() -> None:
 @pytest.mark.parametrize(
     ("workflow", "name", "packages"),
     [
-        ("ci.yml", "test", {"shellcheck"}),
-        ("ci.yml", "coverage", {"shellcheck"}),
+        ("ci.yml", "test-linux", {"shellcheck"}),
         ("ci.yml", "test-quality-types", {"shellcheck"}),
         ("ci.yml", "td-test-ids", {"gh"}),
+        ("ppe-mirror.yml", "mirror", {"skopeo"}),
     ],
 )
 def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
@@ -105,15 +208,14 @@ def test_a_job_installs_what_the_vm_image_lacks_before_its_other_steps(
 ) -> None:
     step = jobs(workflow)[name]["steps"][0]
     hosted_has_them = "runner.environment == 'self-hosted'"
-    linux = "runner.os == 'Linux' && " if name == "test" else ""  # the other legs have neither
-    assert step["if"] == linux + hosted_has_them
+    assert step["if"] == hosted_has_them
     assert packages <= set(step["run"].split())
 
 
-@pytest.mark.parametrize("name", ["coverage", "test-quality-types"])
+@pytest.mark.parametrize("name", ["test-quality-types"])
 def test_a_job_that_runs_compose_installs_the_same_pinned_release(name: str) -> None:
     first, compose = jobs("ci.yml")[name]["steps"][:2]
-    reference = jobs("ci.yml")["test"]["steps"][1]
+    reference = jobs("ci.yml")["test-linux"]["steps"][1]
     assert compose["if"] == first["if"]
     assert compose["run"] == reference["run"]
 
@@ -123,3 +225,132 @@ def test_the_merge_accepts_the_needs_its_job_gives_it(name: str) -> None:
     """The workflow's `needs` and the script's expectation of them must not drift apart."""
     needs = {job: {"result": "success"} for job in jobs("ci.yml")[name]["needs"]}
     mutation.check_needs(needs, 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs on Linux")
+@pytest.mark.parametrize(
+    ("combined", "branch", "branches", "passes"),
+    [(80, 80, 10, True), (79.996, 90, 10, False), (90, 79.9, 10, False), (100, 100, 0, False)],
+)
+def test_the_coverage_step_holds_both_gates(
+    tmp_path: Path, combined: float, branch: float, branches: int, passes: bool
+) -> None:
+    totals = {
+        "percent_covered": combined,
+        "percent_branches_covered": branch,
+        "num_branches": branches,
+        "covered_branches": branches,
+    }
+    (tmp_path / "coverage-node.json").write_text(json.dumps({"totals": totals}), encoding="utf-8")
+    step = jobs("ci.yml")["test-linux"]["steps"][-1]["run"]
+    bash = shutil.which("bash")
+    assert bash is not None
+    # The step runs `python3`; make that this interpreter, however the developer's is installed.
+    (tmp_path / "python3").symlink_to(sys.executable)
+    env = {"RUNNER_TEMP": str(tmp_path), "PATH": str(tmp_path)}
+    done = subprocess.run([bash, "-ec", step], env=env, check=False, capture_output=True, text=True)
+    assert (done.returncode == 0) is passes, done.stderr
+    # Unrounded, or 79.996 shows as 80.00 beside "below 80 %".
+    # With no branches measured, the step stops before it prints.
+    line = f"combined coverage {combined} %, branch coverage {branch} %"
+    assert done.stdout.count(line) == min(branches, 1)
+
+
+@pytest.mark.parametrize("workflow", sorted(path.name for path in WORKFLOWS.glob("*.yml")))
+def test_every_needed_job_is_declared(workflow: str) -> None:
+    """Actions rejects the whole workflow, and runs no job, when `needs` names a missing one."""
+    found = jobs(workflow)
+    for name, job in found.items():
+        needs = job.get("needs", [])
+        wanted = {needs} if isinstance(needs, str) else set(needs)
+        assert wanted <= found.keys(), name
+
+
+def test_mutation_waits_for_the_linux_tests_and_coverage_alone() -> None:
+    found = jobs("ci.yml")
+    assert found["mutation-plan"]["needs"] == "test-linux"
+    assert found["test"]["strategy"]["matrix"]["os"] == ["windows-latest", "macos-latest"]
+    # Or the two legs run somewhere else.
+    assert found["test"]["runs-on"] == "${{ matrix.os }}"  # quality-ok: workflow text #509
+
+
+@pytest.mark.parametrize(
+    ("event", "head_repo", "refused"),
+    [
+        ("pull_request_target", "o/r", False),
+        ("pull_request_target", "fork/r", True),
+        ("pull_request_target", "", True),  # a deleted fork
+        ("push", "", False),
+    ],
+)
+def test_another_repositorys_pull_request_is_refused(
+    event: str, head_repo: str, refused: bool
+) -> None:
+    context = {
+        "github.event_name": event,
+        "github.event.pull_request.head.repo.full_name": head_repo,
+        "github.event.pull_request.base.repo.full_name": "o/r",
+        "github.repository": "o/r",
+    }
+    step = jobs("private-terms.yml")["private-terms"]["steps"][0]
+    # The step's own env expressions, resolved as GitHub would: each is one context value.
+    env = {}
+    for name, value in step["env"].items():
+        # Without the whole `${{ }}` wrapper, Actions passes the text itself.
+        expression = re.fullmatch(r"\$\{\{ ([\w.]+) \}\}", value)
+        assert expression is not None, value
+        env[name] = context[expression.group(1)]
+    bash = shutil.which("bash")  # found on the developer's PATH, not the child's
+    assert bash is not None
+    done = subprocess.run(
+        [bash, "-ec", step["run"]],
+        env={**env, "PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # both reach the public job log
+        text=True,
+        check=False,
+    )
+    assert (done.returncode != 0) is refused
+    assert done.stdout == ("::error::maintainer scan needed\n" if refused else "")
+
+
+def mentions_secrets(node: object) -> bool:
+    """Whether any key or string under `node` names the `secrets` context, in any form."""
+    if isinstance(node, dict):
+        return any(mentions_secrets(item) for pair in node.items() for item in pair)
+    if isinstance(node, list):
+        return any(mentions_secrets(item) for item in node)
+    # Context names are case-insensitive, and `secrets['X']` has no `secrets.` in it.
+    return re.search(r"\bsecrets\b", str(node), re.IGNORECASE) is not None
+
+
+@pytest.mark.parametrize(
+    ("node", "found"),
+    [
+        ({"env": {"A": "${{ secrets.X }}"}}, True),
+        ({"env": {"A": "${{ secrets['X'] }}"}}, True),
+        ({"env": {"A": "${{ SECRETS.X }}"}}, True),
+        ({"run": "echo '${{ toJSON(secrets) }}'"}, True),
+        ({"run": "true\nsecrets"}, True),
+        ([{"if": "secrets['X'] != ''"}], True),
+        ({"secrets": "inherit"}, True),
+        ({"env": {"A": "${{ vars.X }}", "B": "${{ runner.temp }}"}}, False),
+    ],
+)
+def test_every_form_of_a_secret_reference_is_seen(node: object, found: bool) -> None:
+    assert mentions_secrets(node) is found
+
+
+def test_the_refusal_guards_every_use_of_a_secret() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "private-terms.yml").read_text(encoding="utf-8"))
+    assert list(workflow["jobs"]) == ["private-terms"]
+    assert not mentions_secrets({k: v for k, v in workflow.items() if k != "jobs"})
+    job = workflow["jobs"]["private-terms"]
+    assert not mentions_secrets({k: v for k, v in job.items() if k != "steps"})
+    refusal, *later = job["steps"]
+    assert set(refusal) == {"name", "id", "env", "run"}  # no `if`, no `continue-on-error`
+    assert not mentions_secrets(refusal)
+    readers = [step for step in later if mentions_secrets(step)]
+    assert [step["name"] for step in readers] == ["Scan"]
+    # With no condition of its own, a step is skipped once an earlier one has failed.
+    assert "if" not in readers[0]

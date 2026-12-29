@@ -1519,7 +1519,7 @@ and the capture log. They import nothing from `seriatim_node`. They run in the r
 | P4 | `/api/pull` of a small model while a gated request is held → the progress stream completes, and `/api/tags` lists the model | 5, 6 |
 | P5 | `/api/tags`, `/api/ps` and `/api/version` through the sidecar equal the direct answers (bytes, after removing `Date`) | 6 |
 | P6 | **Cancellation latency (a measurement, not a proof).** A client disconnects mid-generation. The test then sends a probe directly to Ollama (debug port), with the model already loaded, and measures the delay to its first token against an idle baseline taken the same way. The extra delay is recorded in the job summary. The test fails if it exceeds `drain_s / 2`. This is CPU evidence only; S5 and S6 repeat the measurement on each GPU node and record it (ADR-001 §8 risk 2) | 10 |
-| P7 | **Restart mid-generation.** `docker compose kill node-a`, then `start`, while a generation is streaming → the client's stream is aborted. The test polls the port and sends a gated request the moment it accepts: that request gets `NODE_STARTING` (the PPE uses `drain_s=10`, so the window is wide). After `drain_s` it gets 200 | 12a |
+| P7 | **Restart mid-generation.** `docker compose kill node-a`, then `start`, while a generation is streaming → the client's stream is aborted. The test confirms the abort, waits for `node-a` to leave the running list, and only then runs `start` (#480: a `start` sent before Docker has recorded the exit skips the container). It then polls the port and sends a gated request the moment it accepts: that request gets `NODE_STARTING` (the PPE uses `drain_s=10`, so the window is wide). After `drain_s` it gets 200 | 12a |
 
 **Details fixed by the code (S1-14).** S1-14 adds the sidecar container to the PPE, the P
 tests and `Enforced: yes`.
@@ -1646,9 +1646,9 @@ tests and `Enforced: yes`.
 
 ### 8.7 Quality gates for this slice (CI output quoted in the PR)
 
-- **Coverage.** `pytest --cov=seriatim_node --cov-branch --cov-fail-under=80`, plus a
-  separate check of the branch percentage alone (from `coverage json`, `totals.percent_branches_covered`
-  ≥ 80), with the output.
+- **Coverage.** `pytest --cov=seriatim_node --cov-branch --cov-report=json`, then two checks of the
+  report, each ≥ 80: `totals.percent_covered` (combined) and `totals.percent_branches_covered`
+  (branches alone), with the output.
 - **Mutation.** `mutmut run` on the changed files (`config.py`, `gate.py`, `proxy.py` and
   `app.py`), with a score of at least 75 % (SPEC REQ-61). This was S1's rule; since #240
   a pull request mutates only its changed functions and main its changed files whole
@@ -1765,23 +1765,23 @@ A log line, one per request:
     (#10).
   - **The CI workflow** `ci.yml`, with these jobs:
     - `lint`;
-    - `test` (matrix: ubuntu, windows, macos);
-    - `coverage` (ubuntu, `--cov-fail-under=80`);
+    - `test-linux`, and `test` (matrix: windows, macos);
+    - coverage in `test-linux`, a named step (both 80 % gates);
     - `mutation`, from #239 with `mutation-plan` and `mutation-shard` before it (below);
     - `contract-lint`, `ip-literals` and `pr-size`;
     - `test-quality` (#325, #431): the test-file screen, pull requests only;
     - `test-quality-types` (#325 part 2, #392): mypy (judged per diagnostic against a validated
       baseline) and a 3-run flake guard over the changed tests, pull requests only; the `ppe`
       job runs the same guard over the changed `tests/behaviour/` tests;
-    - `td-test-ids` (S0a part 1b): it reads the ubuntu `test` leg's JUnit (artifact
+    - `td-test-ids` (S0a part 1b): it reads the `test-linux` job's JUnit (artifact
       `junit-test-ubuntu`) and this TD's `Enforced:` line (SPEC REQ-63). While this TD says
       `Enforced: no` it prints a notice. S1 is a PR series (§9): each PR marks the tests for
       its §9 IDs with `@pytest.mark.td("<ID>")`, and the last one, S1-14, sets
       `Enforced: yes`. P1 to P7 run in the `ppe` job,
-      not in the `test` leg; from S0b, `td-test-ids` also reads that job's JUnit
+      not in `test-linux`; from S0b, `td-test-ids` also reads that job's JUnit
       (`junit-ppe`, SPEC REQ-63);
-    - `private-terms` (S0a part 1b), in its own workflow, as SPEC REQ-63 specifies for pull
-      requests from forks.
+    - `private-terms` (S0a part 1b), in its own workflow, as SPEC REQ-63 specifies, including its
+      refusal of pull requests from forks.
   - **The mutation job** (`tools/ci/mutation.py`).
     - It finds the changed files with `git diff --name-only --diff-filter=d <base>...HEAD --
       ':(glob)node/**/*.py' ':(glob)gateway/**/*.py'`. With none, it passes with a notice.
@@ -1835,11 +1835,13 @@ A log line, one per request:
         failed jobs" keeps the plan job's result); the plan's hash, which names its attempt,
         still binds every report to it.
       - **Where the shards run.** While `ENGSYS_VM_LABEL` is set, each shard of the matrix
-        runs on its own single-use virtual machine in the group `engsys-vm`; unset, each runs
-        on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way, until
-        a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
+        runs on its own single-use virtual machine in the group `engsys-vm`; unset, and for a
+        pull request from another repository or with a missing head repository (#527), each
+        runs on `ubuntu-latest`. The required `ppe` job stays on `ubuntu-latest` either way,
+        until a run of it passes on a VM (SPEC §7.9). The self-hosted host route of #458
         (`runner-guard`, `mutation-shard-selfhosted`, `mutation-shard-watchdog`) is removed
-        from the workflow.
+        from the workflow, and its tools (`tools/ci/runner_route.py`, `tools/ci/mutation_pool.py`
+        and the `MUTATION_MAX_CHILDREN` option that only the pool set) from the repository (#490).
       - In CI the plan decides "no mutants": a package whose files generate none. The
         per-file records rule above is `--base`'s, on one machine.
       - **Every mutant skipped.** When shards run but every mutant they report is skipped

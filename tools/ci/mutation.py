@@ -704,19 +704,6 @@ def run_report(
     return 0
 
 
-def max_children() -> list[str]:
-    """`--max-children N` when MUTATION_MAX_CHILDREN is set (#458): mutmut starts one test
-    process per CPU by default, so shards run side by side in one job share the CPUs between
-    them. Unset (a CI shard, which has its own VM), it adds nothing. A value that isn't an
-    integer from 1 to 64 is an error, never ignored."""
-    raw = os.environ.get("MUTATION_MAX_CHILDREN")
-    if raw is None:
-        return []
-    if not re.fullmatch(r"[1-9][0-9]?", raw) or int(raw) > 64:
-        raise GateError("MUTATION_MAX_CHILDREN must be an integer from 1 to 64")
-    return ["--max-children", raw]
-
-
 def shard_package(
     pkg: str,
     files: list[str],
@@ -734,7 +721,7 @@ def shard_package(
         print(f"mutating {len(names)} mutants in {pkg}/", flush=True)
         with staged(pdir):
             r = subprocess.run(
-                ["uv", "run", "--frozen", "mutmut", "run", *max_children(), *names],
+                ["uv", "run", "--frozen", "mutmut", "run", *names],
                 cwd=pdir,
                 check=False,
             )
