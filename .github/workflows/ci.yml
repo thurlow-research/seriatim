@@ -137,6 +137,12 @@ jobs:
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: error
           retention-days: 7
+      # The suite above skips the real-sandbox tests of the mutkill experiment: they need a
+      # cgroup of their own.  Here they run, and a sandbox that cannot be built fails (#335).
+      - name: mutkill sandbox tests
+        run: >-
+          bash tools/ci/in_own_cgroup.sh
+          uv run --frozen pytest tests/tools/test_mutkill_sandbox.py
       # After the upload, so a low number is a failure of this step, not of the tests.
       - name: node, combined and branch coverage >= 80 %
         run: |
@@ -154,12 +160,6 @@ jobs:
           if branch < 80:
               sys.exit("::error::node branch coverage below 80 % (SPEC REQ-60)")
           PY
-      # The suite above skips the real-sandbox tests of the mutkill experiment: they need a
-      # cgroup of their own.  Here they run, and a sandbox that cannot be built fails (#335).
-      - name: mutkill sandbox tests
-        run: >-
-          bash tools/ci/in_own_cgroup.sh
-          uv run --frozen pytest tests/tools/test_mutkill_sandbox.py
 
   test:
     strategy:
