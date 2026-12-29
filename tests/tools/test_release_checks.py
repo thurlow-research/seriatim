@@ -34,7 +34,7 @@ def _has_gnu_find() -> bool:
     return r.returncode == 0
 
 
-# The publish job's asset check is a bash step that only ever runs on ubuntu-latest (GNU find).
+# The publish job's asset check is a bash step that only ever runs on ubuntu-26.04 (GNU find).
 needs_asset_check = pytest.mark.skipif(
     sys.platform != "linux"
     or shutil.which("bash") is None

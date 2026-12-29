@@ -809,7 +809,7 @@ seriatim-node keygen --id <id> --scope infer|control|admin
 
 ## 8. Tests to write (exact)
 
-Each test names the requirement it proves. All run in CI on `ubuntu-latest`, and also on
+Each test names the requirement it proves. All run in CI on `ubuntu-26.04`, and also on
 `windows-latest` and `macos-latest`. None needs the PPE (Q16). The tiers are:
 - **unit**: functions called directly, in `tests/node/test_auth.py`;
 - **http**: the real sidecar on a loopback port in front of `fake_ollama` (TD-slice-1 §7), in
