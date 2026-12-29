@@ -1,0 +1,190 @@
+"""Tests for the mutkill experiment's sandbox (#335; experiments/mutkill).
+
+The runs in a real sandbox need bwrap and a cgroup the test run has to itself, so they skip without
+them.  To run them:
+
+    systemd-run --user --scope -p Delegate=yes python -m pytest <this file>
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = ROOT / "experiments" / "mutkill"
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the sandbox is Linux only")
+
+
+def load(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sandbox = load("mutkill_sandbox", HERE / "sandbox.py")
+result = load("mutkill_result", HERE / "result.py")
+
+
+def test_the_command_shows_only_usr_and_the_mounts() -> None:
+    command = sandbox.bwrap_command([(Path("/a"), "/work/tree")], {"CI": "true"}, 1000)
+    bound = [command[n + 1 : n + 3] for n, arg in enumerate(command) if arg == "--ro-bind"]
+    assert bound == [["/usr", "/usr"], ["/a", "/work/tree"]]
+    assert "--bind" not in command and "--share-net" not in command
+    assert {"--unshare-all", "--disable-userns", "--clearenv"} <= set(command)
+    assert command[command.index("--tmpfs") - 2 :][:4] == [
+        "--size",
+        "1000",
+        "--tmpfs",
+        sandbox.SCRATCH,
+    ]
+    names = [command[n + 1] for n, arg in enumerate(command) if arg == "--setenv"]
+    assert names == ["TMPDIR", "CI"]
+
+
+def test_a_linked_interpreter_is_mounted_under_both_names(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to("real")
+    mounts = sandbox.interpreter_mounts([str(tmp_path / "link"), "/usr/local"])
+    real = (tmp_path / "real").resolve()
+    assert mounts == [(real, str(tmp_path / "link")), (real, str(real))]
+
+
+def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.Cgroups(tmp_path / "absent")
+
+
+@pytest.fixture(scope="module")
+def cgroups() -> Any:
+    if not shutil.which("bwrap"):
+        pytest.skip("no bwrap")
+    try:
+        return sandbox.Cgroups()
+    except sandbox.SandboxError as error:
+        pytest.skip(str(error))
+
+
+def python(cgroups: Any, source: str, mounts: Any = (), **limits: Any) -> Any:
+    return sandbox.run(
+        cgroups,
+        [sys.executable, "-c", source],
+        mounts=[*sandbox.interpreter_mounts(), *mounts],
+        env={"CI": "true"},
+        limits=sandbox.Limits(**{"seconds": 30, **limits}),
+    )
+
+
+SEND = "import os; os.write(int(os.environ['MUTKILL_PIPE_FD']), b'sent\\n')"
+
+
+def test_a_run_reports_its_status_messages_and_output(cgroups: Any) -> None:
+    seen = python(cgroups, f"{SEND}; print('said'); raise SystemExit(3)")
+    assert (seen.exit_status, seen.sent) == (3, b"sent\n")
+    assert seen.output == b"said\n"
+    assert not (seen.infra or seen.timed_out or seen.hit_limit)
+
+
+def test_a_run_sees_no_secret_no_home_and_no_network(cgroups: Any, tmp_path: Path) -> None:
+    (tmp_path / "state").write_text("result", encoding="utf-8")
+    source = (
+        "import os, socket\n"
+        f"assert not os.path.exists({str(tmp_path / 'state')!r})\n"
+        f"assert not os.path.exists({str(Path.home() / '.ssh')!r})\n"
+        "assert set(os.environ) <= {'CI', 'TMPDIR', 'MUTKILL_PIPE_FD', 'PWD', 'LC_CTYPE'}\n"
+        "assert [name for _, name in socket.if_nameindex()] == ['lo']\n"
+        "assert len([p for p in os.listdir('/proc') if p.isdigit()]) <= 2\n"
+    )
+    seen = python(cgroups, source)
+    assert seen.exit_status == 0, seen.output
+
+
+def test_only_the_scratch_directory_can_be_written(cgroups: Any, tmp_path: Path) -> None:
+    source = (
+        "import os\n"
+        "open('mine', 'w').close()\n"
+        "for path in ('/x', '/work/x', '/work/tree/x', '/dev/shm/x', '/usr/x'):\n"
+        "    try:\n"
+        "        open(path, 'w')\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    raise SystemExit(path)\n"
+    )
+    seen = python(cgroups, source, mounts=[(tmp_path, "/work/tree")])
+    assert seen.exit_status == 0, seen.output
+    assert not list(tmp_path.iterdir())
+
+
+def test_the_time_limit_ends_the_run_and_its_children(cgroups: Any) -> None:
+    source = f"{SEND}\nimport os, time\nos.fork()\ntime.sleep(60)"
+    seen = python(cgroups, source, seconds=2)
+    assert seen.timed_out and not seen.infra and seen.sent.startswith(b"sent\n")
+
+
+def test_a_run_that_closes_its_pipes_still_meets_the_time_limit(cgroups: Any) -> None:
+    source = "import os, time\nos.closerange(1, 1024)\ntime.sleep(60)"
+    assert python(cgroups, source, seconds=2).timed_out
+
+
+@pytest.mark.parametrize(
+    ("source", "limits"),
+    [
+        ("x = bytearray(512 * 1024 * 1024)", {"memory": 128 * 1024 * 1024}),
+        (
+            "import threading, time\n"
+            "for _ in range(50):\n"
+            "    threading.Thread(target=time.sleep, args=(1,)).start()",
+            {"processes": 10},
+        ),
+    ],
+    ids=["memory", "processes"],
+)
+def test_a_limit_that_is_hit_is_seen(cgroups: Any, source: str, limits: Any) -> None:
+    seen = python(cgroups, source, **limits)
+    assert seen.hit_limit and not seen.infra
+    assert result.classify(observed(seen), seen.sent).kind == "crash"
+
+
+def test_a_sandbox_that_does_not_start_is_infra(cgroups: Any, tmp_path: Path) -> None:
+    seen = python(cgroups, "pass", mounts=[(tmp_path / "absent", "/work/tree")])
+    assert seen.infra
+
+
+def observed(seen: Any) -> Any:
+    return result.Observed(seen.exit_status, seen.infra, seen.timed_out, seen.hit_limit)
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [
+        ("def test_a():\n    pass\n", "passed"),
+        ("def test_a():\n    assert False\n", "failed"),
+        ("import os\n\ndef test_a():\n    os.kill(os.getpid(), 9)\n", "crash"),
+    ],
+    ids=["passes", "fails", "kills itself"],
+)
+def test_pytest_under_the_recorder(cgroups: Any, tmp_path: Path, source: str, kind: str) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (tmp_path / "test_new.py").write_text(source, encoding="utf-8")
+    command = [sys.executable, "-m", "pytest", "-p", "recorder", "-p", "no:cacheprovider"]
+    seen = sandbox.run(
+        cgroups,
+        [*command, "--rootdir=/work/tree", "-c", "/work/tree/pytest.ini", "/work/tree/test_new.py"],
+        mounts=[
+            *sandbox.interpreter_mounts(),
+            (tmp_path, "/work/tree"),
+            (HERE / "recorder.py", "/work/harness/recorder.py"),
+        ],
+        env={"CI": "true", "PYTHONPATH": "/work/harness", "PYTHONDONTWRITEBYTECODE": "1"},
+        limits=sandbox.Limits(seconds=60),
+    )
+    assert result.classify(observed(seen), seen.sent).kind == kind, seen.output

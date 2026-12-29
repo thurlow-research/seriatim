@@ -310,3 +310,17 @@ Neither is a kill, and either uses the attempt. Also:
   test asks for while it runs, in the call phase, so their errors are failures there.
 - The test that fails on the mutant must also run, and pass, in all 3 runs on the original: a test
   that only the mutated code defines, or names, is not a kill.
+
+**2026-12-29: how the sandbox is built, before any model call** (it fills in "Where a generated test
+runs" and changes none of it). `sandbox.py` holds it:
+
+- **Sandbox:** `bwrap`, Linux only. Of the host's files it shows `/usr`, the interpreter with its
+  packages, and what the harness mounts, all read-only. The scratch directory is held in memory.
+- **Limits:** each run has its own cgroup, with 2 GiB of memory and no swap (the scratch directory
+  counts towards it) and 256 processes and threads. The supervisor reads the cgroup's own counters
+  to see that a limit was hit. It needs a delegated cgroup to itself
+  (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one.
+- **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
+  `bwrap` itself, with no limit hit, came from outside the run and is `infra`.
+- **Not covered by CI:** the tests that start a real sandbox skip on a host without `bwrap` and such
+  a cgroup. They are run under `systemd-run` before the first model call.
