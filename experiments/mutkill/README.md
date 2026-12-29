@@ -321,8 +321,9 @@ runs" and changes none of it). `sandbox.py` holds it:
   to see that a limit was hit. It needs a delegated cgroup to itself
   (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one, or without a
   trial sandbox that starts.
-- **Keys:** each run starts with a new, empty session keyring, and the harness runs nothing if its
-  trial run shows the harness's own.
+- **Keys:** a run can use none of the kernel's keys: a seccomp filter refuses the three key calls,
+  and calls made another way. Each run also starts with a new, empty session keyring. The harness
+  runs nothing if a key call in its trial run is not refused.
 - **Lost or stuck:** a run that sends more than 8 MiB of messages is `unobserved`. A run that has
   not ended 10 seconds after it was killed is `infra`, and if its cgroup cannot be removed the
   harness stops. A command that cannot be started is `infra`.

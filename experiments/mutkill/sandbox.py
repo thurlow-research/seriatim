@@ -16,6 +16,7 @@ import ctypes
 import os
 import selectors
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -30,9 +31,13 @@ SCRATCH = f"{WORK}/scratch"  # the one directory a run can write to; its working
 SENT_LIMIT = 8 * 1024 * 1024  # a run that sends more has lost messages, and cannot be scored
 OUTPUT_LIMIT = 16 * 1024  # the end of the output, for a retry's feedback
 GRACE = 10.0  # seconds a killed run has to end and close its pipes
-KEYCTL = {"x86_64": 250, "aarch64": 219}  # the system call's number, by machine
-# Prints the serial of the caller's session keyring.
-KEYRING = "import ctypes,sys; print(ctypes.CDLL(None).syscall(int(sys.argv[1]), 0, -3, 0))"
+# By machine: its audit architecture, then add_key, request_key and keyctl.
+KEY_CALLS = {"x86_64": (0xC000003E, 248, 249, 250), "aarch64": (0xC00000B7, 217, 218, 219)}
+# Asks for the caller's session keyring, and prints the answer and the error.
+PROBE = (
+    "import ctypes,sys; c=ctypes.CDLL(None,use_errno=True); "
+    "print(c.syscall(int(sys.argv[1]),0,-3,0), ctypes.get_errno())"
+)
 # Says the sandbox is up, then becomes the command.  The command does not get the descriptor: the
 # exec closes it.  A command that cannot be started adds "!" to it.
 LAUNCH = (
@@ -73,7 +78,7 @@ class Cgroups:
         self.root = own or _own_cgroup()
         self.numbers = count()
         _refuse_shared(self.root)
-        syscall, number = _keyctl()
+        _, number = _keyctl()
         try:
             # A cgroup with processes of its own cannot hand controllers to its children.
             leaf = self.root / f"supervisor-{os.getpid()}"
@@ -85,17 +90,16 @@ class Cgroups:
         # A harness that cannot build the sandbox runs nothing, so one is built before any run.
         seen = run(
             self,
-            [sys.executable, "-c", KEYRING, str(number)],
+            [sys.executable, "-c", PROBE, str(number)],
             mounts=interpreter_mounts(),
             env={},
             limits=Limits(seconds=60),
         )
         if seen.infra or seen.exit_status != 0:
             raise SandboxError(f"the sandbox does not start: {seen.output!r}")
-        # A run must not reach the keys of the harness's login session.
-        inside = seen.output.strip()
-        if not inside.isdigit() or int(inside) == syscall(number, 0, -3, 0):
-            raise SandboxError(f"a run has no session keyring of its own: {inside!r}")
+        # A run has the harness's uid, which opens that user's keys: it must not reach any.
+        if seen.output.split() != [b"-1", b"1"]:  # EPERM
+            raise SandboxError(f"a run can use the kernel's keys: {seen.output!r}")
 
     def new(self, limits: Limits) -> Path:
         group = self.root / f"run-{os.getpid()}-{next(self.numbers)}"
@@ -131,11 +135,27 @@ def _refuse_shared(root: Path) -> None:
         raise SandboxError(f"the cgroup is not the harness's alone: {root}")
 
 
+def _key_calls() -> tuple[int, int, int, int]:
+    calls = KEY_CALLS.get(os.uname().machine)
+    if calls is None:
+        raise SandboxError(f"no key calls known for this machine: {os.uname().machine}")
+    return calls
+
+
+def _no_keys() -> bytes:
+    """The seccomp program for ``bwrap``: the key calls give EPERM, and so does every call made
+    another way (another architecture, or x32), which would name them by other numbers."""
+    arch, *calls = _key_calls()
+    load, equal, at_least, answer = 0x20, 0x15, 0x35, 0x06  # BPF instructions
+    program = [(load, 0, 0, 4), (equal, 0, 6, arch), (load, 0, 0, 0), (at_least, 4, 0, 0x40000000)]
+    program += [(equal, 3 - n, 0, call) for n, call in enumerate(calls)]
+    program += [(answer, 0, 0, 0x7FFF0000), (answer, 0, 0, 0x00050001)]  # allow; EPERM
+    return b"".join(struct.pack("=HBBI", *instruction) for instruction in program)
+
+
 def _keyctl() -> tuple[Callable[..., int], int]:
     """The C library's ``syscall`` and the number of ``keyctl``."""
-    number = KEYCTL.get(os.uname().machine)
-    if number is None:
-        raise SandboxError(f"no keyctl for this machine: {os.uname().machine}")
+    number = _key_calls()[3]
     library: Any = ctypes.CDLL(None, use_errno=True)
     return library.syscall, number
 
@@ -229,13 +249,28 @@ def run(
     if bwrap is None:
         raise SandboxError("no bwrap")
     syscall, number = _keyctl()
+    program = _no_keys()
     group = cgroups.new(limits)
     sent_read, sent_write = os.pipe()
     ready_read, ready_write = os.pipe()
     output_read, output_write = os.pipe()
+    filter_read, filter_write = os.pipe()
+    os.write(filter_write, program)  # far below what a pipe holds
+    os.close(filter_write)
     whole = bwrap_command(mounts, {**env, pipe_variable: str(sent_write)}, limits.memory)
     whole[0] = bwrap
-    whole += ["--", sys.executable, "-I", "-S", "-c", LAUNCH, str(ready_write), *command]
+    whole += [
+        "--seccomp",
+        str(filter_read),
+        "--",
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        LAUNCH,
+        str(ready_write),
+        *command,
+    ]
     kept: dict[int, bytearray] = {fd: bytearray() for fd in (sent_read, ready_read, output_read)}
     try:
         try:
@@ -244,13 +279,13 @@ def run(
                 stdin=subprocess.DEVNULL,
                 stdout=output_write,
                 stderr=output_write,
-                pass_fds=(sent_write, ready_write),
+                pass_fds=(sent_write, ready_write, filter_read),
                 # bwrap stays in the sandbox as its first process, so /proc shows its environment.
                 env={},
                 preexec_fn=lambda: _enter(group, syscall, number),
             )
         finally:
-            for fd in (sent_write, ready_write, output_write):
+            for fd in (sent_write, ready_write, output_write, filter_read):
                 os.close(fd)
         timed_out = _watch(process, group, kept, output_read, limits.seconds)
         hit_limit, outside = _limits(group)

@@ -132,8 +132,8 @@ def test_a_run_that_outlives_its_kill_is_given_up(
 
 
 def test_a_machine_with_no_known_keyctl_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sandbox, "KEYCTL", {})
-    with pytest.raises(sandbox.SandboxError, match="keyctl"):
+    monkeypatch.setattr(sandbox, "KEY_CALLS", {})
+    with pytest.raises(sandbox.SandboxError, match="key calls"):
         sandbox._keyctl()
 
 
@@ -298,12 +298,27 @@ def test_messages_past_the_limit_are_marked_lost(
     assert python(cgroups, SEND).lost
 
 
-def test_a_run_has_a_session_keyring_of_its_own(cgroups: Any) -> None:
-    syscall, number = sandbox._keyctl()
-    source = f"import ctypes; print(ctypes.CDLL(None).syscall({number}, 0, -3, 0))"
+def test_a_run_can_use_no_kernel_key(cgroups: Any) -> None:
+    _, add_key, request_key, keyctl = sandbox._key_calls()
+    # Linking the user's keyring (-4) into the run's session (-3) is how its keys would be read.
+    calls = [
+        (keyctl, 8, -4, -3),
+        (keyctl, 0, -3, 0),
+        (add_key, b"user", b"x", b"y", 1, -3),
+        (request_key, b"user", b"x", 0, 0),
+        (keyctl | 0x40000000, 0, -3, 0),
+    ]
+    source = (
+        "import ctypes\n"
+        "c = ctypes.CDLL(None, use_errno=True)\n"
+        f"for call in {calls!r}:\n"
+        "    ctypes.set_errno(0)\n"
+        "    assert (c.syscall(*call), ctypes.get_errno()) == (-1, 1), call\n"
+        # The sandbox's first process is filtered too, so it cannot be made to call for the run.
+        "assert 'Seccomp:\\t2' in open('/proc/1/status').read()\n"
+    )
     seen = python(cgroups, source)
     assert seen.exit_status == 0, seen.output
-    assert int(seen.output) > 0 and int(seen.output) != syscall(number, 0, -3, 0)
 
 
 def observed(seen: Any) -> Any:
