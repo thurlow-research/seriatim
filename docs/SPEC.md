@@ -3118,7 +3118,8 @@ command output, and never just says "tests pass".
     program's behaviour, and the test run noticed.
   - **A whole-run timeout fails the job** (the shard job's `timeout-minutes`, 60 per shard).
     It never counts as a pass.
-  - **The score must be ≥ 75 %** (`mutation` in `ci/gates.toml`, guarded by §7.9). The parser reads mutmut's CI statistics export. A missing,
+  - **The score must be at least `mutation` in `ci/gates.toml`**, today 75 % (§7.9 guards it). The
+    parser reads mutmut's CI statistics export. A missing,
     malformed or unknown-format export fails the job, and so does one with a non-integer
     field, an interrupted run, or categories that don't add up to its total (unchecked
     mutants).

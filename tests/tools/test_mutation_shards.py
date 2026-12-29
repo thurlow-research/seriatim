@@ -626,6 +626,33 @@ def test_main_merge(two_shards, monkeypatch, capsys):
     assert mutation.main(["--merge", str(frags)]) == 1
 
 
+# One mutant of each package survives: node scores 4/5 and gateway 2/3, 66.7 %.
+@pytest.mark.parametrize(("committed", "code"), [(66, 0), (67, 1)])
+def test_main_merge_scores_against_the_refs_minimum(
+    two_shards, tmp_path, monkeypatch, capsys, committed, code
+):
+    plan, pf, frags = two_shards
+    put(frags, 0, fragment(plan, 0))
+    s1 = {
+        p: counts(killed=len(ns) - 1, survived=1, total=len(ns))
+        for p, ns in plan["shards"][1].items()
+    }
+    put(frags, 1, fragment(plan, 1, s1))
+    repo = tmp_path / "repo"
+    (repo / "ci").mkdir(parents=True)
+    gates = repo / "ci" / "gates.toml"
+    gates.write_text(f"[thresholds]\nmutation = {committed}\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "gates"]):
+        subprocess.run([*git, *arguments], check=True)
+    gates.write_text("[thresholds]\nmutation = 1\n")  # the worktree is not what --gates-ref reads
+    monkeypatch.setattr(mutation, "GATES", gates)
+    monkeypatch.setenv("NEEDS", json.dumps(OK_NEEDS))
+    argv = ["--merge", str(frags), "--plan-file", str(pf), "--run", RUN, "--scope", "files"]
+    assert mutation.main([*argv, "--gates-ref", "HEAD"]) == code, capsys.readouterr().out
+    assert mutation.main(argv) == 0  # without the ref, the worktree's 1 %
+
+
 def test_main_merge_with_nothing_to_mutate(tmp_path, monkeypatch, capsys):
     skipped = json.dumps({**OK_NEEDS, "mutation-shard": {"result": "skipped"}})
     monkeypatch.setenv("NEEDS", skipped)

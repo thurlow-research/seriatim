@@ -120,16 +120,15 @@ def minimum_score(ref: str | None = None) -> int:
     """
     try:
         if ref is None:
-            text = GATES.read_text(encoding="utf-8")
+            data = GATES.read_bytes()
         else:
-            text = subprocess.run(
+            data = subprocess.run(
                 ["git", "-C", str(GATES.parents[1]), "cat-file", "blob", f"{ref}:ci/gates.toml"],
                 check=True,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
             ).stdout
-        value = tomllib.loads(text)["thresholds"]["mutation"]
+        # Bytes, not text mode: every reader must refuse the same files (bare CR line ends).
+        value = tomllib.loads(data.decode("utf-8"))["thresholds"]["mutation"]
     except (
         OSError,
         subprocess.CalledProcessError,

@@ -40,14 +40,16 @@ def review(state: str, login: str = "maintainer", commit: str = HEAD) -> dict[st
 
 
 def run(tmp_path: Path, coverage: int, reviews: list[dict[str, object]]) -> int:
-    trusted = gates(tmp_path / "trusted.toml")
+    """main has raised coverage to 90 since the pull request branched from 80."""
+    trusted = gates(tmp_path / "trusted.toml", coverage=90)
     subject = gates(tmp_path / "subject.toml", coverage=coverage)
     base = gates(tmp_path / "base.toml")
     result: int = thresholds.check(trusted, subject, ENVIRON, lambda *_: reviews, base=base)
     return result
 
 
-@pytest.mark.parametrize("coverage", [80, 90])
+# 80 is unchanged from the merge base, so it is not this pull request's lowering.
+@pytest.mark.parametrize("coverage", [80, 90, 95])
 def test_a_kept_or_raised_threshold_needs_no_approval(tmp_path: Path, coverage: int) -> None:
     assert run(tmp_path, coverage, []) == 0
 
@@ -65,7 +67,49 @@ def test_a_kept_or_raised_threshold_needs_no_approval(tmp_path: Path, coverage: 
 def test_a_lowered_threshold_needs_the_maintainers_approval_of_the_head(
     tmp_path: Path, reviews: list[dict[str, object]], result: int
 ) -> None:
-    assert run(tmp_path, 79, reviews) == result
+    # A raise over the merge base that is still below main's value.
+    assert run(tmp_path, 85, reviews) == result
+
+
+def test_a_review_with_no_author_is_skipped(tmp_path: Path) -> None:
+    gone: dict[str, object] = {"user": None, "state": "APPROVED", "commit_id": HEAD}
+    assert run(tmp_path, 85, [gone]) == 1
+    assert run(tmp_path, 85, [gone, review("APPROVED")]) == 0
+
+
+@pytest.mark.parametrize("entry", ["x", {}, {"user": "maintainer"}])
+def test_a_malformed_review_is_still_refused(tmp_path: Path, entry: object) -> None:
+    with pytest.raises(
+        thresholds.ThresholdError,
+        match="unexpected review",  # quality-ok: the refusal #544
+    ):
+        run(tmp_path, 85, [entry])
+
+
+def test_an_invalid_values_key_is_not_echoed(tmp_path: Path) -> None:
+    path = tmp_path / "gates.toml"
+    path.write_text('[thresholds]\n"x\\n::stop-commands::y" = 0\n')
+    with pytest.raises(thresholds.ThresholdError) as caught:
+        thresholds.thresholds(path)
+    assert "::" not in str(caught.value)
+
+
+def test_every_reader_refuses_bare_carriage_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "gates.toml"
+    path.write_bytes(b"[thresholds]\rcoverage = 80\rmutation = 75\r")
+    with pytest.raises(
+        thresholds.ThresholdError,
+        match="not valid TOML",  # quality-ok: the refusal #544
+    ):
+        thresholds.thresholds(path)
+    monkeypatch.setattr(mutation, "GATES", path)
+    with pytest.raises(
+        mutation.GateError,
+        match="no readable",  # quality-ok: the refusal #544
+    ):
+        mutation.minimum_score()
 
 
 def test_a_removed_file_counts_as_lowered(tmp_path: Path) -> None:

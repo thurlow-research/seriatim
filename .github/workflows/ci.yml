@@ -145,8 +145,11 @@ jobs:
           totals = json.load(open(sys.argv[1]))["totals"]
           # The commit's own copy: the tests that just ran could have rewritten the file.
           blob = ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":ci/gates.toml"]
-          gates = subprocess.check_output(blob).decode("utf-8")
-          minimum = tomllib.loads(gates)["thresholds"]["coverage"]
+          try:
+              gates = subprocess.check_output(blob).decode("utf-8")
+              minimum = tomllib.loads(gates)["thresholds"]["coverage"]
+          except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+              sys.exit("::error::ci/gates.toml has no readable coverage threshold")
           if type(minimum) is not int or not 1 <= minimum <= 100:
               sys.exit("::error::ci/gates.toml coverage must be a whole percentage from 1 to 100")
           if totals["num_branches"] == 0:

@@ -1,8 +1,10 @@
 """Fail a pull request that lowers or removes a gate threshold, unless a maintainer approved it.
 
-Copied from engsys ``ci/thresholds.py``, changed only in this paragraph and in the form of the
-``nosec`` comments,
+Copied from engsys ``ci/thresholds.py``
 (MIT License, Copyright (c) 2026 Teneo Group LLC). Keep it in step with engsys.
+It differs in this paragraph, the form of the ``nosec`` comments, and three fixes: the file is
+decoded from its bytes with no newline translation, an invalid value's key is not echoed to the
+job log, and a review with no author is skipped.
 
 It compares ``ci/gates.toml`` in the pull request with the default branch's copy. A
 threshold counts only if the pull request changed it from the merge base, so a branch that
@@ -49,7 +51,8 @@ def thresholds(path: Path) -> dict[str, int] | None:
     if not path.exists():
         return None
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        # Bytes, as the scoring jobs read the blob: text mode would accept bare CR line ends.
+        data = tomllib.loads(path.read_bytes().decode("utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         raise ThresholdError(f"{path.name} is not valid TOML.") from error
     table = data.get("thresholds")
@@ -58,7 +61,10 @@ def thresholds(path: Path) -> dict[str, int] | None:
     values: dict[str, int] = {}
     for key, value in table.items():
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100:
-            raise ThresholdError(f"Threshold {key} must be a whole percentage from 1 to 100.")
+            # Not the key: the pull request chose it, and the runner reads commands from logs.
+            raise ThresholdError(
+                f"Every threshold in {path.name} must be a whole percentage from 1 to 100."
+            )
         values[key] = value
     return values
 
@@ -163,6 +169,8 @@ def approved(fetch: Fetch, repository: str, pull: int, head: str, allowed: set[s
         if not isinstance(reviews, list):
             raise ThresholdError("GitHub returned an unexpected review list.")
         for review in reviews:
+            if isinstance(review, dict) and "user" in review and review["user"] is None:
+                continue  # the API allows it (a deleted account); it can't be an approver
             if not isinstance(review, dict) or not isinstance(review.get("user"), dict):
                 raise ThresholdError("GitHub returned an unexpected review.")
             login = str(review["user"].get("login", "")).lower()
