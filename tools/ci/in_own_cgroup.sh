@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a command in a delegated cgroup of its own, with bwrap able to build a sandbox, so the
 # real-sandbox tests of experiments/mutkill run instead of skipping (#335).  For a throwaway CI
-# runner only: it installs bwrap, needs sudo, and lets unprivileged processes make user namespaces.
+# runner only: it installs bwrap, needs sudo, and lets bwrap alone make user namespaces.
 #
 #     bash tools/ci/in_own_cgroup.sh <command> [args...]
 set -euo pipefail
@@ -15,8 +15,16 @@ if ! command -v bwrap >/dev/null; then
   done
   sudo apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends bubblewrap
 fi
-# Ubuntu's AppArmor rule against unprivileged user namespaces stops bwrap.
-sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+# Ubuntu's AppArmor rule against unprivileged user namespaces stops bwrap.  The rule stays on;
+# a profile lets bwrap, and nothing else, past it.
+trial() { bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / true; }
+if ! trial; then
+  printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+    'profile mutkill-bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' |
+    sudo tee /etc/apparmor.d/mutkill-bwrap >/dev/null
+  sudo apparmor_parser --replace /etc/apparmor.d/mutkill-bwrap
+  trial
+fi
 
 # Root makes the scope and hands its cgroup to this user, who then runs the command.
 # sudo-rs (Ubuntu 26.04) ignores a bare --preserve-env, so every variable is named.  sudo replaces

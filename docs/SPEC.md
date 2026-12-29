@@ -3913,9 +3913,9 @@ command output, and never just says "tests pass".
   - a type check and a flake guard over changed tests (#325 part 2, #392). The
     `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
     `ci` roll-up requires it (skipped on a push to `main`). It runs under
-    `tools/ci/in_own_cgroup.sh`, which gives the run a delegated cgroup and `bwrap`, with Ubuntu's
-    restriction on unprivileged user namespaces off for the rest of that single-use runner, so that
-    the sandbox tests of `experiments/mutkill` run rather than skip (#335). `test-linux` runs those
+    `tools/ci/in_own_cgroup.sh`, which gives the run a delegated cgroup and `bwrap`, with an
+    AppArmor profile that lets `bwrap` alone past Ubuntu's restriction on unprivileged user
+    namespaces (the restriction stays on for everything else), so that the sandbox tests of `experiments/mutkill` run rather than skip (#335). `test-linux` runs those
     tests the same way, in a step of their own. Over the Python test files a pull
     request adds, edits or renames, it runs mypy (the pinned version and the strict
     `[tool.mypy]` config) with the sidecar package, the typed test helpers (`tests/node`) and the

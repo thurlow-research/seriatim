@@ -12,25 +12,33 @@ The harness needs a cgroup it may divide, and must be the only process in it:
 
 from __future__ import annotations
 
+import ctypes
 import os
 import selectors
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
+from typing import Any
 
 WORK = "/work"
 SCRATCH = f"{WORK}/scratch"  # the one directory a run can write to; its working files go here
-SENT_LIMIT = 8 * 1024 * 1024  # messages beyond this are dropped, which leaves the run unreadable
+SENT_LIMIT = 8 * 1024 * 1024  # a run that sends more has lost messages, and cannot be scored
 OUTPUT_LIMIT = 16 * 1024  # the end of the output, for a retry's feedback
-# Says the sandbox is up, then becomes the command.  The command does not inherit the descriptor.
+GRACE = 10.0  # seconds a killed run has to end and close its pipes
+KEYCTL = {"x86_64": 250, "aarch64": 219}  # the system call's number, by machine
+# Prints the serial of the caller's session keyring.
+KEYRING = "import ctypes,sys; print(ctypes.CDLL(None).syscall(int(sys.argv[1]), 0, -3, 0))"
+# Says the sandbox is up, then becomes the command.  The command does not get the descriptor: the
+# exec closes it.  A command that cannot be started adds "!" to it.
 LAUNCH = (
-    "import os,sys; fd=int(sys.argv[1]); os.write(fd,b'+'); os.close(fd); "
-    "os.execv(sys.argv[2], sys.argv[2:])"
+    "import os,sys; fd=int(sys.argv[1]); os.set_inheritable(fd,False); os.write(fd,b'+')\n"
+    "try: os.execv(sys.argv[2], sys.argv[2:])\n"
+    "except OSError as error: os.write(fd,b'!'); print(error, file=sys.stderr); sys.exit(127)"
 )
 
 
@@ -55,6 +63,7 @@ class Seen:
     hit_limit: bool
     sent: bytes
     output: bytes
+    lost: bool = False  # some of what the run sent was dropped
 
 
 class Cgroups:
@@ -63,6 +72,8 @@ class Cgroups:
     def __init__(self, own: Path | None = None) -> None:
         self.root = own or _own_cgroup()
         self.numbers = count()
+        _refuse_shared(self.root)
+        syscall, number = _keyctl()
         try:
             # A cgroup with processes of its own cannot hand controllers to its children.
             leaf = self.root / f"supervisor-{os.getpid()}"
@@ -74,13 +85,17 @@ class Cgroups:
         # A harness that cannot build the sandbox runs nothing, so one is built before any run.
         seen = run(
             self,
-            [sys.executable, "-c", "pass"],
+            [sys.executable, "-c", KEYRING, str(number)],
             mounts=interpreter_mounts(),
             env={},
             limits=Limits(seconds=60),
         )
         if seen.infra or seen.exit_status != 0:
             raise SandboxError(f"the sandbox does not start: {seen.output!r}")
+        # A run must not reach the keys of the harness's login session.
+        inside = seen.output.strip()
+        if not inside.isdigit() or int(inside) == syscall(number, 0, -3, 0):
+            raise SandboxError(f"a run has no session keyring of its own: {inside!r}")
 
     def new(self, limits: Limits) -> Path:
         group = self.root / f"run-{os.getpid()}-{next(self.numbers)}"
@@ -92,14 +107,44 @@ class Cgroups:
         return group
 
 
-def _own_cgroup() -> Path:
+def _own_cgroup(membership: Path = Path("/proc/self/cgroup")) -> Path:
     try:
-        line = Path("/proc/self/cgroup").read_text(encoding="utf-8").strip()
+        line = membership.read_text(encoding="utf-8").strip()
     except OSError as error:
         raise SandboxError(f"no cgroup: {error}") from error
     if not line.startswith("0::/") or "\n" in line:
         raise SandboxError("the host does not use cgroup v2 alone")
+    # The root lets its processes stay beside its children, so nothing else would refuse it.
+    if line == "0::/":
+        raise SandboxError("the harness is in the root cgroup, not one of its own")
     return Path("/sys/fs/cgroup") / line.removeprefix("0::/")
+
+
+def _refuse_shared(root: Path) -> None:
+    """Refuse, before anything is written, a cgroup that is not the harness's alone."""
+    try:
+        owner = root.stat().st_uid
+        processes = (root / "cgroup.procs").read_text(encoding="utf-8").split()
+    except OSError as error:
+        raise SandboxError(f"no delegated cgroup of the harness's own: {error}") from error
+    if owner != os.getuid() or processes != [str(os.getpid())]:
+        raise SandboxError(f"the cgroup is not the harness's alone: {root}")
+
+
+def _keyctl() -> tuple[Callable[..., int], int]:
+    """The C library's ``syscall`` and the number of ``keyctl``."""
+    number = KEYCTL.get(os.uname().machine)
+    if number is None:
+        raise SandboxError(f"no keyctl for this machine: {os.uname().machine}")
+    library: Any = ctypes.CDLL(None, use_errno=True)
+    return library.syscall, number
+
+
+def _enter(group: Path, syscall: Callable[..., int], number: int) -> None:
+    """In the child, before ``bwrap``: join the run's cgroup and a new, empty session keyring."""
+    (group / "cgroup.procs").write_text("0")
+    if syscall(number, 1, None) < 0:  # KEYCTL_JOIN_SESSION_KEYRING, with no name
+        raise OSError(ctypes.get_errno(), "no new session keyring")
 
 
 def _events(path: Path) -> dict[str, int]:
@@ -183,6 +228,7 @@ def run(
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise SandboxError("no bwrap")
+    syscall, number = _keyctl()
     group = cgroups.new(limits)
     sent_read, sent_write = os.pipe()
     ready_read, ready_write = os.pipe()
@@ -201,7 +247,7 @@ def run(
                 pass_fds=(sent_write, ready_write),
                 # bwrap stays in the sandbox as its first process, so /proc shows its environment.
                 env={},
-                preexec_fn=lambda: (group / "cgroup.procs").write_text("0"),
+                preexec_fn=lambda: _enter(group, syscall, number),
             )
         finally:
             for fd in (sent_write, ready_write, output_write):
@@ -216,7 +262,9 @@ def run(
         _remove(group)
     status = process.returncode
     # A signal to bwrap itself, with no limit of ours behind it, came from outside the run.
-    infra = outside or (not (timed_out or hit_limit) and (status < 0 or not kept[ready_read]))
+    ready = bytes(kept[ready_read])
+    unstarted = b"!" in ready
+    infra = outside or unstarted or (not (timed_out or hit_limit) and (status < 0 or not ready))
     return Seen(
         status,
         infra,
@@ -224,6 +272,7 @@ def run(
         hit_limit,
         bytes(kept[sent_read]),
         bytes(kept[output_read]),
+        lost=len(kept[sent_read]) > SENT_LIMIT,
     )
 
 
@@ -234,19 +283,26 @@ def _watch(
     output: int,
     seconds: float,
 ) -> bool:
-    """Read the pipes until the run ends, killing it at the time limit; True if it was reached."""
+    """Read the pipes until the run ends, killing it at the time limit; True if it was reached.
+
+    TimeoutError if the run has not ended ``GRACE`` seconds after it was killed.
+    """
     deadline = time.monotonic() + seconds
+    give_up: float | None = None
     timed_out = False
     with selectors.DefaultSelector() as selector:
         for fd in kept:
             selector.register(fd, selectors.EVENT_READ)
-        while selector.get_map():
-            if not timed_out and process.poll() is None and time.monotonic() >= deadline:
-                timed_out = True
-                _kill(group)
+        while selector.get_map() or process.poll() is None:
+            now = time.monotonic()
+            ended = process.poll() is not None
+            timed_out = timed_out or (not ended and now >= deadline)
             # Nothing of a finished run may stay behind to hold a pipe open.
-            if process.poll() is not None:
+            if ended or timed_out:
                 _kill(group)
+                give_up = give_up or now + GRACE
+            if give_up is not None and now >= give_up:
+                raise TimeoutError("a killed run did not end")
             for key, _ in selector.select(timeout=0.05):
                 data = os.read(key.fd, 65536)
                 if not data:
@@ -256,11 +312,6 @@ def _watch(
                     del kept[key.fd][:-OUTPUT_LIMIT]
                 elif len(kept[key.fd]) <= SENT_LIMIT:
                     kept[key.fd] += data
-    while process.poll() is None:  # it closed its pipes and ran on
-        if time.monotonic() >= deadline:
-            timed_out = True
-            _kill(group)
-        time.sleep(0.05)
     return timed_out
 
 

@@ -101,6 +101,51 @@ def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
         sandbox.Cgroups(tmp_path / "absent")
 
 
+def test_the_root_cgroup_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "cgroup").write_text("0::/\n", encoding="utf-8")
+    with pytest.raises(sandbox.SandboxError, match="root cgroup"):
+        sandbox._own_cgroup(tmp_path / "cgroup")
+
+
+def test_a_cgroup_with_other_processes_is_refused_untouched(tmp_path: Path) -> None:
+    (tmp_path / "cgroup.procs").write_text(f"1\n{os.getpid()}\n", encoding="utf-8")
+    with pytest.raises(sandbox.SandboxError, match="alone"):
+        sandbox.Cgroups(tmp_path)
+    assert [path.name for path in tmp_path.iterdir()] == ["cgroup.procs"]
+
+
+def test_a_run_that_outlives_its_kill_is_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Stuck:
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(sandbox, "GRACE", 0.2)
+    read, write = os.pipe()
+    try:
+        with pytest.raises(TimeoutError):
+            sandbox._watch(Stuck(), tmp_path, {read: bytearray()}, read, 0.1)
+    finally:
+        os.close(read)
+        os.close(write)
+
+
+def test_a_machine_with_no_known_keyctl_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "KEYCTL", {})
+    with pytest.raises(sandbox.SandboxError, match="keyctl"):
+        sandbox._keyctl()
+
+
+def test_a_run_that_lost_messages_is_not_read() -> None:
+    sent = (
+        b'{"seq": 0, "event": "start"}\n{"seq": 1, "event": "collected", "nodeids": []}\n'
+        b'{"seq": 2, "event": "finish", "exitstatus": 5}\n'
+    )
+    assert result.classify(result.Observed(5), sent).kind == "no_tests"
+    assert result.classify(result.Observed(5, lost=True), sent).kind == "unobserved"
+
+
 def move_bystanders(root: Path) -> None:
     """Move this run's other processes out of its cgroup: a supervisor must be alone in its own."""
     aside = root / f"bystanders-{os.getpid()}"
@@ -234,8 +279,35 @@ def test_a_sandbox_that_does_not_start_is_infra(cgroups: Any, tmp_path: Path) ->
     assert seen.infra
 
 
+def test_a_command_that_cannot_be_started_is_infra(cgroups: Any) -> None:
+    seen = sandbox.run(
+        cgroups,
+        ["/work/absent"],
+        mounts=sandbox.interpreter_mounts(),
+        env={},
+        limits=sandbox.Limits(seconds=30),
+    )
+    assert seen.infra, seen.output
+
+
+def test_messages_past_the_limit_are_marked_lost(
+    cgroups: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert not python(cgroups, SEND).lost
+    monkeypatch.setattr(sandbox, "SENT_LIMIT", 4)
+    assert python(cgroups, SEND).lost
+
+
+def test_a_run_has_a_session_keyring_of_its_own(cgroups: Any) -> None:
+    syscall, number = sandbox._keyctl()
+    source = f"import ctypes; print(ctypes.CDLL(None).syscall({number}, 0, -3, 0))"
+    seen = python(cgroups, source)
+    assert seen.exit_status == 0, seen.output
+    assert int(seen.output) > 0 and int(seen.output) != syscall(number, 0, -3, 0)
+
+
 def observed(seen: Any) -> Any:
-    return result.Observed(seen.exit_status, seen.infra, seen.timed_out, seen.hit_limit)
+    return result.Observed(seen.exit_status, seen.infra, seen.timed_out, seen.hit_limit, seen.lost)
 
 
 @pytest.mark.parametrize(

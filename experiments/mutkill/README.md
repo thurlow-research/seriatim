@@ -321,6 +321,11 @@ runs" and changes none of it). `sandbox.py` holds it:
   to see that a limit was hit. It needs a delegated cgroup to itself
   (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one, or without a
   trial sandbox that starts.
+- **Keys:** each run starts with a new, empty session keyring, and the harness runs nothing if its
+  trial run shows the harness's own.
+- **Lost or stuck:** a run that sends more than 8 MiB of messages is `unobserved`. A run that has
+  not ended 10 seconds after it was killed is `infra`, and if its cgroup cannot be removed the
+  harness stops. A command that cannot be started is `infra`.
 - **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
   `bwrap` itself, with no limit hit, came from outside the run and is `infra`, and so is a memory
   kill while the run was within its own limit.
