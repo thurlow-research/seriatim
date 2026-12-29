@@ -1,0 +1,71 @@
+{
+ "commit": "93b9e5bb89cb8d611318efb7ebcbac595dea3717",
+ "modules": {
+  "admin": {
+   "mutants": 1516,
+   "survivors": 181,
+   "exit_codes": {
+    "-24": 6,
+    "0": 181,
+    "1": 1329
+   }
+  },
+  "app": {
+   "mutants": 1514,
+   "survivors": 127,
+   "exit_codes": {
+    "0": 127,
+    "1": 1387
+   }
+  },
+  "apple": {
+   "mutants": 83,
+   "survivors": 0,
+   "exit_codes": {
+    "1": 83
+   }
+  },
+  "exposure": {
+   "mutants": 500,
+   "survivors": 6,
+   "exit_codes": {
+    "-24": 4,
+    "0": 6,
+    "1": 490
+   }
+  },
+  "host": {
+   "mutants": 666,
+   "survivors": 44,
+   "exit_codes": {
+    "-24": 1,
+    "0": 44,
+    "1": 621
+   }
+  },
+  "probe_raw": {
+   "mutants": 251,
+   "survivors": 30,
+   "exit_codes": {
+    "0": 30,
+    "1": 221
+   }
+  },
+  "proxy": {
+   "mutants": 1211,
+   "survivors": 56,
+   "exit_codes": {
+    "0": 56,
+    "1": 1155
+   }
+  },
+  "status": {
+   "mutants": 231,
+   "survivors": 9,
+   "exit_codes": {
+    "0": 9,
+    "1": 222
+   }
+  }
+ }
+}

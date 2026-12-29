@@ -1,0 +1,61 @@
+{
+ "wall_s": 2079,
+ "mutants": {
+  "seriatim_node.exposure.x__list_in_daemon__mutmut_1": {
+   "exit_code_by_key": -24,
+   "durations_by_key": 1521.271412,
+   "estimated_durations_by_key": 100.41086996002923,
+   "source_span_by_key": [
+    278,
+    4,
+    278,
+    37
+   ],
+   "removed_span_by_key": [
+    278,
+    11,
+    278,
+    37
+   ]
+  },
+  "seriatim_node.exposure.x__list_in_daemon__mutmut_12": {
+   "exit_code_by_key": -24,
+   "durations_by_key": 1521.271605,
+   "estimated_durations_by_key": 100.41086996002923,
+   "source_span_by_key": [
+    295,
+    16,
+    295,
+    51
+   ],
+   "removed_span_by_key": [
+    295,
+    42,
+    295,
+    50
+   ]
+  },
+  "seriatim_node.exposure.x__list_in_daemon__mutmut_13": {
+   "exit_code_by_key": -24,
+   "durations_by_key": 1521.272644,
+   "estimated_durations_by_key": 100.41086996002923,
+   "source_span_by_key": [
+    300,
+    8,
+    300,
+    84
+   ]
+  },
+  "seriatim_node.exposure.x__list_in_daemon__mutmut_16": {
+   "exit_code_by_key": -24,
+   "durations_by_key": 1521.267313,
+   "estimated_durations_by_key": 100.41086996002923,
+   "source_span_by_key": [
+    300,
+    8,
+    300,
+    84
+   ]
+  }
+ }
+}

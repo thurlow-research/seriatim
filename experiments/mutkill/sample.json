@@ -1,0 +1,183 @@
+{
+ "seed": 335,
+ "commit": "93b9e5bb89cb8d611318efb7ebcbac595dea3717",
+ "survivors_sha256": "975386e4d8aad10046a4b051113ede77ee3afd17e593888380f0894b2caffb09",
+ "survivors": {
+  "admin": 181,
+  "app": 127,
+  "apple": 0,
+  "exposure": 6,
+  "host": 44,
+  "probe_raw": 30,
+  "proxy": 56,
+  "status": 9
+ },
+ "sample": [
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1__call____mutmut_213",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_53",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1_reply__mutmut_13",
+  "seriatim_node.probe_raw.x_parse_apps__mutmut_36",
+  "seriatim_node.admin.x\u01c1Baseline\u01c1merged__mutmut_73",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_persist_and_publish__mutmut_64",
+  "seriatim_node.proxy.x__error_reply__mutmut_17",
+  "seriatim_node.admin.x__higher__mutmut_5",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_refusal__mutmut_5",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_call__mutmut_30",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1_exchange__mutmut_12",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_new_sampler__mutmut_8",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_call__mutmut_3",
+  "seriatim_node.app.x__switch_body__mutmut_14",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_34",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1__call____mutmut_214",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_101",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_196",
+  "seriatim_node.admin.x\u01c1Baseline\u01c1merged__mutmut_99",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_70",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1start__mutmut_34",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_136",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_persist_and_publish__mutmut_95",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_persist_and_publish__mutmut_47",
+  "seriatim_node.admin.x_gpu_baseline__mutmut_9",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_161",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1_exchange__mutmut_188",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1_refuse__mutmut_17",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_267",
+  "seriatim_node.admin.x__baseline__mutmut_5",
+  "seriatim_node.app.x__switch_body__mutmut_20",
+  "seriatim_node.proxy.x__error_reply__mutmut_18",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_42",
+  "seriatim_node.admin.x\u01c1Baseline\u01c1merged__mutmut_200",
+  "seriatim_node.proxy.x\u01c1Proxy\u01c1__call____mutmut_99",
+  "seriatim_node.probe_raw.x_parse_inventory__mutmut_35",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_20",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_refused_now__mutmut_23",
+  "seriatim_node.probe_raw.x_parse_inventory__mutmut_17",
+  "seriatim_node.probe_raw.x_parse_inventory__mutmut_34",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_71",
+  "seriatim_node.app.x__switch_body__mutmut_26",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_status__mutmut_3",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_234",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_22",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1start__mutmut_27",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_19",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_refused_now__mutmut_20",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_45",
+  "seriatim_node.admin.x__unnamed_run__mutmut_9",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_refused_now__mutmut_8",
+  "seriatim_node.app.x__switch_body__mutmut_21",
+  "seriatim_node.admin.x__unnamed_run__mutmut_18",
+  "seriatim_node.admin.x_gpu_seen__mutmut_6",
+  "seriatim_node.probe_raw.x_parse_inventory__mutmut_11",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1__init____mutmut_11",
+  "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_one__mutmut_42",
+  "seriatim_node.app.x\u01c1_Dispatcher\u01c1_new_sampler__mutmut_36",
+  "seriatim_node.proxy.x__error_reply__mutmut_16",
+  "seriatim_node.admin.x__unload_error__mutmut_2"
+ ],
+ "set_aside": [
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_read_ps__mutmut_16",
+   "reason": "equivalent: the argument removed, http1=True, is httpx's default"
+  },
+  {
+   "name": "seriatim_node.status.x_read__mutmut_20",
+   "reason": "equivalent: the changed default is lower-cased before the comparison, so it compares as before"
+  },
+  {
+   "name": "seriatim_node.probe_raw.x_parse_visible__mutmut_55",
+   "reason": "message-only"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_write__mutmut_12",
+   "reason": "equivalent: written reaches only truth tests, directly or as the disk_changed it is stored in, so None acts as False"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_read_ps__mutmut_30",
+   "reason": "equivalent: the client is made for one request and closed, so its connection limit is never reached"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_run__mutmut_49",
+   "reason": "equivalent: bytes.decode() already decodes as utf-8"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1__init____mutmut_32",
+   "reason": "equivalent: _measured_in is only compared with a period number, which neither None nor an empty string equals"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_86",
+   "reason": "equivalent: the argument removed, level=\"INFO\", is the default of emit"
+  },
+  {
+   "name": "seriatim_node.exposure.x\u01c1ExposureMonitor\u01c1_one_check__mutmut_17",
+   "reason": "equivalent: _running is only read in a truth test"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_read_ps__mutmut_12",
+   "reason": "equivalent: the client makes one request, follows no redirect and is closed, so a stored cookie is never sent"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_unload_all__mutmut_27",
+   "reason": "equivalent: the initial value is only read in \"held or NOT_CONFIRMED\", where None and an empty string act alike"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_write__mutmut_39",
+   "reason": "equivalent: written reaches only truth tests, directly or as the disk_changed it is stored in, so None acts as False"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_health__mutmut_70",
+   "reason": "equivalent: Starlette lower-cases header names"
+  },
+  {
+   "name": "seriatim_node.status.x_read__mutmut_8",
+   "reason": "equivalent: httpx upper-cases the method"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_note_departure__mutmut_8",
+   "reason": "equivalent: the extra size-0 entries are only in the stored listing, which is only the larger side of a subset test against listings that hold none"
+  },
+  {
+   "name": "seriatim_node.proxy.x\u01c1Proxy\u01c1_exchange__mutmut_172",
+   "reason": "equivalent: the tail is only tested for ending in a record boundary of at most 2 bytes"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_systemd_matches__mutmut_16",
+   "reason": "equivalent: the last element of rsplit is the same with or without maxsplit=1"
+  },
+  {
+   "name": "seriatim_node.exposure.x\u01c1ExposureMonitor\u01c1__init____mutmut_13",
+   "reason": "equivalent: until the first check ends there is no result, so the one test of _running takes the same branch, and the check leaves it False"
+  },
+  {
+   "name": "seriatim_node.proxy.x_prune_httpx_defaults__mutmut_11",
+   "reason": "equivalent: httpx headers are case-insensitive"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_health__mutmut_66",
+   "reason": "equivalent: Starlette lower-cases header names"
+  },
+  {
+   "name": "seriatim_node.admin.x\u01c1AdminSwitch\u01c1_call__mutmut_19",
+   "reason": "equivalent: httpx headers are case-insensitive"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1_read_ps__mutmut_11",
+   "reason": "equivalent: headers=None and headers={} give a client the same headers"
+  },
+  {
+   "name": "seriatim_node.app.x_new_client__mutmut_16",
+   "reason": "equivalent: without headers={} the client has the same default headers"
+  },
+  {
+   "name": "seriatim_node.proxy.x_body_stream__mutmut_19",
+   "reason": "equivalent: a missing body is now None instead of empty bytes, and the chunk is only yielded when true"
+  },
+  {
+   "name": "seriatim_node.host.x\u01c1RealHost\u01c1__init____mutmut_9",
+   "reason": "equivalent: _busy is only read in a truth test"
+  },
+  {
+   "name": "seriatim_node.app.x\u01c1_Dispatcher\u01c1_switch__mutmut_251",
+   "reason": "equivalent: the argument removed, level=\"INFO\", is the default of emit"
+  }
+ ]
+}

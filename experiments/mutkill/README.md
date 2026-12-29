@@ -265,3 +265,31 @@ change, and records its commit. The run is made in a disposable clone of that co
 local files can't change the pool, and the output appears only when it is complete. A survivor is a mutant that the tool itself reports as `survived`: one that timed out or
 crashed is not in the pool. The run is refused if a mutant never ran or a survivor has no diff.
 Its record also holds each module's mutant count and how many ended with each exit code.
+
+**2026-12-29: the survivor run and the draw, before any model call** (they record how "Sample" was
+carried out and change none of it).
+
+- **Run:** `collect_run.json` holds the record `collect.py` wrote: 453 survivors at the commit it
+  names.
+- **Hung mutants:** four mutants, `exposure.x__list_in_daemon` 1, 12, 13 and 16, had run over 20
+  minutes using no processor time, and the run was waiting on them. They were ended by hand with
+  `SIGXCPU`, the signal the tool's own time limits send. A hand stop could have come before the
+  tool's limit, so the four were run again on the same commit and left to the tool. All four used
+  up its wall-clock limit, 15 times (the estimated test time + 1 s), which was 1521 s, and it ended
+  them as timed out. So they are not in the pool. `hung_rerun.json` holds that run's record. They
+  are four of the 11 mutants with exit code -24.
+- **Message text:** `tools/ci/survivors.py` classes only some changes of wording as message-only,
+  so the sample holds mutants that change nothing but the text of a message. They stay, as
+  registered; the screen's W1 rejects many of the tests that would compare that wording.
+- **Draw:** `sample.json` holds the 60 sampled mutants, in the seeded order, and those set aside.
+  `set_aside.json` is the hand-judged input.
+- **Who judged, and the draw is provisional:** the set-aside reasons were written by the model that
+  builds Seriatim (a Claude model), not by a person, and Sonnet is one of the arms. So no arm is
+  called, the local cascade included, until a person has checked every hand-written reason in
+  `set_aside.json` against its mutant's diff. That check is recorded here as a further amendment:
+  who, when, the reasons rejected, and the redraw if there were any. Only then is the draw final.
+- **What counted as equivalent:** nothing can tell the two apart through a module-level function (a
+  helper included), a public method or a public attribute, the app's routes included. A mutant that such a call or read could
+  detect stays, even if only with a state the program never makes. A difference seen only through a
+  private method or private state, which every reader treats alike, does not count, and neither does
+  how a library was called when it then behaves the same. A mutant in doubt stays in the sample.
