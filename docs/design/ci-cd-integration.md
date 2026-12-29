@@ -206,10 +206,10 @@ is the scarcest resource.
 
 | Control | What it does | State |
 | --- | --- | --- |
-| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | owner to add |
+| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | *in place* (2026-12-29) |
 | Overseer's hold | an escalation: a *request changes* review starting `Escalation hold:`, plus a review request to the maintainer. Released when the maintainer approves the head | *in place*, not yet exercised |
 | Fork hold | the overseer holds **every** pull request from a fork once its review is clean, because a path rule can't catch a malicious change elsewhere, such as in `uv.lock` | to build (fork intake, below): the overseer reviews only the worker's pull requests today |
-| Restricted dismissals | only the maintainer and the overseer's App can dismiss a review | owner to set; that GitHub accepts an App there is untested |
+| Restricted dismissals | only the maintainer and the overseer's App can dismiss a review | *in place* (2026-12-29), with the human proxy's App also on the list |
 | `overseer-approval`, a status from the overseer's App | shows whether the overseer's review is complete on the head; **not required** (below) | to build |
 | `CODEOWNERS` `*` | the maintainer on every `ppe` and `prod` pull request | *in place* |
 
@@ -541,6 +541,10 @@ bypass turned off; `v*` tags are restricted from update and deletion as well as 
 | Windows and macOS jobs are hosted | no such runners of ours yet | single-use. Real machines later need their own design |
 
 ## 8. Order of work
+
+*Step 1 is done (2026-12-29).* The team rule blocked a change under `tools/ci/`, an ordinary
+change did not need the team, and a new push dismissed an approval. The pilot's hold and
+two-pull-request cases were not run: a hold is still unproven.
 
 `ci-change-gate` fails every pull request that changes `.github/` or `tools/ci/`, so the team
 rule that replaces it comes first.

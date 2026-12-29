@@ -2,8 +2,8 @@
 
 This describes what the workflows on `main` do. The rules they enforce are in
 [SPEC](SPEC.md) §7 and §8; where the two disagree, the SPEC is the requirement and this page is
-wrong. Proposed changes are in draft
-[pull request #514](https://github.com/thurlow-research/seriatim/pull/514), not yet on `main`.
+wrong. Proposed changes are in the
+[CI/CD design](design/ci-cd-integration.md).
 
 ## Flow
 
