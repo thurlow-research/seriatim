@@ -102,7 +102,7 @@ def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
 
 
 def move_bystanders(root: Path) -> None:
-    """Move the other processes of this run's cgroup aside: a supervisor must be alone in its own."""
+    """Move this run's other processes out of its cgroup: a supervisor must be alone in its own."""
     aside = root / f"bystanders-{os.getpid()}"
     aside.mkdir()
     for pid in (root / "cgroup.procs").read_text().split():
