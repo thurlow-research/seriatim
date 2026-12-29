@@ -301,7 +301,11 @@ above doesn't name: a run in which nothing fails but a test is skipped or xfaile
 and an exit status the reports don't explain (exit 1 with no failure, say) is `unobserved`.
 Neither is a kill, and either uses the attempt. Also:
 
-- A test whose subtest fails has failed, and one whose subtest is skipped has not passed.
+- A test whose subtest fails has failed, and one whose subtest is skipped has not passed. A
+  subtest in a fixture's setup or teardown belongs to that phase, so its failure is a
+  `test_error`.
+- A message with a field of the wrong type, or one out of pytest's one-test-at-a-time order, makes
+  the run `unobserved`.
 - The phase pytest reports decides. It reports `TestCase.setUp` and `tearDown`, and a fixture the
   test asks for while it runs, in the call phase, so their errors are failures there.
 - The test that fails on the mutant must also run, and pass, in all 3 runs on the original: a test

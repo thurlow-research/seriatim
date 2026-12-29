@@ -45,6 +45,15 @@ def pytest_run(tmp_path: Path, source: str) -> tuple[int, bytes]:
     return done.returncode, pipe.read_bytes()
 
 
+def fixture_subtest(setup: str = "pass", teardown: str = "pass") -> str:
+    """One test behind a fixture that runs a subtest in its setup and another in its teardown."""
+    return (
+        "import pytest\n\n@pytest.fixture\ndef part(subtests):\n"
+        f"    with subtests.test():\n        {setup}\n    yield\n"
+        f"    with subtests.test():\n        {teardown}\n\ndef test_a(part):\n    pass\n"
+    )
+
+
 FIXTURE = "import pytest\n\n@pytest.fixture\ndef broken():\n    "
 
 SUBTESTS = "import pytest\n\ndef test_a(subtests):\n    with subtests.test():\n        {}\n"
@@ -83,6 +92,12 @@ UNITTEST = (
         (UNITTEST.format("pass", "self.assertTrue(False)"), "failed"),
         # pytest reports TestCase.setUp in the call phase, so it is a failure, not an error.
         (UNITTEST.format("raise OSError", "pass"), "failed"),
+        (fixture_subtest(), "passed"),
+        (fixture_subtest(setup="assert False"), "test_error"),
+        (fixture_subtest(teardown="assert False"), "test_error"),
+        (fixture_subtest(setup="pytest.skip()"), "not_passed"),
+        (fixture_subtest(teardown="pytest.skip()"), "not_passed"),
+        (fixture_subtest() + "\ndef test_b(part):\n    assert False\n", "failed"),
     ],
 )
 def test_real_runs(tmp_path: Path, source: str, kind: str) -> None:
@@ -125,6 +140,74 @@ CUT = messages(*PASSING)[:-10]
 )
 def test_the_order_of_causes_with_messages_missing(seen: dict[str, Any], kind: str) -> None:
     assert result.classify(result.Observed(**seen), CUT).kind == kind
+
+
+def subtest(outcome: str = "passed", nodeid: str = "t::a") -> dict[str, Any]:
+    return {**phase("call", outcome, nodeid), "event": "subtest"}
+
+
+@pytest.mark.parametrize("before", ["setup", "teardown"])
+def test_a_failed_fixture_subtest_outlasts_an_interrupted_run(before: str) -> None:
+    body = [COLLECTED, subtest("failed")]
+    if before == "teardown":
+        body = [COLLECTED, phase("setup"), phase("call"), subtest("failed")]
+    sent = messages(*body, status=2)
+    assert result.classify(result.Observed(2), sent).kind == "test_error"
+
+
+def test_a_run_stopped_in_the_middle_of_a_test_is_a_pytest_error() -> None:
+    sent = messages(COLLECTED, phase("setup"), subtest(), status=2)
+    assert result.classify(result.Observed(2), sent).kind == "pytest_error"
+
+
+TWO = {"event": "collected", "nodeids": ["t::a", "t::b"]}
+B = tuple(phase(when, nodeid="t::b") for when in ("setup", "call", "teardown"))
+
+
+def test_two_tests_in_turn_pass() -> None:
+    sent = messages(TWO, *PASSING[1:], *B)
+    assert result.classify(result.Observed(0), sent).kind == "passed"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A second test while the first is still running.
+        (TWO, PASSING[1], B[0], PASSING[2], PASSING[3], B[1], B[2]),
+        (TWO, PASSING[1], subtest(nodeid="t::b"), *PASSING[2:], *B),
+        (TWO, subtest(), B[0]),
+        # A subtest of no test, or after its test has ended.
+        (COLLECTED, subtest(nodeid="t::b"), *PASSING[1:]),
+        (*PASSING, subtest()),
+        # Fields of the wrong type.
+        ({"event": "collected", "nodeids": {"t::a": 1}}, *PASSING[1:]),
+        ({"event": "collected", "nodeids": "t"}, *PASSING[1:]),
+        ({"event": "collected", "nodeids": [1]},),
+        (COLLECTED, {**PASSING[1], "xfail": None}, *PASSING[2:]),
+        (COLLECTED, {**PASSING[1], "xfail": 0}, *PASSING[2:]),
+        (COLLECTED, {**subtest(), "xfail": None}, *PASSING[1:]),
+        (COLLECTED, {**PASSING[1], "nodeid": ["t::a"]}, *PASSING[2:]),
+        (COLLECTED, {**PASSING[1], "outcome": None}, *PASSING[2:]),
+        ({"event": "collect_error", "nodeid": None}, *PASSING),
+    ],
+)
+def test_messages_the_recorder_cannot_send(body: tuple[dict[str, Any], ...]) -> None:
+    assert result.classify(result.Observed(0), messages(*body)).kind == "unobserved"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b'"seq": 0', b'"seq": false'),
+        (b'"seq": 1', b'"seq": true'),
+        (b'"seq": 2', b'"seq": 2.0'),
+        (b'"exitstatus": 0', b'"exitstatus": false'),
+        (b'"exitstatus": 0', b'"exitstatus": 0.0'),
+    ],
+)
+def test_numbers_must_be_integers(old: bytes, new: bytes) -> None:
+    sent = messages(*PASSING).replace(old, new)
+    assert result.classify(result.Observed(0), sent).kind == "unobserved"
 
 
 def test_exit_3_with_a_complete_report_is_a_pytest_error() -> None:

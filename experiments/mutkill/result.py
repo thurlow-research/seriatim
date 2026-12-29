@@ -46,7 +46,10 @@ class _Report:
     collected: list[str]
     reports: dict[tuple[str, str], tuple[str, bool]]  # (test, phase): (outcome, xfail)
     collect_errors: int
-    subtests: dict[str, set[str]]  # test: the outcomes of its subtests
+    active: str | None = None  # the test whose teardown report is still to come
+    runs_call: bool = False  # pytest's own report of its setup says "passed"
+    subtests: frozenset[str] = frozenset()  # subtest outcomes waiting for their phase's report
+    fixture_failed: bool = False  # a subtest failed in a fixture phase that never reported
 
 
 def classify(seen: Observed, sent: bytes) -> Run:
@@ -73,26 +76,39 @@ def _read(sent: bytes, exit_status: int) -> _Report | None:
         return None
 
 
+def _field(message: Any, name: str, kind: type) -> Any:
+    """``message[name]``; TypeError unless it is exactly a ``kind``, so ``True`` is not 1."""
+    value = message[name]
+    if type(value) is not kind:
+        raise TypeError(name)
+    return value
+
+
 def _report(messages: list[Any], exit_status: int) -> _Report | None:
-    if [m["seq"] for m in messages] != list(range(len(messages))) or len(messages) < 2:
+    if [_field(m, "seq", int) for m in messages] != list(range(len(messages))):
+        return None
+    if len(messages) < 2:
         return None
     first, *body, last = messages
     if first["event"] != "start" or last["event"] != "finish":
         return None
-    if last["exitstatus"] != exit_status:
+    if _field(last, "exitstatus", int) != exit_status:
         return None
     collected: list[str] | None = None
-    report = _Report([], {}, 0, {})
+    report = _Report([], {}, 0)
     for message in body:
         event = message["event"]
         if event == "collect_error" and collected is None:
+            _field(message, "nodeid", str)
             report.collect_errors += 1
         elif event == "collected" and collected is None:
-            collected = list(message["nodeids"])
+            collected = _field(message, "nodeids", list)
+            if any(type(nodeid) is not str for nodeid in collected):
+                return None
             if len(set(collected)) != len(collected):
                 return None
         elif event == "subtest" and collected is not None:
-            if not _add_subtest(report, message):
+            if not _add_subtest(report, collected, message):
                 return None
         elif event == "report" and collected is not None:
             if not _add(report, collected, message):
@@ -106,33 +122,59 @@ def _report(messages: list[Any], exit_status: int) -> _Report | None:
     return report if _agrees(report, exit_status) else None
 
 
+def _next_phase(report: _Report, collected: Sequence[str], nodeid: str) -> str | None:
+    """The phase ``nodeid`` is in, or None if pytest, which runs one test at a time, can't be."""
+    if nodeid not in collected or report.active not in (None, nodeid):
+        return None
+    done = tuple(phase for test, phase in report.reports if test == nodeid)
+    if report.active is None:
+        if done:
+            return None
+        report.active = nodeid
+    if not done:
+        return "setup"
+    # A test whose setup did not pass has no call phase.
+    if done == ("setup",) and report.runs_call:
+        return "call"
+    return "teardown"
+
+
 def _add(report: _Report, collected: Sequence[str], message: Any) -> bool:
     """Add a test phase's report; False if it is repeated, out of order or unknown."""
-    nodeid, when, outcome = message["nodeid"], message["when"], message["outcome"]
-    if nodeid not in collected or when not in PHASES or outcome not in OUTCOMES:
+    nodeid, when = _field(message, "nodeid", str), _field(message, "when", str)
+    outcome, xfail = _field(message, "outcome", str), _field(message, "xfail", bool)
+    if outcome not in OUTCOMES or _next_phase(report, collected, nodeid) != when:
         return False
-    done = tuple(phase for test, phase in report.reports if test == nodeid)
-    set_up = report.reports.get((nodeid, "setup"), ("", False))[0] == "passed"
-    # A test whose setup did not pass has no call phase.
-    following = {(): "setup", ("setup",): "call" if set_up else "teardown"}
-    following[("setup", "call")] = "teardown"
-    in_order = following.get(done) == when
-    if when == "call":
-        # Any failed or skipped subtest decides, whatever the test's own report says.
-        inner = report.subtests.get(nodeid, set())
-        outcome = next((o for o in ("failed", "skipped") if o in inner or o == outcome), outcome)
-    report.reports[(nodeid, when)] = (outcome, bool(message["xfail"]))
-    return in_order
+    if when == "setup":
+        report.runs_call = outcome == "passed"
+    elif when == "teardown":
+        report.active = None
+    report.reports[(nodeid, when)] = (_decided(report.subtests, outcome), xfail)
+    report.subtests = frozenset()
+    return True
 
 
-def _add_subtest(report: _Report, message: Any) -> bool:
-    """Add a subtest's report; False unless its test is between setup and its call report."""
-    nodeid, outcome = message["nodeid"], message["outcome"]
-    done = [phase for test, phase in report.reports if test == nodeid]
-    if message["when"] != "call" or done != ["setup"] or outcome not in OUTCOMES:
+def _decided(subtests: frozenset[str], outcome: str) -> str:
+    """Any failed or skipped subtest decides its phase, whatever the phase's own report says."""
+    return next((o for o in ("failed", "skipped") if o in subtests or o == outcome), outcome)
+
+
+def _add_subtest(report: _Report, collected: Sequence[str], message: Any) -> bool:
+    """Hold a subtest's outcome for the phase it ran in; False if it has no such phase.
+
+    pytest says "call" for every subtest, one in a fixture's setup or teardown too, so its place
+    among the reports gives its phase: it comes before that phase's own report.
+    """
+    nodeid, when = _field(message, "nodeid", str), _field(message, "when", str)
+    outcome = _field(message, "outcome", str)
+    _field(message, "xfail", bool)
+    phase = _next_phase(report, collected, nodeid)
+    if when != "call" or outcome not in OUTCOMES or phase is None:
         return False
-    report.subtests.setdefault(nodeid, set()).add(outcome)
-    return report.reports[(nodeid, "setup")][0] == "passed"
+    report.subtests |= {outcome}
+    if outcome == "failed" and phase != "call":
+        report.fixture_failed = True
+    return True
 
 
 def _failed(report: _Report) -> bool:
@@ -153,8 +195,13 @@ def _agrees(report: _Report, exit_status: int) -> bool:
 
 def _outcome(report: _Report, exit_status: int) -> Run:
     reports = report.reports
-    if report.collect_errors or any(
-        outcome == "failed" and when != "call" for (_, when), (outcome, _) in reports.items()
+    # ``fixture_failed`` also covers a run that stopped before the phase reported.
+    if (
+        report.collect_errors
+        or report.fixture_failed
+        or any(
+            outcome == "failed" and when != "call" for (_, when), (outcome, _) in reports.items()
+        )
     ):
         return Run("test_error")
     if exit_status in (2, 3, 4):
