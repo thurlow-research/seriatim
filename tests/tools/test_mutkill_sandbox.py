@@ -103,13 +103,13 @@ def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
 
 def test_the_root_cgroup_is_refused(tmp_path: Path) -> None:
     (tmp_path / "cgroup").write_text("0::/\n", encoding="utf-8")
-    with pytest.raises(sandbox.SandboxError, match="root cgroup"):
+    with pytest.raises(sandbox.SandboxError, match="root cgroup"):  # quality-ok: which check #335
         sandbox._own_cgroup(tmp_path / "cgroup")
 
 
 def test_a_cgroup_with_other_processes_is_refused_untouched(tmp_path: Path) -> None:
     (tmp_path / "cgroup.procs").write_text(f"1\n{os.getpid()}\n", encoding="utf-8")
-    with pytest.raises(sandbox.SandboxError, match="alone"):
+    with pytest.raises(sandbox.SandboxError, match="alone"):  # quality-ok: which check #335
         sandbox.Cgroups(tmp_path)
     assert [path.name for path in tmp_path.iterdir()] == ["cgroup.procs"]
 
@@ -133,7 +133,7 @@ def test_a_run_that_outlives_its_kill_is_given_up(
 
 def test_a_machine_with_no_known_keyctl_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox, "KEY_CALLS", {})
-    with pytest.raises(sandbox.SandboxError, match="key calls"):
+    with pytest.raises(sandbox.SandboxError, match="key calls"):  # quality-ok: which check #335
         sandbox._keyctl()
 
 
