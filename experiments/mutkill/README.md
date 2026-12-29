@@ -260,7 +260,7 @@ hand-check table and the decision.
 
 **2026-12-29: how the survivors are collected** (it fills in "Sample" and changes none of it).
 `collect.py` runs the mutation tool over the whole of each registered module, with the mutation
-gate's configuration and test selection, in a checkout with no uncommitted change, and records that
-commit. A survivor is a mutant that the tool itself reports as `survived`: one that timed out or
+gate's configuration and test selection and with `CI=true`, in a checkout with no uncommitted change,
+and records that commit; a checkout that changed during the run is refused. A survivor is a mutant that the tool itself reports as `survived`: one that timed out or
 crashed is not in the pool. The run is refused if a mutant never ran or a survivor has no diff.
 Its record also holds each module's mutant count and how many ended with each exit code.

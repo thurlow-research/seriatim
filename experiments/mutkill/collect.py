@@ -103,11 +103,16 @@ def collect(
         )
         with gate.staged(pdir):
             command = ["uv", "run", "--frozen", "mutmut", "run"]
-            run(command, cwd=pdir, check=True)
+            # As the gate runs it: CI's timing bounds (tests/node/harness.py), and no extra
+            # pytest options from the shell.
+            env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+            run(command, cwd=pdir, check=True, env={**env, "CI": "true"})
             codes = exit_codes(pdir, files)
             listed = _survivors(pdir, files, codes, gate, run)
     finally:
         pyproject.write_bytes(original)
+    if clean_commit(root) != commit:
+        raise ValueError("the checkout's commit changed during the run")
     out.mkdir(parents=True, exist_ok=True)
     survivor_files(listed, out / "survivors")
     doc = {

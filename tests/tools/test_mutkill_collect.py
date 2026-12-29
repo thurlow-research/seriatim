@@ -6,7 +6,7 @@ import importlib.util
 import json
 import os
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,9 +70,13 @@ class Mutmut:
         self.codes = codes
         self.diffs = diffs
         self.configured = ""
+        self.environment: dict[str, str] = {}
+        self.during_run: Callable[[], None] = lambda: None
 
-    def __call__(self, command: list[str], cwd: Path, **_options: Any) -> Any:
+    def __call__(self, command: list[str], cwd: Path, **options: Any) -> Any:
         if command[-1] == "run":
+            self.environment = options["env"]
+            self.during_run()
             self.configured = (cwd / "pyproject.toml").read_text(encoding="utf-8")
             meta = cwd / "mutants" / f"{FILE}.meta"
             meta.parent.mkdir(parents=True)
@@ -95,6 +99,29 @@ def test_it_writes_the_survivors_and_the_commit(tree: Path, tmp_path: Path) -> N
     }
     assert FILE in mutmut.configured
     assert (tree / "node" / "pyproject.toml").read_text(encoding="utf-8") == PYPROJECT
+
+
+def test_the_run_is_made_as_ci_makes_it(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CI", "false")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-x")
+    mutmut = Mutmut({"a": 1}, {})
+    collector.collect(tree, tmp_path / "out", ["proxy"], GATE, mutmut)
+    assert mutmut.environment["CI"] == "true"
+    assert "PYTEST_ADDOPTS" not in mutmut.environment
+
+
+def test_a_commit_made_during_the_run_is_refused(tree: Path, tmp_path: Path) -> None:
+    mutmut = Mutmut({"a": 1}, {})
+
+    def commit() -> None:
+        git(tree, "commit", "-q", "--allow-empty", "-m", "moved")
+
+    mutmut.during_run = commit
+    with pytest.raises(ValueError):
+        collector.collect(tree, tmp_path / "out", ["proxy"], GATE, mutmut)
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("change", ["edited", "untracked"])
