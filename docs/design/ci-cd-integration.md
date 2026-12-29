@@ -346,7 +346,9 @@ maintainer without it.
 As the guidance says: shards are mutants over the minimum, rounded down, at least one and at most
 shards per job times the maximum jobs; jobs are shards over shards per job, rounded up. So 2,000
 mutants make 8 shards in 2 jobs, not 13. Every mutant is in exactly one shard. No mutants means a
-verified empty plan and no job; each shard has its own workspace. The planner and the
+verified empty plan and no job; each shard has its own workspace, and shards that share a job
+need a cap on mutmut's child processes (it starts one per CPU by default; the host pool that
+did both, removed in #490, is in git history). The planner and the
 merge run `main`'s code, and the merge checks that every planned mutant has exactly one result
 from this run and attempt. `tools/ci/mutation.py` changes to match: it rounds up and has fixed
 limits today.
@@ -403,7 +405,7 @@ monitoring host is down nothing fails over; the maintainer accepts that.
 
 | Item | Seriatim |
 | --- | --- |
-| Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables and `runner_route.py` (#490) |
+| Actions variables | the two host-pool and two VM-pool names; `ENGSYS_HOSTED_LABEL` (an exact image); the four mutation variables. Retire the old runner-routing variables; `runner_route.py` is removed (#490) |
 | Runner groups | host group: each of `data-checks.yml` and `main-checks.yml` listed exactly at `main`; never reusable; each host job fails on an unexpected event. VM group: this repository, all workflows |
 | VM pool enrollment | done |
 | Apps | VM registrar and monitor App (engsys's); the overseer's App (section 3); promotion App (section 8) |
