@@ -29,6 +29,24 @@ from typing import Any
 
 PACKAGE = "node"
 
+# Settings of the caller's shell that would point uv at a project or environment outside the
+# clone, where its sync could add and remove packages; and pytest options the gate doesn't have.
+NOT_INHERITED = (
+    "PYTEST_ADDOPTS",
+    "UV_ACTIVE",
+    "UV_PROJECT",
+    "UV_PROJECT_ENVIRONMENT",
+    "UV_WORKING_DIR",
+    "UV_WORKING_DIRECTORY",
+    "VIRTUAL_ENV",
+)
+
+
+def child_env() -> dict[str, str]:
+    """The environment of every child process: CI's timing bounds (tests/node/harness.py)."""
+    env = {k: v for k, v in os.environ.items() if k not in NOT_INHERITED}
+    return {**env, "CI": "true"}
+
 
 def _load(path: Path) -> Any:
     name = f"mutkill_{path.stem}"
@@ -102,11 +120,12 @@ def collect(
         raise ValueError(f"{out} is not empty")
     files = [f"seriatim_node/{m}.py" for m in modules]
     with tempfile.TemporaryDirectory() as scratch:
-        tree = Path(scratch) / "tree"
+        # Resolved, as the working directory is: macOS reaches its temp directory by a link.
+        tree = Path(scratch).resolve() / "tree"
         _git(root, "clone", "--quiet", "--no-checkout", str(root), str(tree))
         _git(tree, "checkout", "--quiet", "--detach", commit)
         # A new clone has no environment: install the dev tools (mutmut, pytest) as CI does.
-        run(["uv", "sync", "--locked"], cwd=tree, check=True)
+        run(["uv", "sync", "--locked"], cwd=tree, check=True, env=child_env())
         # The gate's paths are relative to the tree it runs in.
         with contextlib.chdir(tree):
             codes, listed = _mutate(files, gate_of(tree), run)
@@ -147,10 +166,7 @@ def _mutate(
     pyproject.write_text(configured, encoding="utf-8")
     with gate.staged(pdir):
         command = ["uv", "run", "--frozen", "mutmut", "run"]
-        # As the gate runs it: CI's timing bounds (tests/node/harness.py), and no extra
-        # pytest options from the shell.
-        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
-        run(command, cwd=pdir, check=True, env={**env, "CI": "true"})
+        run(command, cwd=pdir, check=True, env=child_env())
         codes = exit_codes(pdir, files)
         return codes, _survivors(pdir, files, codes, gate, run)
 
@@ -169,7 +185,8 @@ def _survivors(
             json.dumps({"files": files, "generated": [], "wanted": wanted}), encoding="utf-8"
         )
         command = ["uv", "run", "--frozen", "python", "-I", str(gate.HELPER), "survivors"]
-        done = run([*command, str(shard)], cwd=pdir, check=True, capture_output=True)
+        command = [*command, str(shard)]
+        done = run(command, cwd=pdir, check=True, capture_output=True, env=child_env())
     listed: list[dict[str, str]] = json.loads(done.stdout)
     return listed
 

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -73,10 +74,12 @@ class Mutmut:
         self.diffs = diffs
         self.configured = ""
         self.environment: dict[str, str] = {}
+        self.environments: list[dict[str, str]] = []
         self.during_run: Callable[[], None] = lambda: None
         self.synced: list[Path] = []
 
     def __call__(self, command: list[str], cwd: Path, **options: Any) -> Any:
+        self.environments.append(options["env"])
         if command[:2] == ["uv", "sync"]:
             self.synced.append(cwd)
             return SimpleNamespace()
@@ -118,6 +121,30 @@ def test_the_run_is_made_as_ci_makes_it(
     collector.collect(tree, tmp_path / "out", ["proxy"], gate_of, mutmut)
     assert mutmut.environment["CI"] == "true"
     assert "PYTEST_ADDOPTS" not in mutmut.environment
+
+
+@pytest.mark.parametrize(
+    "name", ["UV_PROJECT_ENVIRONMENT", "UV_PROJECT", "UV_WORKING_DIR", "VIRTUAL_ENV", "UV_ACTIVE"]
+)
+def test_no_child_is_pointed_outside_the_clone(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv(name, str(tmp_path / "elsewhere"))
+    mutmut = Mutmut({"a": 0}, {"a": "-1\n+2"})
+    collector.collect(tree, tmp_path / "out", ["proxy"], gate_of, mutmut)
+    assert len(mutmut.environments) == 3  # the sync, the run and the listing
+    assert not [env for env in mutmut.environments if name in env]
+
+
+def test_a_temp_directory_reached_by_a_link(
+    tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "link"))
+    mutmut = Mutmut({"a": 1}, {})
+    collector.collect(tree, tmp_path / "out", ["proxy"], gate_of, mutmut)
+    assert mutmut.synced == [mutmut.synced[0].resolve()]
 
 
 def test_the_run_sees_only_what_the_commit_holds(tree: Path, tmp_path: Path) -> None:
