@@ -136,3 +136,4 @@ again.
 Dependabot opens weekly grouped pull requests for Python packages, GitHub Actions and the PPE's
 image digests. They are never merged automatically.
 <!-- pilot test of the main ruleset; never merged -->
+<!-- pilot test: push after approval; never merged -->
