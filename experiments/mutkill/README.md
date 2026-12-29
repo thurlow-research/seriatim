@@ -253,6 +253,7 @@ hand-check table and the decision.
 - **Seed:** 335. Mutants are ordered by the SHA-256 of `<seed>:<name>`, so setting one aside moves
   no other.
 - **Source:** the commit the mutants are made from is recorded with the sample, with a hash of the
-  survivor set and the survivor count of each module, and is committed with it.
+  survivor set and the survivor count of each module, and is committed with it. The sources are
+  read from that commit, and a draw is refused if any survivor's diff does not fit them.
 - **Set aside:** `sample.py` sets aside message-only mutants itself. Equivalent ones are set aside
   by hand, with the reason.

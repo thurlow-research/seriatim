@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import sys
+from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
+import libcst
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -94,56 +98,170 @@ def test_a_set_aside_entry_needs_a_known_name_and_a_reason(aside: dict[str, str]
         sample.draw(mutants(2), behavioural, aside)
 
 
-def tree(root: Path) -> Path:
+SOURCE = (
+    "def g(n):\n    return 1\n\n\n"
+    '# about f\ndef f(n):\n    if n < 0:\n        raise ValueError("negative")\n    return n + 1\n'
+    "\n\n"
+    'class C:\n    def h(self):\n        a = "\u2028"\n        return 2\n'
+)
+
+
+def git(root: Path, *args: str) -> str:
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false")
+    command = ("git", "-C", str(root), *who, *args)
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def tree(root: Path) -> tuple[Path, str]:
+    """A repository whose one commit holds SOURCE as the proxy module."""
     (root / "node" / "seriatim_node").mkdir(parents=True)
-    (root / "node" / "seriatim_node" / "proxy.py").write_text(
-        'def f(n):\n    if n < 0:\n        raise ValueError("negative")\n    return n + 1\n',
-        encoding="utf-8",
-    )
-    return root
+    (root / "node" / "seriatim_node" / "proxy.py").write_text(SOURCE, encoding="utf-8")
+    git(root, "init", "-q")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "sources")
+    return root, git(root, "rev-parse", "HEAD")
+
+
+def survivor_files(directory: Path, diffs: dict[str, str]) -> Path:
+    directory.mkdir()
+    for index, (key, diff) in enumerate(diffs.items()):
+        doc = {"name": f"seriatim_node.proxy.{key}__mutmut_1", "diff": diff}
+        (directory / f"{index}.json").write_text(json.dumps(doc), encoding="utf-8")
+    return directory
+
+
+MESSAGE = (
+    '@@ -4 +4 @@\n-        raise ValueError("negative")\n'
+    '+        raise ValueError("XXnegativeXX")\n'
+)
+VALUE = "@@ -5 +5 @@\n-    return n + 1\n+    return n - 1\n"
 
 
 def test_main_writes_the_sample_using_the_survivor_classes(tmp_path: Path) -> None:
-    root = tree(tmp_path / "tree")
-    survivors = tmp_path / "survivors"
-    survivors.mkdir()
-    diffs = {
-        "message": '@@ -3 +3 @@\n-        raise ValueError("negative")\n'
-        '+        raise ValueError("XXnegativeXX")\n',
-        "value": "@@ -4 +4 @@\n-    return n + 1\n+    return n - 1\n",
-    }
-    for key, diff in diffs.items():
-        doc = {"name": f"seriatim_node.proxy.x_{key}__mutmut_1", "diff": diff}
-        (survivors / f"{key}.json").write_text(json.dumps(doc), encoding="utf-8")
+    root, commit = tree(tmp_path / "tree")
+    survivors = survivor_files(tmp_path / "survivors", {"x_f": VALUE, "x_g": MESSAGE})
+    (survivors / "1.json").write_text(
+        json.dumps({"name": "seriatim_node.proxy.x_f__mutmut_2", "diff": MESSAGE}), encoding="utf-8"
+    )
     aside = tmp_path / "aside.json"
     aside.write_text("{}", encoding="utf-8")
     out = tmp_path / "out.json"
-    args = ["--root", str(root), "--commit", "abc", str(survivors), str(aside), str(out)]
+    (root / "node" / "seriatim_node" / "proxy.py").write_text("", encoding="utf-8")  # not read
+    args = ["--root", str(root), "--commit", commit[:12], str(survivors), str(aside), str(out)]
 
     status = sample.main(args)
 
     assert status == 0
     written = json.loads(out.read_text(encoding="utf-8"))
-    assert written["sample"] == ["seriatim_node.proxy.x_value__mutmut_1"]
+    assert written["sample"] == ["seriatim_node.proxy.x_f__mutmut_1"]
     assert written["set_aside"] == [
-        {"name": "seriatim_node.proxy.x_message__mutmut_1", "reason": "message-only"}
+        {"name": "seriatim_node.proxy.x_f__mutmut_2", "reason": "message-only"}
     ]
     assert written["seed"] == sample.SEED
-    assert written["commit"] == "abc"
+    assert written["commit"] == commit
     assert written["survivors"]["proxy"] == 2
     assert written["survivors_sha256"] == sample.digest(sample.load_mutants(survivors))
+
+
+@pytest.mark.parametrize("commit", ["not-a-commit", "0" * 40, "HEAD:node"])
+def test_a_commit_the_repository_does_not_hold_is_refused(tmp_path: Path, commit: str) -> None:
+    root, _ = tree(tmp_path)
+    with pytest.raises(ValueError):
+        sample.resolve_commit(root, commit)
+
+
+@pytest.mark.parametrize(
+    ("function", "diff"),
+    [
+        # g returns 1, not what f holds: the text of another function does not count
+        ("x_g", "@@ -2 +2 @@\n-    return n + 1\n+    return n - 1\n"),
+        # the right text at the wrong line
+        ("x_f", "@@ -4 +4 @@\n-    return n + 1\n+    return n - 1\n"),
+        # the right text with another indentation
+        ("x_f", "@@ -5 +5 @@\n-        return n + 1\n+        return n - 1\n"),
+        # context from another revision
+        ("x_f", "@@ -4,2 +4,2 @@\n         pass\n-    return n + 1\n+    return n - 1\n"),
+        ("x_missing", VALUE),
+        ("x_f", ""),
+        ("x_f", "@@ -5,2 +5 @@\n-    return n + 1\n"),
+    ],
+)
+def test_a_diff_from_another_revision_is_refused(tmp_path: Path, function: str, diff: str) -> None:
+    root, commit = tree(tmp_path)
+    check = sample.fit_checker(sample.source_reader(root, commit))
+    with pytest.raises(ValueError):
+        check(sample.Mutant(f"seriatim_node.proxy.{function}__mutmut_1", diff))
+
+
+@pytest.mark.parametrize(
+    ("function", "diff"),
+    [
+        ("x_f", VALUE),
+        # insertion only
+        (
+            "x_f",
+            "@@ -5 +5,2 @@\n+    n += 1\n     return n + 1\n",
+        ),
+        # a method, and a line holding a Unicode line separator
+        ("xǁCǁh", '@@ -2,2 +2,2 @@\n     a = "\u2028"\n-    return 2\n+    return 3\n'),
+    ],
+)
+def test_a_diff_that_fits_its_function_is_accepted(
+    tmp_path: Path, function: str, diff: str
+) -> None:
+    root, commit = tree(tmp_path)
+    check = sample.fit_checker(sample.source_reader(root, commit))
+    assert check(sample.Mutant(f"seriatim_node.proxy.{function}__mutmut_1", diff)) is None
+
+
+@pytest.mark.parametrize("aside", ["{}", '{"seriatim_node.proxy.x_g__mutmut_1": "equivalent"}'])
+def test_a_stale_diff_outside_the_sample_is_refused_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, aside: str
+) -> None:
+    root, commit = tree(tmp_path / "tree")
+    survivors = survivor_files(tmp_path / "survivors", {"x_f": VALUE, "x_g": VALUE})
+    (tmp_path / "aside.json").write_text(aside, encoding="utf-8")
+    monkeypatch.setattr(sample.draw, "__defaults__", (0,))  # nothing is drawn or classified
+    args = ["--root", str(root), "--commit", commit, str(survivors)]
+    with pytest.raises(ValueError):
+        sample.main([*args, str(tmp_path / "aside.json"), str(tmp_path / "out.json")])
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="mutmut does not run on Windows")
+def test_every_diff_mutmut_makes_of_the_sampled_modules_fits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sampler rebuilds mutmut's per-function text; mutmut's own mutants must all fit it."""
+    from mutmut.configuration import reset_config
+    from mutmut.mutation.diff_apply import read_mutant_function, read_original_function
+    from mutmut.mutation.file_mutation import mutate_file_contents
+
+    monkeypatch.chdir(ROOT / "node")  # where mutmut's configuration is
+    reset_config()
+    checked = 0
+    for module in sample.MODULES:
+        source = (ROOT / "node" / "seriatim_node" / f"{module}.py").read_text(encoding="utf-8")
+        check = sample.fit_checker({module: source}.__getitem__)
+        path = f"node/seriatim_node/{module}.py"
+        mutated = mutate_file_contents(path, source)
+        parsed = libcst.parse_module(mutated.code)
+        for index, key in enumerate(mutated.mutant_names):
+            if index % 25:  # a sample from every module, to keep the test short
+                continue
+            name = f"seriatim_node.{module}.{key}"
+            functions = (read_original_function(parsed, name), read_mutant_function(parsed, name))
+            before, after = (libcst.Module([f]).code.strip().split("\n") for f in functions)
+            diff = "\n".join(unified_diff(before, after, path, path, lineterm=""))  # as mutmut
+            assert check(sample.Mutant(name, diff)) is None
+            checked += 1
+    reset_config()
+    assert checked > 50
 
 
 def test_a_directory_with_no_survivors_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         sample.load_mutants(tmp_path)
-
-
-def test_a_diff_from_another_commit_is_refused(tmp_path: Path) -> None:
-    classify = sample.classifier(tree(tmp_path))
-    diff = "@@ -4 +4 @@\n-    return n + 2\n+    return n - 2\n"
-    with pytest.raises(ValueError):
-        classify(sample.Mutant("seriatim_node.proxy.x_f__mutmut_1", diff))
 
 
 def test_a_name_set_aside_twice_is_refused(tmp_path: Path) -> None:

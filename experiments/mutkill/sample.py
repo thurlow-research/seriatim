@@ -4,7 +4,10 @@ Standard library only.
 
     sample.py --root <tree> --commit <sha> <survivors-dir> <set-aside.json> <out.json>
 
-``<tree>`` is a checkout of the commit the mutants were made from.  ``<survivors-dir>`` holds one
+``<tree>`` is a Git repository holding ``<sha>``, the commit the mutants were made from.  The
+sources are read from that commit, not from the working tree, and every survivor's diff must
+fit them.
+``<survivors-dir>`` holds one
 ``{"name": ..., "diff": ...}`` file per surviving mutant.  ``<set-aside.json>`` maps a mutant's
 name to the written reason a person set it aside (it is equivalent, or nothing can kill it).
 
@@ -16,10 +19,16 @@ the next in order take their places.
 from __future__ import annotations
 
 import argparse
+import ast
+import functools
 import hashlib
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
+import tokenize
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -101,23 +110,158 @@ def _survivors_tool() -> Any:
     return module
 
 
-def classifier(root: Path) -> Callable[[Mutant], str]:
-    """``survivors.classify`` over the sources of the tree at ``root``.
+def _git(root: Path, *args: str) -> bytes:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    command = ("git", "--no-replace-objects", "-C", str(root), *args)
+    try:
+        return subprocess.run(command, env=env, check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(f"git {args[0]} failed in {root}: {args[-1]}") from error
+
+
+def resolve_commit(root: Path, commit: str) -> str:
+    """The full SHA of ``commit``, refused if it names no commit in ``root``."""
+    found = _git(root, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
+    return found.decode("ascii").strip()
+
+
+def source_reader(root: Path, commit: str) -> Callable[[str], str]:
+    """A module's source as the commit holds it."""
+
+    @functools.cache
+    def read(module: str) -> str:
+        path = f"{commit}:node/seriatim_node/{module}.py"
+        return _git(root, "cat-file", "blob", path).decode("utf-8")
+
+    return read
+
+
+def _string_lines(source: str) -> set[int]:
+    """The lines that start inside a string: their leading spaces are the string's own."""
+    inside: set[int] = set()
+    opened: list[int] = []
+    for token in tokenize.generate_tokens(io.StringIO(source, newline=None).readline):
+        kind = tokenize.tok_name[token.type]
+        if kind == "FSTRING_START":
+            opened.append(token.start[0])
+        elif kind == "FSTRING_END":
+            inside.update(range(opened.pop() + 1, token.end[0] + 1))
+        elif kind == "STRING":
+            inside.update(range(token.start[0] + 1, token.end[0] + 1))
+    return inside
+
+
+def _is_outside(line: str, indent: int) -> bool:
+    """A blank line, or a comment no deeper than the function (not the body before it)."""
+    rest = line.lstrip()
+    return not rest or (rest.startswith("#") and len(line) - len(rest) <= indent)
+
+
+def function_texts(source: str, name: str, lines_of: Callable[[str], list[str]]) -> list[list[str]]:
+    """The lines mutmut diffs for the mutant ``name``: each definition of its function, alone.
+
+    mutmut renders the function by itself (the comments above it included, dedented, stripped),
+    so a hunk's line numbers count from the function and not from the file.
+    """
+    key = name.partition("__mutmut_")[0].rpartition(".")[2]
+    parts = key.split("ǁ")
+    if len(parts) == 3:
+        owner, wanted = parts[1], parts[2]
+    else:
+        owner, wanted = None, key.removeprefix("x_")
+    body = ast.parse(source).body
+    if owner is not None:
+        body = [n for c in body if isinstance(c, ast.ClassDef) and c.name == owner for n in c.body]
+    lines = lines_of(source)
+    verbatim = _string_lines(source)
+    texts = []
+    for node in body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != wanted:
+            continue
+        first = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
+        while first and _is_outside(lines[first - 1], node.col_offset):
+            first -= 1
+        last = node.end_lineno or node.lineno
+        while last < len(lines):
+            rest = lines[last].lstrip()
+            if rest and not (
+                rest.startswith("#") and len(lines[last]) - len(rest) > node.col_offset
+            ):
+                break
+            last += 1
+        indent = " " * node.col_offset
+        dedented = [
+            line if number in verbatim else line.removeprefix(indent)
+            for number, line in enumerate(lines[first:last], start=first + 1)
+        ]
+        texts.append(lines_of("\n".join(dedented).strip()))
+    return texts
+
+
+def hunks(diff: str, tool: Any) -> list[tuple[int, list[str]]]:
+    """Each hunk's first old line number and its old side (context and removed lines)."""
+    lines = tool._lines(diff)
+    if lines and lines[-1] == "":
+        lines.pop()
+    found: list[tuple[int, list[str]]] = []
+    i = 0
+    while i < len(lines):
+        header = tool.HUNK_RE.match(lines[i])
+        i += 1
+        if header is None:
+            if not found and lines[i - 1].startswith(("--- ", "+++ ")):
+                continue
+            raise ValueError("not a unified diff")
+        want_old = 1 if header.group(2) is None else int(header.group(2))
+        want_new = 1 if header.group(4) is None else int(header.group(4))
+        old: list[str] = []
+        new = 0
+        while len(old) < want_old or new < want_new:
+            if i >= len(lines) or lines[i][:1] not in ("-", "+", " ", ""):
+                raise ValueError("a hunk is shorter than its header")
+            tag, text = lines[i][:1], lines[i][1:]
+            i += 1
+            if tag != "+":
+                old.append(text)
+            if tag != "-":
+                new += 1
+        if len(old) != want_old or new != want_new:
+            raise ValueError("a hunk does not add up to its header")
+        # An empty old side names the line it follows.
+        found.append((int(header.group(1)) if want_old else int(header.group(1)) + 1, old))
+    if not found:
+        raise ValueError("not a unified diff")
+    return found
+
+
+def fit_checker(read: Callable[[str], str]) -> Callable[[Mutant], None]:
+    """Refuse a mutant whose diff does not sit, line for line, in its function."""
+    tool = _survivors_tool()
+
+    def check(mutant: Mutant) -> None:
+        source = read(module_of(mutant.name))
+        try:
+            parsed = hunks(mutant.diff, tool)
+        except ValueError as error:
+            raise ValueError(f"{mutant.name}: {error}") from error
+        for text in function_texts(source, mutant.name, tool._lines):
+            if all(0 < n and text[n - 1 : n - 1 + len(old)] == old for n, old in parsed):
+                return
+        raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
+
+    return check
+
+
+def classifier(read: Callable[[str], str]) -> Callable[[Mutant], str]:
+    """``survivors.classify`` over the sources ``read`` gives.
 
     No test texts are passed, so it never answers ``platform-unreachable``: the protocol sets
-    aside message-only mutants, and a person sets aside the rest.  A mutant whose removed lines
-    are not in the source comes from another commit, and is refused.
+    aside message-only mutants, and a person sets aside the rest.
     """
     tool = _survivors_tool()
 
     def classify(mutant: Mutant) -> str:
-        path = root / "node" / "seriatim_node" / f"{module_of(mutant.name)}.py"
-        source = path.read_text(encoding="utf-8")
-        old = tool.changed_lines(mutant.diff)[0]
-        lines = {line.strip() for line in source.splitlines()}
-        if not old or any(line.strip() not in lines for line in old):
-            raise ValueError(f"{mutant.name}: its diff does not fit {path}")
-        return str(tool.classify(mutant.diff, source))
+        return str(tool.classify(mutant.diff, read(module_of(mutant.name))))
 
     return classify
 
@@ -146,7 +290,7 @@ def load_mutants(directory: Path) -> list[Mutant]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--commit", required=True, help="the commit of --root, recorded")
+    parser.add_argument("--commit", required=True, help="the commit the mutants were made from")
     parser.add_argument("survivors", type=Path)
     parser.add_argument("set_aside", type=Path)
     parser.add_argument("out", type=Path)
@@ -154,11 +298,16 @@ def main(argv: list[str] | None = None) -> int:
     text = args.set_aside.read_text(encoding="utf-8")
     aside = json.loads(text, object_pairs_hook=_no_repeats)
     mutants = load_mutants(args.survivors)
-    sample = draw(mutants, classifier(args.root), aside)
+    commit = resolve_commit(args.root, args.commit)
+    read = source_reader(args.root, commit)
+    check = fit_checker(read)
+    for mutant in mutants:  # the whole pool: the digest and counts record all of it
+        check(mutant)
+    sample = draw(mutants, classifier(read), aside)
     survivors = {m: sum(module_of(x.name) == m for x in mutants) for m in MODULES}
     doc = {
         "seed": SEED,
-        "commit": args.commit,
+        "commit": commit,
         "survivors_sha256": digest(mutants),
         "survivors": survivors,
         "sample": sample.taken,
