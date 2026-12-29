@@ -893,6 +893,9 @@ def test_the_lifespan_writes_up_1_and_at_shutdown_up_0(tmp_path: Path, present: 
                     assert written["seriatim_node_up"] == "1"
                     build = f'seriatim_node_build_info{{version="{__version__}"}}'
                     assert written[build] == "1"
+                    # The file appears before the write is marked finished, and `close()`
+                    # skips the last write while one is still running (TD-slice-4d §2.2).
+                    await anyio.to_thread.run_sync(join_writes)
                 else:
                     await anyio.sleep(0.05)  # a missing directory stops nothing
         if present:
