@@ -252,5 +252,7 @@ hand-check table and the decision.
   their survivors was in its 30.
 - **Seed:** 335. Mutants are ordered by the SHA-256 of `<seed>:<name>`, so setting one aside moves
   no other.
-- **Not killable:** besides equivalent and message-only mutants, one in a branch Linux never takes
-  (`platform-unreachable` in `tools/ci/survivors.py`) is set aside, since the harness runs there.
+- **Source:** the commit the mutants are made from is recorded with the sample, with a hash of the
+  survivor set and the survivor count of each module, and is committed with it.
+- **Set aside:** `sample.py` sets aside message-only mutants itself. Equivalent ones are set aside
+  by hand, with the reason.

@@ -50,13 +50,14 @@ def test_draw_takes_all_when_there_are_too_few() -> None:
 
 def test_the_next_in_order_replaces_one_set_aside_by_hand() -> None:
     ranked = sample.order([m.name for m in mutants(10)])
-    drawn = sample.draw(mutants(10), behavioural, {ranked[1]: "equivalent: x"}, size=3)
+    reason = "equivalent: x"
+    drawn = sample.draw(mutants(10), behavioural, {ranked[1]: reason}, size=3)
     assert drawn.taken == [ranked[0], ranked[2], ranked[3]]
-    assert drawn.set_aside == [(ranked[1], "equivalent: x")]
+    assert drawn.set_aside == [(ranked[1], reason)]
 
 
-@pytest.mark.parametrize("kind", ["message-only", "platform-unreachable"])
-def test_a_mutant_the_classifier_rules_out_is_replaced(kind: str) -> None:
+def test_a_mutant_the_classifier_rules_out_is_replaced() -> None:
+    kind = "message-only"
     ranked = sample.order([m.name for m in mutants(5)])
 
     def classify(mutant: Any) -> str:
@@ -82,7 +83,11 @@ def test_a_mutant_listed_twice_is_refused() -> None:
 
 @pytest.mark.parametrize(
     "aside",
-    [{"seriatim_node.proxy.x_typo__mutmut_1": "equivalent"}, {mutants(1)[0].name: "  "}],
+    [
+        {"seriatim_node.proxy.x_typo__mutmut_1": "equivalent"},
+        {mutants(1)[0].name: "  "},
+        {mutants(1)[0].name: None},
+    ],
 )
 def test_a_set_aside_entry_needs_a_known_name_and_a_reason(aside: dict[str, str]) -> None:
     with pytest.raises(ValueError):
@@ -91,12 +96,10 @@ def test_a_set_aside_entry_needs_a_known_name_and_a_reason(aside: dict[str, str]
 
 def tree(root: Path) -> Path:
     (root / "node" / "seriatim_node").mkdir(parents=True)
-    (root / "tests" / "node").mkdir(parents=True)
     (root / "node" / "seriatim_node" / "proxy.py").write_text(
         'def f(n):\n    if n < 0:\n        raise ValueError("negative")\n    return n + 1\n',
         encoding="utf-8",
     )
-    (root / "tests" / "node" / "test_proxy.py").write_text("X = 1\n", encoding="utf-8")
     return root
 
 
@@ -115,8 +118,9 @@ def test_main_writes_the_sample_using_the_survivor_classes(tmp_path: Path) -> No
     aside = tmp_path / "aside.json"
     aside.write_text("{}", encoding="utf-8")
     out = tmp_path / "out.json"
+    args = ["--root", str(root), "--commit", "abc", str(survivors), str(aside), str(out)]
 
-    status = sample.main(["--root", str(root), str(survivors), str(aside), str(out)])
+    status = sample.main(args)
 
     assert status == 0
     written = json.loads(out.read_text(encoding="utf-8"))
@@ -125,6 +129,9 @@ def test_main_writes_the_sample_using_the_survivor_classes(tmp_path: Path) -> No
         {"name": "seriatim_node.proxy.x_message__mutmut_1", "reason": "message-only"}
     ]
     assert written["seed"] == sample.SEED
+    assert written["commit"] == "abc"
+    assert written["survivors"]["proxy"] == 2
+    assert written["survivors_sha256"] == sample.digest(sample.load_mutants(survivors))
 
 
 def test_a_directory_with_no_survivors_is_refused(tmp_path: Path) -> None:
@@ -132,9 +139,18 @@ def test_a_directory_with_no_survivors_is_refused(tmp_path: Path) -> None:
         sample.load_mutants(tmp_path)
 
 
-def test_a_tree_with_no_node_tests_is_refused(tmp_path: Path) -> None:
+def test_a_diff_from_another_commit_is_refused(tmp_path: Path) -> None:
+    classify = sample.classifier(tree(tmp_path))
+    diff = "@@ -4 +4 @@\n-    return n + 2\n+    return n - 2\n"
     with pytest.raises(ValueError):
-        sample.classifier(tmp_path)
+        classify(sample.Mutant("seriatim_node.proxy.x_f__mutmut_1", diff))
+
+
+def test_a_name_set_aside_twice_is_refused(tmp_path: Path) -> None:
+    aside = tmp_path / "aside.json"
+    aside.write_text('{"a": "x", "a": "y"}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        sample.main(["--root", "r", "--commit", "c", "s", str(aside), "o"])
 
 
 def test_no_sampled_module_is_one_the_earlier_round_mutated() -> None:

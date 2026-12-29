@@ -2,11 +2,11 @@
 
 Standard library only.
 
-    sample.py --root <tree> <survivors-dir> <set-aside.json> <out.json>
+    sample.py --root <tree> --commit <sha> <survivors-dir> <set-aside.json> <out.json>
 
 ``<tree>`` is a checkout of the commit the mutants were made from.  ``<survivors-dir>`` holds one
 ``{"name": ..., "diff": ...}`` file per surviving mutant.  ``<set-aside.json>`` maps a mutant's
-name to the written reason a person set it aside (it is equivalent, say).
+name to the written reason a person set it aside (it is equivalent, or nothing can kill it).
 
 The order depends only on the seed and each mutant's name, so setting one aside moves no other:
 judge the sample this prints, add the equivalent ones to the set-aside file and draw again, and
@@ -30,7 +30,6 @@ from typing import Any, NamedTuple
 MODULES = ("admin", "app", "apple", "exposure", "host", "probe_raw", "proxy", "status")
 SEED = 335
 SIZE = 60
-PLATFORM = "linux"  # the harness's: a branch it never takes holds no mutant it can kill
 
 
 class Mutant(NamedTuple):
@@ -74,7 +73,7 @@ def draw(
     unknown = sorted(set(aside) - set(by_name))
     if unknown:
         raise ValueError(f"set aside but not a survivor: {', '.join(unknown)}")
-    blank = sorted(n for n, reason in aside.items() if not reason.strip())
+    blank = sorted(n for n, r in aside.items() if not isinstance(r, str) or not r.strip())
     if blank:
         raise ValueError(f"set aside with no reason: {', '.join(blank)}")
     taken: list[str] = []
@@ -103,17 +102,35 @@ def _survivors_tool() -> Any:
 
 
 def classifier(root: Path) -> Callable[[Mutant], str]:
-    """``survivors.classify`` over the sources and node tests of the tree at ``root``."""
+    """``survivors.classify`` over the sources of the tree at ``root``.
+
+    No test texts are passed, so it never answers ``platform-unreachable``: the protocol sets
+    aside message-only mutants, and a person sets aside the rest.  A mutant whose removed lines
+    are not in the source comes from another commit, and is refused.
+    """
     tool = _survivors_tool()
-    tests = [p.read_text(encoding="utf-8") for p in sorted((root / "tests" / "node").rglob("*.py"))]
-    if not tests:
-        raise ValueError(f"no node tests under {root}")
 
     def classify(mutant: Mutant) -> str:
-        source = root / "node" / "seriatim_node" / f"{module_of(mutant.name)}.py"
-        return str(tool.classify(mutant.diff, source.read_text(encoding="utf-8"), PLATFORM, tests))
+        path = root / "node" / "seriatim_node" / f"{module_of(mutant.name)}.py"
+        source = path.read_text(encoding="utf-8")
+        old = tool.changed_lines(mutant.diff)[0]
+        lines = {line.strip() for line in source.splitlines()}
+        if not old or any(line.strip() not in lines for line in old):
+            raise ValueError(f"{mutant.name}: its diff does not fit {path}")
+        return str(tool.classify(mutant.diff, source))
 
     return classify
+
+
+def digest(mutants: list[Mutant]) -> str:
+    """One hash of the whole survivor set, so a later draw can be checked against it."""
+    return hashlib.sha256(json.dumps(sorted(mutants)).encode()).hexdigest()
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("a name is set aside twice")
+    return dict(pairs)
 
 
 def load_mutants(directory: Path) -> list[Mutant]:
@@ -129,20 +146,27 @@ def load_mutants(directory: Path) -> list[Mutant]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--commit", required=True, help="the commit of --root, recorded")
     parser.add_argument("survivors", type=Path)
     parser.add_argument("set_aside", type=Path)
     parser.add_argument("out", type=Path)
     args = parser.parse_args(argv)
-    aside = json.loads(args.set_aside.read_text(encoding="utf-8"))
-    sample = draw(load_mutants(args.survivors), classifier(args.root), aside)
+    text = args.set_aside.read_text(encoding="utf-8")
+    aside = json.loads(text, object_pairs_hook=_no_repeats)
+    mutants = load_mutants(args.survivors)
+    sample = draw(mutants, classifier(args.root), aside)
+    survivors = {m: sum(module_of(x.name) == m for x in mutants) for m in MODULES}
     doc = {
         "seed": SEED,
-        "modules": MODULES,
+        "commit": args.commit,
+        "survivors_sha256": digest(mutants),
+        "survivors": survivors,
         "sample": sample.taken,
         "set_aside": [{"name": n, "reason": r} for n, r in sample.set_aside],
     }
     args.out.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
     print(f"sample {len(sample.taken)} of {SIZE}, set aside {len(sample.set_aside)}")
+    print("survivors: " + ", ".join(f"{m} {n}" for m, n in survivors.items()))
     return 0
 
 
