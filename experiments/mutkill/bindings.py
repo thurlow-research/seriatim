@@ -26,6 +26,7 @@ from typing import Any
 TOOL = 4  # a tool id that coverage, debuggers and profilers leave free
 NAME = "mutkill"
 RELOAD = "<module body>"  # what a second run of the module's body is reported as
+COPY = "<copy>"  # what the module's code run with other globals is reported as
 MISSING = object()
 # What the import system binds, not the module's own code.
 IMPORTS = frozenset(
@@ -67,6 +68,8 @@ class Watcher:
         self.names: tuple[str, ...] = ()
         self.values: list[Any] = []
         self.own: dict[int, types.CodeType] = {}  # held, so that no other code gets its id
+        self.copies: set[types.CodeType] = set()  # equal code is the module's, wherever compiled
+        self.function_names: set[str] = set()  # a cheap test before the code is compared
         self.stores: dict[tuple[int, int], str] = {}  # (code id, offset): the global it writes
         self.last: dict[int, tuple[int, int] | None] = {}  # by thread: its last instruction
         self.told: set[str] = set()
@@ -103,6 +106,9 @@ class Watcher:
 
         def started(code: types.CodeType, offset: int) -> None:
             self._event(None)
+            if code.co_name in self.function_names:
+                frame = sys._getframe(1)
+                self._guard(lambda: self._code_started(code, frame.f_globals))
             if code.co_name == "<module>":
                 self._guard(lambda: self._body_started(code))
 
@@ -149,9 +155,11 @@ class Watcher:
         if all(map(is_, self._now(), self.values)):
             return
         with self.lock:
+            # Read the values before the writes: another thread may store between the two.
+            now = list(self._now())
             # The names whose ``global`` write some thread has just run, in the module's code.
             written = {self.stores.get(ran) for ran in list(self.last.values()) if ran}
-            for index, value in enumerate(list(self._now())):
+            for index, value in enumerate(now):
                 if value is not self.values[index]:
                     self.values[index] = value
                     if self.names[index] not in written:
@@ -161,6 +169,11 @@ class Watcher:
         if name not in self.told:
             self.told.add(name)
             self.report(name)
+
+    def _code_started(self, code: types.CodeType, namespace: dict[str, Any]) -> None:
+        """The module's logic run on a copy of its names is as good as rebinding them."""
+        if namespace is not self.namespace and code in self.copies:
+            self._tell(COPY)
 
     def _body_started(self, code: types.CodeType) -> None:
         if os.path.realpath(code.co_filename) != self.path:
@@ -183,6 +196,8 @@ class Watcher:
         }
         for code in _codes(body):
             self.own[id(code)] = code
+            self.copies.add(code)
+            self.function_names.add(code.co_name)
             for item in dis.get_instructions(code):
                 if item.opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
                     self.stores[(id(code), item.offset)] = item.argval

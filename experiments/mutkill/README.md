@@ -339,6 +339,15 @@ runs" and changes none of it). `sandbox.py` holds it:
 **2026-12-29: how the bindings are watched, before any model call** (it fills in "Bindings while the
 test runs"). `bindings.py` holds it:
 
+- **The module's code on other names:** code equal to the module's that starts with globals other
+  than the module's (its source run again, a function rebuilt over a copy) is rejected too.
+- **What the watching cannot see, left to the reading of accepted files:** `sys.monitoring` is off
+  inside its own callbacks, so a signal handler, timer or finalizer that runs there goes unwatched.
+  A file that writes to the module under test from one is invalid.
+- **What it costs:** pure Python runs about a hundred times slower. The harness's time limit is set
+  from the sampled modules' own tests timed under the recorder, and recorded here before the first
+  call. An exception raised inside a callback (at the recursion limit, or by a signal handler that
+  lands there) leaves the run `unobserved`, as "fails closed" says.
 - **The module's own writes:** a change is the module's own only if some thread has just run a
   `global` store or delete of that name, in code compiled with the module's body. This is narrower
   than "the module's own code ran last": a write the module makes another way (through `globals()`,

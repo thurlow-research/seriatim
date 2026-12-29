@@ -124,6 +124,21 @@ def body(*lines: str) -> str:
         ),
         (body("importlib.reload(mod)"), "<module body>"),
         (body("del sys.modules['under_test']", "import under_test"), "<module body>"),
+        (
+            body(
+                "ns = {'__name__': 'copy'}",
+                "exec(open(mod.__file__).read(), ns)",
+                "ns['call'](int)",
+            ),
+            "<copy>",
+        ),
+        (
+            body(
+                "import types",
+                "types.FunctionType(mod.call.__code__, {**vars(mod), 'LIMIT': 9})(int)",
+            ),
+            "<copy>",
+        ),
     ],
     ids=[
         "a namespace alias",
@@ -138,6 +153,8 @@ def body(*lines: str) -> str:
         "another thread",
         "a reload",
         "a second import",
+        "the source run again elsewhere",
+        "a function given other globals",
     ],
 )
 def test_a_rebinding_is_seen(tmp_path: Path, source: str, name: str) -> None:
