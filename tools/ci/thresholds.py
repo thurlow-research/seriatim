@@ -2,9 +2,9 @@
 
 Copied from engsys ``ci/thresholds.py``
 (MIT License, Copyright (c) 2026 Teneo Group LLC). Keep it in step with engsys.
-It differs in this paragraph, the form of the ``nosec`` comments, and three fixes: the file is
+It differs in this paragraph, the form of the ``nosec`` comments, and four fixes: the file is
 decoded from its bytes with no newline translation, an invalid value's key is not echoed to the
-job log, and a review with no author is skipped.
+job log, a review with no author is skipped, and the review request refuses redirects.
 
 It compares ``ci/gates.toml`` in the pull request with the default branch's copy. A
 threshold counts only if the pull request changed it from the merge base, so a branch that
@@ -144,7 +144,20 @@ def approvers(text: str) -> set[str]:
     return logins
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: the default handler would send the token to the new address."""
+
+    def refuse(self, req: object, fp: object, code: int, msg: str, headers: object) -> None:
+        raise ThresholdError(f"GitHub answered HTTP {code}; redirects are refused.")
+
+    # The status handlers, not redirect_request: a redirect with no Location is refused too.
+    http_error_301 = http_error_302 = http_error_303 = refuse
+    http_error_307 = http_error_308 = refuse
+
+
 def github(token: str) -> Fetch:
+    opener = urllib.request.build_opener(NoRedirect)
+
     def fetch(path: str, query: str) -> object:
         request = urllib.request.Request(
             f"{API}{path}?{query}",
@@ -154,7 +167,7 @@ def github(token: str) -> Fetch:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310 # fixed https API host
+        with opener.open(request, timeout=30) as response:  # nosec B310 # fixed https API host
             return json.load(response)
 
     return fetch

@@ -3,6 +3,9 @@
 import importlib.util
 import os
 import subprocess
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
 from typing import cast
@@ -162,3 +165,48 @@ def test_the_mutation_gate_refuses_an_unusable_threshold(
     monkeypatch.setattr(mutation, "GATES", path)
     with pytest.raises(mutation.GateError):
         mutation.minimum_score()
+
+
+@pytest.fixture
+def redirecting_api(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[list[str], list[int]]]:
+    """A local API that redirects its first path and records every path asked for."""
+    asked: list[str] = []
+    codes = [302]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            asked.append(self.path)
+            self.send_response(codes[0] if len(asked) == 1 else 200)
+            if len(asked) == 1:
+                self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"[]")
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(thresholds, "API", f"http://127.0.0.1:{server.server_address[1]}")
+    yield asked, codes
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_redirected_review_request_is_refused(
+    redirecting_api: tuple[list[str], list[int]], code: int
+) -> None:
+    asked, codes = redirecting_api
+    codes[0] = code
+    with pytest.raises(
+        thresholds.ThresholdError,
+        match="redirects are refused",  # quality-ok: the refusal, not the failure #249
+    ) as caught:
+        thresholds.github("token")("/reviews", "page=1")
+    assert str(code) in str(caught.value)
+    assert asked == ["/reviews?page=1"]
