@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import selectors
+import shutil
 import subprocess
 import sys
 import time
@@ -70,6 +71,16 @@ class Cgroups:
             (self.root / "cgroup.subtree_control").write_text("+memory +pids")
         except OSError as error:
             raise SandboxError(f"no delegated cgroup of the harness's own: {error}") from error
+        # A harness that cannot build the sandbox runs nothing, so one is built before any run.
+        seen = run(
+            self,
+            [sys.executable, "-c", "pass"],
+            mounts=interpreter_mounts(),
+            env={},
+            limits=Limits(seconds=60),
+        )
+        if seen.infra or seen.exit_status != 0:
+            raise SandboxError(f"the sandbox does not start: {seen.output!r}")
 
     def new(self, limits: Limits) -> Path:
         group = self.root / f"run-{os.getpid()}-{next(self.numbers)}"
@@ -96,16 +107,31 @@ def _events(path: Path) -> dict[str, int]:
     return {name: int(value) for name, value in (line.split() for line in lines)}
 
 
-def _hit_limit(group: Path) -> bool:
+def _limits(group: Path) -> tuple[bool, bool]:
+    """Whether the run hit a limit of its own, and whether something outside it killed for memory.
+
+    ``oom`` counts this cgroup reaching its own limit; ``oom_kill`` also counts a kill made
+    because the host, or a cgroup above, ran out.
+    """
     memory = _events(group / "memory.events")
-    return bool(memory["oom"] or memory["oom_kill"] or _events(group / "pids.events")["max"])
+    hit = bool(memory["oom"] or _events(group / "pids.events")["max"])
+    return hit, bool(memory["oom_kill"] and not memory["oom"])
 
 
-def interpreter_mounts(prefixes: Sequence[str] = ()) -> list[tuple[Path, str]]:
+def interpreter_mounts(
+    prefixes: Sequence[str] = (), executable: str = sys.executable
+) -> list[tuple[Path, str]]:
     """The read-only mounts that let this interpreter and its packages run in the sandbox."""
+    own = prefixes or (sys.prefix, sys.base_prefix)
+    reals = {Path(prefix).resolve() for prefix in own}
+    # A link on the way to the interpreter may name its prefix by another name.  Nothing else a
+    # link passes through is mounted: ``~/.local/bin/python`` must not show all of ``~/.local``.
+    aliases = [p for p in _linked_prefixes(executable) if Path(p).resolve() in reals]
     found: dict[str, Path] = {}
-    for prefix in prefixes or (sys.prefix, sys.base_prefix, *_linked_prefixes(sys.executable)):
+    for prefix in (*own, *aliases):
         real = Path(prefix).resolve()
+        if Path.home().resolve().is_relative_to(real):
+            raise SandboxError(f"the interpreter's prefix holds the home directory: {real}")
         # A link and its target are both mounted, since either may be named.
         for name in (prefix, str(real)):
             if not Path(name).is_relative_to("/usr"):
@@ -154,11 +180,15 @@ def run(
     ``env`` is all the environment the command gets besides ``TMPDIR`` and ``pipe_variable``, which
     names the descriptor it writes its messages to.
     """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise SandboxError("no bwrap")
     group = cgroups.new(limits)
     sent_read, sent_write = os.pipe()
     ready_read, ready_write = os.pipe()
     output_read, output_write = os.pipe()
     whole = bwrap_command(mounts, {**env, pipe_variable: str(sent_write)}, limits.memory)
+    whole[0] = bwrap
     whole += ["--", sys.executable, "-I", "-S", "-c", LAUNCH, str(ready_write), *command]
     kept: dict[int, bytearray] = {fd: bytearray() for fd in (sent_read, ready_read, output_read)}
     try:
@@ -169,13 +199,15 @@ def run(
                 stdout=output_write,
                 stderr=output_write,
                 pass_fds=(sent_write, ready_write),
+                # bwrap stays in the sandbox as its first process, so /proc shows its environment.
+                env={},
                 preexec_fn=lambda: (group / "cgroup.procs").write_text("0"),
             )
         finally:
             for fd in (sent_write, ready_write, output_write):
                 os.close(fd)
         timed_out = _watch(process, group, kept, output_read, limits.seconds)
-        hit_limit = _hit_limit(group)
+        hit_limit, outside = _limits(group)
     except (OSError, subprocess.SubprocessError):
         return Seen(-1, True, False, False, b"", b"")
     finally:
@@ -184,7 +216,7 @@ def run(
         _remove(group)
     status = process.returncode
     # A signal to bwrap itself, with no limit of ours behind it, came from outside the run.
-    infra = not (timed_out or hit_limit) and (status < 0 or not kept[ready_read])
+    infra = outside or (not (timed_out or hit_limit) and (status < 0 or not kept[ready_read]))
     return Seen(
         status,
         infra,

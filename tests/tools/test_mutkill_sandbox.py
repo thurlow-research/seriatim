@@ -59,6 +59,41 @@ def test_a_linked_interpreter_is_mounted_under_both_names(tmp_path: Path) -> Non
     assert mounts == [(real, str(tmp_path / "link")), (real, str(real))]
 
 
+def test_a_link_through_another_directory_does_not_mount_it(tmp_path: Path) -> None:
+    for name in ("python/bin", "local/bin", "venv/bin"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "python/bin/python").write_text("", encoding="utf-8")
+    (tmp_path / "local/bin/python").symlink_to(tmp_path / "python/bin/python")
+    (tmp_path / "venv/bin/python").symlink_to(tmp_path / "local/bin/python")
+    prefixes = [str(tmp_path / "venv"), str(tmp_path / "python")]
+    mounts = sandbox.interpreter_mounts(prefixes, str(tmp_path / "venv/bin/python"))
+    assert [Path(target).name for _, target in mounts] == ["python", "venv"]
+
+
+def test_a_prefix_that_holds_the_home_directory_is_refused() -> None:
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.interpreter_mounts([str(Path.home().parent)])
+
+
+@pytest.mark.parametrize(
+    ("oom", "oom_kill", "pids", "seen"),
+    [
+        (0, 0, 0, (False, False)),
+        (1, 1, 0, (True, False)),
+        (0, 0, 1, (True, False)),
+        (0, 2, 0, (False, True)),
+    ],
+    ids=["nothing", "own memory", "own processes", "killed from outside"],
+)
+def test_whose_limit_was_hit(
+    tmp_path: Path, oom: int, oom_kill: int, pids: int, seen: tuple[bool, bool]
+) -> None:
+    events = f"oom {oom}\noom_kill {oom_kill}\n"
+    (tmp_path / "memory.events").write_text(events, encoding="utf-8")
+    (tmp_path / "pids.events").write_text(f"max {pids}\n", encoding="utf-8")
+    assert sandbox._limits(tmp_path) == seen
+
+
 def test_a_cgroup_that_cannot_be_divided_is_refused(tmp_path: Path) -> None:
     with pytest.raises(sandbox.SandboxError):
         sandbox.Cgroups(tmp_path / "absent")
@@ -106,6 +141,29 @@ def test_a_run_sees_no_secret_no_home_and_no_network(cgroups: Any, tmp_path: Pat
     )
     seen = python(cgroups, source)
     assert seen.exit_status == 0, seen.output
+
+
+def test_no_process_in_the_sandbox_shows_the_harness_environment(
+    cgroups: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_SECRET", "not-for-the-test")
+    source = (
+        "import glob\n"
+        "paths = glob.glob('/proc/[0-9]*/environ')\n"
+        "assert '/proc/1/environ' in paths\n"
+        "for path in paths:\n"
+        "    assert b'HARNESS_SECRET' not in open(path, 'rb').read(), path\n"
+    )
+    seen = python(cgroups, source)
+    assert seen.exit_status == 0, seen.output
+
+
+def test_a_harness_without_bwrap_runs_nothing(
+    cgroups: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    with pytest.raises(sandbox.SandboxError):
+        python(cgroups, "pass")
 
 
 def test_only_the_scratch_directory_can_be_written(cgroups: Any, tmp_path: Path) -> None:

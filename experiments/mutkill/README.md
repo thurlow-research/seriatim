@@ -319,8 +319,10 @@ runs" and changes none of it). `sandbox.py` holds it:
 - **Limits:** each run has its own cgroup, with 2 GiB of memory and no swap (the scratch directory
   counts towards it) and 256 processes and threads. The supervisor reads the cgroup's own counters
   to see that a limit was hit. It needs a delegated cgroup to itself
-  (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one.
+  (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one, or without a
+  trial sandbox that starts.
 - **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
-  `bwrap` itself, with no limit hit, came from outside the run and is `infra`.
+  `bwrap` itself, with no limit hit, came from outside the run and is `infra`, and so is a memory
+  kill while the run was within its own limit.
 - **Not covered by CI:** the tests that start a real sandbox skip on a host without `bwrap` and such
   a cgroup. They are run under `systemd-run` before the first model call.
