@@ -53,7 +53,7 @@ def thresholds(path: Path) -> dict[str, int] | None:
     try:
         # Bytes, as the scoring jobs read the blob: text mode would accept bare CR line ends.
         data = tomllib.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+    except (OSError, ValueError) as error:  # ValueError covers bad UTF-8, bad TOML, huge ints
         raise ThresholdError(f"{path.name} is not valid TOML.") from error
     table = data.get("thresholds")
     if not isinstance(table, dict):

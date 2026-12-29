@@ -143,7 +143,16 @@ def test_the_repositorys_own_file_is_valid_for_both_readers() -> None:
     assert mutation.minimum_score() == found["mutation"]
 
 
-@pytest.mark.parametrize("text", ["", "[thresholds]\nmutation = 0\n", "[thresholds]\n"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "[thresholds]\nmutation = 0\n",
+        "[thresholds]\n",
+        f"[thresholds]\nmutation = {'9' * 5000}\n",
+    ],
+    ids=["empty", "zero", "no-key", "too-long"],
+)
 def test_the_mutation_gate_refuses_an_unusable_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:

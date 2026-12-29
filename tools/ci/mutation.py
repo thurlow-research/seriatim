@@ -132,8 +132,7 @@ def minimum_score(ref: str | None = None) -> int:
     except (
         OSError,
         subprocess.CalledProcessError,
-        UnicodeError,
-        tomllib.TOMLDecodeError,
+        ValueError,  # bad UTF-8 or TOML, and an integer too long to convert
         KeyError,
         TypeError,
     ) as error:

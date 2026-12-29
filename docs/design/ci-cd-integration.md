@@ -150,8 +150,8 @@ for the commit `ppe` or `prod` takes.
 **The threshold check.** Judging with `main`'s thresholds keeps them in force during a pull
 request, but doesn't show that a proposed lower one would take effect after merge.
 `Threshold changes` does. It runs `main`'s code, reads the pull request's gate settings as Git
-objects, compares them with those at the merge base, and fails if any threshold is loosened (a
-minimum lowered or a maximum raised) or removed, a baseline of allowed findings grows, or the
+objects, compares them with `main`'s, and fails if the pull request loosens one (a minimum
+lowered or a maximum raised, counting only values it changed from the merge base) or removes it, a baseline of allowed findings grows, or the
 settings can't be read. The thresholds are combined and branch coverage and the mutation score
 (minimums), and the `pr-size` limits (maximums); the baselines are `test-quality`'s. Today some are
 written into `pr_size.py`; the coverage and mutation minimums are in the gate settings file,
@@ -164,7 +164,8 @@ same commit. The settings file and the baselines (under `tools/ci/**`) are among
 paths, so it still requires the maintainer on each pull request that changes them.
 
 **Interim (#544).** The job is in `data-checks.yml`, is not yet required, and compares the two
-minimums only; the maximums and baselines are not built. The scoring jobs read `ci/gates.toml`
+minimums only; the maximums, the baselines and the check that the event's head is still the
+current one are not built. The scoring jobs read `ci/gates.toml`
 from the commit under test (`GITHUB_SHA`), which on a pull request is the test merge, so a change
 to a minimum applies to that pull request's own run. Scoring a pull request with `main`'s values
 is the planned follow-on. Until then the team rule is what keeps a lowered minimum out.
@@ -212,7 +213,7 @@ is the scarcest resource.
 
 | Control | What it does | State |
 | --- | --- | --- |
-| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | *in place* (2026-12-29) |
+| Team rule on `main` (*required reviewers*) | the maintainer's approval for `.github/**`, `tools/ci/**`, `ci/gates.toml` and, before the host runner starts, the other host inputs (below). In a public repository these run in trusted jobs, so a malicious change there is the main risk | *in place* (2026-12-29) |
 | Overseer's hold | an escalation: a *request changes* review starting `Escalation hold:`, plus a review request to the maintainer. Released when the maintainer approves the head | *in place*, not yet exercised |
 | Fork hold | the overseer holds **every** pull request from a fork once its review is clean, because a path rule can't catch a malicious change elsewhere, such as in `uv.lock` | to build (fork intake, below): the overseer reviews only the worker's pull requests today |
 | Restricted dismissals | only the maintainer and the overseer's App can dismiss a review | *in place* (2026-12-29), with the human proxy's App also on the list |
@@ -432,7 +433,7 @@ moves it updates SPEC §7.9's runner group row and ADR-001 T17.
 in it names a workflow. So **any** workflow that runs on `main` and names the environment gets the
 secret, whatever its event; the Actions policy limits events per file, not environments. The trust
 boundary is the workflow files on `main` and the scripts its jobs run, and the control is their
-review: the team rule requires the maintainer for `.github/**` and `tools/ci/**` (in place before
+review: the team rule requires the maintainer for `.github/**`, `tools/ci/**` and `ci/gates.toml` (in place before
 the secret moves, section 8), and the overseer reviews them. Before the real value moves in, a dummy
 secret under **another name**, read by a separate probe step, tests the boundary, so the live scan
 keeps its terms. The repository secret is deleted once the real value has moved and been used.
@@ -605,8 +606,8 @@ by GitHub's docs and are untested: check them on screen.
    2. Repository → **Settings** → **Collaborators & teams** → **Add teams** → the team → role
       **Write**† → add.
    3. **Settings** → **Rulesets** → `main` → under *Require a pull request before merging*, the
-      required-reviewers option† → **Reviewer:** the team; file patterns `.github/**` and
-      `tools/ci/**`; 1 approval → **Save changes**.
+      required-reviewers option† → **Reviewer:** the team; file patterns `.github/**`,
+      `tools/ci/**` and `ci/gates.toml`; 1 approval → **Save changes**.
 2. **Dismissals.** Same ruleset and section → restrict who can dismiss pull request reviews† →
    add yourself and `seriatim-overseer` → **Save changes**. If the App can't be added, stop:
    the overseer couldn't release its holds.
