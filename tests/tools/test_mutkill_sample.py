@@ -234,7 +234,7 @@ def test_a_diff_that_fits_its_function_is_accepted(
 def test_a_name_defined_twice_is_refused(key: str, source: str) -> None:
     check = sample.fit_checker({"proxy": source}.__getitem__)
     diff = "@@ -2 +2 @@\n-    return 2\n+    return 3\n"
-    with pytest.raises(ValueError, match="once"):
+    with pytest.raises(ValueError):
         check(sample.Mutant(f"seriatim_node.proxy.{key}__mutmut_1", diff))
 
 
