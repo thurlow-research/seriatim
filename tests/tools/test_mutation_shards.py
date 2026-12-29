@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -630,7 +631,7 @@ def test_main_merge(two_shards, monkeypatch, capsys):
 # One mutant of each package survives: node scores 4/5 and gateway 2/3, 66.7 %.
 @pytest.mark.parametrize(("committed", "code"), [(66, 0), (67, 1)])
 def test_main_merge_scores_against_the_refs_minimum(
-    two_shards: tuple[dict, Path, Path],
+    two_shards: tuple[dict[str, Any], Path, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
