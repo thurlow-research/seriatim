@@ -4,9 +4,11 @@ registry as the writer renders it."""
 
 from __future__ import annotations
 
+import contextlib
 import re
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,7 @@ from harness import (
 from seriatim_node import metrics, proxy
 from seriatim_node.auth import new_key
 from seriatim_node.observe import Record, Results
-from seriatim_node.usage import Line
+from seriatim_node.usage import End, Line
 
 CHAT = "/api/chat"
 BODY = b'{"model":"m","messages":[]}'
@@ -511,3 +513,61 @@ def test_each_family_has_the_labels_of_the_table(fake_ollama: FakeOllama, start:
     assert labels["model_load_seconds_count"] == {"model"}
     assert labels["model_resident"] == {"model"}
     assert labels["slots"] == {"state"}
+
+
+LONG = b'"x":"' + b"a" * (100 * 1024) + b'"'
+
+
+@pytest.mark.td("MN15")
+@pytest.mark.parametrize(
+    ("refused", "body"),
+    [
+        (Line.has_error, b'{"error":null,' + LONG + b"}\n" + DONE),
+        (End.read, b'{"done":true,' + LONG + b"}\n"),
+    ],
+)
+def test_a_parse_that_cannot_start_leaves_the_relay_whole(
+    fake_ollama: FakeOllama,
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: Callable[..., object],
+    body: bytes,
+) -> None:
+    submit = ThreadPoolExecutor.submit
+    seen: list[object] = []
+
+    def full(pool: ThreadPoolExecutor, work: Any, /, *args: Any) -> Any:
+        inner = getattr(work, "func", work)  # `End.read` arrives in a partial
+        if getattr(inner, "__func__", None) is refused:
+            seen.append(inner)
+            raise RuntimeError("can't start new thread")
+        return submit(pool, work, *args)
+
+    fake_ollama.script("POST", CHAT, answer(body))
+    sc = start()
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", full)
+    assert post(sc) == body
+    assert seen
+    assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
+    wait_for(lambda: sc.app.proxy.budget.free == 32 * 1024 * 1024)
+
+
+@pytest.mark.td("MN15")
+@pytest.mark.parametrize(("body", "expected"), [(DONE, {}), (ERROR + DONE, {"gated failed": 1})])
+def test_an_end_the_client_never_got_is_not_ok(
+    fake_ollama: FakeOllama,
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    expected: dict[str, int],
+) -> None:
+    async def gone(*args: object) -> None:
+        raise OSError("the client is gone")
+
+    fake_ollama.script("POST", CHAT, answer(body))
+    sc = start()
+    monkeypatch.setattr(proxy.Proxy, "_finish_response", gone)
+    with httpx.Client(base_url=sc.url) as client, contextlib.suppress(httpx.HTTPError):
+        client.post(CHAT, content=BODY)  # cut short only if the answer is chunked
+    ended(sc.app, 1)
+    assert results(sc) == expected

@@ -139,8 +139,11 @@ otherwise be `ok`, else not counted.
   terminal record (§2.5).
 - A failure already seen stays: a client that leaves after the error record arrived, before
   the response ended, doesn't turn it into an excluded disconnect.
+- A client that left includes one whose response's end could not be written (the write
+  failed or timed out), although Ollama's answer was complete.
 - `unknown`: otherwise `ok`, but the route needs a terminal record (§2.5) that couldn't be
-  checked, the observer's budget (§2.5) dropped a line of the answer, or a parse was still running
+  checked, the observer's budget (§2.5) dropped a line of the answer, a parse couldn't be started
+  (the relay goes on and the line's budget is returned), or a parse was still running
   at shutdown. It is in neither side
   of the alert.
 - `ok`: not `failed` or `unknown`, sent to Ollama, answered in full with a status that isn't `4xx`, and,

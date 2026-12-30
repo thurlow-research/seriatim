@@ -51,11 +51,18 @@ class Record:
     def parse(
         self, work: Callable[[], _T], done: Callable[[_T | None], None]
     ) -> asyncio.Future[_T | None]:
-        """`work` in a worker thread, then `done` with its result, or None if it raised. The
+        """`work` in a worker thread, then `done` with its result, or None if it raised or
+        could not be started: a parse is telemetry, so it never raises into the relay. The
         future returned ends only after `done`, so whoever awaits it sees what `done` noted."""
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, work)
         noted: asyncio.Future[_T | None] = loop.create_future()
+        try:
+            future = loop.run_in_executor(None, work)
+        except Exception:  # no worker thread to be had
+            self.unknown = True
+            done(None)
+            noted.set_result(None)
+            return noted
         self.parses += 1
 
         def ended(f: asyncio.Future[_T]) -> None:

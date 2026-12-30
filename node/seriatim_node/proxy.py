@@ -424,6 +424,7 @@ class Outcome:
     upstream_done: bool = False
     disconnected: bool = False
     hold_exceeded: bool = False
+    write_failed: bool = False  # the response's end did not reach the client
     error: Exception | None = None
     resp: httpx.Response | None = None
     status: int | None = None
@@ -777,6 +778,7 @@ class Proxy:
             write_failed = "timeout"
         if write_failed is not None:  # the client is gone or stalled: noted on the one line
             # (L2 wins over §3.3's "log DEBUG" wording; ruled on #60)
+            outcome.write_failed = True
             where["client_write_failed"] = True
             where["client_write_failed_reason"] = write_failed
         result, level = _log_outcome(outcome)
@@ -996,7 +998,8 @@ class Proxy:
         status = None if outcome.resp is None else outcome.resp.status_code
         if result in FAILED_OUTCOMES or (status is not None and status >= 500):
             record.failed = True
-        record.countable = result == "ok" and status is not None and not 400 <= status < 500
+        answered = result == "ok" and not outcome.write_failed  # else the client left
+        record.countable = answered and status is not None and not 400 <= status < 500
         reader, outcome.reader = outcome.reader, None
         reading: Reading | None = None
         try:
