@@ -115,12 +115,12 @@ def test_a_refresh_that_raises_drops_the_last_sample(monkeypatch: pytest.MonkeyP
     def got() -> dict[str, str]:
         return rows(metrics.node_registry("v").render(sources.gauges()).decode())
 
-    monkeypatch.setattr(metrics.st, "read_ollama", answers)
+    monkeypatch.setattr("seriatim_node.status.read_ollama", answers)
     anyio.run(sources.read_ollama)
     assert got()["ollama_reachable"] == "1"
     assert got()['model_resident{model="llama3:latest"}'] == "1"
 
-    monkeypatch.setattr(metrics.st, "read_ollama", raises)
+    monkeypatch.setattr("seriatim_node.status.read_ollama", raises)
     with pytest.raises(RuntimeError):
         anyio.run(sources.read_ollama)
     assert got()["ollama_reachable"] == "0"
