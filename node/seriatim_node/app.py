@@ -69,7 +69,7 @@ if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time
     from seriatim_node.admin import AdminSwitch, Light, Result
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
-    from seriatim_node.metrics import Writer
+    from seriatim_node.metrics import Sources, Writer
 
 
 class ErrorCode(StrEnum):
@@ -496,6 +496,7 @@ class _Dispatcher:
 
         # Counted always; written only when a textfile directory is set (TD-slice-4d §4).
         self.metrics = registry = node_registry(__version__)
+        self.sources: Sources | None = None  # the gauges' reads, only with a textfile directory
 
         def made(code: ErrorCode) -> None:
             if code.value in SIDECAR_CODES:  # a metric never breaks a reply
@@ -575,6 +576,9 @@ class _Dispatcher:
                 tasks.start_soon(monitor.run)
                 tasks.start_soon(admin.run_unloader)
                 if writer is not None:
+                    assert self.sources is not None  # made with the writer
+                    tasks.start_soon(self.sources.run_ollama)
+                    tasks.start_soon(self.sources.run_capacity)
                     tasks.start_soon(writer.run)
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
@@ -583,6 +587,8 @@ class _Dispatcher:
                 await writer.close(s.close_timeout_s)
             await self.health_client.aclose()
             await self.status_client.aclose()
+            if self.sources is not None:
+                await self.sources.client.aclose()
             if owned:
                 await client.aclose()
 
@@ -594,9 +600,21 @@ class _Dispatcher:
         from seriatim_node import metrics  # it imports this module
 
         registry = self.metrics
+        gate, admin, exposure, capacity = self.gate, self.admin, self.exposure, self.capacity
+        assert gate is not None and admin is not None  # the lifespan
+        assert exposure is not None and capacity is not None  # likewise
+        sources = self.sources = metrics.Sources(
+            gate,
+            admin,
+            exposure,
+            capacity,
+            new_status_client(self.settings),  # two connections of its own
+            self.settings.health_probe_timeout_s,
+            self.log,
+        )
 
         def snapshot(up: bool) -> bytes:
-            return registry.render(metrics.liveness(up, time.time()))
+            return registry.render([*metrics.liveness(up, time.time()), *sources.gauges()])
 
         return metrics.Writer(directory, snapshot, time.monotonic, anyio.sleep, log=self.log)
 

@@ -1,6 +1,7 @@
 """The sidecar's metrics file (SPEC REQ-67; TD-slice-4d §2.1, §2.2).
 
-`Registry` holds the counters and histograms and renders the Prometheus text format. `Writer`
+`Registry` holds the counters and histograms and renders the Prometheus text format.
+`Sources` reads the gauges' figures, without ever delaying a write. `Writer`
 replaces `seriatim_node.prom` in the textfile collector's directory every 15 s. The sidecar
 opens no port and adds no route for this, and nothing here may stop it serving: every failure
 of a write is logged and the loop goes on.
@@ -14,6 +15,7 @@ import errno
 import itertools
 import math
 import os
+import re
 import secrets
 import stat
 import sys
@@ -21,11 +23,22 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import anyio
+import httpx
 
+from seriatim_node import status as st
 from seriatim_node.app import RequestLog, _held, _lock
+from seriatim_node.gate import Gate, SlotState
+from seriatim_node.num_ctx import normalise_name
+
+if TYPE_CHECKING:
+    from seriatim_node.admin import AdminSwitch
+    from seriatim_node.capacity import CapacitySampler
+    from seriatim_node.exposure import ExposureMonitor
 
 PREFIX = "seriatim_node_"
 NAME = "seriatim_node.prom"
@@ -50,6 +63,11 @@ STATUSES = ("1xx", "2xx", "3xx", "4xx", "5xx", "none")
 ADMISSIONS = ("acquired", "busy", "rejected", "refused")
 DRAINS = ("disconnect", "deadline", "upstream_error", "cancel")
 HOLD_BUCKETS = (1, 5, 15, 60, 300, 900, 3600)  # seconds (REQ-67)
+LABEL_LIMIT = 256  # a `model` label's characters, and the models that get residency series
+# Ollama's `/api/ps` sizes are Go int64s; a longer integer could not be rendered.
+FIGURE_LIMIT = 1 << 63
+_HOST = re.compile(r"[A-Za-z0-9_.-]+(:[0-9]+)?")
+_MODEL = re.compile(r"([A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?")
 
 
 @dataclass(frozen=True)
@@ -222,6 +240,184 @@ def liveness(up: bool, now: float) -> list[Gauge]:
         Gauge("up", "1 while the sidecar runs, 0 once it has shut down.", [({}, int(up))]),
         Gauge("metrics_timestamp_seconds", "When this file was written.", [({}, now)]),
     ]
+
+
+def model_label(name: str) -> str:
+    """`name` as a `model` label (TD-slice-4d §2.4): Ollama's short form, without a registry
+    host, or `other` for anything that isn't `[namespace/]model[:tag]`."""
+    if len(name) > LABEL_LIMIT:
+        return "other"
+    # The parts are told apart in the name as sent: stripping a prefix first moves them.
+    parts = name.split("/")
+    # `host/namespace/model`: the address never reaches the file
+    if len(parts) == 3 and not _HOST.fullmatch(parts.pop(0)):
+        return "other"
+    name = "/".join(parts)
+    if not _MODEL.fullmatch(name):
+        return "other"
+    name = normalise_name(name)
+    return name if len(name) <= LABEL_LIMIT else "other"
+
+
+def _figure(value: object) -> int | None:
+    """A non-negative integer (a boolean is not one), or None."""
+    return value if type(value) is int and 0 <= value < FIGURE_LIMIT else None
+
+
+def residency_gauges(models: Sequence[Mapping[str, object]]) -> list[Gauge]:
+    """What `/api/ps` lists as loaded, one series for each safe label of its own (TD-slice-4d
+    §2.4). An entry with no such label, one whose label another entry has, and any past the
+    first 256 in label order, is only counted: two models are never summed."""
+    labelled: dict[str, list[Mapping[str, object]]] = {}
+    unlabelled = 0
+    for entry in models:
+        name = entry.get("name")
+        label = model_label(name) if isinstance(name, str) and name else "other"
+        if label == "other":
+            unlabelled += 1
+        else:
+            labelled.setdefault(label, []).append(entry)
+    shown: list[tuple[str, Mapping[str, object]]] = []
+    for label in sorted(labelled):
+        entries = labelled[label]
+        if len(entries) == 1 and len(shown) < LABEL_LIMIT:
+            shown.append((label, entries[0]))
+        else:
+            unlabelled += len(entries)
+
+    def family(name: str, help: str, key: str) -> Gauge:
+        return Gauge(name, help, [({"model": m}, _figure(e.get(key))) for m, e in shown])
+
+    return [
+        Gauge(
+            "model_resident", "1 while the model is loaded.", [({"model": m}, 1) for m, _ in shown]
+        ),
+        family("model_resident_bytes", "A loaded model's bytes in GPU memory.", "size_vram"),
+        family("model_size_bytes", "A loaded model's size.", "size"),
+        family("model_context_length", "A loaded model's context length.", "context_length"),
+        Gauge(
+            "model_residents_unlabelled",
+            "Loaded models with no series of their own.",
+            [({}, unlabelled)],
+        ),
+    ]
+
+
+def capacity_gauges(report: Mapping[str, Any]) -> list[Gauge]:
+    """The sampler's report (TD-slice-4b §2.5); a `null` figure is left out."""
+    measured = datetime.fromisoformat(report["measured_at"]).timestamp()
+    devices = [
+        ({"index": str(d["index"]), "kind": kind}, _figure(d[f"{kind}_bytes"]))
+        for d in report["devices"]
+        for kind in ("total", "free", "usable")
+    ]
+    return [
+        Gauge(
+            "capacity_usable_bytes",
+            "The memory a model can use.",
+            [({}, _figure(report["usable_bytes"]))],
+        ),
+        Gauge(
+            "capacity_measured_timestamp_seconds",
+            "When the capacity was measured.",
+            [({}, measured)],
+        ),
+        Gauge(
+            "capacity_source", "What measured the capacity.", [({"source": report["source"]}, 1)]
+        ),
+        Gauge("device_memory_bytes", "A GPU's memory.", devices),
+    ]
+
+
+class Sources:
+    """Where the gauges' figures come from (TD-slice-4d §2.3). The gate, the switch and the
+    monitor are read at each write. Ollama and the capacity sampler are each read by a task of
+    their own, so a write never waits for either: it takes the last completed result."""
+
+    def __init__(
+        self,
+        gate: Gate,
+        admin: AdminSwitch,
+        exposure: ExposureMonitor,
+        capacity: CapacitySampler,
+        client: httpx.AsyncClient,  # this object's own, or a read could starve status
+        timeout_s: float,
+        log: RequestLog,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+    ) -> None:
+        self._gate = gate
+        self._admin = admin
+        self._exposure = exposure
+        self._capacity = capacity
+        self.client = client
+        self._timeout_s = timeout_s
+        self._log = log
+        self._clock = clock
+        self._sleep = sleep
+        self._ollama: tuple[st.Read, st.Read] | None = None
+        self._warned_at = -math.inf
+
+    async def run_ollama(self) -> None:
+        await self._every(self.read_ollama)
+
+    async def run_capacity(self) -> None:
+        await self._every(self.read_capacity)
+
+    async def read_ollama(self) -> None:
+        # No `before_ps`: a metrics read never touches the hand-over light.
+        try:
+            self._ollama = await st.read_ollama(self.client, self._timeout_s)
+        except Exception:
+            # The last sample is no longer known to be true: report unreachable (#608 F1).
+            failed: st.Read = (None, st.OLLAMA_UNREACHABLE)
+            self._ollama = (failed, failed)
+            raise
+
+    async def read_capacity(self) -> None:
+        await self._capacity.get()
+
+    async def _every(self, read: Callable[[], Awaitable[None]]) -> None:
+        """`read`, from one start to the next every 15 s. A failure is logged, at most once a
+        minute, and never reaches the lifespan's task group."""
+        while True:
+            started = self._clock()
+            try:
+                await read()
+            except Exception as exc:
+                if self._clock() - self._warned_at >= WARN_EVERY_S:
+                    self._warned_at = self._clock()
+                    with contextlib.suppress(Exception):
+                        error = f"{type(exc).__name__}: {exc}"
+                        self._log.event("metrics", level="WARNING", error=error)
+            await self._sleep(max(0.0, started + INTERVAL_S - self._clock()))
+
+    def gauges(self) -> list[Gauge]:
+        counts = dict.fromkeys(SlotState, 0)
+        for view in self._gate.slots():
+            counts[view.state] += 1
+        gauges = [
+            Gauge("slots", "Slots in each state.", [({"state": s}, n) for s, n in counts.items()]),
+            Gauge("starting", "1 in the startup quarantine.", [({}, int(self._gate.starting()))]),
+            Gauge("admin_offline", "1 while switched offline.", [({}, int(self._admin.offline))]),
+            Gauge(
+                "exposure",
+                "What the last exposure check found.",
+                [({"state": self._exposure.current()}, 1)],
+            ),
+        ]
+        if self._ollama is not None:
+            version_read, ps_read = self._ollama
+            reachable = int(st.ollama_version(version_read) is not None)
+            gauges.append(Gauge("ollama_reachable", "1 if Ollama answers.", [({}, reachable)]))
+            models, _ = st.loaded_models(*ps_read)
+            if models is not None:
+                gauges.extend(residency_gauges(models))
+        report = self._capacity.last()
+        if report is not None:
+            gauges.extend(capacity_gauges(report))
+        return gauges
 
 
 def _replace(

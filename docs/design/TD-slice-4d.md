@@ -201,7 +201,8 @@ Ollama series can then be up to one read older. Before the first read ends there
 connections: on the status client a metrics read could hold both, and a status request would
 report Ollama unreachable. No `before_ps` is passed, so a metrics read never touches the
 hand-over light. `ollama_reachable` comes from the version read. A failed or unreadable
-`/api/ps` leaves every residency series out. `loaded_models` checks only that each
+`/api/ps` leaves every residency series out. A refresh that raises replaces the last sample with
+a failed one: `ollama_reachable` is 0 and there are no residency series. `loaded_models` checks only that each
 entry is an object, so an entry without a non-empty string `name` gets no series (it is counted in
 `model_residents_unlabelled`), and a size or
 context length that isn't a non-negative integer (a boolean is not one) is left out.
@@ -217,18 +218,18 @@ A client chooses the `model` string, so it can't be a label value as sent.
 - The source is the parsed body's `model` (`Parsed.model`), not the holder's copy, which is
   cut for display, or a `/api/ps` entry's `name`. Both go through one function,
   `metrics.model_label(name)`.
-- It applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series.
-- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme, and
-  normalisation strips only the default registry. So when three `/`-separated parts remain,
-  the first is the host and is dropped, but only when it is a non-empty `host[:port]` (ASCII
-  letters, digits, `_`, `-`, `.`, then an optional `:` and digits). Otherwise the whole name is
-  `other`: `/team/model` is not `team/model`. A leading `library/` is then dropped (only that:
-  no second registry name is stripped), so `host/library/model` is `model:latest`, as the
-  default registry's form is. Two names that
-  differ only in the host then share a series, which is accepted.
+- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme. The
+  parts are told apart in the name as sent, before any prefix is stripped. When there are
+  three `/`-separated parts, the first is the host and is dropped, but only when it is a
+  non-empty `host[:port]` (ASCII letters, digits, `_`, `-`, `.`, then an optional `:` and
+  digits). Otherwise the whole name is `other`: `/team/model` is not `team/model`. Two names
+  that differ only in the host then share a series, which is accepted.
 - What remains must be `model[:tag]` or `namespace/model[:tag]`, in ASCII letters, digits,
   `_` and `-`, with `.` allowed in the model and tag but not in the namespace (Ollama's own
-  rule). Anything else, a value over 256 characters included, is `other`.
+  rule). Anything else, four or more parts and a value over 256 characters included, is
+  `other`.
+- It then applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series,
+  and `host/library/model` is `model:latest`, as the default registry's form is.
 
 **Two bounds, kept apart.** A label is at most **256 characters**. The **known** set, which
 the counters and histograms use, holds at most **256 distinct labels**. A label joins it only
@@ -468,7 +469,8 @@ byte by model, slots held, capacity, and models resident and loaded.
 |---|---|---|
 | S4d-1 | `metrics.py` (registry, renderer, writer), the setting | MX2, MX4–MX6, MX9, MN1, MN11, MN12 |
 | S4d-2 | requests, errors, admissions, drains, holds | MN2–MN5 |
-| S4d-3 | state gauges, Ollama and capacity reads, `usage.py`, latency, results and the per-model families | MX3, MX7, MX8, MN6–MN10, MN14, MN15 |
+| S4d-3a | state gauges, Ollama and capacity reads, the `model` label and the residency families | MX7; MN6, MN10 and MN14 in part |
+| S4d-3b | `usage.py`, latency, results, the known set and the per-model families | MX3, MX8, MN6–MN10, MN14, MN15 |
 | S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1, MN13 |
 
 S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a deployment
