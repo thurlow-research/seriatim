@@ -3005,7 +3005,9 @@ def test_the_committed_compose_file_passes_the_guard():
     mounts = {m["target"]: m for m in node["volumes"]}
     # The lock directory's tmpfs is the `tmpfs` key, which the first-init run need not copy
     # (#284); no tmpfs is a `volumes` entry.
-    assert node["tmpfs"] == ["/run/seriatim"]
+    # The second holds the metrics file, which the MX1 check reads (TD-slice-4d).
+    assert node["tmpfs"] == ["/run/seriatim", "/var/lib/seriatim-metrics"]
+    assert node_env["SERIATIM_NODE_METRICS_TEXTFILE_DIR"] == "/var/lib/seriatim-metrics"
     assert all(m["type"] != "tmpfs" for m in node["volumes"])
     # The state directory (TD-slice-4c §9): Linux's default, on the named volume, apart from
     # the tmpfs lock directory; no SERIATIM_NODE_STATE_DIR, which is test mode only.
