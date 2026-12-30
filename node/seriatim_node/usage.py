@@ -124,6 +124,50 @@ def tail_for(status: int, headers: Mapping[str, str], budget: Budget) -> Tail | 
     return Tail(budget, event_stream=event_stream(headers))
 
 
+@dataclass(frozen=True)
+class End:
+    """How one answer ended, taken from its `Tail` by `end`."""
+
+    line: Line | None  # the final record
+    dropped: bool  # the final record was dropped for its length
+    sentinel: bool  # `data: [DONE]` followed it
+    completed: bool  # the last event is `response.completed`, with its data line
+    budget_dropped: bool
+    event_stream: bool
+
+    def large(self) -> bool:
+        """Whether `read` parses a line too long to parse on the event loop."""
+        return self.line is not None and len(self.line.data) > SMALL_LINE
+
+    def read(self, path: bytes) -> Reading:
+        """What the end shows. Safe to call in a worker thread."""
+        doc = None if self.line is None else self.line.record()
+        kind = terminal(path, self.event_stream)
+        verdict: Verdict = "ok"
+        if kind == "event":
+            if not self.completed:
+                verdict = "failed"
+        elif kind == "sentinel":
+            if not self.sentinel:
+                verdict = "unknown" if self.dropped else "failed"
+        elif kind is not None:
+            if self.dropped:
+                verdict = "unknown"
+            elif doc is None or not (
+                doc.get("done") is True if kind == "done" else doc.get("status") == "success"
+            ):
+                verdict = "failed"
+        if verdict == "ok" and self.budget_dropped:
+            verdict = "unknown"
+        unobserved = self.dropped and path != b"/api/embeddings"
+        return Reading(verdict, _counts(path, doc), unobserved)
+
+    def release(self) -> None:
+        """Give back the final line, once, after any `read` of it has ended."""
+        if self.line is not None:
+            self.line.release()
+
+
 class Tail:
     """The end of one answer. `failed` is set once an in-stream error is seen. A line too long
     to check where it arrives is left for `take_pending`."""
@@ -225,39 +269,24 @@ class Tail:
             return self._lines[:-1], True
         return self._lines, False
 
-    def large(self) -> bool:
-        """Whether `read` parses a line too long to parse on the event loop."""
-        lines, _ = self._final()
-        final = lines[-1] if lines else None
-        return final is not None and len(final.data) > SMALL_LINE
-
-    def read(self, path: bytes) -> Reading:
-        """What the answer's end shows, after `finish`."""
+    def end(self) -> End:
+        """The answer's end, after `finish`. It holds the final line for itself, so a parse in
+        a worker thread is unaffected by `close`. The caller `release`s it."""
         lines, sentinel = self._final()
         final = lines[-1] if lines else None
-        dropped = bool(lines) and final is None
-        doc = None if final is None else final.record()
-        kind = terminal(path, self._event_stream)
-        verdict: Verdict = "ok"
-        if kind == "event":
-            if not (self._event == b"event: response.completed" and self._data_followed):
-                verdict = "failed"
-        elif kind == "sentinel":
-            if not sentinel:
-                verdict = "unknown" if dropped else "failed"
-        elif kind is not None:
-            if dropped:
-                verdict = "unknown"
-            elif doc is None or not (
-                doc.get("done") is True if kind == "done" else doc.get("status") == "success"
-            ):
-                verdict = "failed"
-        if verdict == "ok" and self.budget_dropped:
-            verdict = "unknown"
-        return Reading(verdict, _counts(path, doc), dropped and path != b"/api/embeddings")
+        if final is not None:
+            final.hold()
+        return End(
+            final,
+            dropped=bool(lines) and final is None,
+            sentinel=sentinel,
+            completed=self._event == b"event: response.completed" and self._data_followed,
+            budget_dropped=self.budget_dropped,
+            event_stream=self._event_stream,
+        )
 
     def close(self) -> None:
-        """Give back what the `Tail` holds. A pending parse keeps its own line."""
+        """Give back what the `Tail` holds. A pending parse or an `End` keeps its own line."""
         for line in self._lines:
             if line is not None:
                 line.release()

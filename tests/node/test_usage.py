@@ -38,14 +38,14 @@ def long_record(size: int, **extra: object) -> bytes:
 def test_the_native_counts_are_the_final_records_however_the_chunks_fall() -> None:
     body = b'{"done":false,"prompt_eval_count":99}\n' + DONE
     for tail in (fed(body), fed(*(body[i : i + 1] for i in range(len(body))))):
-        reading = tail.read(CHAT)
+        reading = tail.end().read(CHAT)
         assert reading.counts == Counts(3, 5, 500_000_000, False)
         assert (reading.verdict, reading.unobserved, tail.failed) == ("ok", False, False)
 
 
 @pytest.mark.td("MN8")
 def test_an_explicit_load_is_told_from_its_done_reason() -> None:
-    reading = fed(b'{"done":true,"done_reason":"load"}').read(b"/api/generate")
+    reading = fed(b'{"done":true,"done_reason":"load"}').end().read(b"/api/generate")
     assert reading.counts == Counts(explicit_load=True)
 
 
@@ -60,24 +60,24 @@ def test_a_count_in_model_text_or_tool_arguments_is_not_read() -> None:
             },
         }
     ).encode()
-    assert fed(body).read(CHAT).counts == Counts()
+    assert fed(body).end().read(CHAT).counts == Counts()
 
 
 @pytest.mark.td("MN7")
 @pytest.mark.parametrize("value", [-1, True, 1.5, "3", None, 1 << 63])
 def test_only_a_non_negative_integer_counts(value: object) -> None:
     body = json.dumps({"done": True, "eval_count": value, "prompt_eval_count": 0}).encode()
-    assert fed(body).read(CHAT).counts == Counts(prompt=0)
+    assert fed(body).end().read(CHAT).counts == Counts(prompt=0)
 
 
 @pytest.mark.td("MN7")
 def test_v1_usage_is_read_from_a_whole_answer_and_from_the_line_before_done() -> None:
     usage_doc = b'{"usage":{"prompt_tokens":4,"completion_tokens":6},"eval_count":9}'
-    assert fed(usage_doc).read(V1).counts == Counts(4, 6)
+    assert fed(usage_doc).end().read(V1).counts == Counts(4, 6)
     stream = b'data: {"choices":[]}\n\ndata: ' + usage_doc + b"\r\n\r\ndata: [DONE]\n\n"
-    reading = fed(stream, event_stream=True).read(V1)
+    reading = fed(stream, event_stream=True).end().read(V1)
     assert (reading.counts, reading.verdict) == (Counts(4, 6), "ok")
-    assert fed(b'{"usage":7}').read(V1).counts == Counts()
+    assert fed(b'{"usage":7}').end().read(V1).counts == Counts()
 
 
 @pytest.mark.td("MN15")
@@ -105,7 +105,7 @@ def test_v1_usage_is_read_from_a_whole_answer_and_from_the_line_before_done() ->
     ],
 )
 def test_each_routes_terminal_record(path: bytes, body: bytes, stream: bool, verdict: str) -> None:
-    assert fed(body, event_stream=stream).read(path).verdict == verdict
+    assert fed(body, event_stream=stream).end().read(path).verdict == verdict
 
 
 @pytest.mark.td("MN15")
@@ -144,7 +144,7 @@ def test_a_long_error_line_is_left_for_a_worker_and_holds_its_share() -> None:
 @pytest.mark.td("MN15")
 def test_a_short_error_line_is_checked_where_it_arrives() -> None:
     tail = fed(long_record(SMALL_LINE, error="boom"))
-    assert tail.failed and tail.take_pending() == [] and not tail.large()
+    assert tail.failed and tail.take_pending() == [] and not tail.end().large()
 
 
 @pytest.mark.td("MN7")
@@ -153,17 +153,17 @@ def test_a_final_line_over_the_cap_is_unobserved_and_no_earlier_line_stands_in()
     start = budget.free
     chunks = [DONE, b"x" * LINE_LIMIT, b"x", b"more\n"]
     tail = fed(*chunks, budget=budget)
-    reading = tail.read(CHAT)
+    reading = tail.end().read(CHAT)
     assert (reading.counts, reading.unobserved, reading.verdict) == (Counts(), True, "unknown")
     assert not tail.budget_dropped and budget.free == start
-    assert fed(*chunks).read(b"/api/embeddings").unobserved is False
+    assert fed(*chunks).end().read(b"/api/embeddings").unobserved is False
 
 
 @pytest.mark.td("MN7")
 def test_a_final_line_at_the_cap_is_read() -> None:
     tail = fed(long_record(LINE_LIMIT, done=True, eval_count=2) + b"\n")
-    assert tail.large()
-    reading = tail.read(CHAT)
+    assert tail.end().large()
+    reading = tail.end().read(CHAT)
     assert (reading.counts.completion, reading.unobserved, reading.verdict) == (2, False, "ok")
 
 
@@ -173,20 +173,20 @@ def test_a_line_the_budget_cannot_hold_leaves_the_answer_unknown() -> None:
     budget = Budget(len(line) - 1)
     tail = fed(line[:SMALL_LINE], line[SMALL_LINE:] + b"\n" + DONE, budget=budget)
     assert tail.budget_dropped and budget.free == len(line) - 1
-    reading = tail.read(CHAT)
+    reading = tail.end().read(CHAT)
     assert (reading.verdict, reading.unobserved) == ("unknown", False)
-    assert fed(line, budget=Budget(0)).read(CHAT).unobserved
-    assert fed(line, budget=Budget(len(line))).read(CHAT).verdict == "ok"
+    assert fed(line, budget=Budget(0)).end().read(CHAT).unobserved
+    assert fed(line, budget=Budget(len(line))).end().read(CHAT).verdict == "ok"
 
 
 @pytest.mark.td("MN15")
 def test_a_dropped_data_line_still_follows_its_event_and_a_dropped_one_is_not_done() -> None:
     long = b"data: " + b"x" * LINE_LIMIT
     completed = b"event: response.completed\n" + long + b"\n\n"
-    assert fed(completed, event_stream=True).read(RESPONSES).verdict == "ok"
-    assert fed(long, event_stream=True).read(V1).verdict == "unknown"
+    assert fed(completed, event_stream=True).end().read(RESPONSES).verdict == "ok"
+    assert fed(long, event_stream=True).end().read(V1).verdict == "unknown"
     over_budget = b"event: response.completed\ndata: " + b"x" * SMALL_LINE
-    assert fed(over_budget, event_stream=True, budget=Budget(0)).read(RESPONSES).verdict == (
+    assert fed(over_budget, event_stream=True, budget=Budget(0)).end().read(RESPONSES).verdict == (
         "unknown"
     )
 
@@ -205,11 +205,25 @@ def test_lines_that_fall_out_of_the_last_two_give_their_share_back() -> None:
     assert budget.free == start
 
 
+def test_an_end_taken_before_close_reads_the_same_and_keeps_its_share() -> None:
+    budget = Budget()
+    start = budget.free
+    line = long_record(SMALL_LINE + 1, done=True, eval_count=2)
+    tail = fed(line, budget=budget)
+    end = tail.end()
+    tail.close()  # the request was cancelled while a worker still has the answer's end
+    assert budget.free == start - len(line)
+    reading = end.read(CHAT)
+    assert (reading.verdict, reading.counts.completion) == ("ok", 2)
+    end.release()
+    assert budget.free == start
+
+
 def test_a_long_blank_line_and_a_closed_pending_line_give_their_share_back() -> None:
     budget = Budget()
     start = budget.free
     blank = fed(b"\r" * (SMALL_LINE + 1) + b"\n", budget=budget)
-    assert budget.free == start and not blank.large()
+    assert budget.free == start and not blank.end().large()
     tail = fed(long_record(SMALL_LINE + 1, error="x"), budget=budget)
     tail.close()  # nobody took the pending line
     assert budget.free == start

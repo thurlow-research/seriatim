@@ -264,7 +264,7 @@ one line and a stream as one record per line, so this holds the final record unl
 is longer than the cap. A longer line is dropped, and the `Tail` remembers it, so an earlier
 line is never read as the final record.
 
-When the response ends in full, `usage.counts` parses the final record with `json.loads`, in place up to 64 KiB and in a worker
+When the response ends in full, `Tail.end` takes the final record, whose `read` parses it with `json.loads`, in place up to 64 KiB and in a worker
 thread above that (so only a budgeted line is ever queued, below), and reads **only its own keys**:
 
 - native: `prompt_eval_count`, `eval_count`, `load_duration` and `done_reason`, at the top
