@@ -32,7 +32,12 @@ from harness import (
 from seriatim_node import metrics, proxy
 from seriatim_node.app import ErrorCode
 
-ADR = Path(__file__).parents[2] / "docs/adr/ADR-001-architecture.md"
+# The repository's, found upwards: the mutation gate runs a copy of tests/ under node/mutants/.
+ADR = next(
+    p / "docs/adr/ADR-001-architecture.md"
+    for p in Path(__file__).resolve().parents
+    if (p / "docs/adr/ADR-001-architecture.md").is_file()
+)
 CHAT = "/api/chat"
 BODY = b'{"model":"m","messages":[]}'
 Start = Callable[..., Sidecar]
