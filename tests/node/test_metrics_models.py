@@ -609,6 +609,7 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
             end = message["type"] == "http.response.body" and not message.get("more_body")
             if end and moment == "during-the-write":
                 await leave()
+                await asyncio.sleep(0)  # a write that waits lets the disconnect wake the watcher
             if end and declared:  # the server's buffer is full: its send() waits
                 cycle.flow.pause_writing()
                 leaving.append(asyncio.ensure_future(leave()))
