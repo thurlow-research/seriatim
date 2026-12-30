@@ -28,6 +28,7 @@ from harness import (
     status,
     wait_for,
 )
+from uvicorn.protocols.http.h11_impl import RequestResponseCycle
 
 from seriatim_node import metrics, proxy
 from seriatim_node.auth import new_key
@@ -554,12 +555,17 @@ def test_an_end_the_client_never_got_is_not_ok(
     body: bytes,
     expected: dict[str, int],
 ) -> None:
-    async def gone(*args: object) -> None:
-        raise OSError("the client is gone")
+    send = RequestResponseCycle.send
+
+    async def gone(cycle: RequestResponseCycle, message: Any) -> None:
+        ours = cycle.scope["server"][1] == sc.port  # the fake Ollama runs on uvicorn too
+        if ours and message["type"] == "http.response.body" and not message.get("more_body"):
+            raise OSError("the client is gone")
+        await send(cycle, message)
 
     fake_ollama.script("POST", CHAT, answer(body))
     sc = start()
-    monkeypatch.setattr(proxy.Proxy, "_finish_response", gone)
+    monkeypatch.setattr(RequestResponseCycle, "send", gone)
     with httpx.Client(base_url=sc.url) as client, contextlib.suppress(httpx.HTTPError):
         client.post(CHAT, content=BODY)  # cut short only if the answer is chunked
     ended(sc.app, 1)
