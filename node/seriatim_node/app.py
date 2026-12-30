@@ -816,7 +816,8 @@ class _Dispatcher:
         async def observed(message: MutableMapping[str, Any]) -> None:
             await send(message)
             if message["type"] == "http.response.start":
-                counted["status"] = f"{message['status'] // 100}xx"
+                # A code over 599 is read as a 5xx (RFC 9110 §15); no other label exists.
+                counted["status"] = f"{min(message['status'] // 100, 5)}xx"
 
         try:
             await self._request(scope, receive, observed, counted)

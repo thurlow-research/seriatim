@@ -4,11 +4,13 @@ writer renders it."""
 
 from __future__ import annotations
 
+import contextlib
 import re
 import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from harness import (
@@ -19,11 +21,13 @@ from harness import (
     raw_connect,
     ready_gate,
     replay,
+    reset_after,
     status,
     wait_for,
 )
 
-from seriatim_node import metrics
+from seriatim_node import app as app_module
+from seriatim_node import metrics, proxy
 from seriatim_node.app import ErrorCode
 
 ADR = Path(__file__).parents[2] / "docs/adr/ADR-001-architecture.md"
@@ -169,6 +173,111 @@ def test_the_hold_limit_drains_as_deadline(fake_ollama, sidecar) -> None:
     assert counts(sc.app, "drains_total") == {"deadline": 1}
     assert counts(sc.app, "errors_total") == {"LOCK_HOLD_EXCEEDED": 1}
     hold.release_all()
+
+
+@pytest.mark.td("MN5")
+def test_an_in_stream_record_counts_and_ollamas_own_error_does_not(fake_ollama, sidecar) -> None:
+    fake_ollama.script("GET", "/api/tags", status(500, b'{"error":"x"}'))
+    ndjson = [(b"content-type", b"application/x-ndjson")]
+    fake_ollama.script("POST", CHAT, reset_after(ndjson, b'{"done":false}\n'))
+    sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
+    with httpx.Client(base_url=sc.url) as client:
+        assert client.get("/api/tags").status_code == 500
+        assert counts(sc.app, "errors_total") == {}
+        with pytest.raises(httpx.HTTPError):
+            client.post(CHAT, content=BODY)
+    wait_for(lambda: counts(sc.app, "errors_total"))
+    assert counts(sc.app, "errors_total") == {"UPSTREAM_STREAM_BROKEN": 1}
+
+
+@pytest.mark.td("MN3")
+def test_an_end_with_no_other_cause_drains_as_cancel(
+    fake_ollama, sidecar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: object) -> bool:
+        raise RuntimeError("not a transport error")
+
+    monkeypatch.setattr(proxy, "upstream_framed", broken)
+    fake_ollama.script("POST", CHAT, replay("chat.nostream"))
+    sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
+    with httpx.Client(base_url=sc.url) as client:
+        with contextlib.suppress(httpx.HTTPError):
+            client.post(CHAT, content=BODY)
+    wait_for(lambda: counts(sc.app, "drains_total"))
+    assert counts(sc.app, "drains_total") == {"cancel": 1}
+
+
+@pytest.mark.td("MN4")
+def test_a_response_start_that_fails_to_write_is_none(fake_ollama, sidecar) -> None:
+    def refuse_the_start(app: Any) -> Any:
+        async def asgi(scope: Any, receive: Any, send: Any) -> None:
+            async def failing(message: Any) -> None:
+                if message["type"] == "http.response.start":
+                    raise OSError("the client is gone")
+                await send(message)
+
+            await app(scope, receive, failing if scope["type"] == "http" else send)
+
+        return asgi
+
+    sc = sidecar(fake_ollama.url, wrap=refuse_the_start)
+    with httpx.Client(base_url=sc.url) as client:
+        with contextlib.suppress(httpx.HTTPError):
+            client.get("/seriatim/nothing")
+    wait_for(lambda: counts(sc.app, "requests_total"))
+    assert counts(sc.app, "requests_total") == {"seriatim none": 1}
+
+
+@pytest.mark.td("MN4")
+def test_starlettes_500_is_5xx_and_a_missing_raw_path_is_unclassified(
+    fake_ollama, sidecar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(self: object, request: object) -> None:
+        raise RuntimeError("the handler broke")
+
+    def no_raw_path(app: Any) -> Any:
+        async def asgi(scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("path") == "/gone":
+                del scope["raw_path"]
+            await app(scope, receive, send)
+
+        return asgi
+
+    monkeypatch.setattr(app_module._Dispatcher, "_health", broken)
+    sc = sidecar(fake_ollama.url, wrap=no_raw_path)
+    with httpx.Client(base_url=sc.url) as client:
+        assert client.get("/seriatim/health").status_code == 500
+        assert client.get("/gone").status_code == 500
+    wait_for(lambda: sum(counts(sc.app, "requests_total").values()) == 2)
+    assert counts(sc.app, "requests_total") == {"seriatim 5xx": 1, "unclassified 5xx": 1}
+
+
+@pytest.mark.td("MN4")
+def test_a_status_past_599_counts_as_5xx(fake_ollama, sidecar) -> None:
+    async def send_600(scope: Any, receive: Any, send: Any, *route: Any) -> None:
+        await send({"type": "http.response.start", "status": 600, "headers": []})
+
+    sc = sidecar(fake_ollama.url)
+    sent: list[Any] = []
+
+    async def main() -> None:
+        sc.app.proxy = send_600
+
+        async def send(message: Any) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "raw_path": b"/api/tags",
+            "path": "/api/tags",
+            "headers": [],
+        }
+        await sc.app(scope, None, send)
+
+    anyio.run(main)
+    assert counts(sc.app, "requests_total") == {"ungated 5xx": 1}
 
 
 @pytest.mark.td("MN4")
