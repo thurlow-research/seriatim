@@ -247,15 +247,16 @@ def model_label(name: str) -> str:
     host, or `other` for anything that isn't `[namespace/]model[:tag]`."""
     if len(name) > LABEL_LIMIT:
         return "other"
-    name = normalise_name(name)
-    host, *rest = name.split("/")
-    if len(rest) == 2:  # `host/namespace/model`: the address never reaches the file
-        if not _HOST.fullmatch(host):
-            return "other"
-        name = "/".join(rest).removeprefix("library/")
-    if len(name) > LABEL_LIMIT or not _MODEL.fullmatch(name):
+    # The parts are told apart in the name as sent: stripping a prefix first moves them.
+    parts = name.split("/")
+    # `host/namespace/model`: the address never reaches the file
+    if len(parts) == 3 and not _HOST.fullmatch(parts.pop(0)):
         return "other"
-    return name
+    name = "/".join(parts)
+    if not _MODEL.fullmatch(name):
+        return "other"
+    name = normalise_name(name)
+    return name if len(name) <= LABEL_LIMIT else "other"
 
 
 def _figure(value: object) -> int | None:

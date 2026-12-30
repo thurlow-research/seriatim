@@ -218,18 +218,18 @@ A client chooses the `model` string, so it can't be a label value as sent.
 - The source is the parsed body's `model` (`Parsed.model`), not the holder's copy, which is
   cut for display, or a `/api/ps` entry's `name`. Both go through one function,
   `metrics.model_label(name)`.
-- It applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series.
-- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme, and
-  normalisation strips only the default registry. So when three `/`-separated parts remain,
-  the first is the host and is dropped, but only when it is a non-empty `host[:port]` (ASCII
-  letters, digits, `_`, `-`, `.`, then an optional `:` and digits). Otherwise the whole name is
-  `other`: `/team/model` is not `team/model`. A leading `library/` is then dropped (only that:
-  no second registry name is stripped), so `host/library/model` is `model:latest`, as the
-  default registry's form is. Two names that
-  differ only in the host then share a series, which is accepted.
+- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme. The
+  parts are told apart in the name as sent, before any prefix is stripped. When there are
+  three `/`-separated parts, the first is the host and is dropped, but only when it is a
+  non-empty `host[:port]` (ASCII letters, digits, `_`, `-`, `.`, then an optional `:` and
+  digits). Otherwise the whole name is `other`: `/team/model` is not `team/model`. Two names
+  that differ only in the host then share a series, which is accepted.
 - What remains must be `model[:tag]` or `namespace/model[:tag]`, in ASCII letters, digits,
   `_` and `-`, with `.` allowed in the model and tag but not in the namespace (Ollama's own
-  rule). Anything else, a value over 256 characters included, is `other`.
+  rule). Anything else, four or more parts and a value over 256 characters included, is
+  `other`.
+- It then applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series,
+  and `host/library/model` is `model:latest`, as the default registry's form is.
 
 **Two bounds, kept apart.** A label is at most **256 characters**. The **known** set, which
 the counters and histograms use, holds at most **256 distinct labels**. A label joins it only
