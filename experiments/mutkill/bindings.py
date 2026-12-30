@@ -30,6 +30,7 @@ NAME = "mutkill"
 RELOAD = "<module body>"  # what a second run of the module's body is reported as
 COPY = "<copy>"  # what the module's code run with other globals is reported as
 MISSING = object()
+STAR = "*"  # what ``from x import *`` writes: any name
 # What the import system binds, not the module's own code.
 IMPORTS = frozenset(
     "__name__ __doc__ __package__ __loader__ __spec__ __file__ __cached__ __builtins__".split()
@@ -180,7 +181,8 @@ class Watcher:
             return
         with self.lock:
             before, self.before = self.before, self.namespace.copy()
-            for name, old in before.items():
+            for name in before.keys() | self.before.keys():
+                old = before.get(name, MISSING)
                 if self.before.get(name, MISSING) is not old and self._foreign(name):
                     self.replaced.append((name, old))
 
@@ -189,7 +191,7 @@ class Watcher:
         writers = {
             thread
             for thread, ran in list(self.last.items())
-            if ran and self.stores.get(ran) == name
+            if ran and self.stores.get(ran) in (name, STAR)
         }
         if writers and len(sys._current_frames()) > 1:
             self.broken = True  # any of them may have written the value that is there now
@@ -223,6 +225,8 @@ class Watcher:
             for item in dis.get_instructions(each):
                 if item.opname in writes:
                     self.stores[(id(each), item.offset)] = item.argval
+                elif item.argrepr == "INTRINSIC_IMPORT_STAR":
+                    self.stores[(id(each), item.offset)] = STAR
         self.namespace, self.before = namespace, namespace.copy()
         self.loading = code
 
@@ -234,7 +238,12 @@ class Watcher:
         }
         names = tuple(sorted(data | self.declared))
         for name, old in self.replaced:
-            if name not in IMPORTS and (name in names or not isinstance(old, CODE_TYPES)):
+            # A first binding counts for a protected name; dunders are the interpreter's own.
+            if old is MISSING:
+                counts = name in names and not (name.startswith("__") and name.endswith("__"))
+            else:
+                counts = name in names or not isinstance(old, CODE_TYPES)
+            if counts and name not in IMPORTS:
                 self.rebound[name] = None
         self.values = [self.namespace.get(name, MISSING) for name in names]
         self.names = names

@@ -227,6 +227,20 @@ def test_a_rebinding_during_the_import_is_seen(tmp_path: Path, init: str) -> Non
     assert run(tmp_path, body("mod.LIMIT"), module=module) == ("rebound", {"LIMIT"})
 
 
+def test_a_first_binding_by_other_code_is_seen(tmp_path: Path) -> None:
+    (tmp_path / "helper.py").write_text(
+        "import sys\n\ndef touch():\n    sys.modules['under_test'].LIMIT = 9\n", encoding="utf-8"
+    )
+    module = "import helper\n\ndef limit():\n    global LIMIT\n    return LIMIT\n\nhelper.touch()\n"
+    assert run(tmp_path, body("mod.limit()"), module=module) == ("rebound", {"LIMIT"})
+
+
+def test_the_import_may_take_every_name_of_another(tmp_path: Path) -> None:
+    (tmp_path / "helper.py").write_text("LIMIT = 2\nBLANKS = ()\n", encoding="utf-8")
+    module = "BLANKS = None\nfrom helper import *\n"
+    assert run(tmp_path, body("assert mod.LIMIT == 2"), module=module) == ("passed", set())
+
+
 def test_the_import_may_bind_a_name_again(tmp_path: Path) -> None:
     module = (
         "LIMIT = 1\nLIMIT += 1\n\n"
