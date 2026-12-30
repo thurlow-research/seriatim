@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,9 @@ import anyio
 import httpx
 import pytest
 from harness import (
+    FakeOllama,
     Hold,
+    Sidecar,
     abort_body,
     all_free,
     closed_port,
@@ -33,6 +36,7 @@ from seriatim_node.app import ErrorCode
 ADR = Path(__file__).parents[2] / "docs/adr/ADR-001-architecture.md"
 CHAT = "/api/chat"
 BODY = b'{"model":"m","messages":[]}'
+Start = Callable[..., Sidecar]
 
 
 def counts(app: Any, family: str) -> dict[str, float]:
@@ -65,7 +69,7 @@ def test_the_error_codes_are_the_sidecars_rows_of_the_contract() -> None:
 
 
 @pytest.mark.td("MN2", "MN4", "MN5")
-def test_an_acquired_and_a_busy_request(fake_ollama, sidecar) -> None:
+def test_an_acquired_and_a_busy_request(fake_ollama: FakeOllama, sidecar: Start) -> None:
     hold = Hold()
     fake_ollama.script("POST", CHAT, hold)
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
@@ -88,7 +92,9 @@ def test_an_acquired_and_a_busy_request(fake_ollama, sidecar) -> None:
 
 
 @pytest.mark.td("MN2", "MN5")
-def test_the_refusals_and_a_rejection_after_the_slot(fake_ollama, sidecar) -> None:
+def test_the_refusals_and_a_rejection_after_the_slot(
+    fake_ollama: FakeOllama, sidecar: Start
+) -> None:
     limits = [("m:latest", 4096)]
     sc = sidecar(fake_ollama.url, num_ctx_limits=limits)  # a new gate is starting
     with httpx.Client(base_url=sc.url) as client:
@@ -111,7 +117,7 @@ def test_the_refusals_and_a_rejection_after_the_slot(fake_ollama, sidecar) -> No
 
 
 @pytest.mark.td("MN2", "MN3")
-def test_a_failed_connect_is_acquired_and_counts_no_drain(sidecar) -> None:
+def test_a_failed_connect_is_acquired_and_counts_no_drain(sidecar: Start) -> None:
     sc = sidecar(f"http://127.0.0.1:{closed_port()}", gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 502
@@ -122,7 +128,7 @@ def test_a_failed_connect_is_acquired_and_counts_no_drain(sidecar) -> None:
 
 
 @pytest.mark.td("MN3")
-def test_a_clean_end_counts_no_drain(fake_ollama, sidecar) -> None:
+def test_a_clean_end_counts_no_drain(fake_ollama: FakeOllama, sidecar: Start) -> None:
     fake_ollama.script("POST", CHAT, replay("chat.nostream"))
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
@@ -132,7 +138,7 @@ def test_a_clean_end_counts_no_drain(fake_ollama, sidecar) -> None:
 
 
 @pytest.mark.td("MN3", "MN5")
-def test_a_broken_stream_drains_as_upstream_error(fake_ollama, sidecar) -> None:
+def test_a_broken_stream_drains_as_upstream_error(fake_ollama: FakeOllama, sidecar: Start) -> None:
     fake_ollama.script("POST", CHAT, abort_body(b'{"done":false}\n', 100))
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
@@ -143,7 +149,7 @@ def test_a_broken_stream_drains_as_upstream_error(fake_ollama, sidecar) -> None:
 
 
 @pytest.mark.td("MN3")
-def test_a_client_that_leaves_drains_as_disconnect(fake_ollama, sidecar) -> None:
+def test_a_client_that_leaves_drains_as_disconnect(fake_ollama: FakeOllama, sidecar: Start) -> None:
     hold = Hold()
     fake_ollama.script("POST", CHAT, hold)
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
@@ -161,7 +167,7 @@ def test_a_client_that_leaves_drains_as_disconnect(fake_ollama, sidecar) -> None
 
 
 @pytest.mark.td("MN3", "MN5")
-def test_the_hold_limit_drains_as_deadline(fake_ollama, sidecar) -> None:
+def test_the_hold_limit_drains_as_deadline(fake_ollama: FakeOllama, sidecar: Start) -> None:
     hold = Hold()
     fake_ollama.script("POST", CHAT, hold)
     sc = sidecar(fake_ollama.url, gate=ready_gate(max_hold_s=0.3)[0])
@@ -176,7 +182,9 @@ def test_the_hold_limit_drains_as_deadline(fake_ollama, sidecar) -> None:
 
 
 @pytest.mark.td("MN5")
-def test_an_in_stream_record_counts_and_ollamas_own_error_does_not(fake_ollama, sidecar) -> None:
+def test_an_in_stream_record_counts_and_ollamas_own_error_does_not(
+    fake_ollama: FakeOllama, sidecar: Start
+) -> None:
     fake_ollama.script("GET", "/api/tags", status(500, b'{"error":"x"}'))
     ndjson = [(b"content-type", b"application/x-ndjson")]
     fake_ollama.script("POST", CHAT, reset_after(ndjson, b'{"done":false}\n'))
@@ -192,7 +200,7 @@ def test_an_in_stream_record_counts_and_ollamas_own_error_does_not(fake_ollama, 
 
 @pytest.mark.td("MN3")
 def test_an_end_with_no_other_cause_drains_as_cancel(
-    fake_ollama, sidecar, monkeypatch: pytest.MonkeyPatch
+    fake_ollama: FakeOllama, sidecar: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def broken(*args: object) -> bool:
         raise RuntimeError("not a transport error")
@@ -208,7 +216,9 @@ def test_an_end_with_no_other_cause_drains_as_cancel(
 
 
 @pytest.mark.td("MN4")
-def test_a_response_start_that_fails_to_write_is_none(fake_ollama, sidecar) -> None:
+def test_a_response_start_that_fails_to_write_is_none(
+    fake_ollama: FakeOllama, sidecar: Start
+) -> None:
     def refuse_the_start(app: Any) -> Any:
         async def asgi(scope: Any, receive: Any, send: Any) -> None:
             async def failing(message: Any) -> None:
@@ -230,7 +240,7 @@ def test_a_response_start_that_fails_to_write_is_none(fake_ollama, sidecar) -> N
 
 @pytest.mark.td("MN4")
 def test_starlettes_500_is_5xx_and_a_missing_raw_path_is_unclassified(
-    fake_ollama, sidecar, monkeypatch: pytest.MonkeyPatch
+    fake_ollama: FakeOllama, sidecar: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def broken(self: object, request: object) -> None:
         raise RuntimeError("the handler broke")
@@ -245,15 +255,15 @@ def test_starlettes_500_is_5xx_and_a_missing_raw_path_is_unclassified(
 
     monkeypatch.setattr(app_module._Dispatcher, "_health", broken)
     sc = sidecar(fake_ollama.url, wrap=no_raw_path)
-    with httpx.Client(base_url=sc.url) as client:
-        assert client.get("/seriatim/health").status_code == 500
-        assert client.get("/gone").status_code == 500
+    # A connection each: the server drops the one whose handler raised.
+    assert httpx.get(f"{sc.url}/seriatim/health").status_code == 500
+    assert httpx.get(f"{sc.url}/gone").status_code == 500
     wait_for(lambda: sum(counts(sc.app, "requests_total").values()) == 2)
     assert counts(sc.app, "requests_total") == {"seriatim 5xx": 1, "unclassified 5xx": 1}
 
 
 @pytest.mark.td("MN4")
-def test_a_status_past_599_counts_as_5xx(fake_ollama, sidecar) -> None:
+def test_a_status_past_599_counts_as_5xx(fake_ollama: FakeOllama, sidecar: Start) -> None:
     async def send_600(scope: Any, receive: Any, send: Any, *route: Any) -> None:
         await send({"type": "http.response.start", "status": 600, "headers": []})
 
@@ -281,7 +291,7 @@ def test_a_status_past_599_counts_as_5xx(fake_ollama, sidecar) -> None:
 
 
 @pytest.mark.td("MN4")
-def test_kind_and_status_of_every_request(fake_ollama, sidecar) -> None:
+def test_kind_and_status_of_every_request(fake_ollama: FakeOllama, sidecar: Start) -> None:
     fake_ollama.script("GET", "/api/tags", status(200, b"{}"))
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
