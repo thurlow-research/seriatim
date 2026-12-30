@@ -19,6 +19,7 @@ set the directory (S5, S6), and any scrape, storage or dashboard server.
 |---|---|
 | `node/seriatim_node/metrics.py` | new: the registry, the renderer and the writer |
 | `node/seriatim_node/usage.py` | new: reads the counts, and any error, from Ollama's final record |
+| `node/seriatim_node/observe.py` | new: each request's record and when its result is counted (§2.3, commit order) |
 | `node/seriatim_node/config.py` | `metrics_textfile_dir` |
 | `node/seriatim_node/app.py` | builds the registry, the writer and the Ollama reader; counts each request; the error observer |
 | `node/seriatim_node/proxy.py` | admissions, drains, holds, failures, latency, first byte, usage |
