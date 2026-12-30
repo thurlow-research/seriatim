@@ -369,6 +369,7 @@ _RID_KEY = "seriatim.request_id"  # where the dispatcher leaves the request id i
 PRINCIPAL_KEY = "seriatim.principal"
 # Where `_health` and `_status` leave their status for the log line.
 _STATUS_KEY = "seriatim.response_status"
+RECORD_KEY = "seriatim.record"  # the request's `observe.Record`, for the proxy
 _SERIATIM_OUTCOMES: Mapping[int | None, str] = MappingProxyType({200: "ok", 503: "degraded"})
 # The log line's gate timing for a request no gate was asked about (TD Appendix A).
 _NO_GATE: Mapping[str, None] = MappingProxyType({"wait_ms": None, "hold_ms": None})
@@ -493,10 +494,12 @@ class _Dispatcher:
         self.capacity = capacity  # the lifespan builds the real sampler if None
         self.admin = admin  # the lifespan builds the real switch if None (TD-slice-4c §3)
         from seriatim_node.metrics import SIDECAR_CODES, node_registry  # it imports this module
+        from seriatim_node.observe import Results  # likewise
 
         # Counted always; written only when a textfile directory is set (TD-slice-4d §4).
         self.metrics = registry = node_registry(__version__)
         self.sources: Sources | None = None  # the gauges' reads, only with a textfile directory
+        self.results = Results(registry)
 
         def made(code: ErrorCode) -> None:
             if code.value in SIDECAR_CODES:  # a metric never breaks a reply
@@ -549,6 +552,7 @@ class _Dispatcher:
             monitor,
             self.admin,
             self.metrics,
+            self._listed,
         )
         # The light reads the gate, and the unloader calls Ollama on the upstream client and
         # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
@@ -583,6 +587,7 @@ class _Dispatcher:
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
         finally:
+            self.results.flush()  # before the last snapshot (TD-slice-4d §2.3)
             if writer is not None:  # after the tasks: the last write says `up 0`
                 await writer.close(s.close_timeout_s)
             await self.health_client.aclose()
@@ -591,6 +596,9 @@ class _Dispatcher:
                 await self.sources.client.aclose()
             if owned:
                 await client.aclose()
+
+    def _listed(self) -> frozenset[str] | None:
+        return None if self.sources is None else self.sources.listed()
 
     def _new_writer(self) -> Writer | None:
         """The metrics file's writer (TD-slice-4d §2.2), or None when no directory is set."""
@@ -611,6 +619,7 @@ class _Dispatcher:
             new_status_client(self.settings),  # two connections of its own
             self.settings.health_probe_timeout_s,
             self.log,
+            known=registry.known,
         )
 
         def snapshot(up: bool) -> bytes:
@@ -830,6 +839,9 @@ class _Dispatcher:
         # One count per request, whatever ends it (TD-slice-4d §2.3): the status is the one
         # of a response start that `send` took, which the log line's may not be.
         counted = {"kind": "unclassified", "status": "none"}
+        from seriatim_node.observe import Record  # it imports this module
+
+        record = scope[RECORD_KEY] = Record(self.results)
 
         async def observed(message: MutableMapping[str, Any]) -> None:
             await send(message)
@@ -841,6 +853,11 @@ class _Dispatcher:
             await self._request(scope, receive, observed, counted)
         finally:
             self.metrics.inc("requests_total", **counted)
+            if counted["kind"] == Kind.GATED.value:
+                status = counted["status"]
+                self.metrics.inc("model_requests_total", model=record.model, status=status)
+            record.kind = counted["kind"]
+            record.close()
 
     async def _request(
         self, scope: Scope, receive: Receive, send: Send, counted: dict[str, str]
