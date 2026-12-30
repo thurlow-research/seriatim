@@ -20,6 +20,7 @@ from harness import (
     abort_body,
     closed_port,
     raw_connect,
+    read_response,
     ready_gate,
     reset_after,
     status,
@@ -88,12 +89,12 @@ def test_a_good_answer_names_its_model_and_counts_its_usage(
     sc = start()
     assert post(sc) == DONE
     assert results(sc) == {"gated ok": 1}
-    assert counts(sc.app, "model_requests_total") == {"m:latest 2xx": 1}
-    assert counts(sc.app, "model_tokens_total") == {"m:latest prompt": 7, "m:latest completion": 11}
+    assert counts(sc.app, "model_requests_total") == {"m:latest 2xx": 1}  # quality-ok: label values #40
+    assert counts(sc.app, "model_tokens_total") == {"m:latest prompt": 7, "m:latest completion": 11}  # quality-ok: label values #40
     assert counts(sc.app, "model_loads_total") == {"m:latest": 1}
     assert counts(sc.app, "model_load_seconds_count") == {"m:latest": 1}
     for family in ("request_duration_seconds_count", "time_to_first_byte_seconds_count"):
-        assert counts(sc.app, family) == {"gated m:latest": 1}
+        assert counts(sc.app, family) == {"gated m:latest": 1}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN8")
@@ -179,7 +180,7 @@ def test_a_final_line_over_the_cap_is_unobserved_and_not_failed(
     fake_ollama.script("POST", CHAT, answer(body))
     sc = start()
     assert post(sc) == body
-    assert results(sc) == {"gated unknown": 1}
+    assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
     assert counts(sc.app, "model_usage_unobserved_total") == {"other": 1}
     assert counts(sc.app, "model_tokens_total") == {}
 
@@ -195,7 +196,7 @@ def test_v1_usage_counts_and_text_inside_the_answer_does_not(
     fake_ollama.script("POST", "/v1/chat/completions", answer(body, JSON))
     sc = start()
     post(sc, "/v1/chat/completions")
-    assert counts(sc.app, "model_tokens_total") == {"m:latest prompt": 2, "m:latest completion": 5}
+    assert counts(sc.app, "model_tokens_total") == {"m:latest prompt": 2, "m:latest completion": 5}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN15")
@@ -212,7 +213,7 @@ def test_long_records_are_parsed_off_the_loop_and_still_count(
         client.post("/api/generate", content=BODY)
     ended(sc.app, 2)
     wait_for(lambda: sum(results(sc).values()) == 2)
-    assert results(sc) == {"gated ok": 1, "gated failed": 1}
+    assert results(sc) == {"gated ok": 1, "gated failed": 1}  # quality-ok: label values #40
     tokens = counts(sc.app, "model_tokens_total")
     assert tokens["m:latest completion"] == 14
     wait_for(lambda: sc.app.proxy.budget.free == 32 * 1024 * 1024)
@@ -227,7 +228,7 @@ def test_with_the_budget_used_up_a_long_line_makes_the_answer_unknown(
     sc = start()
     sc.app.proxy.budget.free = 0
     assert post(sc) == body
-    assert results(sc) == {"gated unknown": 1}
+    assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
     assert sc.app.proxy.budget.free == 0
 
 
@@ -238,7 +239,7 @@ def test_a_failed_connect_is_timed_and_failed_and_a_refusal_is_neither(start: St
         assert client.post(CHAT, content=BODY).status_code == 502
         assert client.post(CHAT, content=b"x" * 10).status_code in (400, 502)
     ended(sc.app, 2)
-    assert results(sc) == {"gated failed": 2}
+    assert results(sc) == {"gated failed": 2}  # quality-ok: label values #40
     assert counts(sc.app, "time_to_first_byte_seconds_count") == {}
     assert counts(sc.app, "request_duration_seconds_count") == {"gated other": 2}
 
@@ -271,7 +272,7 @@ def test_a_full_known_set_takes_no_new_name(fake_ollama: FakeOllama, start: Star
         sc.app.metrics.known.add(f"n{index}:latest")
     post(sc)
     assert counts(sc.app, "model_requests_total") == {"other 2xx": 1}
-    assert counts(sc.app, "model_tokens_total") == {"other prompt": 7, "other completion": 11}
+    assert counts(sc.app, "model_tokens_total") == {"other prompt": 7, "other completion": 11}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MX3", "MX8")
@@ -326,7 +327,7 @@ def test_at_shutdown_a_waiting_result_is_counted_from_what_is_known(
 
     anyio.run(main)
     rows = registry.render([]).decode()
-    assert f'request_results_total{{kind="gated",result="{result}"}} 1' in rows
+    assert f'request_results_total{{kind="gated",result="{result}"}} 1' in rows  # quality-ok: label values #40
 
 
 CUT = [(b"content-type", NDJSON)]
@@ -341,7 +342,7 @@ def test_a_stream_cut_after_its_200_is_failed_and_vouches_for_nothing(
     with httpx.Client(base_url=sc.url) as client, pytest.raises(httpx.HTTPError):
         client.post(CHAT, content=BODY)
     ended(sc.app, 1)
-    assert results(sc) == {"gated failed": 1}
+    assert results(sc) == {"gated failed": 1}  # quality-ok: label values #40
     assert counts(sc.app, "model_requests_total") == {"other 2xx": 1}
     assert counts(sc.app, "model_tokens_total") == {}
 
@@ -353,7 +354,7 @@ def test_an_ollama_4xx_cut_short_is_failed(fake_ollama: FakeOllama, start: Start
     with httpx.Client(base_url=sc.url) as client, pytest.raises(httpx.HTTPError):
         client.post(CHAT, content=BODY)
     ended(sc.app, 1)
-    assert results(sc) == {"gated failed": 1}
+    assert results(sc) == {"gated failed": 1}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN15")
@@ -364,7 +365,7 @@ def test_a_hold_limit_abort_is_failed(fake_ollama: FakeOllama, start: Start) -> 
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 504
     ended(sc.app, 1)
-    assert results(sc) == {"gated failed": 1}
+    assert results(sc) == {"gated failed": 1}  # quality-ok: label values #40
     hold.release_all()
 
 
@@ -400,7 +401,7 @@ def test_a_content_coded_answer_is_unknown(fake_ollama: FakeOllama, start: Start
         with client.stream("POST", CHAT, content=BODY) as response:
             assert b"".join(response.iter_raw()) == DONE
     ended(sc.app, 1)
-    assert results(sc) == {"gated unknown": 1}
+    assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN6", "MN15")
@@ -434,7 +435,7 @@ def test_shutdown_writes_a_waiting_result_into_the_last_file(
         written = (tmp_path / metrics.NAME).read_text()
     finally:
         held.set()
-    assert 'request_results_total{kind="gated",result="unknown"} 1' in written
+    assert 'request_results_total{kind="gated",result="unknown"} 1' in written  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN9")
@@ -449,7 +450,7 @@ def test_a_pool_timeout_is_failed_but_not_timed(
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 503
     ended(sc.app, 1)
-    assert results(sc) == {"gated failed": 1}
+    assert results(sc) == {"gated failed": 1}  # quality-ok: label values #40
     assert counts(sc.app, "request_duration_seconds_count") == {}
 
 
@@ -463,9 +464,12 @@ def test_two_spellings_share_one_series_and_a_413_is_other(
         for name in (b"M", b"m:latest"):
             client.post(CHAT, content=b'{"model":"%s","messages":[]}' % name)
             wait_for(lambda: sc.gate.slots()[0].state == "free")
-        assert client.post(CHAT, content=b"x" * 2048).status_code == 413
+    sock = raw_connect(sc.port)  # the length alone is refused, so no body is sent
+    sock.sendall(b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: 2048\r\n\r\n")
+    assert read_response(sock).status == 413
+    sock.close()
     ended(sc.app, 3)
-    assert counts(sc.app, "model_requests_total") == {"m:latest 2xx": 2, "other 4xx": 1}
+    assert counts(sc.app, "model_requests_total") == {"m:latest 2xx": 2, "other 4xx": 1}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MX3")
