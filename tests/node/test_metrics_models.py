@@ -13,10 +13,22 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-from harness import FakeOllama, Sidecar, closed_port, ready_gate, status, wait_for
+from harness import (
+    FakeOllama,
+    Hold,
+    Sidecar,
+    abort_body,
+    closed_port,
+    raw_connect,
+    ready_gate,
+    reset_after,
+    status,
+    wait_for,
+)
 
 from seriatim_node import metrics, proxy
 from seriatim_node.observe import Record, Results
+from seriatim_node.usage import Line
 
 CHAT = "/api/chat"
 BODY = b'{"model":"m","messages":[]}'
@@ -315,3 +327,165 @@ def test_at_shutdown_a_waiting_result_is_counted_from_what_is_known(
     anyio.run(main)
     rows = registry.render([]).decode()
     assert f'request_results_total{{kind="gated",result="{result}"}} 1' in rows
+
+
+CUT = [(b"content-type", NDJSON)]
+
+
+@pytest.mark.td("MN6", "MN8", "MN15")
+def test_a_stream_cut_after_its_200_is_failed_and_vouches_for_nothing(
+    fake_ollama: FakeOllama, start: Start
+) -> None:
+    fake_ollama.script("POST", CHAT, reset_after(CUT, b'{"done":false,"eval_count":3}\n'))
+    sc = start()
+    with httpx.Client(base_url=sc.url) as client, pytest.raises(httpx.HTTPError):
+        client.post(CHAT, content=BODY)
+    ended(sc.app, 1)
+    assert results(sc) == {"gated failed": 1}
+    assert counts(sc.app, "model_requests_total") == {"other 2xx": 1}
+    assert counts(sc.app, "model_tokens_total") == {}
+
+
+@pytest.mark.td("MN15")
+def test_an_ollama_4xx_cut_short_is_failed(fake_ollama: FakeOllama, start: Start) -> None:
+    fake_ollama.script("POST", CHAT, abort_body(b"{", 100))
+    sc = start()
+    with httpx.Client(base_url=sc.url) as client, pytest.raises(httpx.HTTPError):
+        client.post(CHAT, content=BODY)
+    ended(sc.app, 1)
+    assert results(sc) == {"gated failed": 1}
+
+
+@pytest.mark.td("MN15")
+def test_a_hold_limit_abort_is_failed(fake_ollama: FakeOllama, start: Start) -> None:
+    hold = Hold()
+    fake_ollama.script("POST", CHAT, hold)
+    sc = start(gate=ready_gate(max_hold_s=0.3)[0])
+    with httpx.Client(base_url=sc.url) as client:
+        assert client.post(CHAT, content=BODY).status_code == 504
+    ended(sc.app, 1)
+    assert results(sc) == {"gated failed": 1}
+    hold.release_all()
+
+
+@pytest.mark.td("MN15")
+@pytest.mark.parametrize(
+    ("first", "expected"), [(ERROR, {"gated failed": 1}), (b'{"done":false}\n', {})]
+)
+def test_a_client_that_leaves_keeps_a_failure_already_seen(
+    fake_ollama: FakeOllama, start: Start, first: bytes, expected: dict[str, int]
+) -> None:
+    hold = Hold(headers=CUT, first=first)
+    fake_ollama.script("POST", CHAT, hold)
+    sc = start()
+    sock = raw_connect(sc.port)
+    sock.sendall(
+        b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
+    )
+    got = b""
+    while first.strip() not in got:
+        got += sock.recv(4096)
+    sock.close()
+    ended(sc.app, 1)
+    assert results(sc) == expected
+    hold.release_all()
+
+
+@pytest.mark.td("MN15")
+def test_a_content_coded_answer_is_unknown(fake_ollama: FakeOllama, start: Start) -> None:
+    coded = answer(DONE, NDJSON, 200, (b"content-encoding", b"x-none"))
+    fake_ollama.script("POST", CHAT, coded)
+    sc = start()
+    with httpx.Client(base_url=sc.url) as client:
+        with client.stream("POST", CHAT, content=BODY) as response:
+            assert b"".join(response.iter_raw()) == DONE
+    ended(sc.app, 1)
+    assert results(sc) == {"gated unknown": 1}
+
+
+@pytest.mark.td("MN6", "MN15")
+def test_an_auth_refusal_is_other_and_an_ungated_request_has_no_model_count(
+    fake_ollama: FakeOllama, start: Start
+) -> None:
+    key = "key-0123456789abcdef0123456789abcdef"
+    fake_ollama.script("GET", "/api/tags", status(200, b"{}"))
+    sc = start(keys=[("client", "infer", key)])
+    with httpx.Client(base_url=sc.url) as client:
+        assert client.post(CHAT, content=BODY).status_code == 401
+        client.get("/api/tags", headers={"authorization": f"Bearer {key}"})
+    ended(sc.app, 2)
+    assert counts(sc.app, "model_requests_total") == {"other 4xx": 1}
+    assert results(sc) == {"ungated ok": 1}
+
+
+@pytest.mark.td("MN15")
+def test_shutdown_writes_a_waiting_result_into_the_last_file(
+    fake_ollama: FakeOllama, start: Start, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held = threading.Event()
+    monkeypatch.setattr(Line, "has_error", lambda self: held.wait(10))
+    padding = b'"x":"' + b"a" * (100 * 1024) + b'"'
+    fake_ollama.script("POST", CHAT, answer(b'{"error":null,' + padding + b"}\n" + DONE))
+    sc = start()
+    post(sc)
+    assert results(sc) == {}
+    try:
+        sc.server.stop()
+        written = (tmp_path / metrics.NAME).read_text()
+    finally:
+        held.set()
+    assert 'request_results_total{kind="gated",result="unknown"} 1' in written
+
+
+@pytest.mark.td("MN9")
+def test_a_pool_timeout_is_failed_but_not_timed(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_connection(*args: object, **kwargs: object) -> None:
+        raise httpx.PoolTimeout("no free connection")
+
+    sc = start()
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_connection)
+    with httpx.Client(base_url=sc.url) as client:
+        assert client.post(CHAT, content=BODY).status_code == 503
+    ended(sc.app, 1)
+    assert results(sc) == {"gated failed": 1}
+    assert counts(sc.app, "request_duration_seconds_count") == {}
+
+
+@pytest.mark.td("MN6")
+def test_two_spellings_share_one_series_and_a_413_is_other(
+    fake_ollama: FakeOllama, start: Start
+) -> None:
+    fake_ollama.script("POST", CHAT, answer(DONE))
+    sc = start(max_body_bytes=1024)
+    with httpx.Client(base_url=sc.url) as client:
+        for name in (b"M", b"m:latest"):
+            client.post(CHAT, content=b'{"model":"%s","messages":[]}' % name)
+            wait_for(lambda: sc.gate.slots()[0].state == "free")
+        assert client.post(CHAT, content=b"x" * 2048).status_code == 413
+    ended(sc.app, 3)
+    assert counts(sc.app, "model_requests_total") == {"m:latest 2xx": 2, "other 4xx": 1}
+
+
+@pytest.mark.td("MX3")
+def test_each_family_has_the_labels_of_the_table(fake_ollama: FakeOllama, start: Start) -> None:
+    fake_ollama.script("GET", "/api/ps", status(200, b'{"models":[{"name":"m","size":1}]}'))
+    fake_ollama.script("POST", CHAT, answer(DONE))
+    sc = start()
+    wait_for(lambda: sc.app.sources.listed() is not None)
+    post(sc)
+    text = sc.app.metrics.render(sc.app.sources.gauges()).decode()
+    labels = {
+        name: set(re.findall(r'(\w+)="', row)) - {"le"}
+        for name, row in re.findall(r"^seriatim_node_(\w+)\{(.*)\} ", text, re.M)
+    }
+    assert labels["model_requests_total"] == {"model", "status"}
+    assert labels["model_tokens_total"] == {"model", "direction"}
+    assert labels["model_loads_total"] == {"model"}
+    assert labels["request_results_total"] == {"kind", "result"}
+    assert labels["request_duration_seconds_count"] == {"kind", "model"}
+    assert labels["time_to_first_byte_seconds_count"] == {"kind", "model"}
+    assert labels["model_load_seconds_count"] == {"model"}
+    assert labels["model_resident"] == {"model"}
+    assert labels["slots"] == {"state"}
