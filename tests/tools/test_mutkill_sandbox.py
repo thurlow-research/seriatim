@@ -9,10 +9,13 @@ them.  CI gives them both (tools/ci/in_own_cgroup.sh).  To run them by hand:
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -402,3 +405,40 @@ def test_pytest_under_the_recorder(cgroups: Any, tmp_path: Path, source: str, ki
         limits=sandbox.Limits(seconds=60),
     )
     assert result.classify(observed(seen), seen.sent).kind == kind, seen.output
+
+
+@pytest.mark.parametrize(("expected", "kind"), [(2, "kill"), (None, "no_kill")])
+def test_a_generated_file_is_judged_in_the_real_sandbox(
+    cgroups: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected: int | None, kind: str
+) -> None:
+    monkeypatch.syspath_prepend(str(HERE))  # the judge imports its neighbours by name
+    judge = load("mutkill_judge_real", HERE / "judge.py")
+    quality = load("mutkill_sandbox_quality", ROOT / "tools" / "ci" / "test_quality.py")
+    source = "def add(a: int) -> int:\n    return a + 1\n"
+    files = {
+        "node/seriatim_node/__init__.py": "",
+        "node/seriatim_node/host.py": source,
+        "tests/node/conftest.py": "",
+        "pyproject.toml": "[tool.mypy]\nstrict = true\n\n[tool.pytest.ini_options]\n",
+        "uv.lock": f'[[package]]\nname = "mypy"\nversion = "{version("mypy")}"\n',
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "tree"]):
+        subprocess.run([*git, *args], env=env, check=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], env=env, check=True, capture_output=True)
+    diff = "--- a\n+++ b\n@@ -2,1 +2,1 @@\n-    return a + 1\n+    return a - 1\n"
+    check = "host.add(1) == 2" if expected else "isinstance(host.add(1), int)"
+    verdict = judge.judge(
+        f"from seriatim_node import host\n\n\ndef test_add() -> None:\n    assert {check}\n",
+        judge.sample.Mutant("seriatim_node.host.x_add__mutmut_1", diff),
+        root=tmp_path,
+        commit=head.stdout.decode("ascii").strip(),
+        seconds=60,
+        quality_scan=quality.scan,
+        run=functools.partial(sandbox.run, cgroups),
+    )
+    assert verdict.kind == kind, verdict

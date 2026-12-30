@@ -371,3 +371,24 @@ test runs"). `bindings.py` holds it:
   which says whether the watching lasted to the end. A run with such a name is `rebound`, not a
   kill, and uses the attempt. A run without that last word, or one whose module was imported before
   the watching began, is `unobserved`. A second import after a failed one counts as a second import.
+
+**2026-12-30: how a file is judged, before any model call** (it fills in "A valid kill"; the
+waiver rule is the one addition). `judge.py` holds it:
+
+- **Order:** the screen, then mypy, then 3 runs on the original, then 3 on the mutant. It stops at
+  the first check or run that fails, since no later one can make the file a kill.
+- **Where the file goes:** `tests/node/test_mutkill_kill.py`, in a copy of the recorded commit.
+- **mypy:** only errors in that file count. A mypy run that gives no answer (its time or memory
+  limit, say) fails the check and uses the attempt. The sandbox's mypy must first report the
+  version the recorded commit's `uv.lock` pins; with any other, the harness stops with an error
+  and records no verdict.
+- **Waivers:** a file fails the mypy check if it could leave running code unchecked: a
+  `# type: ignore` or `# mypy:` comment, a use of `no_type_check`, `TYPE_CHECKING`, `MYPY`, `PY2`,
+  `PY3`, `sys.platform` or `sys.version_info`, or `sys` imported under another name. So does a
+  mypy run whose output is too long to read whole, or that fails without naming an error.
+- **Encoding:** a leading byte order mark is dropped and every line ending becomes a newline; that
+  text is what is screened, type checked and run. The screen refuses a file declared as anything
+  but UTF-8, since Python would run other code than the screen read.
+- **Telling the mutant apart:** the two trees are placed and dated alike. A file can still read the
+  module's source, and one that does so to tell the mutant apart is invalid at the reading.
+- **The host's failures:** the mypy run and each test run are repeated at most 3 times each.
