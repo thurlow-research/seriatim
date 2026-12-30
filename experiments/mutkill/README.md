@@ -335,3 +335,39 @@ runs" and changes none of it). `sandbox.py` holds it:
 - **In CI:** the tests that start a real sandbox skip on a host without `bwrap` and such a cgroup.
   CI gives them both with `tools/ci/in_own_cgroup.sh`, on Linux only, and there they must run.
   They are also run under `systemd-run` on the experiment's host before the first model call.
+
+**2026-12-29: how the bindings are watched, before any model call** (it fills in "Bindings while the
+test runs"). `bindings.py` holds it:
+
+- **The module's code on other names:** code equal to the module's that starts with globals other
+  than the module's (its source run again, a function rebuilt over a copy) is rejected too.
+- **The first import:** it is watched as it runs, so a name that other code rebinds before the
+  import ends (a circular import, say) is rejected. A run whose tests pass or fail without the
+  module's import having been watched is `unobserved`.
+  Only the import system's loading of the file counts as that import, not `runpy` or an `exec` of
+  its source, and either one before the import leaves the run `unobserved`. A second run of the body in the module's own names is a reload, whatever file name it
+  was compiled under. Dunders other than the interpreter's own, and any a `global` statement names,
+  are protected during the import as well.
+- **Threads:** while another thread is running, a change to a name the module has just stored
+  cannot be told from that thread's write, and the run is `unobserved`.
+- **When the watching ends:** at pytest's last cleanup, after every session-finish hook. The
+  names rebound are sent then, not as they happen; a run that never gets there does not count.
+- **What the watching cannot see, left to the reading of accepted files:** `sys.monitoring` is off
+  inside its own callbacks, so a signal handler, timer or finalizer that runs there goes unwatched.
+  A file that writes to the module under test from one is invalid.
+- **What it costs:** pure Python runs about a hundred times slower. The harness's time limit is set
+  from the sampled modules' own tests timed under the recorder, and recorded here before the first
+  call. An exception raised inside a callback (at the recursion limit, or by a signal handler that
+  lands there) leaves the run `unobserved`, as "fails closed" says.
+- **The module's own writes:** a change is the module's own only if the thread that sees it has
+  just run a `global` store or delete of that name, in code compiled with the module's body (during
+  the import, a store by the body itself too). This is narrower
+  than "the module's own code ran last": a write the module makes another way (through `globals()`,
+  say) is rejected, as is a native function a test hands the module to call. None of the sampled
+  modules writes its globals another way.
+- **Functions:** a name bound to a function, class or module when the import ends is not protected.
+  A callable object of another kind (a `functools.partial`, say) is.
+- **The word to the harness:** the recorder sends `rebound` for each name, and then `bindings`,
+  which says whether the watching lasted to the end. A run with such a name is `rebound`, not a
+  kill, and uses the attempt. A run without that last word, or one whose module was imported before
+  the watching began, is `unobserved`. A second import after a failed one counts as a second import.

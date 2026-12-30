@@ -182,7 +182,8 @@ def test_a_machine_with_no_known_keyctl_is_refused(monkeypatch: pytest.MonkeyPat
 def test_a_run_that_lost_messages_is_not_read() -> None:
     sent = (
         b'{"seq": 0, "event": "start"}\n{"seq": 1, "event": "collected", "nodeids": []}\n'
-        b'{"seq": 2, "event": "finish", "exitstatus": 5}\n'
+        b'{"seq": 2, "event": "bindings", "intact": true, "loaded": true}\n'
+        b'{"seq": 3, "event": "finish", "exitstatus": 5}\n'
     )
     assert result.classify(result.Observed(5), sent).kind == "no_tests"
     assert result.classify(result.Observed(5, lost=True), sent).kind == "unobserved"
@@ -379,6 +380,9 @@ def observed(seen: Any) -> Any:
 def test_pytest_under_the_recorder(cgroups: Any, tmp_path: Path, source: str, kind: str) -> None:
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "test_new.py").write_text(source, encoding="utf-8")
+    (tmp_path / "under_test.py").write_text("UNDER_TEST = 1\n", encoding="utf-8")
+    # A run counts only if the module under test was imported while watched.
+    (tmp_path / "conftest.py").write_text("import under_test\n", encoding="utf-8")
     command = [sys.executable, "-m", "pytest", "-p", "recorder", "-p", "no:cacheprovider"]
     seen = sandbox.run(
         cgroups,
@@ -387,8 +391,14 @@ def test_pytest_under_the_recorder(cgroups: Any, tmp_path: Path, source: str, ki
             *sandbox.interpreter_mounts(),
             (tmp_path, "/work/tree"),
             (HERE / "recorder.py", "/work/harness/recorder.py"),
+            (HERE / "bindings.py", "/work/harness/bindings.py"),
         ],
-        env={"CI": "true", "PYTHONPATH": "/work/harness", "PYTHONDONTWRITEBYTECODE": "1"},
+        env={
+            "CI": "true",
+            "PYTHONPATH": "/work/harness",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "MUTKILL_MODULE": "/work/tree/under_test.py",
+        },
         limits=sandbox.Limits(seconds=60),
     )
     assert result.classify(observed(seen), seen.sent).kind == kind, seen.output

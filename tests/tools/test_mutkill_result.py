@@ -33,11 +33,15 @@ def pytest_run(tmp_path: Path, source: str) -> tuple[int, bytes]:
     """Run ``source`` as the one test file under the recorder: exit status and messages."""
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / FILE).write_text(source, encoding="utf-8")
+    (tmp_path / "under_test.py").write_text("UNDER_TEST = 1\n", encoding="utf-8")
+    # A run counts only if the module under test was imported while watched.
+    (tmp_path / "conftest.py").write_text("import under_test\n", encoding="utf-8")
     pipe = tmp_path / "pipe"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST", "COV_"))}
     env["PYTHONPATH"] = str(HERE)
     with pipe.open("wb") as sink:
         env["MUTKILL_PIPE_FD"] = str(sink.fileno())
+        env["MUTKILL_MODULE"] = str(tmp_path / "under_test.py")
         command = [sys.executable, "-m", "pytest", "-p", "recorder", "-p", "no:cacheprovider", FILE]
         done = subprocess.run(
             command, cwd=tmp_path, env=env, pass_fds=(sink.fileno(),), capture_output=True
@@ -114,7 +118,8 @@ def test_failed_run_names_the_failing_tests(tmp_path: Path) -> None:
 
 
 def messages(*body: dict[str, Any], status: int = 0) -> bytes:
-    whole = [{"event": "start"}, *body, {"event": "finish", "exitstatus": status}]
+    watched = {"event": "bindings", "intact": True, "loaded": True}
+    whole = [{"event": "start"}, *body, watched, {"event": "finish", "exitstatus": status}]
     return b"".join(json.dumps({"seq": n, **m}).encode() + b"\n" for n, m in enumerate(whole))
 
 
