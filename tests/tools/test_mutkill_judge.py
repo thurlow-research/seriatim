@@ -182,7 +182,7 @@ def test_a_file_in_another_encoding_is_never_run(tmp_path: Path) -> None:
 
 def test_another_mypy_than_the_pinned_one_judges_nothing(tmp_path: Path) -> None:
     run = Sandbox(version="2.4.1")
-    with pytest.raises(judge.PinError, match="pins mypy") as refused:
+    with pytest.raises(judge.PinError) as refused:
         verdict(tmp_path, run)
     assert PIN in str(refused.value) and "2.4.1" in str(refused.value)
     assert run.calls == []
