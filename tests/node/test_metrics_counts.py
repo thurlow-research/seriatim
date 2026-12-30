@@ -29,7 +29,6 @@ from harness import (
     wait_for,
 )
 
-from seriatim_node import app as app_module
 from seriatim_node import metrics, proxy
 from seriatim_node.app import ErrorCode
 
@@ -235,14 +234,14 @@ def test_a_response_start_that_fails_to_write_is_none(
         with contextlib.suppress(httpx.HTTPError):
             client.get("/seriatim/nothing")
     wait_for(lambda: counts(sc.app, "requests_total"))
-    assert counts(sc.app, "requests_total") == {"seriatim none": 1}
+    assert counts(sc.app, "requests_total") == {"seriatim none": 1}  # quality-ok: label values #40
 
 
 @pytest.mark.td("MN4")
 def test_starlettes_500_is_5xx_and_a_missing_raw_path_is_unclassified(
     fake_ollama: FakeOllama, sidecar: Start, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def broken(self: object, request: object) -> None:
+    def broken() -> None:
         raise RuntimeError("the handler broke")
 
     def no_raw_path(app: Any) -> Any:
@@ -253,13 +252,17 @@ def test_starlettes_500_is_5xx_and_a_missing_raw_path_is_unclassified(
 
         return asgi
 
-    monkeypatch.setattr(app_module._Dispatcher, "_health", broken)
-    sc = sidecar(fake_ollama.url, wrap=no_raw_path)
+    gate = ready_gate()[0]
+    monkeypatch.setattr(gate, "overdue", broken)  # the health handler asks the gate
+    sc = sidecar(fake_ollama.url, gate=gate, wrap=no_raw_path)
     # A connection each: the server drops the one whose handler raised.
     assert httpx.get(f"{sc.url}/seriatim/health").status_code == 500
     assert httpx.get(f"{sc.url}/gone").status_code == 500
     wait_for(lambda: sum(counts(sc.app, "requests_total").values()) == 2)
-    assert counts(sc.app, "requests_total") == {"seriatim 5xx": 1, "unclassified 5xx": 1}
+    assert counts(sc.app, "requests_total") == {  # quality-ok: label values, not wording #40
+        "seriatim 5xx": 1,
+        "unclassified 5xx": 1,
+    }
 
 
 @pytest.mark.td("MN4")
