@@ -468,7 +468,8 @@ byte by model, slots held, capacity, and models resident and loaded.
 |---|---|---|
 | S4d-1 | `metrics.py` (registry, renderer, writer), the setting | MX2, MX4–MX6, MX9, MN1, MN11, MN12 |
 | S4d-2 | requests, errors, admissions, drains, holds | MN2–MN5 |
-| S4d-3 | state gauges, Ollama and capacity reads, `usage.py`, latency, results and the per-model families | MX3, MX7, MX8, MN6–MN10, MN14, MN15 |
+| S4d-3a | state gauges, Ollama and capacity reads, the `model` label and the residency families | MX7; MN6, MN10 and MN14 in part |
+| S4d-3b | `usage.py`, latency, results, the known set and the per-model families | MX3, MX8, MN6–MN10, MN14, MN15 |
 | S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1, MN13 |
 
 S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a deployment

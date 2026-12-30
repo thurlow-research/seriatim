@@ -864,6 +864,9 @@ def test_a_late_release_that_fails_to_close_is_not_raised(
 
 
 class Exposure:
+    def current(self) -> str:
+        return "unverified"
+
     async def first_check(self) -> None:
         return None
 
