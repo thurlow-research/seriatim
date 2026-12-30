@@ -1,0 +1,287 @@
+"""What the metrics read from Ollama's answer as it passes (TD-slice-4d §2.3, §2.5).
+
+A `Tail` is fed a copy of each chunk. It keeps only the last two non-empty lines, checks each
+completed line for an in-stream error, and `read` then says whether the answer ended with its
+route's terminal record and what that record counted. The relayed bytes are never changed
+(REQ-7), and only the sidecar's own keys are read: text a model wrote is nested deeper.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+LINE_LIMIT = 4 * 1024 * 1024  # a longer line is dropped
+SMALL_LINE = 64 * 1024  # up to this a line is outside the budget, and parsed where it arrives
+BUDGET_LIMIT = 32 * 1024 * 1024  # for all the longer lines the sidecar holds, together
+_FIGURE_LIMIT = 1 << 63  # Ollama's counts are Go int64s
+_TYPES = ("application/json", "application/x-ndjson", "text/event-stream")
+_EVENT_STREAM = "text/event-stream"
+
+Terminal = Literal["done", "success", "sentinel", "event"]
+Verdict = Literal["ok", "failed", "unknown"]
+
+
+class Budget:
+    """The one bound on the long lines held, by every `Tail` and every parse not yet ended.
+    Used on the event loop only."""
+
+    def __init__(self, limit: int = BUDGET_LIMIT) -> None:
+        self.free = limit
+
+    def take(self, size: int) -> bool:
+        if size > self.free:
+            return False
+        self.free -= size
+        return True
+
+    def give(self, size: int) -> None:
+        self.free += size
+
+
+class Line:
+    """One completed line. Its share of the budget goes back once nothing holds it: the `Tail`
+    holds it from the start, and a parse in a worker thread holds it too."""
+
+    def __init__(self, data: bytes, event_stream: bool, budget: Budget, charged: int) -> None:
+        self.data = data
+        self._event_stream = event_stream
+        self._budget = budget
+        self._charged = charged
+        self._holds = 1
+
+    def hold(self) -> None:
+        self._holds += 1
+
+    def release(self) -> None:
+        self._holds -= 1
+        if not self._holds:
+            self._budget.give(self._charged)
+
+    def record(self) -> Mapping[str, object] | None:
+        """The line's JSON object (after `data:` in an event stream), or None. Safe to call in
+        a worker thread."""
+        data = self.data
+        if self._event_stream:
+            data = data.removeprefix(b"data:")
+        try:
+            doc = json.loads(data)
+        except (ValueError, RecursionError):
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def has_error(self) -> bool:
+        """Whether this is an object with a top-level `error` other than `null`."""
+        doc = self.record()
+        return doc is not None and doc.get("error") is not None
+
+
+@dataclass(frozen=True)
+class Counts:
+    """The final record's own figures; None is absent or not a non-negative integer."""
+
+    prompt: int | None = None
+    completion: int | None = None
+    load_ns: int | None = None
+    explicit_load: bool = False  # answered `done_reason: "load"`, which has no load time
+
+
+@dataclass(frozen=True)
+class Reading:
+    verdict: Verdict  # of the terminal record alone; an in-stream error is `Tail.failed`
+    counts: Counts
+    unobserved: bool  # the final record was dropped for its length: its counts are unknown
+
+
+def terminal(path: bytes, event_stream: bool) -> Terminal | None:
+    """The record a 2xx of this route must end with (§2.5 "Completion"), or None."""
+    if path in (b"/api/generate", b"/api/chat"):
+        return "done"
+    if path in (b"/api/pull", b"/api/push", b"/api/create"):
+        return "success"
+    if not event_stream:
+        return None
+    if path in (b"/v1/chat/completions", b"/v1/completions"):
+        return "sentinel"
+    return "event" if path == b"/v1/responses" else None
+
+
+def _media(headers: Mapping[str, str]) -> str:
+    return headers.get("content-type", "").split(";")[0].strip().lower()
+
+
+def event_stream(headers: Mapping[str, str]) -> bool:
+    return _media(headers) == _EVENT_STREAM
+
+
+def tail_for(status: int, headers: Mapping[str, str], budget: Budget) -> Tail | None:
+    """A `Tail` for an answer that can be read: a 2xx with no content coding, in JSON, NDJSON
+    or an event stream. `headers` must look names up without regard to case."""
+    if not 200 <= status < 300 or "content-encoding" in headers or _media(headers) not in _TYPES:
+        return None
+    return Tail(budget, event_stream=event_stream(headers))
+
+
+class Tail:
+    """The end of one answer. `failed` is set once an in-stream error is seen. A line too long
+    to check where it arrives is left for `take_pending`."""
+
+    def __init__(self, budget: Budget, *, event_stream: bool) -> None:
+        self.failed = False
+        self.budget_dropped = False  # a line was lost to the budget: the answer is not known
+        self._budget = budget
+        self._event_stream = event_stream
+        self._lines: list[Line | None] = []  # the last two; None is a dropped line
+        self._pending: list[Line] = []
+        self._event = b""  # the last `event:` line
+        self._data_followed = False  # a `data:` line, kept or dropped, came after it
+        self._start_line()
+
+    def _start_line(self) -> None:
+        self._partial = bytearray()
+        self._head = b""  # the line's first bytes, kept even when the line is dropped
+        self._charged = 0
+        self._dropped = False
+
+    def feed(self, chunk: bytes) -> None:
+        *whole, rest = chunk.split(b"\n")
+        for piece in whole:
+            self._append(piece)
+            self._end_line()
+        self._append(rest)
+
+    def finish(self) -> None:
+        """The answer has ended, which completes an unterminated last line."""
+        self._end_line()
+
+    def _append(self, piece: bytes) -> None:
+        if len(self._head) < 5:
+            self._head += piece[: 5 - len(self._head)]
+        if self._dropped:
+            return
+        size = len(self._partial) + len(piece)
+        if size > LINE_LIMIT:
+            self._drop()
+            return
+        if size > SMALL_LINE:  # the whole line is charged, not only what is past the limit
+            if not self._budget.take(size - self._charged):
+                self.budget_dropped = True
+                self._drop()
+                return
+            self._charged = size
+        self._partial += piece
+
+    def _drop(self) -> None:
+        self._budget.give(self._charged)
+        self._charged = 0
+        self._partial = bytearray()
+        self._dropped = True
+
+    def _end_line(self) -> None:
+        line: Line | None = None
+        if not self._dropped:
+            data = bytes(self._partial).rstrip(b"\r")
+            if not data:  # an empty line is not one of the last two
+                self._budget.give(self._charged)
+                self._start_line()
+                return
+            line = Line(data, self._event_stream, self._budget, self._charged)
+            self._check(line)
+        if self._event_stream and self._head == b"data:":
+            self._data_followed = True
+        self._lines.append(line)
+        if len(self._lines) > 2:
+            old = self._lines.pop(0)
+            if old is not None:
+                old.release()
+        self._start_line()
+
+    def _check(self, line: Line) -> None:
+        if self._event_stream and line.data.startswith(b"event:"):
+            self._event = line.data
+            self._data_followed = False
+            if line.data == b"event: response.failed":
+                self.failed = True
+        if self.failed or b'"error"' not in line.data:
+            return
+        if len(line.data) <= SMALL_LINE:
+            self.failed = line.has_error()
+        else:
+            line.hold()
+            self._pending.append(line)
+
+    def take_pending(self) -> list[Line]:
+        """The long lines still to be checked for an error. The caller runs `has_error` off the
+        event loop, then `release`s each."""
+        pending, self._pending = self._pending, []
+        return pending
+
+    def _final(self) -> tuple[list[Line | None], bool]:
+        """The kept lines up to the final record, and whether `data: [DONE]` followed it."""
+        last = self._lines[-1] if self._lines else None
+        if self._event_stream and last is not None and last.data == b"data: [DONE]":
+            return self._lines[:-1], True
+        return self._lines, False
+
+    def large(self) -> bool:
+        """Whether `read` parses a line too long to parse on the event loop."""
+        lines, _ = self._final()
+        final = lines[-1] if lines else None
+        return final is not None and len(final.data) > SMALL_LINE
+
+    def read(self, path: bytes) -> Reading:
+        """What the answer's end shows, after `finish`."""
+        lines, sentinel = self._final()
+        final = lines[-1] if lines else None
+        dropped = bool(lines) and final is None
+        doc = None if final is None else final.record()
+        kind = terminal(path, self._event_stream)
+        verdict: Verdict = "ok"
+        if kind == "event":
+            if not (self._event == b"event: response.completed" and self._data_followed):
+                verdict = "failed"
+        elif kind == "sentinel":
+            if not sentinel:
+                verdict = "unknown" if dropped else "failed"
+        elif kind is not None:
+            if dropped:
+                verdict = "unknown"
+            elif doc is None or not (
+                doc.get("done") is True if kind == "done" else doc.get("status") == "success"
+            ):
+                verdict = "failed"
+        if verdict == "ok" and self.budget_dropped:
+            verdict = "unknown"
+        return Reading(verdict, _counts(path, doc), dropped and path != b"/api/embeddings")
+
+    def close(self) -> None:
+        """Give back what the `Tail` holds. A pending parse keeps its own line."""
+        for line in self._lines:
+            if line is not None:
+                line.release()
+        for line in self.take_pending():
+            line.release()
+        self._lines = []
+        self._drop()
+
+
+def _figure(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value < _FIGURE_LIMIT else None
+
+
+def _counts(path: bytes, doc: Mapping[str, object] | None) -> Counts:
+    if doc is None:
+        return Counts()
+    if path.startswith(b"/v1/"):
+        usage = doc.get("usage")
+        if not isinstance(usage, dict):
+            return Counts()
+        return Counts(_figure(usage.get("prompt_tokens")), _figure(usage.get("completion_tokens")))
+    return Counts(
+        _figure(doc.get("prompt_eval_count")),
+        _figure(doc.get("eval_count")),
+        _figure(doc.get("load_duration")),
+        doc.get("done_reason") == "load",
+    )
