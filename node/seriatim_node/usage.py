@@ -19,6 +19,8 @@ BUDGET_LIMIT = 32 * 1024 * 1024  # for all the longer lines the sidecar holds, t
 _FIGURE_LIMIT = 1 << 63  # Ollama's counts are Go int64s
 _TYPES = ("application/json", "application/x-ndjson", "text/event-stream")
 _EVENT_STREAM = "text/event-stream"
+_DATA = b"data:"
+_COMPLETED = b"event: response.completed"
 
 Terminal = Literal["done", "success", "sentinel", "event"]
 Verdict = Literal["ok", "failed", "unknown"]
@@ -183,10 +185,8 @@ class Tail:
         self._lines: list[Line | None] = []  # the last two; None is a dropped line
         self._pending: list[Line] = []
         # The SSE frame being read, which a blank line ends
-        self._open = False  # it has a line
-        self._event = b""  # its `event:` line
-        self._data_lines = 0  # its `data:` lines after that, kept or dropped
-        self._closed = (b"", 0)  # the last ended frame's event line and data lines
+        self._frame: tuple[bytes, ...] = ()  # the kind of each of its lines, kept or dropped
+        self._closed: tuple[bytes, ...] = ()  # the same for the last ended frame
         self._start_line()
 
     def _start_line(self) -> None:
@@ -230,9 +230,9 @@ class Tail:
         self._dropped = True
 
     def _end_frame(self) -> None:
-        if self._open:
-            self._closed = (self._event, self._data_lines)
-        self._open, self._event, self._data_lines = False, b"", 0
+        if self._frame:
+            self._closed = self._frame
+        self._frame = ()
 
     def _end_line(self, *, newline: bool = True) -> None:
         line: Line | None = None
@@ -246,9 +246,13 @@ class Tail:
                 return
             line = Line(data, self._event_stream, self._budget, self._charged)
             self._check(line)
-        self._open = True
         if self._head == b"data:":
-            self._data_lines += 1
+            kind = _DATA
+        elif line is not None and line.data == _COMPLETED:
+            kind = _COMPLETED
+        else:
+            kind = b""
+        self._frame = (*self._frame, kind)[:3]  # no terminal frame has more than two
         self._lines.append(line)
         if len(self._lines) > 2:
             old = self._lines.pop(0)
@@ -258,8 +262,6 @@ class Tail:
 
     def _check(self, line: Line) -> None:
         if self._event_stream and line.data.startswith(b"event:"):
-            self._event = line.data
-            self._data_lines = 0
             if line.data == b"event: response.failed":
                 self.failed = True
         if self.failed or b'"error"' not in line.data:
@@ -284,15 +286,15 @@ class Tail:
         done = self._event_stream and last is not None and last.data == b"data: [DONE]"
         if done:
             lines = lines[:-1]  # the final record is the line before it
-        frame = None if self._open else self._closed  # an unfinished frame was never sent
+        frame = None if self._frame else self._closed  # an unfinished frame was never sent
         final = lines[-1] if lines else None
         if final is not None:
             final.hold()
         return End(
             final,
             dropped=bool(lines) and final is None,
-            sentinel=done and frame == (b"", 1),
-            completed=frame == (b"event: response.completed", 1),
+            sentinel=done and frame == (_DATA,),
+            completed=frame == (_COMPLETED, _DATA),
             budget_dropped=self.budget_dropped,
             event_stream=self._event_stream,
         )
