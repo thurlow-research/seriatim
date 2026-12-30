@@ -115,7 +115,7 @@ class Sandbox:
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
 
-def verdict(root: Path, run: Sandbox, test: str = TEST) -> Any:
+def verdict(root: Path, run: Any, test: str = TEST) -> Any:
     commit = repository(root)
     return judge.judge(
         test,
