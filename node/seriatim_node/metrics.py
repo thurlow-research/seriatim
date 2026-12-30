@@ -35,6 +35,22 @@ WARN_EVERY_S = 60.0
 REPLACE_RETRIES = 5  # Windows only: a reader that holds the file refuses the replace
 REPLACE_WAIT_S = 0.1
 
+# The codes the sidecar can answer with, or write into a stream: ADR-001 §5.4's `sidecar` and
+# `both` rows (MN5). `app.ErrorCode` mirrors the whole contract, the gateway's codes included.
+SIDECAR_CODES = (
+    "GPU_BUSY", "BAD_PATH", "AUTH_AMBIGUOUS", "BAD_REQUEST_BODY", "NUM_CTX_AMBIGUOUS",
+    "NUM_CTX_UNSUPPORTED_ROUTE", "AUTH_MISSING", "AUTH_INVALID", "FORBIDDEN_SCOPE", "NOT_FOUND",
+    "METHOD_NOT_ALLOWED", "REQUEST_BODY_TIMEOUT", "UPLOAD_INTERRUPTED", "BODY_TOO_LARGE",
+    "NUM_CTX_EXCEEDS_LIMIT", "INTERNAL", "UPSTREAM_UNAVAILABLE", "UPSTREAM_PROTOCOL_ERROR",
+    "NODE_STARTING", "NODE_OFFLINE", "EXPOSURE_UNVERIFIED", "OLLAMA_EXPOSED", "NODE_SATURATED",
+    "LOCK_HOLD_EXCEEDED", "HTTP_VERSION_UNSUPPORTED", "UPSTREAM_STREAM_BROKEN",
+)  # fmt: skip
+KINDS = ("gated", "ungated", "seriatim", "unclassified")
+STATUSES = ("1xx", "2xx", "3xx", "4xx", "5xx", "none")
+ADMISSIONS = ("acquired", "busy", "rejected", "refused")
+DRAINS = ("disconnect", "deadline", "upstream_error", "cancel")
+HOLD_BUCKETS = (1, 5, 15, 60, 300, 900, 3600)  # seconds (REQ-67)
+
 
 @dataclass(frozen=True)
 class Gauge:
@@ -183,6 +199,21 @@ class Registry:
                 lines.append(_line(f"{full}_sum", pairs, series[-2]))
                 lines.append(_line(f"{full}_count", pairs, series[-1]))
         return "".join(line + "\n" for name in sorted(blocks) for line in blocks[name]).encode()
+
+
+def node_registry(node_version: str) -> Registry:
+    """A registry with the sidecar's counters and histograms declared (TD-slice-4d §2.3, §3).
+    Every label value is fixed, so each counter's series starts at 0."""
+    registry = Registry(node_version)
+    for name, help, labels in (
+        ("requests_total", "HTTP requests received.", {"kind": KINDS, "status": STATUSES}),
+        ("errors_total", "Errors the sidecar made.", {"error_code": SIDECAR_CODES}),
+        ("admissions_total", "Gated requests at admission.", {"result": ADMISSIONS}),
+        ("drains_total", "Slots that went to draining.", {"cause": DRAINS}),
+    ):
+        registry.counter(name, help, tuple(labels), labels)
+    registry.histogram("hold_seconds", "How long a slot was held.", HOLD_BUCKETS)
+    return registry
 
 
 def liveness(up: bool, now: float) -> list[Gauge]:

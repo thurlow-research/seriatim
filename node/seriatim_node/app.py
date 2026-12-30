@@ -190,8 +190,9 @@ class ErrorFactory:
     `retryable` and `replay_safe` always come from `ERROR_TABLE`, never from the call site.
     """
 
-    def __init__(self, node_id: str) -> None:
+    def __init__(self, node_id: str, made: Callable[[ErrorCode], None] | None = None) -> None:
         self.node_id = node_id
+        self.made = made  # told each code answered, for `errors_total` (TD-slice-4d §2.3)
 
     def response(
         self,
@@ -249,6 +250,8 @@ class ErrorFactory:
             (b"x-seriatim-node", self.node_id.encode()),
             (b"x-request-id", request_id.encode()),
         ]
+        if self.made is not None:
+            self.made(code)
         return spec.status, headers, body
 
 
@@ -489,7 +492,16 @@ class _Dispatcher:
         self.exposure = exposure  # the lifespan builds the real monitor if None
         self.capacity = capacity  # the lifespan builds the real sampler if None
         self.admin = admin  # the lifespan builds the real switch if None (TD-slice-4c §3)
-        self.errors = ErrorFactory(settings.id)
+        from seriatim_node.metrics import SIDECAR_CODES, node_registry  # it imports this module
+
+        # Counted always; written only when a textfile directory is set (TD-slice-4d §4).
+        self.metrics = registry = node_registry(__version__)
+
+        def made(code: ErrorCode) -> None:
+            if code.value in SIDECAR_CODES:  # a metric never breaks a reply
+                registry.inc("errors_total", error_code=code.value)
+
+        self.errors = ErrorFactory(settings.id, made)
         self.log = RequestLog(settings.log_level, settings.id)
         self.proxy: Any = None  # set by the lifespan, which runs before any request
         # The dispatcher has already refused every other method (405), so the route lists none.
@@ -527,7 +539,15 @@ class _Dispatcher:
         self.health_client = new_health_client(s)
         self.status_client = new_status_client(s)
         self.proxy = Proxy(
-            s, self.gate, client, self.log, self.errors, self.limits, monitor, self.admin
+            s,
+            self.gate,
+            client,
+            self.log,
+            self.errors,
+            self.limits,
+            monitor,
+            self.admin,
+            self.metrics,
         )
         # The light reads the gate, and the unloader calls Ollama on the upstream client and
         # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
@@ -573,7 +593,7 @@ class _Dispatcher:
             return None
         from seriatim_node import metrics  # it imports this module
 
-        registry = metrics.Registry(__version__)
+        registry = self.metrics
 
         def snapshot(up: bool) -> bytes:
             return registry.render(metrics.liveness(up, time.time()))
@@ -789,6 +809,24 @@ class _Dispatcher:
         if scope["type"] != "http":  # lifespan (and anything else) goes to Starlette
             await self._router(scope, receive, send)
             return
+        # One count per request, whatever ends it (TD-slice-4d §2.3): the status is the one
+        # of a response start that `send` took, which the log line's may not be.
+        counted = {"kind": "unclassified", "status": "none"}
+
+        async def observed(message: MutableMapping[str, Any]) -> None:
+            await send(message)
+            if message["type"] == "http.response.start":
+                # A code over 599 is read as a 5xx (RFC 9110 §15); no other label exists.
+                counted["status"] = f"{min(message['status'] // 100, 5)}xx"
+
+        try:
+            await self._request(scope, receive, observed, counted)
+        finally:
+            self.metrics.inc("requests_total", **counted)
+
+    async def _request(
+        self, scope: Scope, receive: Receive, send: Send, counted: dict[str, str]
+    ) -> None:
         rid = request_id_from(scope["headers"])
         method = scope["method"]
         if scope["http_version"] != "1.1":
@@ -832,6 +870,7 @@ class _Dispatcher:
             await self.reply(send, ErrorCode.BAD_PATH, str(e), request_id=rid, method=method)
             return
         route = classify(method, raw_path)
+        counted["kind"] = route.kind.value
         where: _Where = {
             "path": raw_path.decode("latin-1"),
             "kind": route.kind.value,

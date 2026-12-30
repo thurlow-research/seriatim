@@ -103,8 +103,8 @@ count too.
   missing-`raw_path` `INTERNAL` and `BAD_PATH`.
 - `status` describes the response start the server accepted, not the log line's `status`.
   `__call__` wraps `send`, and records the status of `http.response.start` only when that
-  `send` returned without raising. The value is its class (`1xx` to `5xx`), or `none` when no
-  start was sent. So a refusal whose start fails to write is `none` although its line says 429,
+  `send` returned without raising. The value is its class (`1xx` to `5xx`; a code over 599 is
+  `5xx`, as RFC 9110 reads it), or `none` when no start was sent. So a refusal whose start fails to write is `none` although its line says 429,
   and a Starlette 500 is `5xx` although its line has a null status. The request log (REQ-22)
   is unchanged. uvicorn returns without raising once the client has disconnected, so a client
   that had already left can still be counted with the status; the wrapper cannot tell.

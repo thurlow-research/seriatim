@@ -205,8 +205,9 @@ it green and stops the unloading.
 
 **Metrics file.** Set `SERIATIM_NODE_METRICS_TEXTFILE_DIR` to the absolute path of the host
 exporter's textfile collector directory, and the sidecar replaces `seriatim_node.prom` there
-every 15 seconds. It holds `up`, the write's time and the version so far; the request, GPU and
-model families follow. Unset, the default, no file is written. A relative path is refused.
+every 15 seconds. It holds `up`, the write's time, the version and counters of requests,
+errors, admissions, drains and slot hold times; the GPU and model families follow. Unset, the
+default, no file is written. A relative path is refused.
 
 ## How Seriatim handles it
 
