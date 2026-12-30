@@ -31,7 +31,9 @@ RULES = ROOT / "deploy" / "monitoring" / "seriatim-alerts.yml"
 KEYS_FILE = Path(os.environ.get("SERIATIM_PPE_KEYS", str(ROOT / "ppe" / "data" / "keys.json")))
 BASE_URL = os.environ.get("SERIATIM_BASE_URL")
 MODEL = "qwen2.5:0.5b"
-METRICS_FILE = "/var/lib/seriatim-metrics/seriatim_node.prom"
+# The host side of node-a's metrics bind mount (ppe/compose.yaml).
+METRICS_DIR = ROOT / "ppe" / "data" / "metrics"
+METRICS_FILE = METRICS_DIR / "seriatim_node.prom"
 # The file is rewritten every 15 s, and /api/ps is read on the same beat (TD-slice-4d §2.3).
 WAIT_S = 90.0
 DOWNLOAD_S = 300.0  # for one archive
@@ -132,15 +134,11 @@ def samples(text: str) -> dict[tuple[str, frozenset[tuple[str, str]]], float]:
 
 
 def node_file() -> bytes:
-    """node-a's metrics file, or nothing before the first write."""
-    done = subprocess.run(
-        ["docker", "compose", "-p", "seriatim-ppe", "-f", str(COMPOSE)]
-        + ["exec", "-T", "node-a", "cat", METRICS_FILE],
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
-    return done.stdout if done.returncode == 0 else b""
+    """node-a's metrics file as the host sees it, or nothing before the first write."""
+    try:
+        return METRICS_FILE.read_bytes()
+    except FileNotFoundError:
+        return b""
 
 
 def file_after_a_request() -> bytes:
@@ -149,6 +147,7 @@ def file_after_a_request() -> bytes:
     assert BASE_URL, "SERIATIM_BASE_URL is not set"
     key = json.loads(KEYS_FILE.read_text(encoding="utf-8"))["infer"]
     body = {"model": MODEL, "prompt": "Say hi.", "stream": False, "options": {"num_predict": 4}}
+    started = time.time()  # an earlier run's file can still be in the directory
     deadline = time.monotonic() + WAIT_S
     while True:
         try:
@@ -175,17 +174,19 @@ def file_after_a_request() -> bytes:
     ]
     while True:
         data = node_file()
-        if all(w.encode() in data for w in wanted):
+        written_at = samples(data.decode("utf-8")).get(
+            ("seriatim_node_metrics_timestamp_seconds", frozenset()), 0.0
+        )
+        if written_at >= started and all(w.encode() in data for w in wanted):
             return data
         assert time.monotonic() < deadline, f"no file with {wanted}:\n{data.decode()}"
         time.sleep(1)
 
 
-def scrape(node_exporter: Path, directory: Path) -> str:
+def scrape(node_exporter: Path, directory: Path, log: Path) -> str:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    log = directory.parent / "node_exporter.log"
     with log.open("wb") as out:
         proc = subprocess.Popen(
             [
@@ -224,13 +225,20 @@ def test_the_file_passes_promtool_and_node_exporter_serves_it(
             pytest.fail("SERIATIM_BASE_URL is not set in CI: MX1 would not run")
         pytest.skip("SERIATIM_BASE_URL is not set: the PPE only")
     data = file_after_a_request()
-    run(tool("promtool"), "check", "metrics", stdin=data)
     run(tool("promtool"), "check", "rules", RULES)
 
-    directory = tmp_path / "textfile"
-    directory.mkdir()
-    (directory / "seriatim_node.prom").write_bytes(data)
-    served = samples(scrape(tool("node_exporter"), directory))
+    # node_exporter reads the directory node-a writes. The file is replaced every 15 s, so a
+    # scrape counts only when the file read before it is still there after it.
+    node_exporter = tool("node_exporter")
+    deadline = time.monotonic() + WAIT_S
+    while True:
+        data = node_file()
+        text = scrape(node_exporter, METRICS_DIR, tmp_path / "node_exporter.log")
+        if node_file() == data:
+            break
+        assert time.monotonic() < deadline, "the file changed under every scrape"
+    run(tool("promtool"), "check", "metrics", stdin=data)
+    served = samples(text)
     assert served["node_textfile_scrape_error", frozenset()] == 0
     written = samples(data.decode("utf-8"))
     assert written

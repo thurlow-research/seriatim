@@ -94,10 +94,8 @@ services:
     # The lock directory, apart from the state directory below. The `tmpfs` key, not a
     # `volumes` entry: `ppe/ppe up` runs the first-init step with `--volumes-from` node-a's
     # container, which cannot copy a tmpfs mount (#284; the guard refuses one in `volumes`).
-    # The second is the metrics directory: the MX1 check reads the file with `exec`.
     tmpfs:
       - /run/seriatim
-      - /var/lib/seriatim-metrics
     environment:
       # SPEC REQ-67: node-a writes its metrics file, as a node with a textfile collector does.
       SERIATIM_NODE_METRICS_TEXTFILE_DIR: /var/lib/seriatim-metrics
@@ -126,6 +124,11 @@ services:
       # source none, as a CPU-only host does (TD-slice-4b §6, S4b-R1).
       SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH: "2048"
     volumes:
+      # The metrics directory, a bind mount of the host directory the collector reads, as on a
+      # node (SPEC REQ-67): the MX1 check points node_exporter at it. `ppe/ppe up` makes it.
+      - type: bind
+        source: ./data/metrics
+        target: /var/lib/seriatim-metrics
       - type: bind
         source: ./data/node
         target: /opt/seriatim

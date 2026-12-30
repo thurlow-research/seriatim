@@ -504,8 +504,8 @@ scraped. That is a release checklist item for the migration (#195).
 Decided while building S4d-4: the PPE check fetches `promtool` (Prometheus 3.17.0) and
 `node_exporter` (1.13.1) as upstream release archives, checked against a SHA-256 pinned in
 `tests/behaviour/test_ppe_metrics.py`, so no image joins the mirror's allowlist. Nothing
-watches those pins. node-a writes its file to a tmpfs, which the check reads with `exec`; the
-pinned `node_exporter` then serves that copy on the runner.
+watches those pins. node-a writes its file into `ppe/data/metrics`, a bind mount as REQ-67
+requires of a container, and the pinned `node_exporter` on the runner reads that directory.
 
 Decided while building S4d-3b: `/api/embeddings` carries no counts, so a final line of its own
 dropped for length is not counted in `model_usage_unobserved_total`.
