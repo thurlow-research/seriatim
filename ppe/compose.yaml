@@ -94,9 +94,13 @@ services:
     # The lock directory, apart from the state directory below. The `tmpfs` key, not a
     # `volumes` entry: `ppe/ppe up` runs the first-init step with `--volumes-from` node-a's
     # container, which cannot copy a tmpfs mount (#284; the guard refuses one in `volumes`).
+    # The second is the metrics directory: the MX1 check reads the file with `exec`.
     tmpfs:
       - /run/seriatim
+      - /var/lib/seriatim-metrics
     environment:
+      # SPEC REQ-67: node-a writes its metrics file, as a node with a textfile collector does.
+      SERIATIM_NODE_METRICS_TEXTFILE_DIR: /var/lib/seriatim-metrics
       PYTHONPATH: /opt/seriatim
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
