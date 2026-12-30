@@ -35,6 +35,10 @@ STAR = "*"  # what ``from x import *`` writes: any name
 IMPORTS = frozenset(
     "__name__ __doc__ __package__ __loader__ __spec__ __file__ __cached__ __builtins__".split()
 )
+# Those, and what the interpreter may bind while a module's body runs.
+INTERPRETER = IMPORTS | frozenset(
+    "__path__ __annotations__ __annotate__ __conditional_annotations__ __warningregistry__".split()
+)
 CODE_TYPES = (types.FunctionType, types.BuiltinFunctionType, type, types.ModuleType)
 EVENTS = sys.monitoring.events
 # C_RETURN and C_RAISE come with CALL, and cannot be asked for alone.
@@ -57,6 +61,13 @@ def _codes(code: types.CodeType) -> Iterator[types.CodeType]:
     for constant in code.co_consts:
         if isinstance(constant, types.CodeType):
             yield from _codes(constant)
+
+
+def _importing(namespace: dict[str, Any]) -> bool:
+    """Whether ``namespace`` is a module the import system is loading, not a run of its file."""
+    spec = namespace.get("__spec__")
+    module = sys.modules.get(getattr(spec, "name", ""))
+    return getattr(spec, "_initializing", False) and getattr(module, "__dict__", None) is namespace
 
 
 class Watcher:
@@ -168,23 +179,34 @@ class Watcher:
             if all(map(is_, self._now(), self.values)):
                 return
             with self.lock:
-                # Read the values before the writes: another thread may store between the two.
-                for index, value in enumerate(list(self._now())):
-                    if value is not self.values[index]:
-                        self.values[index] = value
-                        if self._foreign(self.names[index]):
-                            self.rebound[self.names[index]] = None
+                self._compare()
             return
         before = self.before
         bound = map(self.namespace.get, before, repeat(MISSING))
         if len(self.namespace) == len(before) and all(map(is_, bound, before.values())):
             return
         with self.lock:
-            before, self.before = self.before, self.namespace.copy()
-            for name in before.keys() | self.before.keys():
-                old = before.get(name, MISSING)
-                if self.before.get(name, MISSING) is not old and self._foreign(name):
-                    self.replaced.append((name, old))
+            if self.loading is None:  # the import ended while this thread waited
+                self._compare()
+            else:
+                self._record()
+
+    def _compare(self) -> None:
+        """After the import, with the lock held: the protected names against their last values."""
+        # Read the values before the writes: another thread may store between the two.
+        for index, value in enumerate(list(self._now())):
+            if value is not self.values[index]:
+                self.values[index] = value
+                if self._foreign(self.names[index]):
+                    self.rebound[self.names[index]] = None
+
+    def _record(self) -> None:
+        """During the import, with the lock held: note what another has bound since last time."""
+        before, self.before = self.before, self.namespace.copy()
+        for name in before.keys() | self.before.keys():
+            old = before.get(name, MISSING)
+            if self.before.get(name, MISSING) is not old and self._foreign(name):
+                self.replaced.append((name, old))
 
     def _foreign(self, name: str) -> bool:
         """Whether a change to ``name`` is not the module's own; unclear with other threads."""
@@ -204,10 +226,13 @@ class Watcher:
             self.rebound[COPY] = None
 
     def _body_started(self, code: types.CodeType, namespace: dict[str, Any]) -> None:
-        if os.path.realpath(code.co_filename) != self.path:
-            return
+        is_file = os.path.realpath(code.co_filename) == self.path
         if self.seen:
-            self.rebound[RELOAD] = None
+            # The same body compiled under another name is still a second run of it.
+            if is_file or (namespace is self.namespace and code in self.copies):
+                self.rebound[RELOAD] = None
+            return
+        if not (is_file and _importing(namespace)):
             return
         self.seen = True
         with open(self.path, "rb") as source:
@@ -219,7 +244,7 @@ class Watcher:
             self.copies.add(each)
             self.function_names.add(each.co_name)
             # The body binds the module's names by name too; a class's body binds its own.
-            writes = ("STORE_GLOBAL", "DELETE_GLOBAL")
+            writes: tuple[str, ...] = ("STORE_GLOBAL", "DELETE_GLOBAL")
             if each is code:
                 writes += ("STORE_NAME", "DELETE_NAME")
             for item in dis.get_instructions(each):
@@ -231,20 +256,26 @@ class Watcher:
         self.loading = code
 
     def _snapshot(self) -> None:
-        data = {
-            name
-            for name, value in list(self.namespace.items())
-            if name not in IMPORTS and not isinstance(value, CODE_TYPES)
-        }
-        names = tuple(sorted(data | self.declared))
-        for name, old in self.replaced:
-            # A first binding counts for a protected name; dunders are the interpreter's own.
-            if old is MISSING:
-                counts = name in names and not (name.startswith("__") and name.endswith("__"))
-            else:
-                counts = name in names or not isinstance(old, CODE_TYPES)
-            if counts and name not in IMPORTS:
-                self.rebound[name] = None
-        self.values = [self.namespace.get(name, MISSING) for name in names]
-        self.names = names
-        self.loading, self.loaded = None, True
+        with self.lock:
+            # One copy gives both the last changes and the values watched from now on, so no
+            # other thread's write can fall between the two.
+            self._record()
+            bound = self.before
+            data = {
+                name
+                for name, value in bound.items()
+                if name not in IMPORTS and not isinstance(value, CODE_TYPES)
+            }
+            names = tuple(sorted(data | self.declared))
+            for name, old in self.replaced:
+                # A first binding counts for a protected name; a replaced value counts too.
+                if old is MISSING:
+                    counts = name in names and name not in INTERPRETER
+                else:
+                    counts = name in names or not isinstance(old, CODE_TYPES)
+                    counts = counts and name not in IMPORTS
+                if counts or name in self.declared:
+                    self.rebound[name] = None
+            self.values = [bound.get(name, MISSING) for name in names]
+            self.names = names
+            self.loading, self.loaded = None, True

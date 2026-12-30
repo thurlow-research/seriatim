@@ -68,7 +68,8 @@ def run(
     tmp_path: Path, source: str, conftest: str = "", module: str = UNDER_TEST, target: str = ""
 ) -> tuple[str, set[str]]:
     """What a run of ``source`` counts as, and the names seen rebound."""
-    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    # under_test.py matches pytest's default *_test.py, and would be imported rewritten.
+    (tmp_path / "pytest.ini").write_text("[pytest]\npython_files = test_*.py\n", encoding="utf-8")
     (tmp_path / "other.py").write_text("BLANKS = (' ',)\n", encoding="utf-8")
     (tmp_path / "under_test.py").write_text(module, encoding="utf-8")
     (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
@@ -141,6 +142,13 @@ def body(*lines: str) -> str:
             ),
             "<copy>",
         ),
+        (
+            body(
+                "code = compile(open(mod.__file__).read(), 'elsewhere', 'exec')",
+                "exec(code, vars(mod))",
+            ),
+            "<module body>",
+        ),
     ],
     ids=[
         "a namespace alias",
@@ -157,6 +165,7 @@ def body(*lines: str) -> str:
         "a second import",
         "the source run again elsewhere",
         "a function given other globals",
+        "the body compiled under another name",
     ],
 )
 def test_a_rebinding_is_seen(tmp_path: Path, source: str, name: str) -> None:
@@ -298,3 +307,48 @@ def test_work_after_session_finish_is_watched(tmp_path: Path) -> None:
         "    under_test.LIMIT = 9\n"
     )
     assert run(tmp_path, body("pass"), conftest=conftest) == ("rebound", {"LIMIT"})
+
+
+@pytest.mark.parametrize(
+    ("init", "name"),
+    [
+        ("helper.touch('__all__')", "__all__"),
+        (
+            "def doc():\n    global __doc__\n    return __doc__\n\nhelper.touch('__doc__')",
+            "__doc__",
+        ),
+    ],
+    ids=["a dunder the application reads", "a dunder a global statement names"],
+)
+def test_a_dunder_bound_by_other_code_is_seen(tmp_path: Path, init: str, name: str) -> None:
+    (tmp_path / "helper.py").write_text(
+        "import sys\n\ndef touch(name):\n    setattr(sys.modules['under_test'], name, 'x')\n",
+        encoding="utf-8",
+    )
+    module = f"import helper\n\n{init}\n"
+    assert run(tmp_path, body("pass"), module=module) == ("rebound", {name})
+
+
+def test_the_interpreter_may_bind_its_own_dunders(tmp_path: Path) -> None:
+    module = "import warnings\n\nLIMIT: int = 1\nwarnings.warn('x')\n"
+    assert run(tmp_path, body("assert mod.LIMIT == 1"), module=module) == ("passed", set())
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["runpy.run_path(os.environ['MUTKILL_MODULE'])", "runpy.run_module('under_test')"],
+    ids=["by path", "by name"],
+)
+def test_running_the_file_is_not_importing_it(tmp_path: Path, call: str) -> None:
+    source = f"import os, runpy\n\ndef test_a():\n    {call}\n"
+    assert run(tmp_path, source) == ("unobserved", set())
+
+
+def test_a_change_just_before_the_import_ends_is_seen() -> None:
+    bindings = load("mutkill_bindings_handoff", HERE / "bindings.py")
+    watcher = bindings.Watcher("under_test.py")
+    # As if another thread wrote after the last check of the import.
+    watcher.namespace, watcher.before = {"LIMIT": 9}, {"LIMIT": 1}
+    watcher.loading = compile("", "under_test.py", "exec")
+    watcher._snapshot()
+    assert list(watcher.rebound) == ["LIMIT"]

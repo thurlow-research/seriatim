@@ -344,6 +344,10 @@ test runs"). `bindings.py` holds it:
 - **The first import:** it is watched as it runs, so a name that other code rebinds before the
   import ends (a circular import, say) is rejected. A run whose tests pass or fail without the
   module's import having been watched is `unobserved`.
+  Only the import system's loading of the file counts as that import, not `runpy` or an `exec` of
+  its source. A second run of the body in the module's own names is a reload, whatever file name it
+  was compiled under. Dunders other than the interpreter's own, and any a `global` statement names,
+  are protected during the import as well.
 - **Threads:** while another thread is running, a change to a name the module has just stored
   cannot be told from that thread's write, and the run is `unobserved`.
 - **When the watching ends:** at pytest's last cleanup, after every session-finish hook. The
