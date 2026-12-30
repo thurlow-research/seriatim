@@ -1,8 +1,8 @@
 """MX1 and MN13 (TD-slice-4d §6): node-a's metrics file under a pinned `node_exporter` and
 `promtool`, and the starter alert rules.
 
-The two tools are the upstream release archives, fetched once a session and checked against
-the SHA-256 below before anything is read from them. Nothing watches these pins: a bump changes
+The two tools are the upstream release archives, checked against the SHA-256 below before
+anything is read from them. Nothing watches these pins: a bump changes
 the version and the digest together. Linux on x86-64 only, as the PPE is.
 """
 
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -33,6 +34,7 @@ MODEL = "qwen2.5:0.5b"
 METRICS_FILE = "/var/lib/seriatim-metrics/seriatim_node.prom"
 # The file is rewritten every 15 s, and /api/ps is read on the same beat (TD-slice-4d §2.3).
 WAIT_S = 90.0
+DOWNLOAD_S = 300.0  # for one archive
 
 # name: (release URL, the archive's SHA-256, the one member taken from it)
 TOOLS = {
@@ -53,29 +55,56 @@ SAMPLE = re.compile(r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?P<labels>.*)\})?
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
 
+def fetch(url: str, digest: str, archive: Path) -> None:
+    """`url` at `archive`, its SHA-256 checked. A copy that already matches is kept, so the
+    flake guard's repeated runs download it once; a failed download is tried three times."""
+    for attempt in range(3):
+        if archive.is_file():
+            with archive.open("rb") as f:
+                got = hashlib.file_digest(f, "sha256").hexdigest()
+            if got == digest:
+                return
+            archive.unlink()
+        deadline = time.monotonic() + DOWNLOAD_S
+        try:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=60) as r:
+                r.raise_for_status()
+                with archive.open("wb") as out:
+                    for chunk in r.iter_bytes():
+                        assert time.monotonic() < deadline, f"{url}: over {DOWNLOAD_S} s"
+                        out.write(chunk)
+        except httpx.HTTPError:
+            if attempt == 2:
+                raise
+            time.sleep(5)
+    with archive.open("rb") as f:
+        got = hashlib.file_digest(f, "sha256").hexdigest()
+    assert got == digest, f"{url}: SHA-256 {got}, pinned {digest}"
+
+
 @pytest.fixture(scope="module")
-def tools(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+def tool(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Path]:
+    """One pinned tool by name, fetched when a test first asks for it."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
         pytest.skip("the pinned promtool and node_exporter are Linux x86-64 builds")
     out = tmp_path_factory.mktemp("tools")
-    paths = {}
-    for name, (url, digest, member) in TOOLS.items():
-        archive = out / f"{name}.tar.gz"
-        with httpx.stream("GET", url, follow_redirects=True, timeout=120) as r:
-            r.raise_for_status()
-            with archive.open("wb") as f:
-                for chunk in r.iter_bytes():
-                    f.write(chunk)
-        with archive.open("rb") as f:
-            got = hashlib.file_digest(f, "sha256").hexdigest()
-        assert got == digest, f"{url}: SHA-256 {got}, pinned {digest}"
-        with tarfile.open(archive) as tar:
-            source = tar.extractfile(member)
-            assert source is not None, f"{member} is not a file in {url}"
-            paths[name] = out / name
-            paths[name].write_bytes(source.read())
-        paths[name].chmod(0o755)
-    return paths
+    # On a CI runner the archives outlive the pytest process.
+    cache = Path(os.environ.get("RUNNER_TEMP") or out)
+
+    def get(name: str) -> Path:
+        url, digest, member = TOOLS[name]
+        path = out / name
+        if not path.is_file():
+            archive = cache / f"{name}-{digest}.tar.gz"
+            fetch(url, digest, archive)
+            with tarfile.open(archive) as tar:
+                source = tar.extractfile(member)
+                assert source is not None, f"{member} is not a file in {url}"
+                path.write_bytes(source.read())
+            path.chmod(0o755)
+        return path
+
+    return get
 
 
 def run(*args: object, stdin: bytes | None = None) -> str:
@@ -122,18 +151,24 @@ def file_after_a_request() -> bytes:
     body = {"model": MODEL, "prompt": "Say hi.", "stream": False, "options": {"num_predict": 4}}
     deadline = time.monotonic() + WAIT_S
     while True:
-        r = httpx.post(
-            f"{BASE_URL.rstrip('/')}/api/generate",
-            json=body,
-            headers={"authorization": f"Bearer {key}"},
-            timeout=120,
-        )
-        # An earlier test's drain or quarantine refuses for a while.
-        if r.status_code not in (429, 503):
-            break
-        assert time.monotonic() < deadline, f"the gate stayed closed: {r.text}"
+        try:
+            r = httpx.post(
+                f"{BASE_URL.rstrip('/')}/api/generate",
+                json=body,
+                headers={"authorization": f"Bearer {key}"},
+                timeout=120,
+            )
+        except httpx.TransportError as error:  # this file runs first: node-a may still be starting
+            last = repr(error)
+        else:
+            # An earlier test's drain or quarantine refuses for a while.
+            if r.status_code not in (429, 503):
+                break
+            last = r.text
+        assert time.monotonic() < deadline, f"no answer from node-a: {last}"
         time.sleep(0.5)
     assert r.status_code == 200, r.text
+    deadline = time.monotonic() + WAIT_S  # the generation may have taken most of the first
     wanted = [
         f'seriatim_node_request_duration_seconds_count{{kind="gated",model="{MODEL}"}}',
         f'seriatim_node_model_resident{{model="{MODEL}"}}',
@@ -182,20 +217,20 @@ def scrape(node_exporter: Path, directory: Path) -> str:
 
 @pytest.mark.td("MX1")
 def test_the_file_passes_promtool_and_node_exporter_serves_it(
-    tools: dict[str, Path], tmp_path: Path
-):
+    tool: Callable[[str], Path], tmp_path: Path
+) -> None:
     if not BASE_URL:
         if os.environ.get("CI"):
             pytest.fail("SERIATIM_BASE_URL is not set in CI: MX1 would not run")
         pytest.skip("SERIATIM_BASE_URL is not set: the PPE only")
     data = file_after_a_request()
-    run(tools["promtool"], "check", "metrics", stdin=data)
-    run(tools["promtool"], "check", "rules", RULES)
+    run(tool("promtool"), "check", "metrics", stdin=data)
+    run(tool("promtool"), "check", "rules", RULES)
 
     directory = tmp_path / "textfile"
     directory.mkdir()
     (directory / "seriatim_node.prom").write_bytes(data)
-    served = samples(scrape(tools["node_exporter"], directory))
+    served = samples(scrape(tool("node_exporter"), directory))
     assert served["node_textfile_scrape_error", frozenset()] == 0
     written = samples(data.decode("utf-8"))
     assert written
@@ -219,7 +254,9 @@ def series(name: str, instance: str, per_minute: float, **labels: str) -> dict[s
     return {"series": f"{name}{{{text}}}", "values": f"0+{per_minute}x{MINUTES}"}
 
 
-def results(instance: str, failed: float = 0, ok: float = 0, unknown: float = 0) -> list:
+def results(
+    instance: str, failed: float = 0, ok: float = 0, unknown: float = 0
+) -> list[dict[str, str]]:
     name = "seriatim_node_request_results_total"
     return [
         series(name, instance, n, kind="gated", result=result)
@@ -227,12 +264,12 @@ def results(instance: str, failed: float = 0, ok: float = 0, unknown: float = 0)
     ]
 
 
-def requests(instance: str, per_minute: float, status: str, kind: str = "gated") -> dict:
+def requests(instance: str, per_minute: float, status: str, kind: str = "gated") -> dict[str, str]:
     name = "seriatim_node_requests_total"
     return series(name, instance, per_minute, kind=kind, status=status)
 
 
-def firing(name: str, *instances: str, **extra: str) -> dict:
+def firing(name: str, *instances: str, **extra: str) -> dict[str, object]:
     return {
         "eval_time": f"{MINUTES - 1}m",
         "alertname": name,
@@ -253,7 +290,9 @@ SUMMARY = {
 
 
 @pytest.mark.td("MN13")
-def test_the_alert_rules_fire_on_the_right_node(tools: dict[str, Path], tmp_path: Path):
+def test_the_alert_rules_fire_on_the_right_node(
+    tool: Callable[[str], Path], tmp_path: Path
+) -> None:
     errors = "seriatim_node_errors_total"
     inputs = [
         # Fails every request it takes on (an Ollama 5xx counts as `failed` too).
@@ -297,4 +336,4 @@ def test_the_alert_rules_fire_on_the_right_node(tools: dict[str, Path], tmp_path
     # JSON is YAML, so `promtool` reads it as it is.
     path = tmp_path / "alert_tests.json"
     path.write_text(json.dumps(test), encoding="utf-8")
-    run(tools["promtool"], "test", "rules", path)
+    run(tool("promtool"), "test", "rules", path)
