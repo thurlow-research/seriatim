@@ -4,11 +4,13 @@ registry as the writer renders it."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
 import threading
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -525,17 +527,27 @@ LONG = b'"x":"' + b"a" * (100 * 1024) + b'"'
     [b'{"error":null,' + LONG + b"}\n" + DONE, b'{"done":true,' + LONG + b"}\n"],
     ids=["error-scan", "final-record"],
 )
+@pytest.mark.parametrize("claimed", [False, True], ids=["queued", "claimed"])
 def test_a_parse_that_cannot_start_leaves_the_relay_whole(
-    fake_ollama: FakeOllama, start: Start, monkeypatch: pytest.MonkeyPatch, body: bytes
+    fake_ollama: FakeOllama,
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    claimed: bool,
 ) -> None:
     submit = ThreadPoolExecutor.submit
     queued: list[Callable[[], object]] = []
+    taken: list[Future[object]] = []
 
     def full(pool: ThreadPoolExecutor, work: Any, /, *args: Any) -> Any:
         # `parse`'s closure, by what mutmut leaves unrenamed (it renames `parse`)
         found = (getattr(work, "__module__", ""), getattr(work, "__name__", ""))
         if found == (Record.__module__, "run"):
-            queued.append(work)  # as a failed thread start leaves it
+            if claimed:  # an idle worker takes it before the thread start fails
+                taken.append(submit(pool, work, *args))
+                time.sleep(0.2)
+            else:
+                queued.append(work)  # as a failed thread start leaves it
             raise RuntimeError("can't start new thread")
         return submit(pool, work, *args)
 
@@ -545,7 +557,75 @@ def test_a_parse_that_cannot_start_leaves_the_relay_whole(
     assert post(sc) == body
     assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
     wait_for(lambda: sc.app.proxy.budget.free == 32 * 1024 * 1024)
-    assert [item() for item in queued] == [None]  # it holds no line any more
+    held = [item() for item in queued] + [future.result(5) for future in taken]
+    assert held == [None]  # no line is parsed once the budget is back
+
+
+def chunked(body: bytes) -> Any:
+    """A 200 of no declared length, as Ollama streams one."""
+
+    async def run(send: Any, fake: Any, receive: Any = None) -> None:
+        headers = [(b"content-type", NDJSON)]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": True})
+        await send({"type": "http.response.body", "body": b""})
+
+    return run
+
+
+@pytest.mark.td("MN15")
+@pytest.mark.parametrize("moment", ["before-the-write", "during-the-write"])
+@pytest.mark.parametrize(
+    ("body", "expected"), [(DONE, {}), (ERROR + DONE, {"gated failed": 1})], ids=["good", "failed"]
+)
+def test_a_client_gone_before_the_end_is_written_is_not_ok(
+    fake_ollama: FakeOllama,
+    start: Start,
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+    expected: dict[str, int],
+    moment: str,
+) -> None:
+    send = RequestResponseCycle.send
+    close = httpx.AsyncClient.aclose
+    cycles: list[RequestResponseCycle] = []
+    read = threading.Event()  # the client has every byte before the end
+
+    async def leave() -> None:
+        while not read.is_set():
+            await asyncio.sleep(0.01)
+        sock.close()
+        while not cycles[0].disconnected:
+            await asyncio.sleep(0.01)
+
+    async def watched(cycle: RequestResponseCycle, message: Any) -> None:
+        server = cycle.scope["server"]  # the fake Ollama runs on uvicorn too
+        if server is not None and server[1] == sc.port:
+            cycles[:] = [cycle]
+            end = message["type"] == "http.response.body" and not message.get("more_body")
+            if end and moment == "during-the-write":
+                await leave()
+        await send(cycle, message)  # the server's own: silent once the client is gone
+
+    async def closing(client: httpx.AsyncClient) -> None:
+        if moment == "before-the-write" and cycles and not sock._closed:  # type: ignore[attr-defined]
+            await leave()
+        await close(client)
+
+    fake_ollama.script("POST", CHAT, chunked(body))
+    sc = start()
+    monkeypatch.setattr(RequestResponseCycle, "send", watched)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", closing)
+    sock = raw_connect(sc.port)
+    sock.sendall(
+        b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
+    )
+    got = b""
+    while not got.endswith(body + b"\r\n"):
+        got += sock.recv(4096)
+    read.set()
+    ended(sc.app, 1)
+    assert results(sc) == expected
 
 
 @pytest.mark.td("MN15")

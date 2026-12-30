@@ -8,6 +8,7 @@ ends. A parse runs in a worker thread that nothing cancels. Used on the event lo
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -56,11 +57,14 @@ class Record:
         future returned ends only after `done`, so whoever awaits it sees what `done` noted."""
         loop = asyncio.get_running_loop()
         noted: asyncio.Future[_T | None] = loop.create_future()
-        # A submit that can't start a thread raises with its item still queued, so what
-        # `work` holds is in a cell that can be emptied before the budget goes back.
+        # A submit that can't start a thread raises with its item already queued, where an
+        # idle worker can take it first. So `run` takes `work` only once the submit has
+        # returned or raised, and after a raise the cell is empty: the budget can go back.
         cell = [work]
+        handed = threading.Event()
 
         def run() -> _T | None:
+            handed.wait()
             return cell.pop()() if cell else None
 
         try:
@@ -71,6 +75,8 @@ class Record:
             done(None)
             noted.set_result(None)
             return noted
+        finally:
+            handed.set()
         self.parses += 1
 
         def ended(f: asyncio.Future[_T | None]) -> None:

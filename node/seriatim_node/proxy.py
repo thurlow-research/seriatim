@@ -482,6 +482,25 @@ async def watch_disconnect(receive: Receive, outcome: Outcome, scope: anyio.Canc
             return
 
 
+async def _end_reached(receive: Receive, send: Send) -> bool:
+    """Send the message that ends a response of no declared length. False if the client had
+    left: `send()` then returns normally, having written nothing, so only `receive()` tells.
+    It is waiting from before the write, and a disconnect wakes it before `send()` returns; the
+    wake of a completed response comes after."""
+
+    async def left() -> None:
+        while (await receive())["type"] != "http.disconnect":
+            pass  # the rest of a request body that was never read
+
+    watcher = asyncio.ensure_future(left())
+    try:
+        await asyncio.sleep(0)  # up to its wait; it ends here if the client has already gone
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        return not watcher.done()
+    finally:
+        watcher.cancel()
+
+
 async def _uninterrupted(work: Coroutine[Any, Any, None]) -> None:
     """Run `work` to its end in a task of its own, whatever cancels this task meanwhile (S12).
 
@@ -715,12 +734,15 @@ class Proxy:
         finally:
             try:
                 with anyio.CancelScope(shield=True):
-                    await _uninterrupted(self._end(send, where, outcome, lease, req_client))
+                    await _uninterrupted(
+                        self._end(receive, send, where, outcome, lease, req_client)
+                    )
             finally:
                 await self._account(scope, route, outcome, record, arrived)
 
     async def _end(
         self,
+        receive: Receive,
         send: Send,
         where: dict[str, Any],
         outcome: Outcome,
@@ -771,7 +793,7 @@ class Proxy:
         write_failed: str | None = None
         with anyio.move_on_after(self.settings.close_timeout_s) as finishing:
             try:
-                await self._finish_response(send, outcome, lease, rid)
+                await self._finish_response(receive, send, outcome, lease, rid)
             except Exception as exc:
                 write_failed = type(exc).__name__
         if finishing.cancelled_caught:
@@ -1075,7 +1097,7 @@ class Proxy:
             self.metrics.inc("model_loads_total", model=model)
 
     async def _finish_response(
-        self, send: Send, outcome: Outcome, lease: Lease | None, rid: str
+        self, receive: Receive, send: Send, outcome: Outcome, lease: Lease | None, rid: str
     ) -> None:
         """Step (c): the final body message of a clean response, an error reply, or nothing
         (an abort). The lease has already ended."""
@@ -1083,7 +1105,11 @@ class Proxy:
             return  # nobody to answer
         if outcome.started:
             if outcome.upstream_done and outcome.error is None and not outcome.hold_exceeded:
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                assert outcome.resp is not None  # set before the headers were sent
+                if "content-length" in outcome.resp.headers:  # whole before this message
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                elif not await _end_reached(receive, send):
+                    outcome.write_failed = True  # for the result alone: nothing failed to send
                 return
             # An abort: a record if the framing allows one, then return without the final
             # message, so uvicorn closes the connection and the client sees it cut short.
