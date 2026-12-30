@@ -19,6 +19,7 @@ set the directory (S5, S6), and any scrape, storage or dashboard server.
 |---|---|
 | `node/seriatim_node/metrics.py` | new: the registry, the renderer and the writer |
 | `node/seriatim_node/usage.py` | new: reads the counts, and any error, from Ollama's final record |
+| `node/seriatim_node/observe.py` | new: each request's record and when its result is counted (§2.3, commit order) |
 | `node/seriatim_node/config.py` | `metrics_textfile_dir` |
 | `node/seriatim_node/app.py` | builds the registry, the writer and the Ollama reader; counts each request; the error observer |
 | `node/seriatim_node/proxy.py` | admissions, drains, holds, failures, latency, first byte, usage |
@@ -138,8 +139,14 @@ otherwise be `ok`, else not counted.
   terminal record (§2.5).
 - A failure already seen stays: a client that leaves after the error record arrived, before
   the response ended, doesn't turn it into an excluded disconnect.
+- A client that left includes one whose response's end could not be written (the write
+  failed or timed out), although Ollama's answer was complete. A server's write to a client
+  that has gone returns normally, so the sidecar also listens for the disconnect while the end
+  is written: from before the write when the answer has no declared length, and otherwise only
+  while the write waits on a slow client. A disconnect not yet read at the write isn't seen.
 - `unknown`: otherwise `ok`, but the route needs a terminal record (§2.5) that couldn't be
-  checked, the observer's budget (§2.5) dropped a line of the answer, or a parse was still running
+  checked, the observer's budget (§2.5) dropped a line of the answer, a parse couldn't be started
+  (the relay goes on and the line's budget is returned), or a parse was still running
   at shutdown. It is in neither side
   of the alert.
 - `ok`: not `failed` or `unknown`, sent to Ollama, answered in full with a status that isn't `4xx`, and,

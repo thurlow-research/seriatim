@@ -23,6 +23,7 @@ refusals, in the same synchronous step as admission, right before it (§2.4).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 import traceback
@@ -35,10 +36,17 @@ import anyio.lowlevel
 import anyio.to_thread
 import httpx
 
-from seriatim_node.app import ErrorCode, ErrorFactory, RequestLog, client_of, new_client
+from seriatim_node.app import (
+    RECORD_KEY,
+    ErrorCode,
+    ErrorFactory,
+    RequestLog,
+    client_of,
+    new_client,
+)
 from seriatim_node.config import Settings
 from seriatim_node.gate import BLOB_RE, GATED_INFER, Busy, Gate, Kind, Lease, Route, Starting
-from seriatim_node.metrics import Registry, node_registry
+from seriatim_node.metrics import Registry, model_label, node_registry
 from seriatim_node.num_ctx import (
     Ambiguous,
     BadBody,
@@ -50,6 +58,8 @@ from seriatim_node.num_ctx import (
     parse_body,
     shown_model,
 )
+from seriatim_node.observe import FAILED_OUTCOMES, Record, Results
+from seriatim_node.usage import Budget, End, Line, Reading, Tail, event_stream, tail_for, terminal
 
 if TYPE_CHECKING:  # exposure.py imports app.py, as this module does; no cycle at runtime
     from seriatim_node.admin import AdminSwitch
@@ -63,6 +73,8 @@ Headers = list[tuple[bytes, bytes]]
 # Errors that mean no byte reached Ollama (§3.3 step 4): the slot is freed, and the error is
 # replay-safe.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_latency_clock = time.perf_counter  # its own name: tests replace `time` for the hold
+LOAD_NS = 500_000_000  # a `load_duration` from here up is a load (TD-slice-4d §2.5)
 
 # The strip lists of TD §4 (ADR-001 §5.3). Names are compared in lower case, and every header
 # named in a message's own `Connection` header goes too.
@@ -412,6 +424,7 @@ class Outcome:
     upstream_done: bool = False
     disconnected: bool = False
     hold_exceeded: bool = False
+    write_failed: bool = False  # the response's end did not reach the client
     error: Exception | None = None
     resp: httpx.Response | None = None
     status: int | None = None
@@ -423,6 +436,10 @@ class Outcome:
     bytes_out: int = 0
     wait_ms: float | None = None  # from the request's arrival to the gate's answer
     admitted_at: float | None = None  # perf_counter() when the slot was taken
+    # What the metrics read of the answer (TD-slice-4d §2.3, §2.5)
+    reader: Tail | None = None
+    first_byte_at: float | None = None
+    listed: frozenset[str] | None = None  # `/api/ps`'s labels when the request arrived
 
 
 def _ms(seconds: float) -> float:
@@ -463,6 +480,30 @@ async def watch_disconnect(receive: Receive, outcome: Outcome, scope: anyio.Canc
             outcome.disconnected = True
             scope.cancel()
             return
+
+
+async def _end_reached(receive: Receive, send: Send, *, whole: bool) -> bool:
+    """Send a response's final message. False if the client left first: `send()` then returns
+    normally, having written nothing, so only `receive()` tells. A disconnect wakes it before
+    `send()` returns; the wake of a completed response comes after.
+
+    With no declared length the client needs this message, so `receive()` is waiting before
+    the write. A `whole` response was all handed over before it, and a client that has read it
+    may close at once: there `receive()` runs only if the write has to wait on a slow client.
+    A disconnect the event loop has not yet read is seen by neither."""
+
+    async def left() -> None:
+        while (await receive())["type"] != "http.disconnect":
+            pass  # the rest of a request body that was never read
+
+    watcher = asyncio.ensure_future(left())
+    try:
+        if not whole:
+            await asyncio.sleep(0)  # up to its wait; it ends here if the client has gone
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        return not watcher.done()
+    finally:
+        watcher.cancel()
 
 
 async def _uninterrupted(work: Coroutine[Any, Any, None]) -> None:
@@ -511,7 +552,12 @@ class Proxy:
         exposure: ExposureMonitor | None = None,
         admin: AdminSwitch | None = None,
         metrics: Registry | None = None,
+        listed: Callable[[], frozenset[str] | None] | None = None,
     ) -> None:
+        self.listed = listed
+        # With no file to write, nothing of an answer is copied or parsed (§2.5)
+        self.observing = settings.metrics_textfile_dir is not None
+        self.budget = Budget()  # for the long lines of every answer
         # The app passes its own; a proxy a test builds alone counts into one of its own.
         self.metrics = metrics if metrics is not None else node_registry("")
         self.settings = settings
@@ -599,6 +645,10 @@ class Proxy:
             "model": None,  # set once the body is read, if it says (TD-slice-3 §3 step 3)
         }
         outcome = Outcome(body_pending=has_body(scope["headers"]))
+        record: Record = scope.get(RECORD_KEY) or Record(Results(self.metrics))
+        record.kind = route.kind.value
+        if self.listed is not None:
+            outcome.listed = self.listed()
         receive, send = _counted(receive, send, outcome)
         lease: Lease | None = None
         req_client: httpx.AsyncClient | None = None
@@ -680,18 +730,24 @@ class Proxy:
             with anyio.move_on_after(self._hold_remaining(lease)) as hold:
                 async with anyio.create_task_group() as tg:
                     await self._exchange(
-                        scope, receive, send, where, lease, req_client, outcome, tg
+                        scope, receive, send, where, lease, req_client, outcome, tg, record
                     )
                     tg.cancel_scope.cancel()
             outcome.hold_exceeded = hold.cancelled_caught and not outcome.disconnected
         except Exception as exc:  # defence in depth: _exchange never raises one
             outcome.error = outcome.error or exc
         finally:
-            with anyio.CancelScope(shield=True):
-                await _uninterrupted(self._end(send, where, outcome, lease, req_client))
+            try:
+                with anyio.CancelScope(shield=True):
+                    await _uninterrupted(
+                        self._end(receive, send, where, outcome, lease, req_client)
+                    )
+            finally:
+                await self._account(scope, route, outcome, record, arrived)
 
     async def _end(
         self,
+        receive: Receive,
         send: Send,
         where: dict[str, Any],
         outcome: Outcome,
@@ -742,13 +798,14 @@ class Proxy:
         write_failed: str | None = None
         with anyio.move_on_after(self.settings.close_timeout_s) as finishing:
             try:
-                await self._finish_response(send, outcome, lease, rid)
+                await self._finish_response(receive, send, outcome, lease, rid)
             except Exception as exc:
                 write_failed = type(exc).__name__
         if finishing.cancelled_caught:
             write_failed = "timeout"
         if write_failed is not None:  # the client is gone or stalled: noted on the one line
             # (L2 wins over §3.3's "log DEBUG" wording; ruled on #60)
+            outcome.write_failed = True
             where["client_write_failed"] = True
             where["client_write_failed_reason"] = write_failed
         result, level = _log_outcome(outcome)
@@ -799,6 +856,7 @@ class Proxy:
         req_client: httpx.AsyncClient | None,
         outcome: Outcome,
         tg: anyio.abc.TaskGroup,
+        record: Record,
     ) -> None:
         """Read the body, check it, send it upstream and relay the response. Records every
         failure in `outcome` instead of raising, so the task group only ever sees
@@ -841,7 +899,7 @@ class Proxy:
                 body_ended()
                 if (scope["method"], scope["raw_path"]) in GATED_INFER:  # Q16
                     assert lease is not None  # every GATED_INFER pair is gated
-                    await self._check_body(content, scope["raw_path"], where, lease)
+                    await self._check_body(content, scope["raw_path"], where, lease, record)
             client = req_client if req_client is not None else self.client
             query = scope["query_string"]
             url = client.base_url.copy_with(
@@ -860,6 +918,8 @@ class Proxy:
                     outcome.send_attempted = False
                 raise
             outcome.resp = resp
+            if self.observing:
+                outcome.reader = tail_for(resp.status_code, resp.headers, self.budget)
             # Ollama may answer before it has read the whole upload. Nothing reads `receive()`
             # then, so the watcher takes it over (and discards the rest of the body).
             watch()
@@ -881,19 +941,32 @@ class Proxy:
             # every upstream close is in step (a), where `close_timeout_s` bounds it (H26).
             # The client is an `AsyncClient`, so its response stream is async.
             async for chunk in cast(httpx.AsyncByteStream, resp.stream):
+                if outcome.reader is not None:  # a copy, before the chunk is sent on
+                    outcome.reader.feed(chunk)
+                    self._check_lines(outcome.reader, record)
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if chunk and outcome.first_byte_at is None:
+                    outcome.first_byte_at = _latency_clock()
                 outcome.tail = (outcome.tail + chunk)[-2:]
                 received += len(chunk)
             if not upstream_framed(scope["method"], resp.status_code, resp.headers, received):
                 raise Unframed("the upstream response was not framed")
             outcome.upstream_done = True
+            if outcome.reader is not None:
+                outcome.reader.finish()
+                self._check_lines(outcome.reader, record)
         except ClientGone:
             outcome.disconnected = True
         except Exception as exc:
             outcome.error = exc
 
     async def _check_body(
-        self, body: bytes, raw_path: bytes, where: dict[str, Any], lease: Lease
+        self,
+        body: bytes,
+        raw_path: bytes,
+        where: dict[str, Any],
+        lease: Lease,
+        record: Record,
     ) -> None:
         """TD-slice-3 §3 steps 2 to 5: parse in a worker thread, record `model`, then check
         the body if a check applies, raising `BodyRefused`. `body` is never changed: the
@@ -918,6 +991,7 @@ class Proxy:
             # Stored and logged cut to `MODEL_SHOWN_MAX`; the check reads the whole value.
             model = None if parsed.model is None else shown_model(parsed.model)
             lease.set_model(model)
+            record.name = parsed.model  # whole, for the label
             where["model"] = model
         v1 = raw_path.startswith(b"/v1/")
         if not v1 and self.limits is None:
@@ -929,8 +1003,106 @@ class Proxy:
         except (BadBody, Ambiguous, Unsupported, OverLimit) as exc:
             raise _refusal(exc) from None
 
+    def _check_lines(self, reader: Tail, record: Record) -> None:
+        """Note an in-stream error, and check the long lines off the event loop."""
+        record.failed = record.failed or reader.failed
+
+        def checked(line: Line, error: bool | None) -> None:
+            record.failed = record.failed or bool(error)
+            line.release()
+
+        for line in reader.take_pending():
+            record.parse(line.has_error, functools.partial(checked, line))
+
+    async def _account(
+        self, scope: Scope, route: Route, outcome: Outcome, record: Record, arrived: float
+    ) -> None:
+        """After the lease has ended: note the result's evidence, read the answer's counts,
+        pick the `model` label once and record the latency and usage (TD-slice-4d §2.3)."""
+        path = scope["raw_path"]
+        ended = _latency_clock()
+        result = _log_outcome(outcome)[0]
+        status = None if outcome.resp is None else outcome.resp.status_code
+        if result in FAILED_OUTCOMES or (status is not None and status >= 500):
+            record.failed = True
+        answered = result == "ok" and not outcome.write_failed  # else the client left
+        record.countable = answered and status is not None and not 400 <= status < 500
+        reader, outcome.reader = outcome.reader, None
+        reading: Reading | None = None
+        try:
+            if reader is not None:
+                if outcome.upstream_done:
+                    reading = await self._read_end(reader.end(), path, record, reader)
+                else:
+                    reader.close()
+            elif self.observing and outcome.upstream_done and outcome.resp is not None:
+                stream = event_stream(outcome.resp.headers)
+                if status is not None and 200 <= status < 300 and terminal(path, stream):
+                    record.unknown = True  # an answer that can't be read
+        finally:  # a cancellation records the rest without the counts
+            self._record(scope, route, outcome, record, reading, ended - arrived, arrived)
+
+    async def _read_end(
+        self, end: End, path: bytes, record: Record, reader: Tail
+    ) -> Reading | None:
+        """The final record, parsed here or, a long one, in a worker thread, whose verdict
+        reaches the record even if the request is cancelled meanwhile."""
+        reader.close()  # `end` holds the final line for itself
+
+        def read(reading: Reading | None) -> None:
+            if reading is not None:
+                record.failed = record.failed or reading.verdict == "failed"
+                record.unknown = record.unknown or reading.verdict == "unknown"
+            end.release()
+
+        if not end.large():
+            reading = end.read(path)
+            read(reading)
+            return reading
+        return await asyncio.shield(record.parse(functools.partial(end.read, path), read))
+
+    def _record(
+        self,
+        scope: Scope,
+        route: Route,
+        outcome: Outcome,
+        record: Record,
+        reading: Reading | None,
+        duration: float,
+        arrived: float,
+    ) -> None:
+        gated = route.kind is Kind.GATED
+        raw = model_label(record.name) if gated and record.name else "other"
+        status = None if outcome.resp is None else outcome.resp.status_code
+        verified = record.countable and not (record.failed or record.unknown or record.parses)
+        if verified and status is not None and 200 <= status < 300:
+            self.metrics.known.add(raw)
+        model = record.model = self.metrics.known.label(raw)
+        if not outcome.send_attempted:
+            return
+        kind = route.kind.value
+        self.metrics.observe("request_duration_seconds", duration, kind=kind, model=model)
+        if outcome.first_byte_at is not None:
+            first = outcome.first_byte_at - arrived
+            self.metrics.observe("time_to_first_byte_seconds", first, kind=kind, model=model)
+        if reading is None or (scope["method"], scope["raw_path"]) not in GATED_INFER:
+            return
+        if reading.unobserved:
+            self.metrics.inc("model_usage_unobserved_total", model=model)
+            return
+        counts = reading.counts
+        for direction, count in (("prompt", counts.prompt), ("completion", counts.completion)):
+            if count is not None:
+                self.metrics.inc("model_tokens_total", count, model=model, direction=direction)
+        if counts.load_ns is not None:
+            if counts.load_ns >= LOAD_NS:
+                self.metrics.inc("model_loads_total", model=model)
+                self.metrics.observe("model_load_seconds", counts.load_ns / 1e9, model=model)
+        elif counts.explicit_load and (outcome.listed is None or raw not in outcome.listed):
+            self.metrics.inc("model_loads_total", model=model)
+
     async def _finish_response(
-        self, send: Send, outcome: Outcome, lease: Lease | None, rid: str
+        self, receive: Receive, send: Send, outcome: Outcome, lease: Lease | None, rid: str
     ) -> None:
         """Step (c): the final body message of a clean response, an error reply, or nothing
         (an abort). The lease has already ended."""
@@ -938,7 +1110,10 @@ class Proxy:
             return  # nobody to answer
         if outcome.started:
             if outcome.upstream_done and outcome.error is None and not outcome.hold_exceeded:
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                assert outcome.resp is not None  # set before the headers were sent
+                whole = "content-length" in outcome.resp.headers
+                if not await _end_reached(receive, send, whole=whole):
+                    outcome.write_failed = True  # for the result alone: nothing failed to send
                 return
             # An abort: a record if the framing allows one, then return without the final
             # message, so uvicorn closes the connection and the client sees it cut short.
