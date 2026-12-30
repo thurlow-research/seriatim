@@ -54,6 +54,12 @@ def holds(app: Any) -> float:
     return float(row.rsplit(" ", 1)[1])
 
 
+def ended(app: Any, requests: int) -> None:
+    """Wait for every request to end. Its log line is written before it is counted, and a line
+    written after the test's body breaks the outcome line the flake guard reads."""
+    wait_for(lambda: sum(counts(app, "requests_total").values()) == requests)
+
+
 @pytest.mark.td("MN5")
 def test_the_error_codes_are_the_sidecars_rows_of_the_contract() -> None:
     by_sidecar: set[str] = set()
@@ -86,7 +92,8 @@ def test_an_acquired_and_a_busy_request(fake_ollama: FakeOllama, sidecar: Start)
     assert counts(sc.app, "admissions_total") == {"acquired": 1, "busy": 1}
     assert counts(sc.app, "errors_total") == {"GPU_BUSY": 1}
     assert counts(sc.app, "requests_total")["gated 4xx"] == 1
-    wait_for(lambda: counts(sc.app, "requests_total").get("gated 2xx"))
+    ended(sc.app, 2)
+    assert counts(sc.app, "requests_total")["gated 2xx"] == 1
     assert holds(sc.app) == 1
 
 
@@ -98,6 +105,7 @@ def test_the_refusals_and_a_rejection_after_the_slot(
     sc = sidecar(fake_ollama.url, num_ctx_limits=limits)  # a new gate is starting
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 503
+    ended(sc.app, 1)
     assert counts(sc.app, "admissions_total") == {"refused": 1}
     assert counts(sc.app, "errors_total") == {"NODE_STARTING": 1}
 
@@ -111,6 +119,7 @@ def test_the_refusals_and_a_rejection_after_the_slot(
         assert client.post(CHAT, content=b"not json").status_code == 400
         wait_for(lambda: counts(sc.app, "admissions_total").get("rejected"))
     assert counts(sc.app, "admissions_total") == {"refused": 1, "rejected": 1}
+    ended(sc.app, 2)
     assert counts(sc.app, "drains_total") == {}
     assert holds(sc.app) == 2
 
@@ -120,7 +129,7 @@ def test_a_failed_connect_is_acquired_and_counts_no_drain(sidecar: Start) -> Non
     sc = sidecar(f"http://127.0.0.1:{closed_port()}", gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 502
-    wait_for(lambda: counts(sc.app, "admissions_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "admissions_total") == {"acquired": 1}
     assert counts(sc.app, "drains_total") == {}
     assert counts(sc.app, "errors_total") == {"UPSTREAM_UNAVAILABLE": 1}
@@ -132,7 +141,7 @@ def test_a_clean_end_counts_no_drain(fake_ollama: FakeOllama, sidecar: Start) ->
     sc = sidecar(fake_ollama.url, gate=ready_gate()[0])
     with httpx.Client(base_url=sc.url) as client:
         client.post(CHAT, content=BODY)
-    wait_for(lambda: counts(sc.app, "admissions_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "drains_total") == {}
 
 
@@ -143,7 +152,7 @@ def test_a_broken_stream_drains_as_upstream_error(fake_ollama: FakeOllama, sidec
     with httpx.Client(base_url=sc.url) as client:
         with pytest.raises(httpx.HTTPError):
             client.post(CHAT, content=BODY)
-    wait_for(lambda: counts(sc.app, "drains_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "drains_total") == {"upstream_error": 1}
 
 
@@ -160,7 +169,7 @@ def test_a_client_that_leaves_drains_as_disconnect(fake_ollama: FakeOllama, side
     sock.close()
     wait_for(lambda: counts(sc.app, "drains_total"))
     assert counts(sc.app, "drains_total") == {"disconnect": 1}
-    wait_for(lambda: counts(sc.app, "requests_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "requests_total") == {"gated none": 1}
     hold.release_all()
 
@@ -174,7 +183,7 @@ def test_the_hold_limit_drains_as_deadline(fake_ollama: FakeOllama, sidecar: Sta
     with httpx.Client(base_url=sc.url) as client:
         assert client.post(CHAT, content=BODY).status_code == 504
     assert time.monotonic() - started >= 0.3
-    wait_for(lambda: counts(sc.app, "drains_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "drains_total") == {"deadline": 1}
     assert counts(sc.app, "errors_total") == {"LOCK_HOLD_EXCEEDED": 1}
     hold.release_all()
@@ -193,7 +202,7 @@ def test_an_in_stream_record_counts_and_ollamas_own_error_does_not(
         assert counts(sc.app, "errors_total") == {}
         with pytest.raises(httpx.HTTPError):
             client.post(CHAT, content=BODY)
-    wait_for(lambda: counts(sc.app, "errors_total"))
+    ended(sc.app, 2)
     assert counts(sc.app, "errors_total") == {"UPSTREAM_STREAM_BROKEN": 1}
 
 
@@ -210,7 +219,7 @@ def test_an_end_with_no_other_cause_drains_as_cancel(
     with httpx.Client(base_url=sc.url) as client:
         with contextlib.suppress(httpx.HTTPError):
             client.post(CHAT, content=BODY)
-    wait_for(lambda: counts(sc.app, "drains_total"))
+    ended(sc.app, 1)
     assert counts(sc.app, "drains_total") == {"cancel": 1}
 
 
