@@ -482,11 +482,15 @@ async def watch_disconnect(receive: Receive, outcome: Outcome, scope: anyio.Canc
             return
 
 
-async def _end_reached(receive: Receive, send: Send) -> bool:
-    """Send the message that ends a response of no declared length. False if the client had
-    left: `send()` then returns normally, having written nothing, so only `receive()` tells.
-    It is waiting from before the write, and a disconnect wakes it before `send()` returns; the
-    wake of a completed response comes after."""
+async def _end_reached(receive: Receive, send: Send, *, whole: bool) -> bool:
+    """Send a response's final message. False if the client left first: `send()` then returns
+    normally, having written nothing, so only `receive()` tells. A disconnect wakes it before
+    `send()` returns; the wake of a completed response comes after.
+
+    With no declared length the client needs this message, so `receive()` is waiting before
+    the write. A `whole` response was all handed over before it, and a client that has read it
+    may close at once: there `receive()` runs only if the write has to wait on a slow client.
+    A disconnect the event loop has not yet read is seen by neither."""
 
     async def left() -> None:
         while (await receive())["type"] != "http.disconnect":
@@ -494,7 +498,8 @@ async def _end_reached(receive: Receive, send: Send) -> bool:
 
     watcher = asyncio.ensure_future(left())
     try:
-        await asyncio.sleep(0)  # up to its wait; it ends here if the client has already gone
+        if not whole:
+            await asyncio.sleep(0)  # up to its wait; it ends here if the client has gone
         await send({"type": "http.response.body", "body": b"", "more_body": False})
         return not watcher.done()
     finally:
@@ -1106,9 +1111,8 @@ class Proxy:
         if outcome.started:
             if outcome.upstream_done and outcome.error is None and not outcome.hold_exceeded:
                 assert outcome.resp is not None  # set before the headers were sent
-                if "content-length" in outcome.resp.headers:  # whole before this message
-                    await send({"type": "http.response.body", "body": b"", "more_body": False})
-                elif not await _end_reached(receive, send):
+                whole = "content-length" in outcome.resp.headers
+                if not await _end_reached(receive, send, whole=whole):
                     outcome.write_failed = True  # for the result alone: nothing failed to send
                 return
             # An abort: a record if the framing allows one, then return without the final

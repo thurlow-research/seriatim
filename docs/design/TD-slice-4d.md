@@ -141,8 +141,9 @@ otherwise be `ok`, else not counted.
   the response ended, doesn't turn it into an excluded disconnect.
 - A client that left includes one whose response's end could not be written (the write
   failed or timed out), although Ollama's answer was complete. A server's write to a client
-  that has gone returns normally, so an answer of no declared length also listens for the
-  disconnect while its end is written.
+  that has gone returns normally, so the sidecar also listens for the disconnect while the end
+  is written: from before the write when the answer has no declared length, and otherwise only
+  while the write waits on a slow client. A disconnect not yet read at the write isn't seen.
 - `unknown`: otherwise `ok`, but the route needs a terminal record (§2.5) that couldn't be
   checked, the observer's budget (§2.5) dropped a line of the answer, a parse couldn't be started
   (the relay goes on and the line's budget is returned), or a parse was still running

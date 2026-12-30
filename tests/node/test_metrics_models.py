@@ -574,7 +574,9 @@ def chunked(body: bytes) -> Any:
 
 
 @pytest.mark.td("MN15")
-@pytest.mark.parametrize("moment", ["before-the-write", "during-the-write"])
+@pytest.mark.parametrize(
+    "moment", ["before-the-write", "during-the-write", "while-a-declared-end-waits"]
+)
 @pytest.mark.parametrize(
     ("body", "expected"), [(DONE, {}), (ERROR + DONE, {"gated failed": 1})], ids=["good", "failed"]
 )
@@ -589,6 +591,8 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
     send = RequestResponseCycle.send
     close = httpx.AsyncClient.aclose
     cycles: list[RequestResponseCycle] = []
+    leaving: list[asyncio.Task[None]] = []
+    declared = moment == "while-a-declared-end-waits"
     read = threading.Event()  # the client has every byte before the end
 
     async def leave() -> None:
@@ -605,6 +609,9 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
             end = message["type"] == "http.response.body" and not message.get("more_body")
             if end and moment == "during-the-write":
                 await leave()
+            if end and declared:  # the server's buffer is full: its send() waits
+                cycle.flow.pause_writing()
+                leaving.append(asyncio.ensure_future(leave()))
         await send(cycle, message)  # the server's own: silent once the client is gone
 
     async def closing(client: httpx.AsyncClient) -> None:
@@ -612,7 +619,7 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
             await leave()
         await close(client)
 
-    fake_ollama.script("POST", CHAT, chunked(body))
+    fake_ollama.script("POST", CHAT, answer(body) if declared else chunked(body))
     sc = start()
     monkeypatch.setattr(RequestResponseCycle, "send", watched)
     monkeypatch.setattr(httpx.AsyncClient, "aclose", closing)
@@ -621,7 +628,7 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
         b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
     )
     got = b""
-    while not got.endswith(body + b"\r\n"):
+    while not got.endswith(body if declared else body + b"\r\n"):
         got += sock.recv(4096)
     read.set()
     ended(sc.app, 1)
