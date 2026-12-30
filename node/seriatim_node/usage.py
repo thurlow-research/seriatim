@@ -130,8 +130,8 @@ class End:
 
     line: Line | None  # the final record
     dropped: bool  # the final record was dropped for its length
-    sentinel: bool  # `data: [DONE]` followed it
-    completed: bool  # the last event is `response.completed`, with its data line
+    sentinel: bool  # a whole `data: [DONE]` frame followed it
+    completed: bool  # the answer ends with a whole `response.completed` frame
     budget_dropped: bool
     event_stream: bool
 
@@ -145,7 +145,8 @@ class End:
         kind = terminal(path, self.event_stream)
         verdict: Verdict = "ok"
         if kind == "event":
-            if not self.completed:
+            # its data must parse, unless it was dropped for its length
+            if not self.completed or (doc is None and not self.dropped):
                 verdict = "failed"
         elif kind == "sentinel":
             if not self.sentinel:
@@ -157,10 +158,12 @@ class End:
                 doc.get("done") is True if kind == "done" else doc.get("status") == "success"
             ):
                 verdict = "failed"
+        # an answer without its terminal record counts nothing; a budget drop alone keeps them
+        counts = _counts(path, doc) if verdict == "ok" else Counts()
         if verdict == "ok" and self.budget_dropped:
             verdict = "unknown"
         unobserved = self.dropped and path != b"/api/embeddings"
-        return Reading(verdict, _counts(path, doc), unobserved)
+        return Reading(verdict, counts, unobserved)
 
     def release(self) -> None:
         """Give back the final line, once, after any `read` of it has ended."""
@@ -179,8 +182,11 @@ class Tail:
         self._event_stream = event_stream
         self._lines: list[Line | None] = []  # the last two; None is a dropped line
         self._pending: list[Line] = []
-        self._event = b""  # the last `event:` line
-        self._data_followed = False  # a `data:` line, kept or dropped, came after it
+        # The SSE frame being read, which a blank line ends
+        self._open = False  # it has a line
+        self._event = b""  # its `event:` line
+        self._data_lines = 0  # its `data:` lines after that, kept or dropped
+        self._closed = (b"", 0)  # the last ended frame's event line and data lines
         self._start_line()
 
     def _start_line(self) -> None:
@@ -197,8 +203,8 @@ class Tail:
         self._append(rest)
 
     def finish(self) -> None:
-        """The answer has ended, which completes an unterminated last line."""
-        self._end_line()
+        """The answer has ended, which completes an unterminated last line but not its frame."""
+        self._end_line(newline=False)
 
     def _append(self, piece: bytes) -> None:
         if len(self._head) < 5:
@@ -223,18 +229,26 @@ class Tail:
         self._partial = bytearray()
         self._dropped = True
 
-    def _end_line(self) -> None:
+    def _end_frame(self) -> None:
+        if self._open:
+            self._closed = (self._event, self._data_lines)
+        self._open, self._event, self._data_lines = False, b"", 0
+
+    def _end_line(self, *, newline: bool = True) -> None:
         line: Line | None = None
         if not self._dropped:
             data = bytes(self._partial).rstrip(b"\r")
             if not data:  # an empty line is not one of the last two
                 self._budget.give(self._charged)
                 self._start_line()
+                if newline:
+                    self._end_frame()
                 return
             line = Line(data, self._event_stream, self._budget, self._charged)
             self._check(line)
-        if self._event_stream and self._head == b"data:":
-            self._data_followed = True
+        self._open = True
+        if self._head == b"data:":
+            self._data_lines += 1
         self._lines.append(line)
         if len(self._lines) > 2:
             old = self._lines.pop(0)
@@ -245,7 +259,7 @@ class Tail:
     def _check(self, line: Line) -> None:
         if self._event_stream and line.data.startswith(b"event:"):
             self._event = line.data
-            self._data_followed = False
+            self._data_lines = 0
             if line.data == b"event: response.failed":
                 self.failed = True
         if self.failed or b'"error"' not in line.data:
@@ -262,25 +276,23 @@ class Tail:
         pending, self._pending = self._pending, []
         return pending
 
-    def _final(self) -> tuple[list[Line | None], bool]:
-        """The kept lines up to the final record, and whether `data: [DONE]` followed it."""
-        last = self._lines[-1] if self._lines else None
-        if self._event_stream and last is not None and last.data == b"data: [DONE]":
-            return self._lines[:-1], True
-        return self._lines, False
-
     def end(self) -> End:
         """The answer's end, after `finish`. It holds the final line for itself, so a parse in
         a worker thread is unaffected by `close`. The caller `release`s it."""
-        lines, sentinel = self._final()
+        lines = self._lines
+        last = lines[-1] if lines else None
+        done = self._event_stream and last is not None and last.data == b"data: [DONE]"
+        if done:
+            lines = lines[:-1]  # the final record is the line before it
+        frame = None if self._open else self._closed  # an unfinished frame was never sent
         final = lines[-1] if lines else None
         if final is not None:
             final.hold()
         return End(
             final,
             dropped=bool(lines) and final is None,
-            sentinel=sentinel,
-            completed=self._event == b"event: response.completed" and self._data_followed,
+            sentinel=done and frame == (b"", 1),
+            completed=frame == (b"event: response.completed", 1),
             budget_dropped=self.budget_dropped,
             event_stream=self._event_stream,
         )

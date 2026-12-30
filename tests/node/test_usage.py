@@ -102,10 +102,42 @@ def test_v1_usage_is_read_from_a_whole_answer_and_from_the_line_before_done() ->
         (RESPONSES, b"data: {}\n\nevent: response.completed\n\n", True, "failed"),
         (RESPONSES, b"event: response.created\ndata: {}\n\n", True, "failed"),
         (RESPONSES, b'{"status":"completed"}', False, "ok"),
+        # a terminal event counts only as a whole frame, ended by a blank line
+        (RESPONSES, b"event: response.completed\r\ndata: {}\r\n\r\n", True, "ok"),
+        (RESPONSES, b"event: response.completed\n\ndata: {}\n\n", True, "failed"),
+        (RESPONSES, b"event: response.completed\ndata: {\n\n", True, "failed"),
+        (RESPONSES, b"event: response.completed\ndata: {}\n", True, "failed"),
+        (RESPONSES, b"event: response.completed\ndata: {}\ndata: {}\n\n", True, "failed"),
+        (V1, b"data: [DONE]\n", True, "failed"),
+        (V1, b"data: [DONE]", True, "failed"),
+        (V1, b"data: {}\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b"data: [DONE]\n\n\n", True, "ok"),
     ],
 )
 def test_each_routes_terminal_record(path: bytes, body: bytes, stream: bool, verdict: str) -> None:
     assert fed(body, event_stream=stream).end().read(path).verdict == verdict
+
+
+@pytest.mark.td("MN7")
+@pytest.mark.parametrize(
+    ("path", "body", "stream"),
+    [
+        (V1, b'data: {"usage":{"prompt_tokens":5}}\n\n', True),
+        (CHAT, b'{"done":false,"eval_count":5}\n', False),
+    ],
+)
+def test_an_answer_without_its_terminal_record_counts_nothing(
+    path: bytes, body: bytes, stream: bool
+) -> None:
+    reading = fed(body, event_stream=stream).end().read(path)
+    assert (reading.verdict, reading.counts) == ("failed", Counts())
+
+
+@pytest.mark.td("MN7", "MN15")
+def test_a_budget_drop_before_the_terminal_record_keeps_its_counts() -> None:
+    tail = fed(long_record(SMALL_LINE + 1) + b"\n" + DONE, budget=Budget(0))
+    reading = tail.end().read(CHAT)
+    assert (reading.verdict, reading.counts.completion) == ("unknown", 5)
 
 
 @pytest.mark.td("MN15")
@@ -185,7 +217,7 @@ def test_a_dropped_data_line_still_follows_its_event_and_a_dropped_one_is_not_do
     completed = b"event: response.completed\n" + long + b"\n\n"
     assert fed(completed, event_stream=True).end().read(RESPONSES).verdict == "ok"
     assert fed(long, event_stream=True).end().read(V1).verdict == "unknown"
-    over_budget = b"event: response.completed\ndata: " + b"x" * SMALL_LINE
+    over_budget = b"event: response.completed\ndata: " + b"x" * SMALL_LINE + b"\n\n"
     assert fed(over_budget, event_stream=True, budget=Budget(0)).end().read(RESPONSES).verdict == (
         "unknown"
     )

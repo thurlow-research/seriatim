@@ -314,11 +314,18 @@ is answered in full, these routes also need their terminal record, or the reques
 | `/v1/chat/completions`, `/v1/completions`, event stream only | be `data: [DONE]` |
 | `/v1/responses`, event stream only | follow the line `event: response.completed` |
 
-For `/v1/responses` the check reads the last `event:` line, which the `Tail` keeps even when
-the data line after it was dropped for its length (that event's data repeats the whole answer),
-so the 4 MiB cap doesn't matter here (a budget drop still gives `unknown`). A `data:` line, kept
-or dropped, must follow that event line. Pinned Ollama writes each event as one `event:` line and
-one `data:` line, and no `[DONE]`.
+In an event stream, both terminal records count only as a whole frame: a blank line must end it,
+with nothing after it but blank lines, and it holds one `data:` line. The end of the response
+does not end a frame, since a client never receives an unfinished one. For `/v1/responses` the
+`event:` line and the `data:` line after it are in that same frame, and the data parses as a JSON
+object. A data line dropped for its length (that event's data repeats the whole answer) still
+counts and isn't parsed, so the 4 MiB cap doesn't matter here (a budget drop still gives
+`unknown`). Pinned Ollama writes each event as one `event:` line, one `data:` line and a blank
+line, and no `[DONE]`.
+
+Token and load counts are read only when the required terminal record is there. An answer
+without it counts nothing; one that is `unknown` only because an earlier line was dropped for
+the budget keeps them.
 
 An unparsable final record fails the check. Apart from `/v1/responses`, a final record over the cap can't be checked, and
 neither can a response with no `Tail` (a content coding or another content type): such a
