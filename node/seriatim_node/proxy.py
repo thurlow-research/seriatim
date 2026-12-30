@@ -38,6 +38,7 @@ import httpx
 from seriatim_node.app import ErrorCode, ErrorFactory, RequestLog, client_of, new_client
 from seriatim_node.config import Settings
 from seriatim_node.gate import BLOB_RE, GATED_INFER, Busy, Gate, Kind, Lease, Route, Starting
+from seriatim_node.metrics import Registry, node_registry
 from seriatim_node.num_ctx import (
     Ambiguous,
     BadBody,
@@ -406,6 +407,7 @@ class Outcome:
     """What happened to one request. The `finally` decides on these flags alone (§3.3)."""
 
     sent_upstream: bool = False
+    send_attempted: bool = False  # a connection to Ollama was tried (TD-slice-4d §2.3)
     started: bool = False
     upstream_done: bool = False
     disconnected: bool = False
@@ -483,6 +485,15 @@ async def _uninterrupted(work: Coroutine[Any, Any, None]) -> None:
         raise asyncio.CancelledError
 
 
+# A refusal before a slot, as `admissions_total` counts it (TD-slice-4d §2.3).
+_REFUSED_ADMISSIONS = {
+    "busy": "busy",
+    "offline": "refused",
+    "exposure": "refused",
+    "starting": "refused",
+}
+
+
 # --- the proxy (TD §3.3) --------------------------------------------------------------------
 
 
@@ -499,7 +510,10 @@ class Proxy:
         limits: Limits | None = None,
         exposure: ExposureMonitor | None = None,
         admin: AdminSwitch | None = None,
+        metrics: Registry | None = None,
     ) -> None:
+        # The app passes its own; a proxy a test builds alone counts into one of its own.
+        self.metrics = metrics if metrics is not None else node_registry("")
         self.settings = settings
         self.gate = gate
         self.client = client  # shared by ungated routes
@@ -549,6 +563,9 @@ class Proxy:
         """A refusal before any slot is held (413 before admission, 429, 503): the reply, then
         its one line, written whatever the write does (L2), with the bytes `send()` took. A
         failed write is noted on that line, as at the end of an exchange (S1-10)."""
+        admission = _REFUSED_ADMISSIONS.get(result)  # the 413 comes before admission
+        if admission is not None and where["kind"] == Kind.GATED.value:
+            self.metrics.inc("admissions_total", result=admission)
         status, headers, body = self.errors.response(
             code, message, gate_value="ungated", request_id=where["request_id"], **kw
         )
@@ -716,8 +733,11 @@ class Proxy:
             else:
                 lease.finish(clean=False)
                 slot_end = "draining"
+                self.metrics.inc("drains_total", cause=_drain_cause(outcome))
             assert outcome.admitted_at is not None  # set when the lease was taken
             hold_ms = _ms(time.perf_counter() - outcome.admitted_at)  # until the lease ended
+            self.metrics.observe("hold_seconds", hold_ms / 1000)
+            self.metrics.inc("admissions_total", result=_admission(outcome))
         # (c) only now talk to the client; a failure here never matters to the slot
         write_failed: str | None = None
         with anyio.move_on_after(self.settings.close_timeout_s) as finishing:
@@ -831,10 +851,13 @@ class Proxy:
             req = client.build_request(scope["method"], url, headers=headers, content=content)
             prune_httpx_defaults(req, headers)
             outcome.sent_upstream = True
+            outcome.send_attempted = True
             try:
                 resp = await client.send(req, stream=True)
-            except _NOT_SENT:
+            except _NOT_SENT as exc:
                 outcome.sent_upstream = False
+                if isinstance(exc, httpx.PoolTimeout):  # nothing was tried
+                    outcome.send_attempted = False
                 raise
             outcome.resp = resp
             # Ollama may answer before it has read the whole upload. Nothing reads `receive()`
@@ -926,6 +949,7 @@ class Proxy:
             framing = record_framing(outcome.resp.headers, outcome.tail)
             if framing is not None:
                 record = stream_error_record(framing, failure[0].value, failure[1])
+                self.metrics.inc("errors_total", error_code=failure[0].value)
                 await send({"type": "http.response.body", "body": record, "more_body": True})
             return
         if isinstance(outcome.error, UploadInterrupted) and outcome.error.gone:
@@ -964,6 +988,25 @@ def _error_reply(outcome: Outcome) -> tuple[ErrorCode, str, dict[str, Any]] | No
     if err is not None:
         return ErrorCode.INTERNAL, "internal error", {}
     return None
+
+
+def _admission(outcome: Outcome) -> str:
+    """How a request that took a slot counts in `admissions_total` (TD-slice-4d §2.3)."""
+    err = outcome.error
+    if isinstance(err, BodyRefused) and err.code is ErrorCode.NUM_CTX_EXCEEDS_LIMIT:
+        return "refused"
+    return "acquired" if outcome.send_attempted else "rejected"
+
+
+def _drain_cause(outcome: Outcome) -> str:
+    """Why a lease ended other than clean, for `drains_total` (TD-slice-4d §2.3)."""
+    if outcome.disconnected:
+        return "disconnect"
+    if outcome.hold_exceeded:
+        return "deadline"
+    if isinstance(outcome.error, httpx.TransportError):
+        return "upstream_error"
+    return "cancel"
 
 
 def _log_outcome(outcome: Outcome) -> tuple[str, str]:
