@@ -314,7 +314,8 @@ def test_a_run_the_host_failed_is_repeated(tmp_path: Path) -> None:
 def test_a_run_the_host_fails_four_times_leaves_the_mutant_incomplete(
     tmp_path: Path, check: str
 ) -> None:
-    run = Sandbox(**{check: [seen(-1, infra=True)]})
+    answers: dict[str, Any] = {check: [seen(-1, infra=True)]}
+    run = Sandbox(**answers)
     found = verdict(tmp_path, run)
     assert (found.kind, found.check, run.calls.count(check)) == ("incomplete", check, 4)
 
