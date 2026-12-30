@@ -259,12 +259,12 @@ The relay stays byte for byte (REQ-7). With metrics unset, none of this section 
 type, a `Tail` is fed a copy of each chunk as it arrives from Ollama, before it is sent on.
 The error and completion checks below read it on all of them (a pull or a create reports a
 failure this way); token and load counts are read on gated inference routes only. It keeps
-only the last two non-empty lines, each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
+only the last two non-empty lines (in an event stream, the last two `data:` lines), each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
 one line and a stream as one record per line, so this holds the final record unless that line
 is longer than the cap. A longer line is dropped, and the `Tail` remembers it, so an earlier
 line is never read as the final record.
 
-When the response ends in full, `usage.counts` parses the final record with `json.loads`, in place up to 64 KiB and in a worker
+When the response ends in full, `Tail.end` takes the final record, whose `read` parses it with `json.loads`, in place up to 64 KiB and in a worker
 thread above that (so only a budgeted line is ever queued, below), and reads **only its own keys**:
 
 - native: `prompt_eval_count`, `eval_count`, `load_duration` and `done_reason`, at the top
@@ -314,11 +314,24 @@ is answered in full, these routes also need their terminal record, or the reques
 | `/v1/chat/completions`, `/v1/completions`, event stream only | be `data: [DONE]` |
 | `/v1/responses`, event stream only | follow the line `event: response.completed` |
 
-For `/v1/responses` the check reads the last `event:` line, which the `Tail` keeps even when
-the data line after it was dropped for its length (that event's data repeats the whole answer),
-so the 4 MiB cap doesn't matter here (a budget drop still gives `unknown`). A `data:` line, kept
-or dropped, must follow that event line. Pinned Ollama writes each event as one `event:` line and
-one `data:` line, and no `[DONE]`.
+In an event stream, both terminal records count only as a whole frame: a blank line must end it,
+with nothing after it but blank lines, and it holds one `data:` line. The end of the response
+does not end a frame, since a client never receives an unfinished one. For `/v1/responses` the
+`event:` line and the `data:` line after it are in that same frame, and the data parses as a JSON
+object. A data line dropped for its length (that event's data repeats the whole answer) still
+counts and isn't parsed, so the 4 MiB cap doesn't matter here (a budget drop still gives
+`unknown`). Pinned Ollama writes each event as one `event:` line, one `data:` line and a blank
+line, and no `[DONE]`.
+
+In an event stream the `Tail` ends a line at CR, LF or CR LF, as a client does, even when a
+chunk boundary falls inside a CR LF. A stream without a complete sentinel is `failed`, whatever
+was dropped, since a dropped line is too long to be one. The `data:` record before the
+sentinel, when there is one, must parse as a JSON object, or the request is `failed`; if it was
+dropped, the request is `unknown`. The sentinel alone is a complete answer.
+
+Token and load counts are read only when the required terminal record is there. An answer
+without it counts nothing; one that is `unknown` only because an earlier line was dropped for
+the budget keeps them.
 
 An unparsable final record fails the check. Apart from `/v1/responses`, a final record over the cap can't be checked, and
 neither can a response with no `Tail` (a content coding or another content type): such a
@@ -470,7 +483,8 @@ byte by model, slots held, capacity, and models resident and loaded.
 | S4d-1 | `metrics.py` (registry, renderer, writer), the setting | MX2, MX4–MX6, MX9, MN1, MN11, MN12 |
 | S4d-2 | requests, errors, admissions, drains, holds | MN2–MN5 |
 | S4d-3a | state gauges, Ollama and capacity reads, the `model` label and the residency families | MX7; MN6, MN10 and MN14 in part |
-| S4d-3b | `usage.py`, latency, results, the known set and the per-model families | MX3, MX8, MN6–MN10, MN14, MN15 |
+| S4d-3b | `usage.py`, not yet wired: the last lines, the counts, the terminal record, the in-stream error and the budget | MN7, MN8 and MN15 in part |
+| S4d-3c | the wiring: latency, results, the known set and the per-model families | MX3, MX8, MN6–MN10, MN14, MN15 |
 | S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1, MN13 |
 
 S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a deployment
@@ -479,6 +493,9 @@ check alone only tightens one and would not need it.
 
 Before S4d closes, each node's exporter is checked to have its textfile collector on and to be
 scraped. That is a release checklist item for the migration (#195).
+
+Decided while building S4d-3b: `/api/embeddings` carries no counts, so a final line of its own
+dropped for length is not counted in `model_usage_unobserved_total`.
 
 ## 8. Questions for the maintainer
 
