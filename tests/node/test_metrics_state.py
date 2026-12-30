@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -92,6 +93,38 @@ def test_a_null_capacity_figure_and_a_failed_ps_are_left_out(
     assert got["ollama_reachable"] == "1"
     assert "capacity_usable_bytes" not in got
     assert not [series for series in got if series.startswith("model_resident")]
+
+
+def test_a_refresh_that_raises_drops_the_last_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def answers(*_: object) -> Any:
+        return (httpx.Response(200, content=b'{"version":"0.21.0"}'), None), (
+            httpx.Response(200, content=b'{"models":[{"name":"llama3"}]}'),
+            None,
+        )
+
+    async def raises(*_: object) -> Any:
+        raise RuntimeError("adapter")
+
+    nothing: Any = None
+    idle: Any = SimpleNamespace(
+        slots=lambda: [], starting=lambda: False, offline=False, current=lambda: "local_only",
+        last=lambda: None,
+    )  # fmt: skip
+    sources = metrics.Sources(idle, idle, idle, idle, nothing, 1.0, nothing)
+
+    def got() -> dict[str, str]:
+        return rows(metrics.node_registry("v").render(sources.gauges()).decode())
+
+    monkeypatch.setattr(metrics.st, "read_ollama", answers)
+    anyio.run(sources.read_ollama)
+    assert got()["ollama_reachable"] == "1"
+    assert got()['model_resident{model="llama3:latest"}'] == "1"
+
+    monkeypatch.setattr(metrics.st, "read_ollama", raises)
+    with pytest.raises(RuntimeError):
+        anyio.run(sources.read_ollama)
+    assert got()["ollama_reachable"] == "0"
+    assert not [series for series in got() if series.startswith("model_resident")]
 
 
 def test_the_devices_figures() -> None:

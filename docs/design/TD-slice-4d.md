@@ -201,7 +201,8 @@ Ollama series can then be up to one read older. Before the first read ends there
 connections: on the status client a metrics read could hold both, and a status request would
 report Ollama unreachable. No `before_ps` is passed, so a metrics read never touches the
 hand-over light. `ollama_reachable` comes from the version read. A failed or unreadable
-`/api/ps` leaves every residency series out. `loaded_models` checks only that each
+`/api/ps` leaves every residency series out. A refresh that raises replaces the last sample with
+a failed one: `ollama_reachable` is 0 and there are no residency series. `loaded_models` checks only that each
 entry is an object, so an entry without a non-empty string `name` gets no series (it is counted in
 `model_residents_unlabelled`), and a size or
 context length that isn't a non-negative integer (a boolean is not one) is left out.

@@ -366,7 +366,13 @@ class Sources:
 
     async def read_ollama(self) -> None:
         # No `before_ps`: a metrics read never touches the hand-over light.
-        self._ollama = await st.read_ollama(self.client, self._timeout_s)
+        try:
+            self._ollama = await st.read_ollama(self.client, self._timeout_s)
+        except Exception:
+            # The last sample is no longer known to be true: report unreachable (#608 F1).
+            failed: st.Read = (None, st.OLLAMA_UNREACHABLE)
+            self._ollama = (failed, failed)
+            raise
 
     async def read_capacity(self) -> None:
         await self._capacity.get()
