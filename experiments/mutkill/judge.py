@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import tokenize
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -42,6 +43,10 @@ SKIPPED_SYS = ("platform", "version_info")
 Run = Callable[..., sandbox.Seen]
 
 
+class PinError(RuntimeError):
+    """The sandbox's mypy is not the one the recorded commit's ``uv.lock`` pins."""
+
+
 @dataclass(frozen=True)
 class Verdict:
     """``kind`` is ``kill``, ``no_kill`` or ``incomplete``.
@@ -67,6 +72,21 @@ def archive(root: Path, commit: str, into: Path) -> None:
 
 def module_path(module: str) -> str:
     return f"node/seriatim_node/{module}.py"
+
+
+def pinned_mypy(tree: Path) -> str:
+    """The mypy version ``tree``'s lockfile pins."""
+    lock = tomllib.loads((tree / "uv.lock").read_text(encoding="utf-8"))
+    found = [str(p["version"]) for p in lock["package"] if p["name"] == "mypy"]
+    if len(found) != 1:
+        raise PinError(f"uv.lock pins mypy {len(found)} times, not once")
+    return found[0]
+
+
+def normalised(test_source: str) -> str:
+    """The text that is screened, written and run: no byte order mark, and every line ending a
+    newline, so that the encoding check splits lines where Python does."""
+    return test_source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def waivers(test_source: str) -> list[int]:
@@ -139,9 +159,11 @@ def judge(
     """The verdict on ``test_source`` against ``mutant`` of ``commit``.
 
     ``seconds`` is the time limit of one test run.  ``run`` is ``sandbox.run`` with its cgroups
-    bound.  A sandbox that cannot be built raises ``sandbox.SandboxError``.
+    bound.  A sandbox that cannot be built raises ``sandbox.SandboxError``, and one whose mypy is
+    not the pinned one raises ``PinError``.
     """
     module = sample.module_of(mutant.name)
+    test_source = normalised(test_source)
     # The sandbox shows where its mounts come from, so the two trees' places must look alike.
     with (
         tempfile.TemporaryDirectory() as first,
@@ -152,7 +174,7 @@ def judge(
         archive(root, commit, original)
         source = (original / module_path(module)).read_text(encoding="utf-8")
         try:
-            if _encoding(test_source) not in ("utf-8", "utf-8-sig"):
+            if _encoding(test_source) != "utf-8":
                 return Verdict("no_kill", "screen", "the file is not declared as UTF-8")
             found = screen.screen(
                 test_source,
@@ -174,12 +196,21 @@ def judge(
         when = (original / module_path(module)).stat().st_mtime
         for tree, code in ((original, source), (mutated, sample.mutate(source, mutant))):
             (tree / module_path(module)).write_text(code, encoding="utf-8")
-            (tree / TEST_FILE).write_text(test_source, encoding="utf-8")
+            (tree / TEST_FILE).write_text(test_source, encoding="utf-8", newline="\n")
             _level(tree, when)
         for name in RECORDER:
             shutil.copy(Path(__file__).resolve().parent / name, harness / name)
         shown = sandbox.interpreter_mounts() if mounts is None else list(mounts)
         start = partial(_start, run, shown, harness, module)
+
+        # Asked inside the sandbox: the launcher may see packages that the sandbox does not.
+        pin = pinned_mypy(original)
+        version = start(original, [sys.executable, "-m", "mypy", "--version"], seconds=MYPY_SECONDS)
+        if version is None:
+            return Verdict("incomplete", "mypy")
+        said = version.output.decode("utf-8", "replace")
+        if version.exit_status != 0 or said.split()[:2] != ["mypy", pin]:
+            raise PinError(f"the recorded commit pins mypy {pin}, and the sandbox says: {said!r}")
 
         typed = start(original, _mypy_command(), seconds=MYPY_SECONDS)
         if typed is None:

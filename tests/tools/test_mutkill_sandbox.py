@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -419,6 +420,7 @@ def test_a_generated_file_is_judged_in_the_real_sandbox(
         "node/seriatim_node/host.py": source,
         "tests/node/conftest.py": "",
         "pyproject.toml": "[tool.mypy]\nstrict = true\n\n[tool.pytest.ini_options]\n",
+        "uv.lock": f'[[package]]\nname = "mypy"\nversion = "{version("mypy")}"\n',
     }
     for name, text in files.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)

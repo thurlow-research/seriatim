@@ -227,7 +227,9 @@ def mutate(source: str, mutant: Mutant) -> str:
     block = function_block(source, mutant.name, tool._lines)
     text = list(block.text)
     for start, old, new in reversed(hunks(mutant.diff, tool)):
-        if start < 1 or text[start - 1 : start - 1 + len(old)] != old:
+        # An empty old side slices equal at any offset, so its position is bounded too.
+        inside = 0 < start <= len(block.text) + 1
+        if not inside or text[start - 1 : start - 1 + len(old)] != old:
             raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
         text[start - 1 : start - 1 + len(old)] = new
     verbatim = _string_lines("\n".join(text))

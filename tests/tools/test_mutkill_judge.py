@@ -38,6 +38,7 @@ NAME = "seriatim_node.host.x_add__mutmut_1"
 DIFF = "--- a\n+++ b\n@@ -2 +2 @@\n-    return a + 1\n+    return a - 1\n"
 MUTANT = judge.sample.Mutant(NAME, DIFF)
 TEST = "from seriatim_node import host\n\n\ndef test_add() -> None:\n    assert host.add(1) == 2\n"
+PIN = "2.5.0"
 
 
 def repository(path: Path, source: str = SOURCE) -> str:
@@ -47,6 +48,7 @@ def repository(path: Path, source: str = SOURCE) -> str:
         "node/seriatim_node/host.py": source,
         "tests/node/conftest.py": "",
         "pyproject.toml": "[tool.mypy]\nstrict = true\n\n[tool.pytest.ini_options]\n",
+        "uv.lock": f'[[package]]\nname = "mypy"\nversion = "{PIN}"\n',
     }
     for name, text in files.items():
         (path / name).parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +97,10 @@ def seen(status: int = 0, messages: bytes = b"", output: bytes = b"", **flags: b
 class Sandbox:
     """Answers for ``sandbox.run``: the original tree passes and the mutant fails, unless told."""
 
-    def __init__(self, mypy: Any = None, original: Any = None, mutant: Any = None) -> None:
+    def __init__(
+        self, mypy: Any = None, original: Any = None, mutant: Any = None, version: str = PIN
+    ) -> None:
+        self.version = version
         self.answers = {
             "mypy": mypy or [seen()],
             "original": original or [seen(0, sent("passed"))],
@@ -105,6 +110,8 @@ class Sandbox:
         self.trees: dict[str, tuple[str, str]] = {}
 
     def __call__(self, command: list[str], *, mounts: Any, env: Any, limits: Any) -> Any:
+        if "--version" in command:
+            return seen(output=f"mypy {self.version} (compiled: yes)\n".encode())
         tree = next(source for source, target in mounts if target == judge.TREE)
         module = (tree / "node/seriatim_node/host.py").read_text(encoding="utf-8")
         kind = "mypy" if "mypy" in command else "original" if module == SOURCE else "mutant"
@@ -173,6 +180,53 @@ def test_a_file_in_another_encoding_is_never_run(tmp_path: Path) -> None:
     assert (found.kind, found.check, run.calls) == ("no_kill", "screen", [])
 
 
+def test_another_mypy_than_the_pinned_one_judges_nothing(tmp_path: Path) -> None:
+    run = Sandbox(version="2.4.1")
+    with pytest.raises(judge.PinError, match=r"pins mypy 2\.5\.0.*2\.4\.1"):
+        verdict(tmp_path, run)
+    assert run.calls == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        TEST.replace("\n", "\r\n"),
+        TEST.replace("\n", "\r"),
+        "\ufeff" + TEST,
+    ],
+    ids=["crlf", "cr", "bom"],
+)
+def test_the_screened_text_is_the_text_that_runs(tmp_path: Path, raw: str) -> None:
+    written: set[bytes] = set()
+    fake = Sandbox()
+
+    def run(command: list[str], *, mounts: Any, env: Any, limits: Any) -> Any:
+        tree = next(source for source, target in mounts if target == judge.TREE)
+        written.add((tree / judge.TEST_FILE).read_bytes())
+        return fake(command, mounts=mounts, env=env, limits=limits)
+
+    assert verdict(tmp_path, run, raw).kind == "kill"
+    assert written == {TEST.encode()}
+
+
+def test_a_coding_cookie_after_a_carriage_return_is_seen(tmp_path: Path) -> None:
+    run = Sandbox()
+    found = verdict(tmp_path, run, "#\r# coding: raw_unicode_escape\r" + TEST)
+    assert (found.kind, found.check, run.calls) == ("no_kill", "screen", [])
+
+
+@pytest.mark.parametrize(("after", "fits"), [(2, True), (3, False)], ids=["at end", "past end"])
+def test_an_insertion_must_sit_in_its_function(after: int, fits: bool) -> None:
+    # An empty old side names the line the new lines follow; SOURCE's function has two lines.
+    diff = f"--- a\n+++ b\n@@ -{after},0 +{after + 1} @@\n+    pass\n"
+    added = judge.sample.Mutant(NAME, diff)
+    if fits:
+        assert judge.sample.mutate(SOURCE, added).rstrip() == SOURCE + "    pass"
+    else:
+        with pytest.raises(ValueError, match="does not fit"):  # quality-ok: which refusal #335
+            judge.sample.mutate(SOURCE, added)
+
+
 def test_the_two_trees_show_neither_which_is_which(tmp_path: Path) -> None:
     looks: dict[str, tuple[str, set[float]]] = {}
 
@@ -182,6 +236,8 @@ def test_the_two_trees_show_neither_which_is_which(tmp_path: Path) -> None:
         kind = "original" if module.read_text(encoding="utf-8") == SOURCE else "mutant"
         times = {p.stat().st_mtime for p in (tree, module, tree / "pyproject.toml")}
         looks[kind] = (tree.name, times | {(tree / judge.TEST_FILE).stat().st_mtime})
+        if "--version" in command:
+            return seen(output=f"mypy {PIN}\n".encode())
         if "mypy" in command:
             return seen()
         failed = kind == "mutant"
