@@ -352,3 +352,16 @@ def test_a_change_just_before_the_import_ends_is_seen() -> None:
     watcher.loading = compile("", "under_test.py", "exec")
     watcher._snapshot()
     assert list(watcher.rebound) == ["LIMIT"]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "runpy.run_path(os.environ['MUTKILL_MODULE'])",
+        "exec(compile(open(os.environ['MUTKILL_MODULE']).read(), 'elsewhere', 'exec'), {})",
+    ],
+    ids=["by path", "under another name"],
+)
+def test_a_run_of_the_file_before_its_import_does_not_pass(tmp_path: Path, first: str) -> None:
+    source = f"import os, runpy\n\ndef test_a():\n    {first}\n    import under_test\n"
+    assert run(tmp_path, source) == ("unobserved", set())

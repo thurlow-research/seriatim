@@ -81,6 +81,7 @@ class Watcher:
         self.broken = False
         self.loading: types.CodeType | None = None
         self.seen = False  # the module's body has started
+        self.earlier: set[types.CodeType] = set()  # module bodies run before it
         self.namespace: dict[str, Any] = {}
         self.names: tuple[str, ...] = ()
         self.values: list[Any] = []
@@ -233,7 +234,11 @@ class Watcher:
                 self.rebound[RELOAD] = None
             return
         if not (is_file and _importing(namespace)):
+            self.earlier.add(code)
+            self.broken = self.broken or is_file  # the file ran unwatched, before any import
             return
+        # The same body run before the import, compiled under another name.
+        self.broken = self.broken or code in self.earlier
         self.seen = True
         with open(self.path, "rb") as source:
             tree = ast.parse(source.read())
