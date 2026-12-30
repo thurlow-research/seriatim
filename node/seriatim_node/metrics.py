@@ -63,6 +63,8 @@ STATUSES = ("1xx", "2xx", "3xx", "4xx", "5xx", "none")
 ADMISSIONS = ("acquired", "busy", "rejected", "refused")
 DRAINS = ("disconnect", "deadline", "upstream_error", "cancel")
 HOLD_BUCKETS = (1, 5, 15, 60, 300, 900, 3600)  # seconds (REQ-67)
+LATENCY_BUCKETS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 900, 3600)  # and loads
+RESULTS = ("ok", "failed", "unknown")
 LABEL_LIMIT = 256  # a `model` label's characters, and the models that get residency series
 # Ollama's `/api/ps` sizes are Go int64s; a longer integer could not be rendered.
 FIGURE_LIMIT = 1 << 63
@@ -121,6 +123,21 @@ def _line(name: str, labels: Iterable[tuple[str, str]], value: float) -> str:
     return f"{name}{{{pairs}}} {_number(value)}" if pairs else f"{name} {_number(value)}"
 
 
+class Known:
+    """The `model` labels counters and histograms may use: at most 256, each learnt from
+    Ollama, never from a client's word alone (TD-slice-4d §2.4)."""
+
+    def __init__(self) -> None:
+        self._labels: set[str] = set()
+
+    def add(self, label: str) -> None:
+        if label != "other" and len(self._labels) < LABEL_LIMIT:
+            self._labels.add(label)
+
+    def label(self, label: str) -> str:
+        return label if label in self._labels else "other"
+
+
 class Registry:
     """The counters and histograms. Every method is synchronous and never awaits, and it is
     used on the event loop only, so it needs no lock. An update of an undeclared family, label
@@ -131,6 +148,7 @@ class Registry:
     def __init__(self, node_version: str) -> None:
         self._version = node_version
         self._families: dict[str, _Family] = {}
+        self.known = Known()
 
     def _declare(self, name: str, family: _Family) -> None:
         if name in self._families:
@@ -231,6 +249,36 @@ def node_registry(node_version: str) -> Registry:
     ):
         registry.counter(name, help, tuple(labels), labels)
     registry.histogram("hold_seconds", "How long a slot was held.", HOLD_BUCKETS)
+    registry.counter(
+        "request_results_total",
+        "How requests ended.",
+        ("kind", "result"),
+        {"kind": ("gated", "ungated"), "result": RESULTS},
+    )
+    registry.counter(
+        "model_requests_total",
+        "Gated requests by model.",
+        ("model", "status"),
+        {"status": STATUSES},
+    )
+    registry.counter(
+        "model_tokens_total",
+        "Tokens Ollama counted.",
+        ("model", "direction"),
+        {"direction": ("prompt", "completion")},
+    )
+    registry.counter("model_loads_total", "Model loads.", ("model",))
+    registry.counter(
+        "model_usage_unobserved_total", "Answers whose counts were not read.", ("model",)
+    )
+    for name, help in (
+        ("request_duration_seconds", "From arrival to the answer's end."),
+        ("time_to_first_byte_seconds", "From arrival to the first byte relayed."),
+    ):
+        registry.histogram(name, help, LATENCY_BUCKETS, ("kind", "model"))
+    registry.histogram(
+        "model_load_seconds", "How long a model took to load.", LATENCY_BUCKETS, ("model",)
+    )
     return registry
 
 
@@ -346,7 +394,9 @@ class Sources:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+        known: Known | None = None,
     ) -> None:
+        self._known = known if known is not None else Known()
         self._gate = gate
         self._admin = admin
         self._exposure = exposure
@@ -374,6 +424,18 @@ class Sources:
             failed: st.Read = (None, st.OLLAMA_UNREACHABLE)
             self._ollama = (failed, failed)
             raise
+        for label in sorted(self.listed() or ()):
+            self._known.add(label)
+
+    def listed(self) -> frozenset[str] | None:
+        """The labels the last `/api/ps` read listed, or None if it gave no list."""
+        if self._ollama is None:
+            return None
+        models, _ = st.loaded_models(*self._ollama[1])
+        if models is None:
+            return None
+        names = (entry.get("name") for entry in models)
+        return frozenset(model_label(n) for n in names if isinstance(n, str) and n)
 
     async def read_capacity(self) -> None:
         await self._capacity.get()
