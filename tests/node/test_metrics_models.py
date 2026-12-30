@@ -532,7 +532,9 @@ def test_a_parse_that_cannot_start_leaves_the_relay_whole(
     queued: list[Callable[[], object]] = []
 
     def full(pool: ThreadPoolExecutor, work: Any, /, *args: Any) -> Any:
-        if getattr(work, "__qualname__", "").startswith("Record.parse."):
+        # `parse`'s closure, by what mutmut leaves unrenamed (it renames `parse`)
+        found = (getattr(work, "__module__", ""), getattr(work, "__name__", ""))
+        if found == (Record.__module__, "run"):
             queued.append(work)  # as a failed thread start leaves it
             raise RuntimeError("can't start new thread")
         return submit(pool, work, *args)
