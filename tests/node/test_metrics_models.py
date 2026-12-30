@@ -32,7 +32,7 @@ from harness import (
 from seriatim_node import metrics, proxy
 from seriatim_node.auth import new_key
 from seriatim_node.observe import Record, Results
-from seriatim_node.usage import End, Line
+from seriatim_node.usage import Line
 
 CHAT = "/api/chat"
 BODY = b'{"model":"m","messages":[]}'
@@ -520,26 +520,19 @@ LONG = b'"x":"' + b"a" * (100 * 1024) + b'"'
 
 @pytest.mark.td("MN15")
 @pytest.mark.parametrize(
-    ("refused", "body"),
-    [
-        (Line.has_error, b'{"error":null,' + LONG + b"}\n" + DONE),
-        (End.read, b'{"done":true,' + LONG + b"}\n"),
-    ],
+    "body",
+    [b'{"error":null,' + LONG + b"}\n" + DONE, b'{"done":true,' + LONG + b"}\n"],
+    ids=["error-scan", "final-record"],
 )
 def test_a_parse_that_cannot_start_leaves_the_relay_whole(
-    fake_ollama: FakeOllama,
-    start: Start,
-    monkeypatch: pytest.MonkeyPatch,
-    refused: Callable[..., object],
-    body: bytes,
+    fake_ollama: FakeOllama, start: Start, monkeypatch: pytest.MonkeyPatch, body: bytes
 ) -> None:
     submit = ThreadPoolExecutor.submit
-    seen: list[object] = []
+    queued: list[Callable[[], object]] = []
 
     def full(pool: ThreadPoolExecutor, work: Any, /, *args: Any) -> Any:
-        inner = getattr(work, "func", work)  # `End.read` arrives in a partial
-        if getattr(inner, "__func__", None) is refused:
-            seen.append(inner)
+        if getattr(work, "__qualname__", "").startswith("Record.parse."):
+            queued.append(work)  # as a failed thread start leaves it
             raise RuntimeError("can't start new thread")
         return submit(pool, work, *args)
 
@@ -547,9 +540,9 @@ def test_a_parse_that_cannot_start_leaves_the_relay_whole(
     sc = start()
     monkeypatch.setattr(ThreadPoolExecutor, "submit", full)
     assert post(sc) == body
-    assert seen
     assert results(sc) == {"gated unknown": 1}  # quality-ok: label values #40
     wait_for(lambda: sc.app.proxy.budget.free == 32 * 1024 * 1024)
+    assert [item() for item in queued] == [None]  # it holds no line any more
 
 
 @pytest.mark.td("MN15")

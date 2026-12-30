@@ -56,16 +56,24 @@ class Record:
         future returned ends only after `done`, so whoever awaits it sees what `done` noted."""
         loop = asyncio.get_running_loop()
         noted: asyncio.Future[_T | None] = loop.create_future()
+        # A submit that can't start a thread raises with its item still queued, so what
+        # `work` holds is in a cell that can be emptied before the budget goes back.
+        cell = [work]
+
+        def run() -> _T | None:
+            return cell.pop()() if cell else None
+
         try:
-            future = loop.run_in_executor(None, work)
-        except Exception:  # no worker thread to be had
+            future = loop.run_in_executor(None, run)
+        except Exception:
+            cell.clear()
             self.unknown = True
             done(None)
             noted.set_result(None)
             return noted
         self.parses += 1
 
-        def ended(f: asyncio.Future[_T]) -> None:
+        def ended(f: asyncio.Future[_T | None]) -> None:
             self.parses -= 1
             result = None
             if f.cancelled() or f.exception() is not None:
