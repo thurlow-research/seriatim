@@ -77,6 +77,8 @@ def test_v1_usage_is_read_from_a_whole_answer_and_from_the_line_before_done() ->
     stream = b'data: {"choices":[]}\n\ndata: ' + usage_doc + b"\r\n\r\ndata: [DONE]\n\n"
     reading = fed(stream, event_stream=True).end().read(V1)
     assert (reading.counts, reading.verdict) == (Counts(4, 6), "ok")
+    pinged = b"data: " + usage_doc + b"\n\n: ping\n\ndata: [DONE]\n\n"
+    assert fed(pinged, event_stream=True).end().read(V1).counts == Counts(4, 6)
     assert fed(b'{"usage":7}').end().read(V1).counts == Counts()
 
 
@@ -126,10 +128,38 @@ def test_v1_usage_is_read_from_a_whole_answer_and_from_the_line_before_done() ->
         (V1, b"data: [DONE]", True, "failed"),
         (V1, b"data: {}\ndata: [DONE]\n\n", True, "failed"),
         (V1, b"data: [DONE]\n\n\n", True, "ok"),
+        # CR, LF and CR LF each end a line, so a blank line among them is not lost
+        (RESPONSES, b"event: response.completed\r\r\ndata: {}\n\n", True, "failed"),
+        (RESPONSES, b"event: response.completed\rdata: {}\r\r", True, "ok"),
+        # the data record before the sentinel must parse; none, or no data line, is allowed
+        (V1, b"data: {\n\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b"data: [1]\n\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b": ping\n\ndata: [DONE]\n\n", True, "ok"),
+        # no other line between a data record and the sentinel hides it
+        (V1, b"data: {\n\n: ping\n\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b"data: {\nid: 5\n\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b"data: [1]\nretry: 5\n\ndata: [DONE]\n\n", True, "failed"),
+        (V1, b"data: " + b"x" * LINE_LIMIT + b"\n\n: ping\n\ndata: [DONE]\n\n", True, "unknown"),
+        (V1, b"data: [DONE]\n\n: ping\n\n", True, "failed"),
+        (V1, b"data: " + b"x" * LINE_LIMIT + b"\n\ndata: [DONE]\n\n", True, "unknown"),
+        (V1, b"data: " + b"x" * LINE_LIMIT + b"\n\ndata: [DONE]\n", True, "failed"),
     ],
 )
 def test_each_routes_terminal_record(path: bytes, body: bytes, stream: bool, verdict: str) -> None:
     assert fed(body, event_stream=stream).end().read(path).verdict == verdict
+
+
+@pytest.mark.td("MN15")
+@pytest.mark.parametrize(
+    ("body", "verdict"),
+    [
+        (b"event: response.completed\r\r\ndata: {}\n\n", "failed"),
+        (b"event: response.completed\r\ndata: {}\r\n\r\n", "ok"),
+    ],
+)
+def test_line_endings_split_across_chunks_are_read_the_same(body: bytes, verdict: str) -> None:
+    chunks = [piece for i in range(len(body)) for piece in (body[i : i + 1], b"")]
+    assert fed(*chunks, event_stream=True).end().read(RESPONSES).verdict == verdict
 
 
 @pytest.mark.td("MN7")
@@ -230,7 +260,7 @@ def test_a_dropped_data_line_still_follows_its_event_and_a_dropped_one_is_not_do
     long = b"data: " + b"x" * LINE_LIMIT
     completed = b"event: response.completed\n" + long + b"\n\n"
     assert fed(completed, event_stream=True).end().read(RESPONSES).verdict == "ok"
-    assert fed(long, event_stream=True).end().read(V1).verdict == "unknown"
+    assert fed(long, event_stream=True).end().read(V1).verdict == "failed"
     over_budget = b"event: response.completed\ndata: " + b"x" * SMALL_LINE + b"\n\n"
     assert fed(over_budget, event_stream=True, budget=Budget(0)).end().read(RESPONSES).verdict == (
         "unknown"

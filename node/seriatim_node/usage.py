@@ -1,6 +1,7 @@
 """What the metrics read from Ollama's answer as it passes (TD-slice-4d §2.3, §2.5).
 
-A `Tail` is fed a copy of each chunk. It keeps only the last two non-empty lines, checks each
+A `Tail` is fed a copy of each chunk. It keeps only the last two non-empty lines (in an event
+stream, the last two `data:` lines), checks each
 completed line for an in-stream error, and `read` then says whether the answer ended with its
 route's terminal record and what that record counted. The relayed bytes are never changed
 (REQ-7), and only the sidecar's own keys are read: text a model wrote is nested deeper.
@@ -151,8 +152,14 @@ class End:
             if not self.completed or (doc is None and not self.dropped):
                 verdict = "failed"
         elif kind == "sentinel":
+            # the sentinel is checked first: a dropped line is too long to have been one
             if not self.sentinel:
-                verdict = "unknown" if self.dropped else "failed"
+                verdict = "failed"
+            elif self.dropped:
+                verdict = "unknown"
+            # an answer may be the sentinel alone, but a data record before it must parse
+            elif doc is None and self.line is not None:
+                verdict = "failed"
         elif kind is not None:
             if self.dropped:
                 verdict = "unknown"
@@ -187,6 +194,7 @@ class Tail:
         # The SSE frame being read, which a blank line ends
         self._frame: tuple[bytes, ...] = ()  # the kind of each of its lines, kept or dropped
         self._closed: tuple[bytes, ...] = ()  # the same for the last ended frame
+        self._after_cr = False  # an event stream's last chunk ended in CR
         self._start_line()
 
     def _start_line(self) -> None:
@@ -196,6 +204,12 @@ class Tail:
         self._dropped = False
 
     def feed(self, chunk: bytes) -> None:
+        # In an event stream CR, LF and CR LF each end a line, as a client reads it
+        if self._event_stream and chunk:
+            if self._after_cr:
+                chunk = chunk.removeprefix(b"\n")  # the rest of a CR LF already taken
+            self._after_cr = chunk.endswith(b"\r")
+            chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         *whole, rest = chunk.split(b"\n")
         for piece in whole:
             self._append(piece)
@@ -253,6 +267,12 @@ class Tail:
         else:
             kind = b""
         self._frame = (*self._frame, kind)[:3]  # no terminal frame has more than two
+        # in an event stream only a data line can be a record, so no other line may hide one
+        if self._event_stream and self._head != _DATA:
+            if line is not None:
+                line.release()
+            self._start_line()
+            return
         self._lines.append(line)
         if len(self._lines) > 2:
             old = self._lines.pop(0)

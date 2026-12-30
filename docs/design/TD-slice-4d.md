@@ -259,7 +259,7 @@ The relay stays byte for byte (REQ-7). With metrics unset, none of this section 
 type, a `Tail` is fed a copy of each chunk as it arrives from Ollama, before it is sent on.
 The error and completion checks below read it on all of them (a pull or a create reports a
 failure this way); token and load counts are read on gated inference routes only. It keeps
-only the last two non-empty lines, each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
+only the last two non-empty lines (in an event stream, the last two `data:` lines), each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
 one line and a stream as one record per line, so this holds the final record unless that line
 is longer than the cap. A longer line is dropped, and the `Tail` remembers it, so an earlier
 line is never read as the final record.
@@ -322,6 +322,12 @@ object. A data line dropped for its length (that event's data repeats the whole 
 counts and isn't parsed, so the 4 MiB cap doesn't matter here (a budget drop still gives
 `unknown`). Pinned Ollama writes each event as one `event:` line, one `data:` line and a blank
 line, and no `[DONE]`.
+
+In an event stream the `Tail` ends a line at CR, LF or CR LF, as a client does, even when a
+chunk boundary falls inside a CR LF. A stream without a complete sentinel is `failed`, whatever
+was dropped, since a dropped line is too long to be one. The `data:` record before the
+sentinel, when there is one, must parse as a JSON object, or the request is `failed`; if it was
+dropped, the request is `unknown`. The sentinel alone is a complete answer.
 
 Token and load counts are read only when the required terminal record is there. An answer
 without it counts nothing; one that is `unknown` only because an earlier line was dropped for
