@@ -155,8 +155,22 @@ def _is_outside(line: str, indent: int) -> bool:
     return not rest or (rest.startswith("#") and len(line) - len(rest) <= indent)
 
 
+class Block(NamedTuple):
+    """A function's place in its module: ``lines[first:last]``, indented by ``indent``."""
+
+    first: int
+    last: int
+    indent: str
+    text: list[str]  # the function alone, as mutmut renders it
+
+
 def function_text(source: str, name: str, lines_of: Callable[[str], list[str]]) -> list[str]:
-    """The lines mutmut diffs for the mutant ``name``: its function, alone.
+    """The lines mutmut diffs for the mutant ``name``: its function, alone."""
+    return function_block(source, name, lines_of).text
+
+
+def function_block(source: str, name: str, lines_of: Callable[[str], list[str]]) -> Block:
+    """Where the function of the mutant ``name`` is, and the lines mutmut diffs.
 
     A name defined twice is refused: a diff could fit the definition mutmut did not read.
 
@@ -199,15 +213,39 @@ def function_text(source: str, name: str, lines_of: Callable[[str], list[str]]) 
         line if number in verbatim else line.removeprefix(indent)
         for number, line in enumerate(lines[first:last], start=first + 1)
     ]
-    return lines_of("\n".join(dedented).strip())
+    # The strip drops blank lines at both ends, so the block is narrowed to match.
+    while not lines[first].strip():
+        first += 1
+    while not lines[last - 1].strip():
+        last -= 1
+    return Block(first, last, indent, lines_of("\n".join(dedented).strip()))
 
 
-def hunks(diff: str, tool: Any) -> list[tuple[int, list[str]]]:
-    """Each hunk's first old line number and its old side (context and removed lines)."""
+def mutate(source: str, mutant: Mutant) -> str:
+    """The module's ``source`` with ``mutant`` applied.  The diff must fit (``fit_checker``)."""
+    tool = _survivors_tool()
+    block = function_block(source, mutant.name, tool._lines)
+    text = list(block.text)
+    for start, old, new in reversed(hunks(mutant.diff, tool)):
+        if start < 1 or text[start - 1 : start - 1 + len(old)] != old:
+            raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
+        text[start - 1 : start - 1 + len(old)] = new
+    verbatim = _string_lines("\n".join(text))
+    lines = tool._lines(source)
+    lines[block.first : block.last] = [
+        block.indent + line if line and number not in verbatim else line
+        for number, line in enumerate(text, start=1)
+    ]
+    return "\n".join(lines)
+
+
+def hunks(diff: str, tool: Any) -> list[tuple[int, list[str], list[str]]]:
+    """Each hunk's first old line number, its old side (context and removed lines) and its new
+    side (context and added lines)."""
     lines = tool._lines(diff)
     if lines and lines[-1] == "":
         lines.pop()
-    found: list[tuple[int, list[str]]] = []
+    found: list[tuple[int, list[str], list[str]]] = []
     i = 0
     while i < len(lines):
         header = tool.HUNK_RE.match(lines[i])
@@ -219,8 +257,8 @@ def hunks(diff: str, tool: Any) -> list[tuple[int, list[str]]]:
         want_old = 1 if header.group(2) is None else int(header.group(2))
         want_new = 1 if header.group(4) is None else int(header.group(4))
         old: list[str] = []
-        new = 0
-        while len(old) < want_old or new < want_new:
+        new: list[str] = []
+        while len(old) < want_old or len(new) < want_new:
             if i >= len(lines) or lines[i][:1] not in ("-", "+", " ", ""):
                 raise ValueError("a hunk is shorter than its header")
             tag, text = lines[i][:1], lines[i][1:]
@@ -228,11 +266,11 @@ def hunks(diff: str, tool: Any) -> list[tuple[int, list[str]]]:
             if tag != "+":
                 old.append(text)
             if tag != "-":
-                new += 1
-        if len(old) != want_old or new != want_new:
+                new.append(text)
+        if len(old) != want_old or len(new) != want_new:
             raise ValueError("a hunk does not add up to its header")
         # An empty old side names the line it follows.
-        found.append((int(header.group(1)) if want_old else int(header.group(1)) + 1, old))
+        found.append((int(header.group(1)) if want_old else int(header.group(1)) + 1, old, new))
     if not found:
         raise ValueError("not a unified diff")
     return found
@@ -251,7 +289,7 @@ def fit_checker(read: Callable[[str], str]) -> Callable[[Mutant], None]:
         text = function_text(source, mutant.name, tool._lines)
         # An empty old side slices equal at any offset, so its position is bounded too.
         if not all(
-            0 < n <= len(text) + 1 and text[n - 1 : n - 1 + len(old)] == old for n, old in parsed
+            0 < n <= len(text) + 1 and text[n - 1 : n - 1 + len(old)] == old for n, old, _ in parsed
         ):
             raise ValueError(f"{mutant.name}: its diff does not fit the recorded commit")
 

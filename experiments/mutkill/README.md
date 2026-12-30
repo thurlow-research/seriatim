@@ -371,3 +371,15 @@ test runs"). `bindings.py` holds it:
   which says whether the watching lasted to the end. A run with such a name is `rebound`, not a
   kill, and uses the attempt. A run without that last word, or one whose module was imported before
   the watching began, is `unobserved`. A second import after a failed one counts as a second import.
+
+**2026-12-30: how a file is judged, before any model call** (it fills in "A valid kill"; the
+waiver rule is the one addition). `judge.py` holds it:
+
+- **Order:** the screen, then mypy, then 3 runs on the original, then 3 on the mutant. It stops at
+  the first check or run that fails, since no later one can make the file a kill.
+- **Where the file goes:** `tests/node/test_mutkill_kill.py`, in a copy of the recorded commit.
+- **mypy:** only errors in that file count. A mypy run that gives no answer (its time or memory
+  limit, say) fails the check and uses the attempt.
+- **Waivers:** a file with a `# type: ignore` or `# mypy:` comment, or one that names
+  `no_type_check`, fails the mypy check, as each would let it pass unchecked.
+- **The host's failures:** the mypy run and each test run are repeated at most 3 times each.
