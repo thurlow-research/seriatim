@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import shutil
 import sys
@@ -33,6 +34,10 @@ MYPY_DIRS = ("tests/node", "node")
 RETRIES = 3  # repeats of a run the host failed, before the mutant is incomplete
 MYPY_SECONDS = 600.0
 WAIVER_RE = re.compile(r"#\s*(type\s*:\s*ignore|mypy\s*:)")
+
+# What mypy decides for itself, and so may leave unchecked a block that runs.
+SKIPPED_NAMES = ("TYPE_CHECKING", "MYPY", "PY2", "PY3", "no_type_check")
+SKIPPED_SYS = ("platform", "version_info")
 
 Run = Callable[..., sandbox.Seen]
 
@@ -65,7 +70,7 @@ def module_path(module: str) -> str:
 
 
 def waivers(test_source: str) -> list[int]:
-    """The lines that tell mypy not to check: a passing type check would then mean nothing.
+    """The lines that keep mypy from checking code: a passing type check would then mean nothing.
 
     The file must parse.
     """
@@ -74,13 +79,38 @@ def waivers(test_source: str) -> list[int]:
         t.start[0] for t in tokens if t.type == tokenize.COMMENT and WAIVER_RE.search(t.string)
     }
     for node in ast.walk(ast.parse(test_source)):
-        if isinstance(node, ast.alias):
-            name: str | None = node.name
-        else:
-            name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", None)
-        if name == "no_type_check":
+        if _skips(node):
             found.add(getattr(node, "lineno", 0))
     return sorted(found)
+
+
+def _skips(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in SKIPPED_NAMES
+    if isinstance(node, ast.Attribute):
+        of_sys = isinstance(node.value, ast.Name) and node.value.id == "sys"
+        return node.attr in SKIPPED_NAMES or (of_sys and node.attr in SKIPPED_SYS)
+    if isinstance(node, ast.Import):  # `import sys as s` would hide the two above
+        return any(a.name == "sys" and a.asname not in (None, "sys") for a in node.names)
+    if isinstance(node, ast.ImportFrom):
+        names = {a.name for a in node.names}
+        hidden = node.module == "sys" and names & {*SKIPPED_SYS, "*"}
+        return bool(hidden or names & set(SKIPPED_NAMES))
+    return False
+
+
+def _encoding(test_source: str) -> str:
+    """The encoding Python reads the written file with.  The screen reads the text as it is, so a
+    coding cookie naming another would let it see other code than the one that runs."""
+    return tokenize.detect_encoding(io.BytesIO(test_source.encode("utf-8")).readline)[0]
+
+
+def _level(tree: Path, when: float) -> None:
+    """Give everything in ``tree`` one time, so a test cannot tell which file was written."""
+    for folder, _, files in os.walk(tree):
+        for path in (Path(folder), *(Path(folder, name) for name in files)):
+            if not path.is_symlink():
+                os.utime(path, (when, when))
 
 
 def _source_of(tree: Path) -> screen.SourceOf:
@@ -112,11 +142,18 @@ def judge(
     bound.  A sandbox that cannot be built raises ``sandbox.SandboxError``.
     """
     module = sample.module_of(mutant.name)
-    with tempfile.TemporaryDirectory() as scratch:
-        original, mutated, harness = (Path(scratch) / n for n in ("original", "mutant", "harness"))
+    # The sandbox shows where its mounts come from, so the two trees' places must look alike.
+    with (
+        tempfile.TemporaryDirectory() as first,
+        tempfile.TemporaryDirectory() as second,
+        tempfile.TemporaryDirectory() as third,
+    ):
+        original, mutated, harness = Path(first, "tree"), Path(second, "tree"), Path(third)
         archive(root, commit, original)
         source = (original / module_path(module)).read_text(encoding="utf-8")
         try:
+            if _encoding(test_source) not in ("utf-8", "utf-8-sig"):
+                return Verdict("no_kill", "screen", "the file is not declared as UTF-8")
             found = screen.screen(
                 test_source,
                 f"seriatim_node.{module}",
@@ -124,20 +161,21 @@ def judge(
                 quality_scan,
                 _source_of(original),
             )
-        except (SyntaxError, ValueError, RecursionError) as error:
+            waived = waivers(test_source)
+        except (SyntaxError, ValueError, RecursionError, tokenize.TokenError) as error:
             return Verdict("no_kill", "screen", f"the file does not parse: {error}")
         if found:
             lines = "\n".join(f"line {line}: {rule}" for line, rule in found)
             return Verdict("no_kill", "screen", lines, tuple(found))
-        waived = waivers(test_source)
         if waived:
             lines = "\n".join(f"line {line}: a type check waiver" for line in waived)
             return Verdict("no_kill", "mypy", lines)
-        shutil.copytree(original, mutated, symlinks=True)
-        (mutated / module_path(module)).write_text(sample.mutate(source, mutant), encoding="utf-8")
-        for tree in (original, mutated):
+        archive(root, commit, mutated)
+        when = (original / module_path(module)).stat().st_mtime
+        for tree, code in ((original, source), (mutated, sample.mutate(source, mutant))):
+            (tree / module_path(module)).write_text(code, encoding="utf-8")
             (tree / TEST_FILE).write_text(test_source, encoding="utf-8")
-        harness.mkdir()
+            _level(tree, when)
         for name in RECORDER:
             shutil.copy(Path(__file__).resolve().parent / name, harness / name)
         shown = sandbox.interpreter_mounts() if mounts is None else list(mounts)
@@ -255,6 +293,11 @@ def _type_errors(seen: sandbox.Seen) -> str | None:
     ]
     if own:
         return "\n".join(own)
+    # Only the end of the output is kept, and the file's own error may have been before it.
+    if len(seen.output) >= sandbox.OUTPUT_LIMIT:
+        return "mypy said too much to be read"
+    if seen.exit_status == 1 and ": error:" not in output:
+        return f"mypy failed without naming an error\n{output}"
     if seen.timed_out or seen.hit_limit or seen.exit_status not in (0, 1):
         return f"mypy did not finish (exit {seen.exit_status})\n{output}"
     return None

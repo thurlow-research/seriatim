@@ -154,12 +154,43 @@ def test_a_screened_file_is_never_run(tmp_path: Path, test: str) -> None:
         "x: int = ''  # type: ignore[assignment]\n",
         "from typing import no_type_check\n",
         "import typing\n\n\n@typing.no_type_check\ndef helper() -> None:\n    pass\n",
+        "from typing import TYPE_CHECKING\n",
+        "import typing\n\nif not typing.TYPE_CHECKING:\n    x: int = ''\n",
+        "import sys\n\nif sys.platform == 'linux':\n    pass\n",
+        "from sys import version_info\n",
+        "import sys as s\n",
     ],
 )
 def test_a_file_that_waives_the_type_check_is_never_run(tmp_path: Path, waiver: str) -> None:
     run = Sandbox()
     found = verdict(tmp_path, run, waiver + TEST)
     assert (found.kind, found.check, run.calls) == ("no_kill", "mypy", [])
+
+
+def test_a_file_in_another_encoding_is_never_run(tmp_path: Path) -> None:
+    run = Sandbox()
+    found = verdict(tmp_path, run, "# coding: raw_unicode_escape\n" + TEST)
+    assert (found.kind, found.check, run.calls) == ("no_kill", "screen", [])
+
+
+def test_the_two_trees_show_neither_which_is_which(tmp_path: Path) -> None:
+    looks: dict[str, tuple[str, set[float]]] = {}
+
+    def run(command: list[str], *, mounts: Any, env: Any, limits: Any) -> Any:
+        tree = next(source for source, target in mounts if target == judge.TREE)
+        module = tree / "node/seriatim_node/host.py"
+        kind = "original" if module.read_text(encoding="utf-8") == SOURCE else "mutant"
+        times = {p.stat().st_mtime for p in (tree, module, tree / "pyproject.toml")}
+        looks[kind] = (tree.name, times | {(tree / judge.TEST_FILE).stat().st_mtime})
+        if "mypy" in command:
+            return seen()
+        failed = kind == "mutant"
+        return seen(int(failed), sent("failed" if failed else "passed"))
+
+    assert verdict(tmp_path, run).kind == "kill"
+    assert looks["original"] == looks["mutant"]
+    assert looks["original"][0] == "tree"
+    assert len(looks["original"][1]) == 1
 
 
 def test_the_files_own_type_error_ends_it_and_another_files_does_not(tmp_path: Path) -> None:
@@ -173,7 +204,15 @@ def test_the_files_own_type_error_ends_it_and_another_files_does_not(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    "answer", [seen(2), seen(-9, hit_limit=True), seen(-9, timed_out=True)], ids=repr
+    "answer",
+    [
+        seen(2),
+        seen(-9, hit_limit=True),
+        seen(-9, timed_out=True),
+        seen(1),
+        seen(1, output=b"x" * judge.sandbox.OUTPUT_LIMIT),
+    ],
+    ids=["fatal", "memory", "time", "no error named", "too much output"],
 )
 def test_a_type_check_with_no_answer_is_not_a_pass(tmp_path: Path, answer: Any) -> None:
     found = verdict(tmp_path, Sandbox(mypy=[answer]))
