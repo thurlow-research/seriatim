@@ -558,7 +558,8 @@ def test_an_end_the_client_never_got_is_not_ok(
     send = RequestResponseCycle.send
 
     async def gone(cycle: RequestResponseCycle, message: Any) -> None:
-        ours = cycle.scope["server"][1] == sc.port  # the fake Ollama runs on uvicorn too
+        server = cycle.scope["server"]  # the fake Ollama runs on uvicorn too
+        ours = server is not None and server[1] == sc.port
         if ours and message["type"] == "http.response.body" and not message.get("more_body"):
             raise OSError("the client is gone")
         await send(cycle, message)
