@@ -45,9 +45,12 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   §5.4 (`sidecar` or `both`).
 - `render(gauges) -> bytes`: the Prometheus text format, UTF-8, `# HELP` and `# TYPE` for
   every family, families and series in a stable order, a final newline, and no timestamps.
-  Label values escape `\`, `"` and newline.
+  Label values escape `\`, `"` and newline; `HELP` text escapes `\` and newline.
 - Gauges are not stored. The writer passes a snapshot to `render` each time, so a series that
   no longer applies (an unloaded model) is simply absent.
+- A NaN or infinite counter or histogram update is dropped: kept, it would spoil that series
+  until a restart. A NaN gauge is written as `NaN`. A negative counter increment is dropped
+  too: Prometheus reads a counter that falls as a reset.
 
 ### 2.2 `metrics.py`: the writer
 
@@ -58,16 +61,26 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   (`app._held`), it logs one `ERROR` naming the file and writes nothing until the sidecar
   restarts. Any other `OSError` (no directory, no permission) is a failed write, retried at
   the next interval.
+- **Replaced directory.** The lock holds only for the file it was taken on. Each write checks
+  that the lock file at the directory's path is still that one, before creating the temporary
+  file and again before the replace. If it isn't at the start of a write, the writer releases
+  the old lock and takes the one there, or stops as above if another process holds it. If it
+  isn't before the replace, that write fails, and the next one changes locks.
 - With the lock held, it removes leftover `.seriatim_node.prom.*.tmp` files.
-- **Write.** Create `.seriatim_node.prom.<pid>.tmp` with `O_CREAT | O_EXCL`, plus
+- **Write.** Create `.seriatim_node.prom.<pid>.<random>.tmp` (the random part is the writer's own) with `O_CREAT | O_EXCL`, plus
   `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask (on POSIX),
   write, close, then `os.replace`. On Windows a `PermissionError` from the replace is retried
-  5 times, 100 ms apart. **Every failure path removes the temporary file**, so one full disk
-  doesn't block all later writes. The old, complete file stays.
+  5 times, 100 ms apart. A write that makes no progress fails. **Every failure path removes the
+  temporary file at the path it was created at**, so one full disk doesn't block all later
+  writes. The old, complete file stays. If the directory is renamed during a write, that file
+  stays in the renamed directory: it doesn't end in `.prom`, so the collector never reads it.
 - No `fsync`: the file is rewritten every 15 s.
 - The file calls run in a daemon thread of the writer's own, as the capacity sampler's do, so
   a hung directory stalls neither the event loop nor shutdown. While a write is running, no
-  other is started.
+  other is started. A write that outlives shutdown releases the lock when it ends. The lock is
+  released in a thread too.
+- The 15 s run from one write's start to the next; a write that takes longer is followed at
+  once.
 - **Failure.** Any `Exception` from the snapshot, the render or the file calls is logged at
   `WARNING`, at most once a minute, and the loop goes on. Nothing from the writer, the
   Ollama reader or the capacity task reaches the lifespan's task group, so none can cancel the
@@ -395,7 +408,7 @@ reach the host exporter sees which models the node runs and how much.
 | MX6 | a missing directory and a failing replace: serving is unaffected, one `WARNING` a minute | 67 |
 | MX7 | a `null` capacity figure and a failed `/api/ps` leave their series out | 67 |
 | MX8 | planted keys, key ids, client names, prompts and addresses never appear in the file | 67 |
-| MX9 | a second writer on one directory writes nothing and logs the `ERROR` | 67 |
+| MX9 | a second writer on one directory writes nothing and logs the `ERROR`; a replaced directory is written only under its own lock | 67 |
 | MN1 | unset: no file; a relative path exits 2 | 67 |
 | MN2 | each admission case of §2.3 counts once, with one `result`; a `num_ctx` refusal changes only `refused` | 67 |
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
