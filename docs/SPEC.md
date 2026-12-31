@@ -2496,7 +2496,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     TD-slice-4b Q8). S5 and S6 build this check;
   - the firewall has no rule that admits Ollama's port;
   - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
-    interface that routes to the gateway is on the profile that rule applies to
+    interface that routes to the gateway is on the profile that rule applies to; every
+    firewall profile is on, blocks inbound by default and excludes no non-loopback interface
     (TD-slice-5 §6);
   - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
     directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6

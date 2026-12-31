@@ -81,8 +81,13 @@ else.
   session, under `%ProgramFiles%`. In every mode, `-Rollback` included, `install.ps1` refuses
   a checkout that is anywhere else, or in which anything (`.git` included) is a reparse point,
   is owned by anyone but Administrators, SYSTEM or TrustedInstaller, or can be written by
-  anyone else. **Decided,** because an elevated script is only as trusted as the files it
-  runs from.
+  anyone else. The same holds for every directory above it, up to `%ProgramFiles%`, so no one
+  can swap the checkout. **Decided,** because an elevated script is only as trusted as the
+  files it runs from.
+- **And so are the programs.** `git`, `gh` and the base Python (which a venv still loads its
+  libraries from) must be machine installs under `%ProgramFiles%` that pass the same checks,
+  and are run by absolute path. The installer's `git` calls ignore the user's configuration
+  (`GIT_CONFIG_GLOBAL=NUL`), which can name programs to run.
 - **Services run as the virtual accounts** `NT SERVICE\seriatim-ollama` and
   `NT SERVICE\seriatim-node`, set with `sc.exe config` after WinSW installs them.
   **Decided,** because they need no password and hold no other access.
@@ -97,8 +102,9 @@ else.
   `-NewModelStore` asks for an empty store at `%ProgramData%\seriatim\models`. **Decided,**
   because a silent default would leave a moved node with no models, and moving many gigabytes
   makes the install and going back slow and fragile.
-- **Python** must be 3.12 or later, installed for all users. If there is none, the installer
-  installs it with `winget --scope machine`, and stops if that fails.
+- **Python** must be 3.12 or later, installed for all users and protected as above. If there
+  is none, the installer installs it with `winget --scope machine`, and stops if that fails;
+  one that is writable by others is refused.
 
 ## 3. The services
 
@@ -155,8 +161,8 @@ The installer also generates one `admin` key for the node's own scripts, puts it
 **Phase 1, prepare. Nothing that serves changes.** A failure here rolls back what was
 journalled (§5), and the node serves as before.
 
-1. Require an elevated session, `git`, `gh` with a working login, and `nvidia-smi` or the
-   deploy config's `cpu-only`. Refuse if Group Policy sets the execution policy to
+1. Require an elevated session, `git` and `gh` (protected, §2), `gh` with a working login, and
+   `nvidia-smi` or the deploy config's `cpu-only`. Refuse if Group Policy sets the execution policy to
    `Restricted` or `AllSigned`, which a command-line policy can't override. Check an existing
    root and journals (§2).
 2. Require that this checkout is clean and its `HEAD` is the commit `-Tag` names on GitHub,
@@ -412,7 +418,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
 | WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
-| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode; a working file changed after step 2 doesn't change the staged task scripts |
+| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |
@@ -445,7 +451,7 @@ tag; the one existing pre-release predates the sidecar). The node's direct users
 to the gateway (#195). The node is idle.
 
 On the node, in an elevated Windows PowerShell. First clone the tag into a new directory
-under `%ProgramFiles%` (`git clone --branch <tag> <repository> "$env:ProgramFiles\seriatim-src\<tag>"`)
+under `%ProgramFiles%` (set `$env:GIT_CONFIG_GLOBAL = 'NUL'`, then `git clone --branch <tag> <repository> "$env:ProgramFiles\seriatim-src\<tag>"`)
 and run the steps from it (§2):
 
 Below, `ps` stands for `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`, and `scripts`
