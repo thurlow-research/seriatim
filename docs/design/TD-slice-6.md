@@ -70,9 +70,10 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   be owned by root, with no write bit for group or other, no ACL
   that lets anyone else write, and no symbolic link. The installer refuses otherwise, so a
   `/usr/local` that a package manager made user-owned stops the install.
-- **The checkout** is a clone of the tag under `/usr/local/seriatim-src/<tag>`, held to that
-  rule. The installer's own check comes too late to protect its own start, so the operator checks
-  the parents before the elevated clone, and the clone before running anything from it (§11).
+- **The checkout** is a clone of the canonical repository under `/usr/local/seriatim-src/<tag>`,
+  at the commit of `refs/tags/<tag>`, held to that rule. The installer's own checks come too late
+  to protect its own start, so the operator checks the parents before the elevated clone, and the
+  clone's files and commit before running anything from it (§11).
 - **`git` is never `/usr/bin/git`.** That is a shim which runs whatever developer toolchain is
   selected, possibly one a user can write. Root runs only
   `/Library/Developer/CommandLineTools/usr/bin/git`, directly, under `env -i` with `HOME`, `PATH`,
@@ -430,7 +431,7 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, with no ACL entry outside the store, and the settings loader accepts `node.toml` |
 | MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search, or one holding a symbolic or hard link or another file system (no ACL is added anywhere), a port held by another program, a hand-started Ollama, the app's own binary included (nothing is stopped) or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
 | MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; a destination directory replaced or turned into a link publishes nothing and stays pending, and a user's app and held plist are removed and restored as that user; `/Applications` is published by one exclusive rename; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
-| MI11 | the README gives §11's toolchain check, parent check, clone and checkout check, in that order, before its first `sudo` of a checkout script |
+| MI11 | the README gives §11's toolchain check, parent check, clone, full-ref checkout, file check and commit check, in that order, before its first `sudo` of a checkout script; its commit check, run with a stubbed `git` that reports another commit or fails, prints `STOP` and not `commit matches` |
 | MI8 | an upgrade from a running managed install (`ollama serve` a child of `logpipe.py` under `org.seriatim.ollama`) passes §2's running-server check, neither journals nor disables that job as a legacy one, and succeeds; a hand-started server on the same node, or a job whose plist differs from the recorded one, is refused with nothing stopped; a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
@@ -489,21 +490,38 @@ ls -lde /usr/local/seriatim-src
 If the first command fails that test, stop: don't run the other two. If the last one fails it,
 stop: don't clone.
 
-Clone the tag:
+Clone the canonical repository, then check out the tag by its full name. `git clone --branch
+<tag>` isn't used: it takes a branch of that name before the tag.
 
 ```
-sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
+sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git -C / clone --no-checkout https://github.com/thurlow-research/seriatim.git /usr/local/seriatim-src/<tag>
+sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git -C /usr/local/seriatim-src/<tag> checkout --detach 'refs/tags/<tag>^{commit}'
 ```
 
-**Before running anything from it,** the clone must have succeeded, and this must print nothing
-(the repository holds no symbolic link):
+**Before running anything from it,** both commands must have succeeded, and this must print
+nothing (the repository holds no symbolic link):
 
 ```
 sudo /usr/bin/find /usr/local/seriatim-src/<tag> \( ! -user root -o -perm -020 -o -perm -002 -o -acl -o -type l \) -print
 ```
 
-If the clone failed, or anything is printed, stop: run no script from that directory. Otherwise
-run from the checkout. The README repeats all of §11's checks before the installer.
+If a command failed, or anything is printed, stop: run no script from that directory.
+
+Then check the commit. Ask the canonical repository, not the checkout, what the tag points to:
+
+```
+/usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git -C / ls-remote https://github.com/thurlow-research/seriatim.git 'refs/tags/<tag>' 'refs/tags/<tag>^{}'
+```
+
+`<commit>` is the 40 characters on the line ending `^{}`, or on the only line if there is none.
+This must print `commit matches`:
+
+```
+test "$(sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git -C /usr/local/seriatim-src/<tag> rev-parse HEAD)" = <commit> && echo 'commit matches' || echo STOP
+```
+
+On `STOP`, or if `ls-remote` printed nothing, run no script from that directory. Otherwise run
+from the checkout. The README repeats all of §11's checks before the installer.
 
 ```
 cd /usr/local/seriatim-src/<tag>
