@@ -8,7 +8,8 @@ BeforeAll {
     function New-GoodNode {
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString())
         $venv = Join-Path $root 'venv\v1'
-        foreach ($dir in 'winsw', 'venv\v1\Scripts', 'scripts') {
+        foreach ($dir in 'winsw', 'venv\v1\Scripts', 'scripts', 'logs\seriatim-node',
+            'logs\seriatim-ollama') {
             $null = New-Item -ItemType Directory -Force -Path (Join-Path $root $dir)
         }
         $python = Join-Path $venv 'Scripts\python.exe'
@@ -103,8 +104,10 @@ BeforeAll {
         if ($Environment.ContainsKey('SERIATIM_NODE_CONFIG')) {
             $files += $Environment['SERIATIM_NODE_CONFIG']
         }
-        Write-SeriatimLoadedRecord -Files $files `
-            -Record (Join-Path $script:Fake.Root "winsw\$Service.loaded")
+        $record = Join-Path $script:Fake.Root "logs\$Service\loaded"
+        Write-SeriatimLoadedRecord -Files $files -Record $record
+        # The good node's processes start 5 minutes from now, and record after that.
+        (Get-Item -LiteralPath $record).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(10)
     }
 
     function Set-OllamaVariable($Name, $Value) {
@@ -114,7 +117,8 @@ BeforeAll {
 
     # The lines of the check, without the summary, and its exit code.
     function Invoke-Check {
-        $lines = @(& $script:Check -Root $script:Fake.Root -ConfigPath $script:Fake.Config)
+        $lines = @(& $script:Check -Root $script:Fake.Root -ConfigPath $script:Fake.Config `
+                -DataRoot $script:Fake.Root)
         $script:ExitCode = $LASTEXITCODE
         $script:Output = $lines -join "`n"
         $result = @{}
@@ -322,7 +326,13 @@ Describe 'check-local-only' {
     }
 
     It '[WC6] fails copies for a service that recorded nothing as it started' {
-        Remove-Item -LiteralPath (Join-Path $script:Fake.Root 'winsw\seriatim-node.loaded')
+        Remove-Item -LiteralPath (Join-Path $script:Fake.Root 'logs\seriatim-node\loaded')
+        (Invoke-Check)['copies'] | Should -Be 'FAIL'
+    }
+
+    It '[WC6] fails copies for a record left from an earlier start' {
+        $record = Join-Path $script:Fake.Root 'logs\seriatim-node\loaded'
+        (Get-Item -LiteralPath $record).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-1)
         (Invoke-Check)['copies'] | Should -Be 'FAIL'
     }
 

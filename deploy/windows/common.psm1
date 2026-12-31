@@ -244,7 +244,15 @@ function Get-SeriatimEnvironmentTime {
 function Get-SeriatimFileLine {
     # A settings file as a service's loaded record holds it: its SHA-256, then its path.
     param([Parameter(Mandatory = $true)][string]$Path)
-    "$((Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash) $Path"
+    # Not Get-FileHash, which is missing where pwsh starts powershell.exe.
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        "$([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-') $Path"
+    } finally {
+        $sha.Dispose()
+        $stream.Close()
+    }
 }
 
 function Write-SeriatimLoadedRecord {
@@ -252,6 +260,8 @@ function Write-SeriatimLoadedRecord {
     # writes it (TD-slice-5 §6).
     param([Parameter(Mandatory = $true)][string]$Record,
         [Parameter(Mandatory = $true)][string[]]$Files)
+    # The last start's record goes first: a failure here must not leave it standing.
+    if (Test-Path -LiteralPath $Record) { Remove-Item -LiteralPath $Record -Force -ErrorAction Stop }
     $lines = @($Files | ForEach-Object { Get-SeriatimFileLine -Path $_ })
     Set-Content -LiteralPath $Record -Value $lines -Encoding UTF8 -ErrorAction Stop
 }

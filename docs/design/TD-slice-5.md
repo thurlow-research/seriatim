@@ -366,8 +366,11 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   the NTFS change time). Times alone can't show this: copying a file over another on Windows
   can keep the source's old times. **Decided:** each service also records what it starts with.
   Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
-  those files' SHA-256 and full path to `winsw\<service>.loaded`; S5-4 adds the step to the
-  XML templates. A missing record, or a file whose content isn't in it, fails the item.
+  those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
+  the service's account can write; S5-4 adds the step to the XML templates, and makes a failed
+  step stop the start. A missing record, one older than the service's process, or a file whose
+  content isn't in it, fails the item. A file changed between WinSW reading its XML and the
+  step running isn't seen.
   A service gets the machine's variables as `services.exe` read them when it started, so
   **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
   An installer (S5-4) that writes one restarts Windows before this check.
