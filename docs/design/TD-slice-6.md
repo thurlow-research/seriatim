@@ -169,7 +169,9 @@ one function, from the same root-only copy (§2). It holds only if all of these 
 4. nothing evaluated before our anchor (the main ruleset above that line, with its anchors, and
    the anchors under `com.apple` that sort before ours, with theirs) has a `quick` `pass` that
    could match inbound TCP to either port. A rule could match unless it is `out` only, names
-   another protocol, or names destination ports without either;
+   another protocol, or names destination ports without either. A `pass` in an anchor that is
+   itself called `quick` counts as `quick`. No translation rule (`pfctl -s nat`, anchors
+   included) has an `rdr pass` that could reach either port, since it skips the filter rules;
 5. our anchor holds exactly the expected rules.
 
 A command that fails, or a line it can't parse, means it doesn't hold.
@@ -180,7 +182,7 @@ A command that fails, or a line it can't parse, means it doesn't hold.
 the journal's lock:
 
 1. If the install isn't committed (§5), never start the sidecar; if its job is loaded
-   nonetheless (a rollback left a step pending), still do steps 2 to 4.
+   nonetheless (a rollback left a step pending), still do steps 2 and 3, and never step 4.
 2. **Hold our own `pf` reference,** whether or not `pf` was already on: if the token in
    `/usr/local/etc/seriatim/pf.token` (root, 0600) isn't listed by `pfctl -s References`, run
    `pfctl -E` and store the new token. Another program releasing its reference then can't turn
@@ -238,6 +240,10 @@ Phase 2 (#195's order):
 
 A run interrupted between the commit and that last step is finished by the guard: on a
 committed install it enables and loads the maintenance job if it isn't loaded.
+
+**The policy outlives the sidecar.** The anchor flush, the release of our reference and the
+guard's removal happen only once the sidecar's processes are confirmed gone. If they aren't,
+those three stay pending, and the guard is loaded again to keep the policy.
 
 **A half-done install leaves the node serving as before.** The journal is written before each
 change, and any failure from the first one on undoes them in reverse, as TD-slice-5 §5: stop
@@ -338,7 +344,7 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MC2 | bind, owner and single: a non-loopback, missing or foreign listener, or a second sidecar, fails |
 | MC3 | autostart: an app in either `Applications`, a running app and another job that runs `ollama` each fail |
 | MC4 | environment, copies and service: each wrong or missing value and a stale job fail |
-| MC5 | firewall: `pf` off, no `com.apple/*` or a qualified one, a skipped interface, a missing, extra, reordered or altered rule, an earlier `quick` pass (main ruleset or anchor), an unparsed line, a missing reference, an unloaded guard and a wrong `allowed_peers` each fail |
+| MC5 | firewall: `pf` off, no `com.apple/*` or a qualified one, a skipped interface, a missing, extra, reordered or altered rule, an earlier `quick` pass (main ruleset or anchor), an unparsed line, an `rdr pass` to either port, a `pass` in a `quick` anchor, a missing reference, an unloaded guard and a wrong `allowed_peers` each fail |
 | MC6 | metrics and exposure: a wrong directory fails, unset is `N/A`; anything but `local_only`, and no answer, fail |
 | MC7 | an item that can't be read fails, the rest still run, and no address is printed |
 | MJ1 | the journal is written before each change and undone in reverse; a failed entry stays pending, the others still run, and a retry does only the pending ones; two writers can't run at once |
@@ -350,7 +356,7 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | NP1 | with `allowed_peers` set, an unlisted peer (IPv4, IPv6 and IPv4-mapped forms) is refused before authentication and body, whatever `X-Forwarded-For` says; loopback and listed peers are served; unset changes nothing; a bad entry exits 2 |
 | MI1 | a good install does §5's steps in order; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
 | MI2 | a failure in phase 1 changes nothing that serves |
-| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed while a sidecar process is left; the app never starts as root |
+| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root |
 | MI4 | an unsafe path (owner, mode, ACL or link), a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
 | MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, and the settings loader accepts `node.toml` |
@@ -430,5 +436,5 @@ key hash and id, host name, address, user name and path under a user's directory
 
 **Not verified until this run:** Metal under a daemon; that removing the app stops its login
 item, and which TCC permission it needs; Ollama's Team ID and signing of each file; how `pfctl` prints
-skipped interfaces and references on the macOS version in use; and that the stock `pf.conf`'s
+and evaluates anchors, translation rules, skipped interfaces and references on the macOS version in use; and that the stock `pf.conf`'s
 `com.apple/*` anchor survives it.
