@@ -174,7 +174,7 @@ def test_blank_lines_do_not_put_off_a_stall() -> None:
 @pytest.mark.td("PV4")
 def test_an_overrun_fails_when_nothing_waits() -> None:
     result = pulled(sidecar(), on_progress=lambda _: time.sleep(0.1), total_timeout_s=0.05)
-    assert (result.ok, result.reason) == (False, "total timeout")
+    assert result == pull.PullResult(False, "stream", "total timeout")
 
 
 @pytest.mark.td("PV4")
