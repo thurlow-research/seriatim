@@ -6,9 +6,10 @@
 Standard library only. `run_pester.ps1` writes the input: one object per test, with its `It`
 `name` as written, its `path` (the block and test names joined by dots), `file` and `result`.
 A test declares its IDs at the start of that name, in brackets: `It '[WC1] ...'`, or
-`It '[WC1] [WC2] ...'`. Nothing else is read for IDs, neither the path nor a block name. A
-group that isn't shaped like a TD ID (`[string]`) is not one. Each ID becomes a `td` property
-on the test case, which `td_test_ids.py` reads as it reads pytest's. Only `Passed` passes.
+`It '[WC1] [WC2] ...'`. Nothing else is read for IDs, neither the path nor a block name. The
+IDs end at the first thing that isn't one, so `It '[string] [WC1] ...'` declares none. Each
+ID becomes a `td` property on the test case, which `td_test_ids.py` reads as it reads
+pytest's. Only `Passed` passes.
 
 A missing, empty or malformed input, or one with no test, fails and writes nothing.
 `--expect` also fails unless the passing tests declare exactly those IDs; CI uses it to
@@ -26,17 +27,19 @@ from pathlib import Path
 
 # The same shape as td_test_ids.ID_RE; a test keeps the two equal.
 ID_RE = re.compile(r"^[A-Z]{1,4}(?:-[A-Z]{1,6})?[0-9]{1,3}[a-z]?$")
-# The bracket groups that open a name.
-LEADING_RE = re.compile(r"(?:\[[^\[\]]*\][ \t]*)*")
-GROUP_RE = re.compile(r"\[([^\[\]]*)\]")
+# One bracket group and the spaces after it.
+GROUP_RE = re.compile(r"\[([^\[\]]*)\][ \t]*")
 FIELDS = ("name", "path", "file", "result")
 
 
 def test_ids(name: str) -> list[str]:
     """The TD IDs an `It` name declares, in order, each once."""
-    leading = LEADING_RE.match(name)
-    groups = GROUP_RE.findall(leading.group()) if leading else []
-    return list(dict.fromkeys(g for g in groups if ID_RE.fullmatch(g)))
+    ids: list[str] = []
+    end = 0
+    while (group := GROUP_RE.match(name, end)) and ID_RE.fullmatch(group[1]):
+        ids.append(group[1])
+        end = group.end()
+    return list(dict.fromkeys(ids))
 
 
 def convert(source: Path, target: Path) -> tuple[int, set[str]]:

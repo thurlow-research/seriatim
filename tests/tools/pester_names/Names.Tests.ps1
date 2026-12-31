@@ -11,6 +11,8 @@ Describe 'names.[ZZ4] in the top block' {
 
     It 'mentions a dot.[ZZ7] inside its title' { $true | Should -BeTrue }
 
+    It '[string] [ZZ10] follows a group that is no ID' { $true | Should -BeTrue }
+
     It '<Value> comes from data' -ForEach @(@{ Value = '[ZZ8]' }) { $true | Should -BeTrue }
 
     It '[ZZ1] declares one ID' { $true | Should -BeTrue }

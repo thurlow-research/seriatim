@@ -53,6 +53,8 @@ def test_the_id_shape_matches_td_test_ids() -> None:
         ("[WC2] [WC3]listeners", ["WC2", "WC3"]),
         ("[WC2][WC2] twice", ["WC2"]),
         ("[string] value", []),
+        ("[string] [WC1] appears literally in the log", []),
+        ("[WC1] [string] [WC2] value", ["WC1"]),
         ("reads a [string] value", []),
         ("mentions [WC1] later", []),
         ("mentions a dot.[WC1] later", []),
