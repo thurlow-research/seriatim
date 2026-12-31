@@ -71,8 +71,14 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   that lets anyone else write, and no symbolic link. The installer refuses otherwise, so a
   `/usr/local` that a package manager made user-owned stops the install.
 - **The checkout** is a clone of the tag under `/usr/local/seriatim-src/<tag>`, held to that
-  rule. `git` is `/usr/bin/git`, run with `GIT_CONFIG_GLOBAL=/dev/null` and
-  `GIT_CONFIG_NOSYSTEM=1`.
+  rule.
+- **`git` is never `/usr/bin/git`.** That is a shim which runs whatever developer toolchain is
+  selected, possibly one a user can write. Root runs only
+  `/Library/Developer/CommandLineTools/usr/bin/git`, directly, under `env -i` with `HOME`, `PATH`,
+  `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` set. Before that, `/Library`,
+  `/Library/Developer`, `CommandLineTools` and everything under it must be owned by root, with no
+  write bit for group or other, no ACL that lets anyone else write, and no symbolic link that
+  leads out of the toolchain. A missing or writable toolchain refuses; Xcode's is not used.
 - **Python and `gh` are pinned downloads,** checked against `pins.sha256`. **Decided:** macOS's
   own Python is too old, and a Homebrew Python or `gh` is writable by a user, which the rule
   above forbids for anything root runs.
@@ -93,11 +99,23 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   **The original is removed only after the archive is proven:** written under a temporary name
   and flushed to disk (`F_FULLFSYNC`); unpacked into a root-only scratch directory and compared
   with the original, file by file (content, owner, mode, extended attributes, links); renamed
-  into place and the directory flushed; and the journal entry, with its path and SHA-256,
-  written and flushed. Any failure keeps the original. A rollback checks the SHA-256 and
-  unpacks it where it was, over whatever an interrupted removal left. **Decided,** because the app registers its own login item,
+  into place and the directory flushed; and the journal entry, with its path and SHA-256, and the path, device, inode and
+  owner of the directory that held the app, written and flushed. Any failure keeps the original.
+  **Decided,** because the app registers its own login item,
   which a script can't reliably remove and which may follow a moved app, and an archive can't
   start.
+- **No remove or restore trusts a path a user can change.** This covers the app and every plist
+  moved into `held`. Root first checks that the directory is still the journalled one (same
+  device, inode and owner, no symbolic link in its path); if not, nothing is published, and the
+  held copy and journal entry stay, as pending.
+  - **In a user's own folders,** every remove, move and write there is done **as that user**
+    (root feeds the held copy on standard input, and reads it out the same way), so a swapped
+    link reaches nothing that user couldn't already change.
+  - **In `/Applications`,** which any administrator's process can write without `sudo`, root
+    never unpacks there. It unpacks and compares in a root-only directory under `held`, then
+    makes one exclusive rename (`renamex_np`, `RENAME_EXCL`) into place. Phase 1 refuses if
+    `held` and `/Applications` are on different volumes.
+  - A remnant of an interrupted removal is renamed aside first, never unpacked over.
 - **macOS privacy controls (TCC) can refuse** to change another developer's app, even for root.
   Phase 1 changes no app: it only reads. The proof is the first step of the journalled cut-over
   (§5, phase 2 step 2), before anything stops: each app is renamed and renamed back, with the
@@ -114,6 +132,13 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   user's folder in that user's `gui/<uid>` and `user/<uid>`, as `launchctl print-disabled`
   reports it; where `launchctl` refuses (no such domain), it is moved into `held` too. A plist
   the installer can't read or parse refuses the install.
+- **A running Ollama the installer can't start again refuses the install,** before anything
+  stops. Each running server must be a child of a running `Ollama.app`'s main process, or be the
+  process of a launchd job found above. The executable's path proves nothing: a hand-run
+  `ollama serve` often uses the app's own binary. One started by hand, or by anything else, is refused by name of its process id. The operator
+  stops it, or runs it under one of the two. The journal records, for each, how it was started,
+  its user and the address and port it listened on. **Decided** over recording its command line
+  and environment, which a script can't replay faithfully.
 - **Models stay where they are** (`--ollama-models <dir>`, or `--new-model-store`). The
   installer adds inherited ACL entries that give `_seriatim-ollama` read and write on the
   store, existing files included, and give the store's owner the same. It journals each. **It
@@ -240,7 +265,7 @@ install.sh --tag vX.Y.Z[-rc.N] --keys-file <file> --gateway-address <address[,�
 Phase 1 is TD-slice-5 §4's, with these changes:
 
 - Phase 1 changes nothing that serves and no app. Require root, Apple Silicon
-  (`hw.optional.arm64` is 1), `/usr/bin/git`, and every path of §2 to pass its rule. Refuse if `pf.conf` doesn't include `com.apple/*`, or if the chosen Ollama
+  (`hw.optional.arm64` is 1), the toolchain's `git` (§2), and every path of §2 to pass its rule. Refuse if `pf.conf` doesn't include `com.apple/*`, or if the chosen Ollama
   port is held by a process that isn't Ollama (one node already runs a proxy on 11435).
 - Create the accounts and directories, then run `seriatim-node init-state` as
   `_seriatim-node` (REQ-12b, REQ-19a).
@@ -248,7 +273,8 @@ Phase 1 is TD-slice-5 §4's, with these changes:
 
 Phase 2 (#195's order):
 
-1. On an installed node, `bootout` the guard first, then the node, Ollama and maintenance jobs.
+1. Refuse a running Ollama that couldn't be started again (§2). On an installed node, `bootout`
+   the guard first, then the node, Ollama and maintenance jobs.
 2. Rename each `Ollama.app` and rename it back (§2). Then stop it and any other Ollama server,
    archive and remove the app, and disable other auto-starts.
 3. Start `org.seriatim.ollama` and require `/api/version` on its loopback port.
@@ -273,9 +299,11 @@ change, and any failure from the first one on undoes them in reverse, as TD-slic
 the guard, then the sidecar, and confirm its processes are gone **before** the anchor is flushed; remove our
 jobs, the application-firewall entry and our `pf` reference (`pfctl -X` with the token in
 `pf.token`, and no other);
-unpack `Ollama.app`; re-enable other auto-starts; remove our ACL entries; and start
-the app again as its recorded user (`launchctl asuser <uid> sudo -u <user> open -a Ollama`),
-never as root. A failed upgrade restores the previous version and keeps the guards.
+restore `Ollama.app` (§2); re-enable other auto-starts; remove our ACL entries; and start
+each old server again as recorded: the app as its user
+(`launchctl asuser <uid> sudo -u <user> open <restored app's full path>`), never as root, and a
+launchd job by `bootstrap` in its own domain, then `kickstart`. Each must answer `/api/version` at its recorded address and port,
+or the entry stays pending. A failed upgrade restores the previous version and keeps the guards.
 
 **A reboot during an unfinished cut-over** leaves the sidecar off: the journal isn't complete,
 so the guard, if it is installed yet, doesn't load it.
@@ -387,12 +415,12 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | NP1 | with `allowed_peers` set, an unlisted peer (IPv4, IPv6 and IPv4-mapped forms) is refused before authentication and body, whatever `X-Forwarded-For` says; loopback and listed peers are served; a refusal is 403 `PEER_NOT_ALLOWED` and logs `peer_refused` with no address; unset changes nothing; a bad entry exits 2 |
 | MI1 | a good install does §5's steps in order; every file an installed plist names exists; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
 | MI2 | a failure in phase 1 changes nothing that serves |
-| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root; a logged-out user's auto-start is disabled or held, a `/Library/LaunchAgents` one is held, and each is restored; an archive that is short, unreadable or different keeps the original app |
-| MI4 | an unsafe path (owner, mode, ACL or link), a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
+| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root; a logged-out user's auto-start is disabled or held, a `/Library/LaunchAgents` one is held, and each is restored; an archive that is short, unreadable or different keeps the original app; a standalone server run by a launchd job (no app) is started again and answers at its old address and port |
+| MI4 | an unsafe path (owner, mode, ACL or link), a writable or missing toolchain, a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
 | MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, with no ACL entry outside the store, and the settings loader accepts `node.toml` |
-| MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search, or one holding a symbolic or hard link or another file system (no ACL is added anywhere), a port held by another program or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
-| MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
+| MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search, or one holding a symbolic or hard link or another file system (no ACL is added anywhere), a port held by another program, a hand-started Ollama, the app's own binary included (nothing is stopped) or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
+| MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; a destination directory replaced or turned into a link publishes nothing and stays pending, and a user's app and held plist are removed and restored as that user; `/Applications` is published by one exclusive rename; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
 | MI8 | a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
@@ -428,10 +456,21 @@ The maintainer, or the maintainer's session, runs this. The worker never touches
 (#195); the node is **removed from the gateway's configuration**, and stays out until step 8;
 the node is idle.
 
+Check the toolchain that will clone (§2). The first command must show `root` as owner and no
+group or other write, and no ACL entry, on each, and the second must print nothing:
+
+```
+ls -lde /Library /Library/Developer /Library/Developer/CommandLineTools
+sudo /usr/bin/find /Library/Developer/CommandLineTools ! -type l \( ! -user root -o -perm -020 -o -perm -002 -o -acl \) -print
+sudo /usr/bin/find /Library/Developer/CommandLineTools -type l -exec /bin/ls -l {} +
+```
+
+The third command lists the toolchain's links: each target must stay inside `CommandLineTools`.
+
 Clone the tag, then run from the checkout:
 
 ```
-sudo /usr/bin/env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /usr/bin/git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
+sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
 cd /usr/local/seriatim-src/<tag>
 ```
 
