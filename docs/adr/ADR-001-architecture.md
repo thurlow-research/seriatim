@@ -794,8 +794,10 @@ The evidence is in [EVALUATION.md](../EVALUATION.md). In short:
   changes never sit in the implementation PR.
 - **Gates.** CI is green, which includes coverage, mutation and the PPE. The PR quotes the
   coverage and mutation numbers.
-- **Review and approval.** An independent reviewer reviews the slice, and the maintainer
-  approves. Findings are handled as [§10.1](#101-finding-severity-follow-ups-and-the-slice-start) says.
+- **Review and approval.** The overseer reviews the slice independently and approves it. The
+  maintainer's approval is needed only for restricted paths and escalations
+  ([ruling A](https://github.com/thurlow-research/seriatim/issues/227#issuecomment-7646319943);
+  [CI/CD design](../design/ci-cd-integration.md)). Findings are handled as [§10.1](#101-finding-severity-follow-ups-and-the-slice-start) says.
 - **Slice start.** Before a slice's first issue (usually its TD PR), run the start-of-slice
   steps in [§10.1](#101-finding-severity-follow-ups-and-the-slice-start).
 - **Order.** Each slice leaves `main` releasable. A sidecar is useful on its own (S1 to S6)
@@ -875,7 +877,9 @@ dropping work.
 
 **Who files follow-ups.** The overseer does, before it approves. It files the issue with
 `needs-ai`, `follow-up`, the `priority:` label and, for medium and low, `parked`, and a
-one-line reason for the severity. It reuses an issue that
+one-line reason for the severity. A follow-up for a finding that can fail in the unsafe
+direction, whether the floor raised its severity or not, starts its body with the line
+`Floor: unsafe direction`; the fix pass orders by that line. It reuses an issue that
 describes the same defect found in the same PR under review, open or closed (a low closed
 at the end of a deliverable counts): it comments there instead of filing a second one. An
 issue from an earlier PR is never reused. A recurrence in a later PR gets a new open
@@ -895,7 +899,7 @@ duplicated.
    duplicates. It is made before the batch list below is frozen, so it is in this pass.
 3. **Fix pass over the bucketed mediums,** including any new pattern medium. Freeze the
    batch list, then work it. The pass is time-boxed to at most one working day.
-   Fail-unsafe items go first, then the oldest. Related mediums are grouped and go in the
+   Fail-unsafe items (those marked `Floor: unsafe direction`) go first, then the oldest. Related mediums are grouped and go in the
    same PR where time allows. Anything left over waits for the next slice's pass.
    The pass's own PRs are reviewed under the disposition rules above, like any other PR:
    a verified defect a fix-pass PR introduces blocks that PR when those rules say so, at
