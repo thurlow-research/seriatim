@@ -1107,7 +1107,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - on POSIX, mode 0700 for the directory and 0600 for the file. On Windows the
       directory's ACL (REQ-57) protects it, because a file mode means nothing there.
     - **`seriatim-node init-state`** is a first-install step. It creates the directory and an
-      online state with a new epoch.
+      online state with a new epoch. It runs as the service account, except on Windows: there
+      the elevated installer runs it with the service's config, because no session can enter a
+      virtual account, and the file inherits the directory's ACL (TD-slice-5 §4).
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Refused installation:** on POSIX it checks what it cannot repair itself before it
@@ -1185,7 +1187,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       lookup before the rename finds it gone. A start
       with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
-      `init-state` as the service account (REQ-57, REQ-58). In test mode
+      `init-state` (REQ-57, REQ-58; who runs it is above). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
       a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
       install step or a container volume makes it with the default umask. On POSIX, a path
@@ -2493,6 +2495,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
   - the firewall has no rule that admits Ollama's port;
+  - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
+    interface that routes to the gateway is on the profile that rule applies to
+    (TD-slice-5 §6);
   - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
     directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
     build this check.
@@ -2589,8 +2594,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - on any failure after it starts changing what serves, undoes its changes, so the node
     serves as it did before; `-Rollback` does the same later (TD-slice-5 §5).
 
-  The weekly task runs from Task Scheduler. To upgrade Seriatim: stop `seriatim-node`,
-  install the new tagged release, start the service, then run the local-only check.
+  The weekly task runs from Task Scheduler. To upgrade Seriatim, Ollama's copy or both, run
+  `install.ps1` again: it stages beside the running version, switches the services, runs the
+  local-only check and goes back on a failure (TD-slice-5 §4). There is no manual procedure.
 
 ### 7.4 macOS (Apple Silicon node)
 
