@@ -131,7 +131,8 @@ def test_a_wrong_argument_count_is_refused() -> None:
 
 def jobs() -> dict[str, Any]:
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    return yaml.safe_load(text)["jobs"]
+    found: dict[str, Any] = yaml.safe_load(text)["jobs"]
+    return found
 
 
 def test_the_windows_leg_uploads_the_report_td_test_ids_reads() -> None:
