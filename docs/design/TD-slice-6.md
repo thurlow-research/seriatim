@@ -1,6 +1,6 @@
 # TD — Slice 6: deploying the sidecar on a macOS node
 
-**Status:** draft; Revision 2 (the review of #713). **SPEC changes in the same PR:** REQ-15a (the
+**Status:** draft; Revision 3 (two review rounds on #713). **SPEC changes in the same PR:** REQ-15a (the
 sidecar's own source check), REQ-58 (service accounts, the packet-filter rule and its guard,
 the held Ollama.app, going back) and REQ-53 (what the firewall item means on macOS). **Date:** 2026-12-31. The design for ADR-001 §10's S6 row (issue #42,
 part of #31): SPEC REQ-53, REQ-54, REQ-55 and REQ-58, for macOS on Apple Silicon.
@@ -90,7 +90,12 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   leaves the Ollama version to the operator.
 - **`Ollama.app` itself is taken away** from `/Applications` and every user's `Applications`:
   archived with `tar` into `held` (owners, modes and extended attributes kept), then removed.
-  A rollback unpacks it where it was. **Decided,** because the app registers its own login item,
+  **The original is removed only after the archive is proven:** written under a temporary name
+  and flushed to disk (`F_FULLFSYNC`); unpacked into a root-only scratch directory and compared
+  with the original, file by file (content, owner, mode, extended attributes, links); renamed
+  into place and the directory flushed; and the journal entry, with its path and SHA-256,
+  written and flushed. Any failure keeps the original. A rollback checks the SHA-256 and
+  unpacks it where it was, over whatever an interrupted removal left. **Decided,** because the app registers its own login item,
   which a script can't reliably remove and which may follow a moved app, and an archive can't
   start.
 - **macOS privacy controls (TCC) can refuse** to change another developer's app, even for root.
@@ -100,12 +105,23 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   install, with nothing stopped, and names the permission to grant (App Management or Full Disk
   Access for the terminal or the SSH server). Phase 1 writes and removes a test file in the
   model store as `_seriatim-ollama`.
-- **Other auto-starts of Ollama** (a LaunchAgent or LaunchDaemon whose program is `ollama`,
-  Homebrew's service included) are disabled with `launchctl`, and journalled.
+- **Other auto-starts of Ollama** are found **on disk,** not only among loaded jobs, because a
+  logged-out user has no login domain yet. Every plist in `/Library/LaunchDaemons`,
+  `/Library/LaunchAgents` and each user's `Library/LaunchAgents` whose program or arguments
+  name `ollama` (Homebrew's service included) must be disabled for every domain that would
+  load it: `system`, or `gui/<uid>` and `user/<uid>` of each user it applies to, as
+  `launchctl print-disabled` reports it. The installer disables each and journals it; where
+  `launchctl` refuses (no such domain), it moves the plist into `held`, journalled. A plist it
+  can't read or parse refuses the install.
 - **Models stay where they are** (`--ollama-models <dir>`, or `--new-model-store`). The
   installer adds inherited ACL entries that give `_seriatim-ollama` read and write on the
-  store, existing files included, and search on each parent; and give the store's owner the
-  same. It journals each. A rollback that removes Seriatim first gives every file
+  store, existing files included, and give the store's owner the same. It journals each. **It
+  adds nothing outside the store.** Every parent of the store must already be searchable by
+  `_seriatim-ollama`, or the install is refused, naming the parent. A store under a private
+  home directory is moved by the operator first, to a dedicated directory such as
+  `/Users/Shared/ollama-models`, with the old Ollama pointed at it and working from it.
+  **Decided,** because search on a private directory would also open every file under it whose
+  own mode allows reading. A rollback that removes Seriatim first gives every file
   `_seriatim-ollama` owns in the store to the store's owner, then removes the entries, so the
   old app can still list and remove models pulled while Seriatim was installed.
 
@@ -163,15 +179,17 @@ Rules that are loaded aren't necessarily rules that apply. One function in `lib.
 one function, from the same root-only copy (§2). It holds only if all of these do:
 
 1. `pf` is enabled;
-2. the main ruleset has `anchor "com.apple/*"` with no direction, interface or protocol
-   qualifier;
+2. the main ruleset has the line `anchor "com.apple/*" all`, exactly: no direction,
+   interface, protocol, address family, source, destination or other qualifier;
 3. no interface but `lo0` is skipped (`pfctl -s Interfaces -vv`);
 4. nothing evaluated before our anchor (the main ruleset above that line, with its anchors, and
    the anchors under `com.apple` that sort before ours, with theirs) has a `quick` `pass` that
    could match inbound TCP to either port. A rule could match unless it is `out` only, names
    another protocol, or names destination ports without either. A `pass` in an anchor that is
    itself called `quick` counts as `quick`. No translation rule (`pfctl -s nat`, anchors
-   included) has an `rdr pass` that could reach either port, since it skips the filter rules;
+   included) has an `rdr pass` that could reach either port, since it skips the filter rules.
+   Nor may anything evaluated before our anchor have a `quick` `block` that could match inbound
+   TCP to the sidecar's port, by the same test: it would shut the gateway out;
 5. our anchor holds exactly the expected rules.
 
 A command that fails, or a line it can't parse, means it doesn't hold.
@@ -201,7 +219,8 @@ earlier rule) leaves the sidecar off.
 Between a flush and the guard's next run, up to 60 s, `pf` restricts nothing. So the sidecar
 checks too (REQ-15a). `SERIATIM_NODE_ALLOWED_PEERS` (`allowed_peers` in `node.toml`) is set by
 the installer to the gateway addresses. When it is set, a connection whose socket peer is
-neither loopback nor listed is refused before authentication or any body read, and uvicorn's
+neither loopback nor listed is refused before authentication or any body read, with 403
+`PEER_NOT_ALLOWED` and a `peer_refused` log event that carries no address, and uvicorn's
 proxy headers are off so a header can't name the peer. So the sidecar serves no one else, with
 or without `pf`. **Decided** over a shorter guard interval, which only narrows the gap. Unset,
 nothing changes (Windows, the PPE).
@@ -311,9 +330,16 @@ The item ids and line format are TD-slice-5 §6's. What each means here:
 | copies | as there |
 | order | `N/A` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` is `org.seriatim.ollama` |
-| firewall | `policy_holds` (§4.1) for the deploy config's gateway addresses; our `pf` reference is listed; the guard is loaded; `node.toml`'s `allowed_peers` is those addresses |
+| firewall | `policy_holds` (§4.1) for the deploy config's gateway addresses; our `pf` reference is listed; the guard is loaded; the running sidecar's allowed peers are those addresses (below) |
 | metrics | as there; `node_exporter`'s directory is read from its process arguments |
 | exposure | as there |
+
+**The running sidecar's allowed peers** are judged from what it started with, not only from the
+file on disk, since a variable wins over the file and settings are read once. All of these:
+`node.toml`'s `allowed_peers` is the gateway addresses; neither the node plist nor the running
+process's environment (`ps eww`) sets `SERIATIM_NODE_ALLOWED_PEERS`; that environment's
+`SERIATIM_NODE_CONFIG` names that `node.toml`; and the process started after `node.toml` and its
+plist last changed.
 
 Anything a command can't answer is a `FAIL`.
 
@@ -342,9 +368,9 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | BT1 | a missing, empty or malformed bats report fails `td-test-ids`, and a failing or skipped bats test discharges no ID |
 | MC1 | every item passes on a stubbed good node, exit 0, with `order` `N/A` |
 | MC2 | bind, owner and single: a non-loopback, missing or foreign listener, or a second sidecar, fails |
-| MC3 | autostart: an app in either `Applications`, a running app and another job that runs `ollama` each fail |
+| MC3 | autostart: an app in either `Applications`, a running app and another job that runs `ollama` each fail, as does an enabled plist of a logged-out user |
 | MC4 | environment, copies and service: each wrong or missing value and a stale job fail |
-| MC5 | firewall: `pf` off, no `com.apple/*` or a qualified one, a skipped interface, a missing, extra, reordered or altered rule, an earlier `quick` pass (main ruleset or anchor), an unparsed line, an `rdr pass` to either port, a `pass` in a `quick` anchor, a missing reference, an unloaded guard and a wrong `allowed_peers` each fail |
+| MC5 | firewall: `pf` off, no `com.apple/*` or a qualified one, a skipped interface, a missing, extra, reordered or altered rule, an earlier `quick` pass (main ruleset or anchor), an unparsed line, an `rdr pass` to either port, a `pass` in a `quick` anchor, a `com.apple/*` line limited by address family, source or destination, an earlier `quick` block of the sidecar's port, a missing reference, an unloaded guard, a wrong `allowed_peers`, an overriding variable in the plist or the running process, and a process older than `node.toml` each fail |
 | MC6 | metrics and exposure: a wrong directory fails, unset is `N/A`; anything but `local_only`, and no answer, fail |
 | MC7 | an item that can't be read fails, the rest still run, and no address is printed |
 | MJ1 | the journal is written before each change and undone in reverse; a failed entry stays pending, the others still run, and a retry does only the pending ones; two writers can't run at once |
@@ -353,15 +379,15 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MG3 | a failed `policy_holds` (each case of MC5's `pf` faults) boots the node out before any repair and starts it only once it holds; a fault the guard can't repair leaves it off |
 | MG4 | with `pf` already enabled by another program the guard takes one reference; later runs take none; a stale token is replaced |
 | MG5 | a committed install with no maintenance job gets it enabled and loaded; with no summary, it runs once the commit is over eight days old |
-| NP1 | with `allowed_peers` set, an unlisted peer (IPv4, IPv6 and IPv4-mapped forms) is refused before authentication and body, whatever `X-Forwarded-For` says; loopback and listed peers are served; unset changes nothing; a bad entry exits 2 |
-| MI1 | a good install does §5's steps in order; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
+| NP1 | with `allowed_peers` set, an unlisted peer (IPv4, IPv6 and IPv4-mapped forms) is refused before authentication and body, whatever `X-Forwarded-For` says; loopback and listed peers are served; a refusal is 403 `PEER_NOT_ALLOWED` and logs `peer_refused` with no address; unset changes nothing; a bad entry exits 2 |
+| MI1 | a good install does §5's steps in order; every file an installed plist names exists; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
 | MI2 | a failure in phase 1 changes nothing that serves |
-| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root |
+| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root; a logged-out user's auto-start is disabled or held, and restored; an archive that is short, unreadable or different keeps the original app |
 | MI4 | an unsafe path (owner, mode, ACL or link), a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
-| MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, and the settings loader accepts `node.toml` |
-| MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a port held by another program or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
-| MI10 | an interruption after the first app rename is undone by a rerun or `--rollback`; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
+| MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, with no ACL entry outside the store, and the settings loader accepts `node.toml` |
+| MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search (no ACL is added anywhere), a port held by another program or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
+| MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
 | MI8 | a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
@@ -372,7 +398,10 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 
 Each is filed as its own issue when this TD merges. Each leaves `main` releasable: no script
 is a complete installer until S6-6, and until then `install.sh` exits non-zero after phase 1.
-A PR that turns out over 15 files or 150 KB is split again.
+A PR that turns out over 15 files or 150 KB is split again. `maintenance.sh` and
+`update-models.sh` land before cut-over (S6-7 before S6-6), so no release can register a job
+whose script it doesn't ship; phase 1 also refuses a checkout that lacks any file a plist
+names.
 
 | PR | content | acceptance | files, diff (estimate) |
 |---|---|---|---|
@@ -383,13 +412,14 @@ A PR that turns out over 15 files or 150 KB is split again.
 | S6-8 | the sidecar's source check (REQ-15a); before S6-6 | NP1 | 5, 30 KB |
 | S6-5 | `install.sh` phase 1, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI2, MI4, MI9 | 5, 70 KB |
 | S6-6 | `install.sh` phase 2, upgrade and `--rollback` | MI1, MI3, MI5–MI8, MI10 | 4, 120 KB |
-| S6-7 | `update-models.sh`, `maintenance.sh`, `measure-cancel.sh`, the README; `Enforced: yes` | MU1–MU3 | 7, 50 KB |
+| S6-7 | `update-models.sh`, `maintenance.sh`; before S6-6 | MU1–MU3 | 3, 30 KB |
+| S6-9 | `measure-cancel.sh`, the README; `Enforced: yes`; after S6-6 | the PR's own gates | 4, 25 KB |
 
 ## 11. The manual node run
 
 The maintainer, or the maintainer's session, runs this. The worker never touches a real node.
 
-**Before:** a tag that contains S6-7; the node's direct users have moved to the gateway
+**Before:** a tag that contains S6-9; the node's direct users have moved to the gateway
 (#195); the node is **removed from the gateway's configuration**, and stays out until step 8;
 the node is idle.
 
@@ -418,14 +448,21 @@ cd /usr/local/seriatim-src/<tag>
    Record `capacity`'s `basis`, and what `ollama ps` shows while the model is loaded.
 6. From a machine that is not the gateway, try both ports. Both connections must fail.
 7. **Fault injection, still outside the gateway:** flush the anchor
-   (`sudo pfctl -a com.apple/000.seriatim -F rules`), at once send a request to the sidecar from
-   a machine that is not the gateway (refused, or `403`, never served), wait 90 s, and repeat
+   (`sudo pfctl -a com.apple/000.seriatim -F rules`) and at once send a request with no key to
+   the sidecar from a machine that is not the gateway. It passes only on 403
+   `PEER_NOT_ALLOWED`, with the sidecar's `peer_refused` event earlier than the guard's log of
+   reloading the rules. A refused connection, any other status or a later time means the check
+   wasn't exercised: repeat the step (anything served is a failure). Then wait 90 s and repeat
    steps 2 and 6.
 8. **Enable the node** in the gateway, as TD-slice-5 §11 step 4.
 9. `sudo $S/maintenance.sh`
-10. Reboot, log in, and repeat step 2 and step 5's generation. Confirm no `Ollama.app` started.
-11. Pull one more model, so that the service has written to the store. Remove the node from the
-    gateway. Run `sudo ./deploy/macos/install.sh --rollback --all --not-in-gateway`, confirm
+10. **Take the node out and drain it:** remove it from the gateway's configuration; wait until
+    the gateway's `/seriatim/nodes` no longer lists it and shows no configuration error (a
+    rejected file keeps the old routes); then wait until every slot in the node's
+    `/seriatim/status` is `free`. Then reboot, log in, and repeat step 2 and step 5's
+    generation. Confirm no `Ollama.app` started.
+11. Pull one more model, so that the service has written to the store. The node is still out of
+    the gateway; confirm both of step 10's conditions again. Run `sudo ./deploy/macos/install.sh --rollback --all --not-in-gateway`, confirm
     Ollama answers as before and its app can list and remove that model, then repeat steps 1 to 8.
 12. `sudo $S/measure-cancel.sh`
 

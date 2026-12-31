@@ -422,7 +422,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
 - **REQ-15a. Source check (macOS nodes; TD-slice-6 §4.3).** When
   `SERIATIM_NODE_ALLOWED_PEERS` names one or more IP addresses, the sidecar MUST refuse a
   connection whose socket peer is neither loopback nor one of them, before authentication or
-  any body read, and MUST NOT take the peer from a proxy header. An IPv4-mapped peer is judged
+  any body read, with 403 `PEER_NOT_ALLOWED`, logging a `peer_refused` event without the
+  address. It MUST NOT take the peer from a proxy header. An IPv4-mapped peer is judged
   by its IPv4 address. An entry that isn't a single IP address exits 2. Unset, nothing changes.
   The macOS installer sets it to the gateway's addresses, so that a lapse of the packet filter
   admits no one else.
