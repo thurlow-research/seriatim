@@ -1479,7 +1479,10 @@ also run on `windows-latest` and `macos-latest`.
   fake Ollamas and raw upstreams) and later `closed_port()` calls (which is how a subprocess
   sidecar picks its listen port). A skipped port is closed at once, not held: bound but not
   listening, it would drop a SYN on macOS instead of refusing it. A bind that fails closes
-  its socket before the error propagates. Without
+  its socket before the error propagates. Other test
+  processes share the ports but not that record, so `closed_port()` also claims its port with a
+  UDP socket on the same number, held until the process exits, and both helpers skip a port
+  they can't claim (#461). Without
   this, a sidecar started after `closed_port()` could land on the "dead" Ollama's port and
   answer its own health probe (A8, E1 and the R series all depend on it). Tests that need a
   dead port use `closed_port()`, never a bind of their own.
