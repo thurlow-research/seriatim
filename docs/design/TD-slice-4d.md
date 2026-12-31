@@ -1,6 +1,6 @@
 # TD: Slice S4d, node metrics
 
-Enforced: no
+Enforced: yes
 
 SPEC REQ-67, ADR-001 D15 and the §10 row for S4d. Issue #40; the maintainer approved its
 telemetry comments on 2026-12-09 (the per-service baseline, model names as labels, the
@@ -500,6 +500,13 @@ check alone only tightens one and would not need it.
 
 Before S4d closes, each node's exporter is checked to have its textfile collector on and to be
 scraped. That is a release checklist item for the migration (#195).
+
+Decided while building S4d-4: the PPE check fetches `promtool` (Prometheus 3.17.0) and
+`node_exporter` (1.13.1) as upstream release archives, checked against a SHA-256 pinned in
+`tests/behaviour/test_ppe_metrics.py`, so no image joins the mirror's allowlist. Nothing
+watches those pins. node-a writes its file into `ppe/data/metrics/textfile`, a bind mount as
+REQ-67 requires of a container, and the pinned `node_exporter` on the runner reads that
+directory. Its parent is mode 0700, so no other local account can write there.
 
 Decided while building S4d-3b: `/api/embeddings` carries no counts, so a final line of its own
 dropped for length is not counted in `model_usage_unobserved_total`.
