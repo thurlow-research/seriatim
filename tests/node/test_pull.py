@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -101,6 +103,8 @@ def test_the_key_does_not_follow_a_redirect() -> None:
         (OK, 500, "pull", "HTTP 500"),
         (b'not json\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
         (b'["a"]\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
+        (b'{"total":NaN}\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
+        (b'{"total":-Infinity}\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
         (b"\xff\n", 200, "stream", "not a JSON object"),
         (b"x" * (pull.MAX_RECORD_BYTES + 1), 200, "stream", "too long"),
         (b"x" * (pull.MAX_RECORD_BYTES + 1) + b"\n", 200, "stream", "too long"),
@@ -160,6 +164,49 @@ def test_an_overrun_fails_though_records_keep_arriving() -> None:
     assert result == pull.PullResult(False, "stream", "total timeout")
 
 
+@pytest.mark.td("PV4")
+def test_blank_lines_do_not_put_off_a_stall() -> None:
+    stream = Chunks(*[b"\n"] * 100, OK, gap=0.02)
+    result = pulled(sidecar(stream), stall_timeout_s=0.2, total_timeout_s=30)
+    assert result == pull.PullResult(False, "stream", "stall timeout")
+
+
+@pytest.mark.td("PV4")
+def test_an_overrun_fails_when_nothing_waits() -> None:
+    result = pulled(sidecar(), on_progress=lambda _: time.sleep(0.1), total_timeout_s=0.05)
+    assert (result.ok, result.reason) == (False, "total timeout")
+
+
+@pytest.mark.td("PV4")
+def test_a_reader_that_stops_reading_does_not_hold_up_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    class Stuck(io.StringIO):
+        def write(self, text: str) -> int:
+            release.wait(30)
+            return len(text)
+
+    monkeypatch.setattr(pull, "OUTPUT_GRACE_S", 0.05)
+    stream = Chunks(b'{"status":"pulling"}\n', hang=True)
+    argv = [*ARGS, "--total-timeout", "0.1"]
+    start = time.monotonic()
+    try:
+        code = pull.pull_command(argv, Stuck(), {pull.KEY_VAR: KEY}, sidecar(stream))
+    finally:
+        release.set()
+    assert code == 1
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.td("PV6")
+def test_output_that_cannot_be_written_is_not_a_success() -> None:
+    out = io.StringIO()
+    out.close()
+    assert pull.pull_command(ARGS, out, {pull.KEY_VAR: KEY}, sidecar()) == 1
+
+
 @pytest.mark.td("PV5")
 @pytest.mark.parametrize(
     ("tags", "status", "reason"),
@@ -169,6 +216,7 @@ def test_an_overrun_fails_though_records_keep_arriving() -> None:
         ({"models": None}, 200, "can't be read"),
         ({}, 200, "can't be read"),
         (b"<html>", 200, "can't be read"),
+        (b'{"models":[{"name":"llama3","size":Infinity}]}', 200, "can't be read"),
         ({"models": [{"name": "llama3"}]}, 503, "HTTP 503"),
         (b" " * (pull.MAX_TAGS_BYTES + 1), 200, "too long"),
     ],

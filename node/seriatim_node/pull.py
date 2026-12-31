@@ -11,7 +11,10 @@ import argparse
 import json
 import math
 import os
+import queue
 import sys
+import threading
+import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TextIO
@@ -28,6 +31,8 @@ STALL_TIMEOUT_S = 300.0
 MAX_RECORD_BYTES = 64 * 1024
 MAX_TAGS_BYTES = 16 * 1024 * 1024
 SUCCESS = {"status": "success"}
+PROGRESS_BACKLOG = 1000
+OUTPUT_GRACE_S = 10.0
 
 Progress = Callable[[dict[str, Any]], None]
 
@@ -55,8 +60,12 @@ async def pull_and_verify(
     stall_timeout_s: float = STALL_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> PullResult:
-    """REQ-54a's five steps for one sidecar, its admin key and one model."""
+    """REQ-54a's five steps for one sidecar, its admin key and one model.
+
+    `on_progress` runs on the event loop, so it must not block: no timeout can fire while it does.
+    """
     step = "pull"
+    deadline = time.monotonic() + total_timeout_s
     try:
         with anyio.move_on_after(total_timeout_s):
             # No proxies from the environment and no redirects: the key goes to `url` only.
@@ -79,7 +88,9 @@ async def pull_and_verify(
                     await response.aclose()
                 step = "verify"
                 await _verify(client, model, stall_timeout_s)
-                return PullResult(True)
+                # A timeout only interrupts a wait: buffered answers and a slow caller have none.
+                if time.monotonic() < deadline:
+                    return PullResult(True)
         return PullResult(False, step, "total timeout")
     except _Failed as e:
         return PullResult(False, step, str(e))
@@ -91,11 +102,15 @@ async def pull_and_verify(
 
 
 async def _lines(response: httpx.Response, stall_s: float) -> AsyncIterator[bytes]:
-    """The stream's non-blank lines. The stall clock restarts at each complete line."""
+    """The stream's non-blank lines. The stall clock restarts at each one; blank lines, which
+    are no record, don't extend it."""
     chunks = response.aiter_bytes()
     pending = b""
+    deadline = time.monotonic() + stall_s
     while True:
-        with anyio.fail_after(stall_s):
+        if time.monotonic() >= deadline:  # buffered blank lines never wait
+            raise TimeoutError
+        with anyio.fail_after(deadline - time.monotonic()):
             while b"\n" not in pending:
                 if len(pending) > MAX_RECORD_BYTES:
                     raise _Failed("a progress record is too long")
@@ -108,6 +123,7 @@ async def _lines(response: httpx.Response, stall_s: float) -> AsyncIterator[byte
             raise _Failed("a progress record is too long")
         if line.strip():
             yield line
+            deadline = time.monotonic() + stall_s
         if not newline:
             return
 
@@ -134,6 +150,7 @@ async def _read_stream(
         last = _object(line, "a progress record is not a JSON object")
         if on_progress is not None:
             on_progress(_redact(last, key))
+            await anyio.lowlevel.checkpoint()  # lets a timeout fire between buffered records
         if "error" in last:
             error = json.dumps(_redact(last["error"], key))[:500]
             raise _Failed(f"the stream reported an error: {error}")
@@ -141,9 +158,14 @@ async def _read_stream(
         raise _Failed("the stream did not end with success")
 
 
+def _not_json(constant: str) -> Any:
+    """`NaN` and `Infinity`: Python reads them, JSON doesn't have them."""
+    raise ValueError(constant)
+
+
 def _object(raw: bytes, failure: str) -> dict[str, Any]:
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_constant=_not_json)
     except (ValueError, RecursionError):
         raise _Failed(failure) from None
     if not isinstance(value, dict):
@@ -171,6 +193,43 @@ async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None
             if isinstance(name, str) and normalise_name(name) == wanted:
                 return
     raise _Failed("the model is not listed")
+
+
+class _Output:
+    """Writes lines from a thread of its own, so a reader that stops reading can't hold up the
+    event loop and its timeouts. Progress is dropped when the reader is far behind."""
+
+    def __init__(self, out: TextIO) -> None:
+        self._out = out
+        self._lines: queue.Queue[str | None] = queue.Queue(PROGRESS_BACKLOG)
+        self._failed = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def progress(self, line: str) -> None:
+        try:
+            self._lines.put_nowait(line)
+        except queue.Full:
+            pass
+
+    def finish(self, line: str) -> bool:
+        """Writes the last line. False if the output didn't all get there."""
+        end = time.monotonic() + OUTPUT_GRACE_S
+        try:
+            self._lines.put(line, timeout=OUTPUT_GRACE_S)
+            self._lines.put(None, timeout=max(0.0, end - time.monotonic()))
+        except queue.Full:
+            return False
+        self._thread.join(max(0.0, end - time.monotonic()))
+        return not (self._thread.is_alive() or self._failed)
+
+    def _run(self) -> None:
+        while (line := self._lines.get()) is not None:
+            if not self._failed:
+                try:
+                    print(line, file=self._out, flush=True)
+                except (OSError, ValueError):  # closed, or an encoding that can't hold it
+                    self._failed = True
 
 
 class _Parser(argparse.ArgumentParser):
@@ -212,8 +271,10 @@ def pull_command(
         print(parser.format_usage() + f"seriatim-node pull: error: {message}", file=sys.stderr)
         return 2
 
+    output = _Output(out)
+
     def show(record: dict[str, Any]) -> None:
-        print(json.dumps(record), file=out, flush=True)  # already redacted
+        output.progress(json.dumps(record))  # already redacted
 
     async def run() -> PullResult:
         return await pull_and_verify(
@@ -232,5 +293,5 @@ def pull_command(
         if result.ok
         else f"failed {args.model}: {result.step}: {result.reason}"
     )
-    print(line.replace(key, "***"), file=out, flush=True)
-    return 0 if result.ok else 1
+    written = output.finish(line.replace(key, "***"))
+    return 0 if result.ok and written else 1
