@@ -40,13 +40,13 @@ yet. Each one's TD will bring it into the gateway slices when D3 starts:
 - [#194](https://github.com/thurlow-research/seriatim/issues/194): warn, never change, when a prompt looks larger than its context window.
 
 Two migration requirements apply to the rollout below rather than to the gateway slices:
-- [#195](https://github.com/thurlow-research/seriatim/issues/195): close each node's direct Ollama port as it moves behind Seriatim (rollout step 1).
+- [#195](https://github.com/thurlow-research/seriatim/issues/195): close each node's direct Ollama port as it moves behind Seriatim, and check that its metrics reach Prometheus (rollout step 1).
 - [#193](https://github.com/thurlow-research/seriatim/issues/193): the operator's GPU page (per-node status and the offline/online switch) keeps working through the cutover (rollout steps 2 and 3).
 
 ### Rollout
 
 The planned order for moving the fleet from an existing gateway to Seriatim:
-1. **Sidecars behind the existing gateway.** Each GPU node runs the sidecar (D1, installed by hand or by D2's scripts), while clients still reach the nodes through the existing gateway. Each node follows #195's order: clients and tools that call its Ollama directly move to a gateway first, Ollama moves to a loopback port, the sidecar takes the node's port, the node's firewall lets only the gateway reach that port, and the exposure check must read `local_only` before the node goes back into service. Once those direct users have moved, nothing but the sidecar may reach Ollama, during the later steps or after them.
+1. **Sidecars behind the existing gateway.** Each GPU node runs the sidecar (D1, installed by hand or by D2's scripts), while clients still reach the nodes through the existing gateway. Each node follows #195's order: clients and tools that call its Ollama directly move to a gateway first, Ollama moves to a loopback port, the sidecar takes the node's port, the node's firewall lets only the gateway reach that port, and the exposure check must read `local_only` before the node goes back into service. The node also passes the [exporter checklist](design/TD-slice-4d.md#7-delivery) then, recorded on #195. Once those direct users have moved, nothing but the sidecar may reach Ollama, during the later steps or after them.
 2. **The Seriatim gateway on the PPE host.** It replaces the existing gateway there, once D3's gateway slices and the offline/online switch (S4c) are done. The operator's GPU page keeps working through the cutover, pointed at Seriatim's status and admin routes (#193).
 3. **Production.** Hosts first follow the `prod` branch through the interim deploy (ADR-001 D16). The release follower (D4) then replaces that, host by host, once it has passed PPE. The GPU page stays working here too (#193).
 

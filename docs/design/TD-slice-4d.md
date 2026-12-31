@@ -122,7 +122,9 @@ the requests they are divided by. It is committed as below (commit order); the p
 the request's record what it needs (sent, Ollama's status, an in-stream error, a missing or
 uncheckable terminal record, and any parse still running).
 
-**Commit order.** A result is committed exactly once, after the dispatcher's `finally` has run; a parse that ends later is ignored.
+**Commit order.** A result is committed exactly once, after the dispatcher's `finally` has run.
+A parse that ends before the commit counts, also one that ends after the request has; once
+the result is committed, a parse that ends later is ignored.
 If a failure has been seen by then, it is committed at once, since `failed` can't change back.
 Otherwise it waits until every parse of that request (§2.5) has ended, and whichever comes last
 commits. The parses run as tasks outside the request's cancel scope, and the commit is a
@@ -499,11 +501,18 @@ change, and if it adds an image to the mirror's allowlist, that loosens a gate. 
 check alone only tightens one and would not need it.
 
 Each node's exporter is checked as that node moves behind Seriatim. It is a release checklist
-item for the migration (#195), and it has three parts:
+item for the migration (#195), and it has four parts:
 
+- only the monitoring server can reach the exporter's listener, checked before its textfile
+  collector is turned on ([who can read the metrics](../../deploy/monitoring/README.md#who-can-read-the-metrics));
 - `SERIATIM_NODE_METRICS_TEXTFILE_DIR` is the directory the exporter reads, and its textfile
   collector is on;
-- Prometheus scrapes that exporter, and `seriatim_node_up` shows for the node;
+- Prometheus scrapes that exporter, and on that target `seriatim_node_up` reads 1 and
+  `seriatim_node_metrics_timestamp_seconds` is under 60 s old and has advanced between two
+  reads, taken further apart than a write (15 s) plus a scrape, with the node's and the
+  Prometheus server's clocks in step. That the series shows is not enough: a stopped
+  sidecar leaves `up 0`, or after a crash the last file with `up 1`, and Prometheus scrapes
+  either;
 - the scrape target carries the label `seriatim="node"`, which `SeriatimNodeMissing` needs.
 
 Decided: S4d closes before this check, because no node has moved behind Seriatim yet. The check

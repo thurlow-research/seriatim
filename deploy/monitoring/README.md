@@ -5,6 +5,22 @@ The sidecar writes `seriatim_node.prom` into `SERIATIM_NODE_METRICS_TEXTFILE_DIR
 sidecar opens no port for this. The families are listed in
 [TD-slice-4d §3](../../docs/design/TD-slice-4d.md).
 
+## Who can read the metrics
+
+The file carries no keys, client names or addresses, but it names the models the node runs
+and how much each is used. The exporter serves it to anyone who can reach its listener, so
+that listener, its authentication and the firewall are the only boundary
+([ADR-001 T12](../../docs/adr/ADR-001-architecture.md)). Before you turn the textfile
+collector on, limit them to the monitoring server.
+
+## Clocks
+
+Keep the node's clock and the Prometheus server's in step (NTP, to within a few seconds).
+`SeriatimNodeStale` and the File age panel subtract the node's time, which is in the file,
+from the server's. A node whose clock is behind looks stale while it writes normally. One
+whose clock is ahead delays the alert by as much, after a crash leaves the last file in
+place.
+
 ## Scrape config
 
 Label each Seriatim node's exporter target `seriatim="node"`. A node whose exporter reads the
