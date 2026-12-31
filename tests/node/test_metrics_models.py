@@ -401,7 +401,8 @@ def test_a_client_that_leaves_keeps_a_failure_already_seen(
     sc = start()
     with raw_connect(sc.port) as sock:  # closed on leaving: the client goes
         sock.sendall(
-            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
+            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s"
+            % (len(BODY), BODY)
         )
         got = b""
         while first.strip() not in got:
@@ -629,7 +630,8 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
     monkeypatch.setattr(httpx.AsyncClient, "aclose", closing)
     with raw_connect(sc.port) as sock:  # `leave` closes it first; this covers a failure
         sock.sendall(
-            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
+            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s"
+            % (len(BODY), BODY)
         )
         got = b""
         while not got.endswith(body if declared else body + b"\r\n"):
