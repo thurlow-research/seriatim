@@ -151,9 +151,17 @@ def test_the_windows_leg_uploads_the_report_td_test_ids_reads() -> None:
 def test_pester_runs_on_windows_powershell_from_a_pinned_package() -> None:
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
     assert re.fullmatch(r"[0-9a-f]{64}", workflow["env"]["PESTER_SHA256"])
-    pester = [s for s in workflow["jobs"]["test"]["steps"] if "Pester" in s.get("name", "")]
-    assert [s for s in pester if s.get("shell") == "powershell"]
-    assert [s for s in pester if "continue-on-error" in s] == []
+    steps = workflow["jobs"]["test"]["steps"]
+    (run,) = [s for s in steps if "Invoke-Pester" in s.get("run", "")]
+    # Windows PowerShell, not pwsh, and a failure throws.
+    assert run["shell"] == "powershell"
+    assert "Run.Throw=$true" in run["run"].replace(" ", "")
+    assert "continue-on-error" not in run
+    (install,) = [s for s in steps if "Expand-Archive" in s.get("run", "")]
+    # The hash is compared before the package is unpacked.
+    script = install["run"]
+    assert script.index("$env:PESTER_SHA256") < script.index("Expand-Archive")
+    assert "Get-FileHash" in script[: script.index("Expand-Archive")]
 
 
 def test_no_pester_block_name_starts_with_an_id() -> None:
