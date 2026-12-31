@@ -478,15 +478,14 @@ def gpu_seen(doc: dict[str, object]) -> Devices | None:
 def _still_listed(
     last: frozenset[tuple[int, str, int]] | None,
     period: int,
-    entries: frozenset[tuple[str, int | None]],
+    entries: frozenset[tuple[str, int]],
 ) -> frozenset[tuple[int, str, int]]:
     """What the pending release's latest listing keeps after a listing of `entries` that no
     reading measured: the runners it already had and that are still listed, so one it lacks has
-    been seen to leave, and one it newly names hasn't had its rise counted (#374, #377). An
-    entry of unknown size may be the same runner, so it keeps its name's (#378)."""
-    return frozenset(
-        e for e in last or () if e[0] == period and {(e[1], e[2]), (e[1], None)} & entries
-    )
+    been seen to leave, and one it newly names hasn't had its rise counted (#374, #377). Only
+    an entry giving the same name and size shows a runner is still listed: one of unknown size
+    may be its replacement, so it keeps nothing (#650 F1)."""
+    return frozenset(e for e in last or () if e[0] == period and (e[1], e[2]) in entries)
 
 
 class UnloadError(Exception):
@@ -577,9 +576,9 @@ class AdminSwitch:
         self._ps_models = 0  # how many models it listed with VRAM (#342 F4)
         # The last read's (name, size_vram) entries (#342 F13), None when a size is missing.
         self._ps_listing: frozenset[tuple[str, int]] | None = None
-        # The same read's entries, each with its own size or None, so one unknown size hides
-        # no other entry (#378).
-        self._ps_entries: frozenset[tuple[str, int | None]] = frozenset()
+        # The same read's entries of known size, so one unknown size hides no other entry
+        # (#378).
+        self._ps_entries: frozenset[tuple[str, int]] = frozenset()
         self._measuring: anyio.CancelScope | None = None  # a confirmation read's measurement
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
@@ -1153,7 +1152,7 @@ class AdminSwitch:
             self._ps_models = sum(1 for v in vram if not _count(v) or v > 0)
             self._ps_listing = frozenset(zip(names, vram, strict=True)) if known else None
             self._ps_entries = frozenset(
-                (n, v if _count(v) else None) for n, v in zip(names, vram, strict=True)
+                (n, v) for n, v in zip(names, vram, strict=True) if _count(v)
             )
             return names
         except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209

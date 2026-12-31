@@ -3139,3 +3139,45 @@ def test_a_listing_with_nothing_on_the_gpu_reads_no_runner_again(sdir: Path) -> 
             assert r.light() == Light("yellow", not_back(360, ON_0), None)
 
     run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_unknown_size_keeps_no_credit_for_its_own_name(sdir: Path) -> None:
+    """#650 F1: a listing gives b no size, so the b listed after it may be a replacement: its
+    rise adds, and red waits for it."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        {"source": "none"},  # the listing with b's size unknown
+        gpu(8400, 600, 12000),  # the replacement: stacked 9,960
+        gpu(9600, 0, 12000),
+    )
+    script: dict[int, tuple[list[str], int | None]] = {
+        2: (["b"], 600 * MIB),
+        3: (["b"], None),
+        4: (["b"], 600 * MIB),
+        5: ([], 600 * MIB),
+    }
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if (step := script.get(len(reads))) is not None:
+            ollama._leaving.clear()
+            ollama.loaded[:], ollama.vram["b"] = step
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)

@@ -927,7 +927,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       passes and offline periods until free memory alone proves it, and a later release
       on a device where free memory alone doesn't show it adds to its target once: a share
       read again from the previous listing, with the same names and sizes in the same offline
-      period, adds nothing; a runner not in the previous listing (new, or gone and back), or listed there but never measured, adds the reading's whole rise, though
+      period, adds nothing; a runner not in the previous listing (new, or gone and back), or listed there but never measured, or followed by a listing giving it no size, adds the reading's whole rise, though
       another's has the same size; a reading after the empty list with no share on a device ends that
       device's deduplication (a device the reading omits keeps its own, and one that still
       shows a share keeps its own), so a later allocation there adds its own rise whatever
