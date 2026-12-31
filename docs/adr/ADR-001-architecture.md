@@ -899,7 +899,9 @@ duplicated.
    duplicates. It is made before the batch list below is frozen, so it is in this pass.
 3. **Fix pass over the bucketed mediums,** including any new pattern medium. Freeze the
    batch list, then work it. The pass is time-boxed to at most one working day.
-   Fail-unsafe items (those marked `Floor: unsafe direction`) go first, then the oldest. Related mediums are grouped and go in the
+   When the list is frozen, add the line `Floor: unsafe direction` to any medium
+   without it that can fail in the unsafe direction. Fail-unsafe items (those with the line)
+   go first, then the oldest. Related mediums are grouped and go in the
    same PR where time allows. Anything left over waits for the next slice's pass.
    The pass's own PRs are reviewed under the disposition rules above, like any other PR:
    a verified defect a fix-pass PR introduces blocks that PR when those rules say so, at

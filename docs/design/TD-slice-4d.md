@@ -501,8 +501,10 @@ change, and if it adds an image to the mirror's allowlist, that loosens a gate. 
 check alone only tightens one and would not need it.
 
 Each node's exporter is checked as that node moves behind Seriatim. It is a release checklist
-item for the migration (#195), and it has three parts:
+item for the migration (#195), and it has four parts:
 
+- only the monitoring server can reach the exporter's listener, checked before its textfile
+  collector is turned on ([who can read the metrics](../../deploy/monitoring/README.md#who-can-read-the-metrics));
 - `SERIATIM_NODE_METRICS_TEXTFILE_DIR` is the directory the exporter reads, and its textfile
   collector is on;
 - Prometheus scrapes that exporter, and on that target `seriatim_node_up` reads 1 and
