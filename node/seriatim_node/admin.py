@@ -297,7 +297,8 @@ class Baseline:
         # runner again (#375).
         # A runner absent from the previous listing was observed to leave, so its return is
         # new, however many listings carried it before.
-        listed_again = new.last is not None and new.last <= (self.last or frozenset())
+        # A listing with nothing on the GPU reads no runner again: a share read with it is new.
+        listed_again = new.last is not None and bool(new.last) and new.last <= (self.last or set())
 
         applied: dict[str, int] = {}  # uuid -> what this reading added to the target (#375)
 
@@ -899,6 +900,8 @@ class AdminSwitch:
             # A failed one only once an unload may have started (#342 F5).
             if base is not None and (started or base.error is None):
                 self._hold(base)
+            elif base is not None:
+                self._note_unmeasured()  # its listing was read all the same
         if first is not None:
             raise first
         # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
@@ -909,7 +912,9 @@ class AdminSwitch:
         # On macOS, or with `cpu-only`, `_gpu_free` takes no reading (#313, #317 F2).
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
-        last = self._ps_listing  # the most recent listing, which the last measurement covered
+        # The most recent listing, if a measurement covered it: an unmeasured one is no
+        # reference, so the next read of the same runners measures them (#377).
+        last = None if base is None else self._ps_listing
         emptied = False  # an empty read in this window since the last measurement
         listed: list[str] = []
         held: str | None = None
@@ -920,16 +925,20 @@ class AdminSwitch:
                     listed = await self._ps()
                     if listed:
                         now = self._ps_listing
+                        covered = now
                         if emptied or now is None or last is None or not now <= last:
                             # An entry the last listing lacked (#342 F3, F13): measured and
                             # kept at once, since it isn't unloaded here, a late answer too
                             # (F17).
-                            self._hold(await self._measure_in_window())
+                            measured = await self._measure_in_window()
+                            self._hold(measured)
+                            if measured is None:
+                                covered = None
                         else:
                             self._note_departure()
                         # Every listing is the next one's reference, one that shrank too, so
                         # a model back after leaving it is measured again (#342 F15).
-                        last, emptied = now, False
+                        last, emptied = covered, False
                     if self._clock() >= deadline:
                         break
                     if not listed:
@@ -1002,9 +1011,7 @@ class AdminSwitch:
                 # No release to prove: `gpu_held` judges these sources alone. The listing was
                 # read all the same, so it ends the unnamed run (#375 F1), and a runner it
                 # lacks has been seen to leave (#375 F1b).
-                if pending is not None and pending.error is None:
-                    seen = _still_listed(pending.last, period, self._ps_entries)
-                    self._pending = replace(pending, unnamed={}, last=seen)
+                self._note_unmeasured()
                 return None
             devices = (
                 _read_devices(doc, estimate=True)
@@ -1024,6 +1031,14 @@ class AdminSwitch:
         if pending is None or (not isinstance(devices, str) and pending.discharged(devices)):
             return base
         return pending.merged(base, None if isinstance(devices, str) else devices)
+
+    def _note_unmeasured(self) -> None:
+        """A listing that named models and set no target: it ends the unnamed run (#375 F1) and
+        is a departure for any runner it lacks."""
+        pending = self._pending
+        if pending is not None and pending.error is None:
+            seen = _still_listed(pending.last, self._period, self._ps_entries)
+            self._pending = replace(pending, unnamed={}, last=seen)
 
     def _note_departure(self) -> None:
         """A listing read but not measured (an empty one, or one with nothing new): a runner the
