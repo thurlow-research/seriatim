@@ -172,7 +172,7 @@ journalled (§5), and the node serves as before.
    replaces it from `staged`. The journal's ACL covers the key the deploy config holds.
 7. Require `-DirectUsersMoved` (#195: direct users move first). Also refuse, naming only a
    count, if a connection to 11434 is open from an address that is neither this host nor
-   the gateway. And refuse if the firewall item (§6) could not pass after step 11, judged
+   the gateway. And refuse if the firewall item (§6) could not pass after step 10, judged
    against the listeners the install will create (their program paths and service names are
    known now): a profile is off or allows inbound by default; the interface that routes to a
    gateway address is not on the Private profile; a Group Policy rule reaches either port; or
@@ -255,9 +255,11 @@ install's is kept.
   Seriatim files, configs, services and installer rule. It does not restore auto-start
   entries, re-enable the rules that run disabled, or start the tray app, even one the Ollama
   installer had added again: a second Ollama outside the sidecar would break the local-only
-  check. The journal marks those entries `kept`, which is not pending. It then starts the
-  services with their earlier start types, `seriatim-node` only if §6's firewall item
-  passes. Only a rollback that removes Seriatim restores `kept` entries, from every journal,
+  check. The journal marks those entries `kept`, which is not pending. Both services stay on
+  manual start and the task stays disabled until §6's firewall item passes; only then does the
+  rollback restore their earlier start types and the task, and start the services. If the
+  item fails, those entries stay pending, `seriatim-node` stays stopped, and the script exits
+  non-zero. Only a rollback that removes Seriatim restores `kept` entries, from every journal,
   and it starts the tray app only if the first install found it running.
 - **The tray app is never started from the elevated session,** which would give it, and the
   Ollama it starts, more rights than before. If it was running, the script starts it once
@@ -394,7 +396,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass refuses before the cut-over |
-| WI8 | a failed upgrade changes no live file before the services stop, and restores each replaced file's earlier content; with a tray entry that the vendor installer added again, the failed upgrade leaves no auto-start entry and no tray app, and the autostart item passes; disabled rules stay disabled and the sidecar starts only behind the firewall item; `-Rollback` undoes one journal, and `-Rollback -All` every one, `kept` entries included |
+| WI8 | a failed upgrade changes no live file before the services stop, and restores each replaced file's earlier content; with a tray entry that the vendor installer added again, the failed upgrade leaves no auto-start entry and no tray app, and the autostart item passes; disabled rules stay disabled and the sidecar starts only behind the firewall item; `-Rollback` undoes one journal, and `-Rollback -All` every one, `kept` entries included; a rollback whose firewall item fails leaves `seriatim-node` stopped and on manual start, the task disabled and those entries pending |
 | WI9 | `requirements.txt` matches `uv.lock` |
 | WI10 | a Group Policy that blocks scripts, or a task probe with no marker, stops the install before phase 2; the probe runs from `staged`, not the checkout |
 | WI11 | an interruption before and after each of step 12's writes leaves nothing starting at boot, or a checked install that a re-run finishes; an upgrade is manual-start until its commit; maintenance refuses an unfinished journal |
@@ -457,8 +459,10 @@ from the sidecar's log line with that `request_id` only its `request_id`, `statu
 verbose client trace: they can carry the bearer key.
 
 **Paste on #41:** the output of steps 1, 2, 5, 7, 8 and 9; step 3's `capacity` object; the
-evidence of each request above; step 6's two results; any address the exposure check's log
-says it couldn't probe (TD-slice-4a Q5), by interface kind only; and #195's metrics checks.
+evidence of each request above; step 6's two results. Of `capacity`, post only `source`,
+`basis` and the memory figures, never a device's `uuid` (ADR-001 T12); any address the
+exposure check's log says it couldn't probe (TD-slice-4a Q5), by interface kind only; and
+#195's metrics checks.
 The issue is public, so first read what you are about to paste and remove every
 `Authorization` header, key, key hash and key id, host name, address, user name, user SID and
 path under a user profile.
