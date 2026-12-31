@@ -331,13 +331,15 @@ def test_at_shutdown_a_waiting_result_is_counted_from_what_is_known(
         owner = Results(registry)
         record = Record(owner)
         record.kind, record.countable = "gated", True
-        record.parse(held.wait, lambda _: None)
-        record.close()
-        if failed:
-            record.failed = True
-        owner.flush()
-        owner.flush()
-        held.set()
+        record.parse(lambda: held.wait(10), lambda _: None)
+        try:
+            record.close()
+            if failed:
+                record.failed = True
+            owner.flush()
+            owner.flush()
+        finally:
+            held.set()
         await anyio.sleep(0.05)
 
     anyio.run(main)
@@ -397,14 +399,16 @@ def test_a_client_that_leaves_keeps_a_failure_already_seen(
     hold = Hold(headers=CUT, first=first)
     fake_ollama.script("POST", CHAT, hold)
     sc = start()
-    sock = raw_connect(sc.port)
-    sock.sendall(
-        b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
-    )
-    got = b""
-    while first.strip() not in got:
-        got += sock.recv(4096)
-    sock.close()
+    with raw_connect(sc.port) as sock:  # closed on leaving: the client goes
+        sock.sendall(
+            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s"
+            % (len(BODY), BODY)
+        )
+        got = b""
+        while first.strip() not in got:
+            chunk = sock.recv(4096)
+            assert chunk, got  # closed before the marker: fail, not spin
+            got += chunk
     ended(sc.app, 1)
     assert results(sc) == expected
     hold.release_all()
@@ -624,16 +628,19 @@ def test_a_client_gone_before_the_end_is_written_is_not_ok(
     sc = start()
     monkeypatch.setattr(RequestResponseCycle, "send", watched)
     monkeypatch.setattr(httpx.AsyncClient, "aclose", closing)
-    sock = raw_connect(sc.port)
-    sock.sendall(
-        b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(BODY), BODY)
-    )
-    got = b""
-    while not got.endswith(body if declared else body + b"\r\n"):
-        got += sock.recv(4096)
-    read.set()
-    ended(sc.app, 1)
-    assert results(sc) == expected
+    with raw_connect(sc.port) as sock:  # `leave` closes it first; this covers a failure
+        sock.sendall(
+            b"POST /api/chat HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s"
+            % (len(BODY), BODY)
+        )
+        got = b""
+        while not got.endswith(body if declared else body + b"\r\n"):
+            chunk = sock.recv(4096)
+            assert chunk, got  # closed before the end: fail, not spin
+            got += chunk
+        read.set()
+        ended(sc.app, 1)
+        assert results(sc) == expected
 
 
 @pytest.mark.td("MN15")

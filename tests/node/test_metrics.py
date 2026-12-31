@@ -452,9 +452,12 @@ def test_a_hung_write_holds_up_neither_shutdown_nor_a_second_write(
             await w.write(up=True)  # one is running: nothing starts
             await w.close(5)  # and no `up 0` is written beside it
         assert started == [1]
-        release.set()
 
-    anyio.run(main)
+    try:
+        anyio.run(main)
+    finally:
+        release.set()
+        join_writes()  # the write ends before the patches are undone
 
 
 @pytest.mark.td("MN12")
@@ -467,9 +470,12 @@ def test_a_last_write_that_hangs_is_waited_for_only_so_long(
     async def main() -> None:
         with anyio.fail_after(5):
             await writer(tmp_path).close(0.2)
-        release.set()
 
-    anyio.run(main)
+    try:
+        anyio.run(main)
+    finally:
+        release.set()
+        join_writes()
 
 
 @pytest.mark.td("MN12")
