@@ -348,6 +348,18 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 - **The metrics item** is the native form of REQ-53's mount check. A native Windows node has
   no container; a containerised one is not a supported install.
 
+**Details fixed by the code (S5-3).**
+
+- The check reads `gateway_addresses` (single addresses) and `admin_key` from
+  `scripts\seriatim-deploy.json`, which S5-4 writes. The service XML is read from
+  `winsw\seriatim-ollama.xml` and `winsw\seriatim-node.xml` beside `scripts`.
+- The installer's rule is the one named `seriatim-node-gateway` (`common.psm1` holds the name).
+- **Decided:** a failed line names no rule, path or interface, only a count, because the output
+  is meant to be pasted.
+- A serving sidecar is a `python.exe` or `seriatim-node.exe` whose command line ends at
+  `-m seriatim_node` or the console script.
+- The lines are followed by one timestamped summary line.
+
 ## 7. Model update and weekly maintenance
 
 **`seriatim-node pull --url <sidecar> --model <name>`** does REQ-54a's five steps. The key
