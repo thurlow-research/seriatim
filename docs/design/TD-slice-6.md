@@ -1,6 +1,6 @@
 # TD — Slice 6: deploying the sidecar on a macOS node
 
-**Status:** draft; Revision 3 (two review rounds on #713). **SPEC changes in the same PR:** REQ-15a (the
+**Status:** draft; Revision 4 (three review rounds on #713). **SPEC changes in the same PR:** REQ-15a (the
 sidecar's own source check), REQ-58 (service accounts, the packet-filter rule and its guard,
 the held Ollama.app, going back) and REQ-53 (what the firewall item means on macOS). **Date:** 2026-12-31. The design for ADR-001 §10's S6 row (issue #42,
 part of #31): SPEC REQ-53, REQ-54, REQ-55 and REQ-58, for macOS on Apple Silicon.
@@ -71,7 +71,8 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   that lets anyone else write, and no symbolic link. The installer refuses otherwise, so a
   `/usr/local` that a package manager made user-owned stops the install.
 - **The checkout** is a clone of the tag under `/usr/local/seriatim-src/<tag>`, held to that
-  rule.
+  rule. The installer's own check comes too late to protect its own start, so the operator checks
+  the parents before the elevated clone, and the clone before running anything from it (§11).
 - **`git` is never `/usr/bin/git`.** That is a shim which runs whatever developer toolchain is
   selected, possibly one a user can write. Root runs only
   `/Library/Developer/CommandLineTools/usr/bin/git`, directly, under `env -i` with `HOME`, `PATH`,
@@ -139,6 +140,14 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   stops it, or runs it under one of the two. The journal records, for each, how it was started,
   its user and the address and port it listened on. **Decided** over recording its command line
   and environment, which a script can't replay faithfully.
+- **On an installed node, Seriatim's own server is not a legacy one.** Its job's process is
+  `logpipe.py` (§3), and `ollama serve` is that process's child. It passes only if the loaded job
+  `system/org.seriatim.ollama` comes from the root-owned plist in `/Library/LaunchDaemons` (§2),
+  that plist's SHA-256 is the one the last committed run's journal records for it, and the
+  server's parent is the process id `launchctl print` gives for the job. It isn't journalled as an old server: a failed
+  upgrade starts it again by restoring the previous version (§5). Nor is that plist an "other
+  auto-start" above. Any other server, a hand-run one on an installed node included, is held to
+  the rule above.
 - **Models stay where they are** (`--ollama-models <dir>`, or `--new-model-store`). The
   installer adds inherited ACL entries that give `_seriatim-ollama` read and write on the
   store, existing files included, and give the store's owner the same. It journals each. **It
@@ -416,12 +425,12 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MI1 | a good install does §5's steps in order; every file an installed plist names exists; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
 | MI2 | a failure in phase 1 changes nothing that serves |
 | MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root; a logged-out user's auto-start is disabled or held, a `/Library/LaunchAgents` one is held, and each is restored; an archive that is short, unreadable or different keeps the original app; a standalone server run by a launchd job (no app) is started again and answers at its old address and port |
-| MI4 | an unsafe path (owner, mode, ACL or link), a writable or missing toolchain, a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
+| MI4 | an unsafe path (owner, mode, ACL or link), a writable checkout parent included, a writable or missing toolchain, a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the README's commands before the first `sudo` of a checkout script are §11's parent check, the clone and the checkout check, in that order; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
 | MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, with no ACL entry outside the store, and the settings loader accepts `node.toml` |
 | MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search, or one holding a symbolic or hard link or another file system (no ACL is added anywhere), a port held by another program, a hand-started Ollama, the app's own binary included (nothing is stopped) or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
 | MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; a destination directory replaced or turned into a link publishes nothing and stays pending, and a user's app and held plist are removed and restored as that user; `/Applications` is published by one exclusive rename; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
-| MI8 | a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
+| MI8 | an upgrade from a running managed install (`ollama serve` a child of `logpipe.py` under `org.seriatim.ollama`) passes §2's running-server check, neither journals nor disables that job as a legacy one, and succeeds; a hand-started server on the same node, or a job whose plist differs from the recorded one, is refused with nothing stopped; a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
 | MU2 | a failed pull still runs the others and the check, and exits non-zero |
@@ -467,10 +476,35 @@ sudo /usr/bin/find /Library/Developer/CommandLineTools -type l -exec /bin/ls -l 
 
 The third command lists the toolchain's links: each target must stay inside `CommandLineTools`.
 
-Clone the tag, then run from the checkout:
+Check where the checkout will go, **before anything is cloned there**. Every line must show a
+directory (`d`, not a link `l`) owned by `root`, with no group or other write and no ACL entry:
+
+```
+ls -lde / /usr /usr/local
+sudo /bin/mkdir -p -m 755 /usr/local/seriatim-src
+ls -lde /usr/local/seriatim-src
+```
+
+If the first command fails that test, stop: don't run the other two. If the last one fails it,
+stop: don't clone.
+
+Clone the tag:
 
 ```
 sudo /usr/bin/env -i HOME=/var/root PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /Library/Developer/CommandLineTools/usr/bin/git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
+```
+
+**Before running anything from it,** the clone must have succeeded, and this must print nothing
+(the repository holds no symbolic link):
+
+```
+sudo /usr/bin/find /usr/local/seriatim-src/<tag> \( ! -user root -o -perm -020 -o -perm -002 -o -acl -o -type l \) -print
+```
+
+If the clone failed, or anything is printed, stop: run no script from that directory. Otherwise
+run from the checkout. The README repeats these checks.
+
+```
 cd /usr/local/seriatim-src/<tag>
 ```
 
