@@ -50,18 +50,22 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
 |---|---|---|---|
 | `/usr/local/seriatim/{venv,python,gh,ollama}/<version>` | the programs | root | all |
 | `/usr/local/seriatim/{scripts,staged,launchd}` | the scripts, the next run's files, the node plist | root | all |
-| `/usr/local/seriatim/held` | the moved `Ollama.app` | root | all |
+| `/usr/local/seriatim/held` (0700) | an archive of each moved `Ollama.app` | root | root |
 | `/usr/local/etc/seriatim/node.toml` | the sidecar's config (key hashes only), 0600 | root | the node account, by ACL |
 | `/usr/local/etc/seriatim/seriatim-deploy.json` | the scripts' config and admin key, 0600 | root | root |
 | `/Library/Application Support/seriatim/{run,state}` | lock and admin state, 0700 | the node account | the same |
 | `/Library/Application Support/seriatim/journal` | one journal per run, 0700 | root | root |
-| `/Library/Logs/seriatim/<service>` | that service's logs | its account | all |
+| `/Library/Application Support/seriatim/logs/<service>` | that service's logs | its account | all |
+| `/Library/Application Support/seriatim/ollama-home` | the Ollama account's home, 0700 | `_seriatim-ollama` | the same |
 
 - **Two accounts,** `_seriatim-ollama` and `_seriatim-node`: hidden, no shell, no password, a
-  free id below 500, created with `dscl`. **Decided:** they are created once and never removed,
+  free id below 500, created with `dscl`. `ollama serve` writes its key pair under `$HOME` and
+  won't start without one, so the Ollama account's home is `ollama-home`, and its plist sets
+  `HOME` to it. **Decided:** they are created once and never removed,
   because the state and the model files they own outlive a rollback.
-- **Nothing that anyone but root can write is ever run by root.** Each path above, the checkout
-  and every parent of both must be owned by root, with no write bit for group or other, no ACL
+- **Nothing that anyone but root can write is ever run or trusted by root.** The programs,
+  scripts, configs, journal and `held` paths above, the checkout and every parent of these must
+  be owned by root, with no write bit for group or other, no ACL
   that lets anyone else write, and no symbolic link. The installer refuses otherwise, so a
   `/usr/local` that a package manager made user-owned stops the install.
 - **The checkout** is a clone of the tag under `/usr/local/seriatim-src/<tag>`, held to that
@@ -75,15 +79,24 @@ JSON and plists with the installed Python (`json`, `plistlib`), so no `jq` is ne
   `sudo` logs command lines and root has no login of its own.
 - **Ollama is copied,** as on Windows: the whole `Ollama.app` bundle, so its signature still
   verifies, or the directory `--ollama-dir` names, to `ollama/<version>`.
-- **`Ollama.app` itself is moved** from `/Applications` and every user's `Applications` to
-  `held`, and moved back by a rollback. **Decided,** because the app registers its own login
-  item, which a script can't reliably remove, and an app that isn't there can't start.
+- **`Ollama.app` itself is taken away** from `/Applications` and every user's `Applications`:
+  archived with `tar` into `held` (owners, modes and extended attributes kept), then removed.
+  A rollback unpacks it where it was. **Decided,** because the app registers its own login item,
+  which a script can't reliably remove and which may follow a moved app, and an archive can't
+  start.
+- **macOS privacy controls (TCC) can refuse** to change another developer's app, even for root.
+  Phase 1 proves it can before anything stops, by renaming each app and renaming it back,
+  journalled; a refusal stops the install and names the permission to grant (App Management
+  or Full Disk Access for the terminal or the SSH server). Phase 1 also writes and removes a
+  test file in the model store as `_seriatim-ollama`.
 - **Other auto-starts of Ollama** (a LaunchAgent or LaunchDaemon whose program is `ollama`,
   Homebrew's service included) are disabled with `launchctl`, and journalled.
 - **Models stay where they are** (`--ollama-models <dir>`, or `--new-model-store`). The
   installer adds inherited ACL entries that give `_seriatim-ollama` read and write on the
   store, existing files included, and search on each parent; and give the store's owner the
-  same, so the old app can manage what the service wrote after a rollback. It journals each.
+  same. It journals each. A rollback that removes Seriatim first gives every file
+  `_seriatim-ollama` owns in the store to the store's owner, then removes the entries, so the
+  old app can still list and remove models pulled while Seriatim was installed.
 
 ## 3. The services
 
@@ -112,19 +125,25 @@ The application firewall filters by program, not by port or source address, so i
 `com.apple/250.seriatim`, which the stock `/etc/pf.conf` already includes, so that file is
 never edited. The rules, in this order, all `quick`:
 
-1. pass TCP to 11434 on `lo0`;
-2. pass TCP to 11434 from each gateway address;
-3. block TCP to 11434;
-4. block TCP to Ollama's port on any interface but `lo0`.
+```
+pass in quick on lo0 proto tcp to any port 11434
+pass in quick proto tcp from <gateway address> to any port 11434
+block return in quick proto tcp to any port 11434
+block return in quick on ! lo0 proto tcp to any port <ollama port>
+```
 
-The node's exposure check reaches its own addresses over `lo0`, so rule 4 doesn't hide an
+The second line is repeated for each gateway address. Every rule is inbound, so the node's own
+connections to other machines aren't touched.
+
+The node's exposure check reaches its own addresses over `lo0`, so the last rule doesn't hide an
 exposed Ollama from it. The installer also adds the application-firewall entry REQ-58 names
 for the sidecar's Python, so a node with that firewall on isn't blocked.
 
 **The guard** is the only thing that loads the sidecar outside an installer run. Each run, under the journal's lock:
 
-1. If the install isn't committed (§5), do nothing.
-2. If `pf` is off, enable it (`pfctl -E`). If the anchor's rules differ from the expected ones,
+1. If the install isn't committed (§5), never start the sidecar; if its job is loaded
+   nonetheless (a rollback left a step pending), still do steps 2 and 4.
+2. If `pf` is off, enable it (`pfctl -E`, keeping the token it returns for the rollback). If the anchor's rules differ from the expected ones,
    load them. Read both back.
 3. Only if the read-back matches, and the node job isn't loaded, `bootstrap` it.
 4. If the read-back fails, `bootout` the node job and log at error. It fails closed.
@@ -152,18 +171,19 @@ Phase 1 is TD-slice-5 §4's, with these changes:
 Phase 2 (#195's order):
 
 1. On an installed node, `bootout` the guard first, then the node, Ollama and maintenance jobs.
-2. Stop `Ollama.app` and any other Ollama server, move the app, disable other auto-starts.
+2. Stop `Ollama.app` and any other Ollama server, archive and remove the app, disable other auto-starts.
 3. Start `org.seriatim.ollama` and require `/api/version` on its loopback port.
 4. **Require Metal** (§6).
 5. Load the `pf` rules and read them back. Nothing listens on 11434 for the network yet.
-6. Install and load the guard, which does nothing while the journal is unfinished.
+6. Install and load the guard, which starts nothing while the journal is unfinished.
 7. `bootstrap` the node job, run the local-only check, and only if it passes commit: mark the
    journal complete (one atomic replace), then install the maintenance plist.
 
 **A half-done install leaves the node serving as before.** The journal is written before each
 change, and any failure from the first one on undoes them in reverse, as TD-slice-5 §5: stop
 the guard, then the sidecar, and confirm its processes are gone **before** the anchor is flushed; remove our
-jobs; move `Ollama.app` back; re-enable other auto-starts; remove our ACL entries; and start
+jobs, the application-firewall entry and our `pf` reference (`pfctl -X` with the kept token);
+unpack `Ollama.app`; re-enable other auto-starts; remove our ACL entries; and start
 the app again as its recorded user (`launchctl asuser <uid> sudo -u <user> open -a Ollama`),
 never as root. A failed upgrade restores the previous version and keeps the guards.
 
@@ -178,10 +198,14 @@ settings it did before.
 
 REQ-58 asks S6 to find out. Two things can differ under a daemon, and each has its own test.
 
-**Ollama's GPU.** At step 4 the installer loads the smallest model in the store with a one-token
-generation straight to Ollama's port, before anything on the network can reach it, reads
-`/api/ps`, then unloads it. It passes when `size_vram` equals `size`. With `--new-model-store`
-there is nothing to load: the check moves to the manual run, and the line says so.
+**Ollama's GPU.** At step 4 the installer loads one model with a one-token generation straight
+to Ollama's port, before anything on the network can reach it, reads `/api/ps`, then unloads
+it. The model is `--test-model <name>`, or else the smallest local model whose `/api/show`
+capabilities include `completion` (never a cloud model, which would run elsewhere). The load is
+bounded at 600 s. It passes when `size_vram` is above 0 and equals `size`. A `--test-model`
+that isn't a local completion model fails. With no such model in the store (a new store, or
+embedding models only), there is nothing to load: the installer says `Metal: not tested` and
+goes on, and the manual run tests it after the first pull (§11 step 5).
 
 - **If it fails,** the installer stops and rolls back. A node is never cut over to a CPU-only
   Ollama. The result goes on #42 for the maintainer. **Decided:** no fallback is built now. The
@@ -193,8 +217,13 @@ there is nothing to load: the check moves to the manual run, and the line says s
 unset means it isn't (REQ-16). This is information only, so it never fails the install. If it
 isn't readable, the README says to raise the wired limit for a budget.
 
-**The result** (both, with the macOS version) is recorded in this section by a docs PR after
-the manual run.
+**With nobody logged in.** The installer runs while its operator is logged in, so it can't show
+that Metal works on a node that has just restarted and has no one at its console. The manual run
+tests that (§11 step 9). If Metal works only with a user logged in, the node can't serve
+unattended: it is taken off the gateway and the result goes on #42 for the maintainer.
+
+**The result** (all three, with the macOS version) is recorded in this section by a docs PR
+after the manual run.
 
 ## 7. The local-only check
 
@@ -245,15 +274,16 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MC5 | firewall: `pf` off, no `com.apple/*`, a missing, extra, reordered or altered rule, an earlier `quick` pass and an unloaded guard each fail |
 | MC6 | metrics and exposure: a wrong directory fails, unset is `N/A`; anything but `local_only`, and no answer, fail |
 | MC7 | an item that can't be read fails, the rest still run, and no address is printed |
-| MG1 | the guard loads the rules before the node job; a failed load or read-back boots the node out; an uncommitted install loads nothing |
+| MJ1 | the journal is written before each change and undone in reverse; a failed entry stays pending, the others still run, and a retry does only the pending ones; two writers can't run at once |
+| MG1 | the guard loads the rules before the node job; a failed load or read-back boots the node out; an uncommitted install never starts the sidecar, and keeps the rules while its job is loaded; every rule is inbound |
 | MG2 | log rotation runs as the directory's owner and keeps five |
 | MI1 | a good install does §5's steps in order; `init-state` runs as the node account; the node job starts only after the rules read back; the guard is loaded before the check, and maintenance installed only after the check and the completed journal |
 | MI2 | a failure in phase 1 changes nothing that serves |
-| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs and jobs; the anchor is not flushed while a sidecar process is left; the app never starts as root |
+| MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed while a sidecar process is left; the app never starts as root |
 | MI4 | an unsafe path (owner, mode, ACL or link), a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
-| MI6 | the plists, `node.toml`, modes and ACLs are §2's and §3's, and the settings loader accepts `node.toml` |
-| MI7 | no `--direct-users-moved`, an open direct connection, a port held by another program or an Ollama without GPU memory refuses or rolls back before the sidecar starts |
+| MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, and the settings loader accepts `node.toml` |
+| MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a port held by another program or an Ollama without GPU memory (the test model chosen as §6 says) refuses or rolls back before the sidecar starts |
 | MI8 | a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
@@ -263,28 +293,30 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 ## 10. PR split
 
 Each is filed as its own issue when this TD merges. Each leaves `main` releasable: no script
-is an installer until S6-5.
+is a complete installer until S6-6, and until then `install.sh` exits non-zero after phase 1.
+A PR that turns out over 15 files or 150 KB is split again.
 
-| PR | content | acceptance |
-|---|---|---|
-| S6-1 | bats in CI, `bats_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `lib.sh`, REQ-63, §7.9, `docs/CI-CD.md` | BT1, and a deliberately failing bats test turns `test` red |
-| S6-2 | `check-local-only.sh` | MC1–MC7 |
-| S6-3 | `guard.sh`, the `pf` rules, the plists, the pins | MG1, MG2 |
-| S6-4 | `journal.sh` and going back | MI3, MI5 |
-| S6-5 | `install.sh`, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI1, MI2, MI4, MI6–MI9 |
-| S6-6 | `update-models.sh`, `maintenance.sh`, `measure-cancel.sh`, the README; `Enforced: yes` | MU1–MU3 |
+| PR | content | acceptance | files, diff (estimate) |
+|---|---|---|---|
+| S6-1 | bats in CI, `bats_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `lib.sh`, REQ-63, §7.9, `docs/CI-CD.md` | BT1, and a deliberately failing bats test turns `test` red | 10, 40 KB |
+| S6-2 | `check-local-only.sh` | MC1–MC7 | 4, 60 KB |
+| S6-3 | `journal.sh`: entries, lock, undo in reverse, pending entries | MJ1 | 3, 30 KB |
+| S6-4 | `guard.sh`, the `pf` rules, the plists, the pins | MG1, MG2 | 9, 40 KB |
+| S6-5 | `install.sh` phase 1, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI2, MI4, MI9 | 5, 70 KB |
+| S6-6 | `install.sh` phase 2, upgrade and `--rollback` | MI1, MI3, MI5–MI8 | 4, 120 KB |
+| S6-7 | `update-models.sh`, `maintenance.sh`, `measure-cancel.sh`, the README; `Enforced: yes` | MU1–MU3 | 7, 50 KB |
 
 ## 11. The manual node run
 
 The maintainer, or the maintainer's session, runs this. The worker never touches a real node.
 
-**Before:** a tag that contains S6-6; the node's direct users have moved to the gateway
+**Before:** a tag that contains S6-7; the node's direct users have moved to the gateway
 (#195); the node is idle.
 
 Clone the tag, then run from the checkout:
 
 ```
-sudo env GIT_CONFIG_GLOBAL=/dev/null git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
+sudo /usr/bin/env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /usr/bin/git clone --branch <tag> <repository> /usr/local/seriatim-src/<tag>
 cd /usr/local/seriatim-src/<tag>
 ```
 
@@ -296,21 +328,27 @@ cd /usr/local/seriatim-src/<tag>
 3. **Probe from the gateway's host** as TD-slice-5 §11 step 3, `offline` and `online` included.
    Record `capacity`'s `basis`, and that `ollama ps` shows `100% GPU` while the model is loaded.
 4. **Enable the node** in the gateway, as TD-slice-5 §11 step 4.
-5. `sudo $S/maintenance.sh`
+5. `sudo $S/maintenance.sh`. If step 1 said `Metal: not tested`, the deploy config lists a
+   model for it to pull; then repeat step 3's generation and `100% GPU` reading.
 6. From a machine that is not the gateway, try both ports. Both connections must fail.
 7. Flush the anchor (`sudo pfctl -a com.apple/250.seriatim -F rules`), wait 90 s, and repeat
    step 2.
 8. Reboot, log in, and repeat steps 2 and 3. Confirm no `Ollama.app` started.
-9. Remove the node from the gateway. Run `sudo ./deploy/macos/install.sh --rollback --all
-   --not-in-gateway`, confirm Ollama answers as before and can list and remove a model, then
-   repeat steps 1 to 4.
-10. `sudo $S/measure-cancel.sh`
+9. **With no one logged in:** reboot and don't log in at the console. (With FileVault on,
+   unlocking logs a user in: log out to the login window, then
+   `sudo launchctl kickstart -k system/org.seriatim.ollama`.) Send one generation from the
+   gateway's host, and over SSH record `who` (no console user) and, while the model is loaded,
+   `size` and `size_vram` from `/api/ps` on Ollama's port.
+10. Pull one more model, so that the service has written to the store. Remove the node from the
+    gateway. Run `sudo ./deploy/macos/install.sh --rollback --all --not-in-gateway`, confirm
+    Ollama answers as before and its app can list and remove that model, then repeat steps 1 to 4.
+11. `sudo $S/measure-cancel.sh`
 
-**Paste on #42:** the output of steps 1, 2, 5, 7, 8, 9 and 10; `capacity`'s `source`, `basis`
+**Paste on #42:** the output of steps 1, 2, 5, 7, 8, 10 and 11; step 9's four readings; `capacity`'s `source`, `basis`
 and memory figures; the evidence of each request; step 6's two results; the macOS version; and
 #195's metrics checks. Remove every header, key, key hash and id, host name, address, user
 name and path under a user's directory first.
 
-**Not verified until this run:** Metal under a daemon; that moving the app stops its login
-item; that launchd's log files stay in append mode, which rotation needs; and that the stock
+**Not verified until this run:** Metal under a daemon; that removing the app stops its login
+item, and which TCC permission it needs; that launchd's log files stay in append mode, which rotation needs; and that the stock
 `pf.conf`'s `com.apple/*` anchor survives the macOS version in use.

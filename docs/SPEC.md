@@ -2622,13 +2622,14 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`. Each
     runs as its own dedicated account, and Ollama runs a copy that only root can change. The
     Ollama plist sets the same variables explicitly as REQ-57's service;
-  - removes the Ollama.app login item, by moving the app out of `Applications`, and disables
+  - removes the Ollama.app login item, by archiving the app and removing it from `Applications`, and disables
     other auto-starts of Ollama;
   - adds an application-firewall rule, and packet-filter rules that admit 11434 from loopback
     and the gateway's address only (#195) and block Ollama's port on every interface but
     loopback. A root LaunchDaemon, `org.seriatim.guard`, keeps them loaded and is the only
     thing that starts the sidecar, so it never starts before they hold (TD-slice-6 §4);
-  - refuses to cut over a node whose daemon-run Ollama doesn't use the GPU;
+  - refuses to cut over a node whose daemon-run Ollama doesn't use the GPU, where there is a
+    local model to test it with (TD-slice-6 §6);
   - runs the local-only check;
   - on any failure after it starts changing what serves, undoes its changes, so the node
     serves as it did before; `--rollback` does the same later (TD-slice-6 §5).
