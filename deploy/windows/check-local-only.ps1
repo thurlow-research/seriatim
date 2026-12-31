@@ -1,4 +1,5 @@
-# The local-only check of a Windows node (SPEC REQ-53; TD-slice-5 §6). It changes nothing.
+# The local-only check of a Windows node (SPEC REQ-53; TD-slice-5 §6). It changes no setting; to
+# read the `Run` key of a user who is logged off, it loads that hive and unloads it again.
 #
 # It prints one line per item, "PASS|FAIL|N/A <id> <text>", then a timestamped summary, and
 # exits 1 if any item failed. An item it can't read is a FAIL. No line holds an address, a
@@ -346,8 +347,14 @@ function Test-Metrics {
 function Test-Exposure {
     $key = [string](Get-DeployConfig).admin_key
     if (-not $key) { return 'the deploy config holds no admin key' }
+    # The key goes only to a listener that is the sidecar's.
+    if (@(Test-Owner).Count -gt 0) {
+        return "$SidecarPort is not confirmed as the sidecar's, so it was not asked"
+    }
     $status = Get-SeriatimStatus -Url "http://127.0.0.1:$SidecarPort/seriatim/status" -Key $key
-    if ([string]$status.exposure -cne 'local_only') { 'the sidecar does not report local_only' }
+    if ([string]$status.ollama.exposure -cne 'local_only') {
+        'the sidecar does not report local_only'
+    }
 }
 
 $items = @(

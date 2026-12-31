@@ -359,6 +359,10 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 - A serving sidecar is a `python.exe` or `seriatim-node.exe` whose command line ends at
   `-m seriatim_node` or the console script.
 - The lines are followed by one timestamped summary line.
+- `exposure` asks the sidecar only when the `owner` item's test passes, so the admin key never
+  goes to another process. It reads `ollama.exposure` from the status document.
+- To read the `Run` key of a user who is logged off, the check loads that hive and unloads it,
+  retrying for a few seconds. It changes no setting.
 
 ## 7. Model update and weekly maintenance
 

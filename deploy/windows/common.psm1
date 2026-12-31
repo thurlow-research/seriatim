@@ -3,6 +3,9 @@
 # added with the first script that calls it. Windows PowerShell 5.1.
 
 Set-StrictMode -Version 2.0
+# A module doesn't get the calling script's preference. Without this, a path that can't be read
+# (access denied) reads as absent.
+$ErrorActionPreference = 'Stop'
 
 # The installer's one inbound rule (TD-slice-5 §4 step 10), which §6 requires unaltered.
 $script:GatewayRuleName = 'seriatim-node-gateway'
@@ -94,7 +97,7 @@ function Get-SeriatimUserProfile {
 
 function Read-SeriatimRunKey {
     param([Parameter(Mandatory = $true)][string]$Key)
-    if (-not (Test-Path -LiteralPath $Key)) { return }
+    if (-not (Test-Path -LiteralPath $Key -ErrorAction Stop)) { return }
     $item = Get-Item -LiteralPath $Key -ErrorAction Stop
     try {
         foreach ($name in $item.GetValueNames()) {
@@ -105,6 +108,21 @@ function Read-SeriatimRunKey {
     }
 }
 
+function Dismount-SeriatimHive {
+    # Unload a hive this module loaded, retrying while something (an antivirus scan) holds it.
+    param([Parameter(Mandatory = $true)][string]$Mount)
+    # Under 'Stop', 5.1 turns a redirected native error into a terminating one.
+    $ErrorActionPreference = 'Continue'
+    for ($try = 1; $try -le 10; $try++) {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        & "$env:SystemRoot\System32\reg.exe" unload "HKU\$Mount" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'a user hive could not be unloaded'
+}
+
 function Get-SeriatimRunEntry {
     # The `Run` values of the machine and of every profile. A profile that is not logged on
     # has its hive loaded for the read and unloaded again.
@@ -112,22 +130,23 @@ function Get-SeriatimRunEntry {
     Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\$run"
     Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\$run"
     foreach ($user in @(Get-SeriatimUserProfile)) {
-        if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($user.Sid)") {
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($user.Sid)" -ErrorAction Stop) {
             Read-SeriatimRunKey "Registry::HKEY_USERS\$($user.Sid)\Software\$run"
             continue
         }
         $hive = Join-Path $user.LocalPath 'NTUSER.DAT'
-        if (-not (Test-Path -LiteralPath $hive)) { continue }
+        if (-not (Test-Path -LiteralPath $hive -ErrorAction Stop)) { continue }
         $mount = "seriatim-read-$($user.Sid)"
-        & "$env:SystemRoot\System32\reg.exe" load "HKU\$mount" $hive | Out-Null
+        # A mount left by an earlier run would stop the load.
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\$mount" -ErrorAction Stop) {
+            Dismount-SeriatimHive -Mount $mount
+        }
+        &"$env:SystemRoot\System32\reg.exe" load "HKU\$mount" $hive | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'a user hive could not be loaded' }
         try {
             Read-SeriatimRunKey "Registry::HKEY_USERS\$mount\Software\$run"
         } finally {
-            [GC]::Collect()
-            [GC]::WaitForPendingFinalizers()
-            & "$env:SystemRoot\System32\reg.exe" unload "HKU\$mount" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'a user hive could not be unloaded' }
+            Dismount-SeriatimHive -Mount $mount
         }
     }
 }
@@ -142,7 +161,7 @@ function Get-SeriatimStartupEntry {
     }
     $shell = New-Object -ComObject WScript.Shell
     foreach ($folder in $folders) {
-        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        if (-not (Test-Path -LiteralPath $folder -ErrorAction Stop)) { continue }
         foreach ($file in @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction Stop)) {
             $data = ''
             if ($file.Extension -eq '.lnk') {
@@ -213,18 +232,25 @@ function Get-SeriatimNetworkCategory {
     return [string]$network.NetworkCategory
 }
 
+function ConvertTo-SeriatimFilterTable {
+    # Filters by instance id. A shared id would give one rule another's filters.
+    param([object[]]$Filters)
+    $table = @{}
+    foreach ($filter in $Filters) {
+        if ($table.ContainsKey($filter.InstanceID)) { throw 'two firewall filters share an id' }
+        $table[$filter.InstanceID] = $filter
+    }
+    return $table
+}
+
 function Get-SeriatimFirewallRule {
     # Every enabled inbound allow rule in the active policy store (Group Policy's included),
     # with its filters joined on.
     $store = @{ PolicyStore = 'ActiveStore'; ErrorAction = 'Stop' }
-    $port = @{}
-    $program = @{}
-    $service = @{}
-    $address = @{}
-    Get-NetFirewallPortFilter @store | ForEach-Object { $port[$_.InstanceID] = $_ }
-    Get-NetFirewallApplicationFilter @store | ForEach-Object { $program[$_.InstanceID] = $_ }
-    Get-NetFirewallServiceFilter @store | ForEach-Object { $service[$_.InstanceID] = $_ }
-    Get-NetFirewallAddressFilter @store | ForEach-Object { $address[$_.InstanceID] = $_ }
+    $port = ConvertTo-SeriatimFilterTable @(Get-NetFirewallPortFilter @store)
+    $program = ConvertTo-SeriatimFilterTable @(Get-NetFirewallApplicationFilter @store)
+    $service = ConvertTo-SeriatimFilterTable @(Get-NetFirewallServiceFilter @store)
+    $address = ConvertTo-SeriatimFilterTable @(Get-NetFirewallAddressFilter @store)
     Get-NetFirewallRule @store -Direction Inbound -Enabled True -Action Allow | ForEach-Object {
         $id = $_.InstanceID
         [pscustomobject]@{

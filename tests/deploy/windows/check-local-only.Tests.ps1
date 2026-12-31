@@ -127,7 +127,10 @@ Describe 'check-local-only' {
         Mock Get-SeriatimLoopbackAlias { 'Loopback Pseudo-Interface 1' }
         Mock Get-SeriatimNetworkCategory { $Fake.Category }
         Mock Get-SeriatimFirewallRule { $Fake.Rules }
-        Mock Get-SeriatimStatus { [pscustomobject]@{ exposure = $Fake.Exposure } }
+        # The status document nests exposure under `ollama` (status.py).
+        Mock Get-SeriatimStatus {
+            [pscustomobject]@{ ollama = [pscustomobject]@{ exposure = $Fake.Exposure } }
+        }
         New-GoodNode
     }
 
@@ -322,6 +325,29 @@ Describe 'check-local-only' {
     It '[WC9] fails exposure for no answer' {
         Mock Get-SeriatimStatus { throw 'no answer' }
         (Invoke-Check)['exposure'] | Should -Be 'FAIL'
+    }
+
+    It '[WC9] sends no key to a listener that is not the sidecar' {
+        $script:Fake.Listeners[11434] = @(
+            [pscustomobject]@{ LocalAddress = '127.0.0.1'; ProcessId = 99 })
+        (Invoke-Check)['exposure'] | Should -Be 'FAIL'
+        Should -Invoke Get-SeriatimStatus -Times 0 -Exactly
+    }
+
+    It '[WC4] fails on a Startup folder that cannot be read, not skips it' {
+        InModuleScope common {
+            Mock Get-SeriatimUserProfile { [pscustomobject]@{ Sid = 'S-1'; LocalPath = 'C:\x' } }
+            Mock Test-Path { Write-Error 'access is denied' }
+            { Get-SeriatimStartupEntry } | Should -Throw
+        }
+    }
+
+    It '[WC8] does not join firewall filters that share an id' {
+        InModuleScope common {
+            $filter = [pscustomobject]@{ InstanceID = 'a' }
+            { ConvertTo-SeriatimFilterTable @($filter, $filter) } | Should -Throw
+            (ConvertTo-SeriatimFilterTable @($filter)).Count | Should -Be 1
+        }
     }
 
     It '[WC10] fails what it cannot read, runs the rest and prints no address or key' {
