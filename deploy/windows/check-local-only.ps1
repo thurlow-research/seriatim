@@ -228,16 +228,22 @@ function Test-Environment {
     Test-Loaded $OllamaService @()
 }
 
-# Whether a running service started after everything it reads at start last changed. A service
-# gets the machine's variables as they were when Windows started.
+# Whether a running service started after everything it reads at start last changed, and
+# recorded that content as it started: a copy can bring old file times with it. A service gets
+# the machine's variables as they were when Windows started.
 function Test-Loaded([string]$Service, [string[]]$Files) {
     $found = @(Get-SeriatimService -Name $Service)
     if ($found.Count -ne 1 -or $found[0].ProcessId -eq 0) { return "the $Service service is not running" }
     $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $found[0].ProcessId })
     $started = $process[0].CreationDate.ToUniversalTime()
+    $record = @(Get-Content -LiteralPath (Join-Path $Root "winsw\$Service.loaded") -Encoding UTF8)
     foreach ($file in @(Join-Path $Root "winsw\$Service.xml") + $Files) {
         if ($started -lt (Get-SeriatimFileTime -Path $file)) {
             "the $Service service started before a settings file last changed"
+            break
+        }
+        if ($record -notcontains (Get-SeriatimFileLine -Path $file)) {
+            "the $Service service did not start with a settings file's present content"
             break
         }
     }

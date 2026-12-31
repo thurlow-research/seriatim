@@ -98,6 +98,13 @@ BeforeAll {
         }
         Set-Content -LiteralPath (Join-Path $script:Fake.Root "winsw\$Service.xml") -Encoding UTF8 `
             -Value "<service><executable>$Executable</executable>$env</service>"
+        # What the service's prestart step records as it starts.
+        $files = @(Join-Path $script:Fake.Root "winsw\$Service.xml")
+        if ($Environment.ContainsKey('SERIATIM_NODE_CONFIG')) {
+            $files += $Environment['SERIATIM_NODE_CONFIG']
+        }
+        Write-SeriatimLoadedRecord -Files $files `
+            -Record (Join-Path $script:Fake.Root "winsw\$Service.loaded")
     }
 
     function Set-OllamaVariable($Name, $Value) {
@@ -295,7 +302,10 @@ Describe 'check-local-only' {
     ) {
         $file = Join-Path $script:Fake.Root 'winsw\seriatim-node.xml'
         $saved = "$file.saved"
-        Copy-Item -LiteralPath $file -Destination $saved
+        # Other settings, saved before the service started.
+        $other = (Get-Content -LiteralPath $file -Raw) -replace '</service>',
+            '<env name="SERIATIM_OTHER" value="1"/></service>'
+        Set-Content -LiteralPath $saved -Encoding UTF8 -Value $other
         (Get-Item -LiteralPath $saved).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-1)
         Start-Sleep -Milliseconds 200
         $started = Get-Date
@@ -308,6 +318,11 @@ Describe 'check-local-only' {
             Copy-Item -LiteralPath $saved -Destination $file -Force
         }
         (Get-Item -LiteralPath $file).LastWriteTimeUtc | Should -BeLessThan $started.ToUniversalTime()
+        (Invoke-Check)['copies'] | Should -Be 'FAIL'
+    }
+
+    It '[WC6] fails copies for a service that recorded nothing as it started' {
+        Remove-Item -LiteralPath (Join-Path $script:Fake.Root 'winsw\seriatim-node.loaded')
         (Invoke-Check)['copies'] | Should -Be 'FAIL'
     }
 

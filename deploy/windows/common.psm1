@@ -241,6 +241,21 @@ function Get-SeriatimEnvironmentTime {
     }
 }
 
+function Get-SeriatimFileLine {
+    # A settings file as a service's loaded record holds it: its SHA-256, then its path.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    "$((Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash) $Path"
+}
+
+function Write-SeriatimLoadedRecord {
+    # What a service is about to read, for the local-only check: the service's prestart step
+    # writes it (TD-slice-5 §6).
+    param([Parameter(Mandatory = $true)][string]$Record,
+        [Parameter(Mandatory = $true)][string[]]$Files)
+    $lines = @($Files | ForEach-Object { Get-SeriatimFileLine -Path $_ })
+    Set-Content -LiteralPath $Record -Value $lines -Encoding UTF8 -ErrorAction Stop
+}
+
 function Get-SeriatimFileTime {
     # When a file last changed: the later of its modification time and NTFS's change time. A
     # restored copy can keep an old modification time, but writing or renaming it moves the
@@ -424,4 +439,5 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
     Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
-    Get-SeriatimEnvironmentTime, Get-SeriatimFileTime
+    Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
+    Write-SeriatimLoadedRecord
