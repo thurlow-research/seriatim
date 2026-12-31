@@ -173,6 +173,20 @@ Describe 'check-local-only' {
         (Invoke-Check)['bind'] | Should -Be 'FAIL'
     }
 
+    It '[WC2] passes bind for a listener that is a child of the Ollama service' {
+        $script:Fake.Processes += New-Process 21 20 'ollama.exe' 'ollama serve' `
+            $script:Fake.Processes[3].CreationDate
+        $script:Fake.Listeners[11435] = @(
+            [pscustomobject]@{ LocalAddress = '127.0.0.1'; ProcessId = 21 })
+        (Invoke-Check)['bind'] | Should -Be 'PASS'
+    }
+
+    It '[WC2] fails bind for a listener that is not the Ollama service' {
+        $script:Fake.Listeners[11435] = @(
+            [pscustomobject]@{ LocalAddress = '127.0.0.1'; ProcessId = 99 })
+        (Invoke-Check)['bind'] | Should -Be 'FAIL'
+    }
+
     It '[WC3] passes the parent and child of the venv' {
         $result = Invoke-Check
         $result['owner'] | Should -Be 'PASS'
@@ -275,6 +289,28 @@ Describe 'check-local-only' {
         (Invoke-Check)['copies'] | Should -Be 'FAIL'
     }
 
+    It '[WC6] fails copies for a node XML <Name> that keeps an older modification time' -ForEach @(
+        @{ Name = 'renamed over'; Rename = $true }
+        @{ Name = 'copied over'; Rename = $false }
+    ) {
+        $file = Join-Path $script:Fake.Root 'winsw\seriatim-node.xml'
+        $saved = "$file.saved"
+        Copy-Item -LiteralPath $file -Destination $saved
+        (Get-Item -LiteralPath $saved).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-1)
+        Start-Sleep -Milliseconds 200
+        $started = Get-Date
+        $script:Fake.Processes[0].CreationDate = $started
+        (Invoke-Check)['copies'] | Should -Be 'PASS'
+        Start-Sleep -Milliseconds 200
+        if ($Rename) {
+            Move-Item -LiteralPath $saved -Destination $file -Force
+        } else {
+            Copy-Item -LiteralPath $saved -Destination $file -Force
+        }
+        (Get-Item -LiteralPath $file).LastWriteTimeUtc | Should -BeLessThan $started.ToUniversalTime()
+        (Invoke-Check)['copies'] | Should -Be 'FAIL'
+    }
+
     It '[WC6] fails copies for a machine variable changed since Windows started' {
         $script:Fake.EnvironmentTime = (Get-Date).ToUniversalTime()
         (Invoke-Check)['copies'] | Should -Be 'FAIL'
@@ -317,11 +353,10 @@ Describe 'check-local-only' {
         @{ Read = 'C:\other'; Want = 'FAIL' }
     ) {
         $script:Fake.Settings.metrics_textfile_dir = 'C:\metrics'
-        $script:Fake.Services['windows_exporter'] = [pscustomobject]@{
-            ProcessId = 50
-            PathName = 'exporter.exe --collectors.enabled="[defaults],textfile" ' +
-                "--collector.textfile.directories=$Read"
-        }
+        $script:Fake.Services['windows_exporter'] = [pscustomobject]@{ ProcessId = 50 }
+        $script:Fake.Processes += New-Process 50 1 'windows_exporter.exe' (
+            'exporter.exe --collectors.enabled="[defaults],textfile" ' +
+            "--collector.textfile.directories=$Read") (Get-Date)
         (Invoke-Check)['metrics'] | Should -Be $Want
     }
 
@@ -331,10 +366,23 @@ Describe 'check-local-only' {
         @{ Name = 'only the default collectors'; Id = 50; Enabled = '' }
     ) {
         $script:Fake.Settings.metrics_textfile_dir = 'C:\metrics'
+        $script:Fake.Services['windows_exporter'] = [pscustomobject]@{ ProcessId = $Id }
+        $script:Fake.Processes += New-Process 50 1 'windows_exporter.exe' (
+            "exporter.exe $Enabled --collector.textfile.directories=C:\metrics") (Get-Date)
+        (Invoke-Check)['metrics'] | Should -Be 'FAIL'
+    }
+
+    It '[WC7] fails metrics when the running arguments are <Name>' -ForEach @(
+        @{ Name = 'older than the saved ones'; Line = 'exporter.exe' }
+        @{ Name = 'unreadable'; Line = $null }
+    ) {
+        $script:Fake.Settings.metrics_textfile_dir = 'C:\metrics'
         $script:Fake.Services['windows_exporter'] = [pscustomobject]@{
-            ProcessId = $Id
-            PathName = "exporter.exe $Enabled --collector.textfile.directories=C:\metrics"
+            ProcessId = 50
+            PathName = 'exporter.exe --collectors.enabled=textfile ' +
+                '--collector.textfile.directories=C:\metrics'
         }
+        $script:Fake.Processes += New-Process 50 1 'windows_exporter.exe' $Line (Get-Date)
         (Invoke-Check)['metrics'] | Should -Be 'FAIL'
     }
 

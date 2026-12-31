@@ -118,7 +118,18 @@ function Test-Bind {
     $served = @($listeners | Where-Object {
             $target.Equals([System.Net.IPAddress]::Parse($_.LocalAddress))
         })
-    if ($served.Count -eq 0) { "Ollama does not listen on the address the sidecar connects to" }
+    if ($served.Count -eq 0) {
+        return "Ollama does not listen on the address the sidecar connects to"
+    }
+    # Another local server on that address would stand in for Ollama.
+    $service = @(Get-SeriatimService -Name $OllamaService)
+    if ($service.Count -ne 1 -or $service[0].ProcessId -eq 0) {
+        return 'the Ollama service is not running'
+    }
+    $tree = Get-ProcessTree $service[0].ProcessId
+    if (@($served | Where-Object { -not $tree.ContainsKey($_.ProcessId) }).Count -gt 0) {
+        "a listener on the sidecar's Ollama address does not belong to the Ollama service"
+    }
 }
 
 function Test-Owner {
@@ -225,7 +236,7 @@ function Test-Loaded([string]$Service, [string[]]$Files) {
     $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $found[0].ProcessId })
     $started = $process[0].CreationDate.ToUniversalTime()
     foreach ($file in @(Join-Path $Root "winsw\$Service.xml") + $Files) {
-        if ($started -lt (Get-Item -LiteralPath $file).LastWriteTimeUtc) {
+        if ($started -lt (Get-SeriatimFileTime -Path $file)) {
             "the $Service service started before a settings file last changed"
             break
         }
@@ -411,10 +422,16 @@ function Test-Metrics {
     $service = @(Get-SeriatimService -Name 'windows_exporter')
     if ($service.Count -ne 1) { return 'the exporter is not installed' }
     if ($service[0].ProcessId -eq 0) { return 'the exporter is not running' }
+    # The running process's own arguments: the service's saved ones can be newer than it.
+    $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $service[0].ProcessId })
+    if ($process.Count -ne 1 -or -not $process[0].CommandLine) {
+        return "the exporter's command line can't be read"
+    }
+    $line = [string]$process[0].CommandLine
     # The textfile collector is not one of the exporter's defaults, so it has to be named.
     $enabled = '(?:"--collectors\.enabled=(?<v>[^"]*)"|' +
     '--collectors\.enabled(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
-    $named = [regex]::Matches($service[0].PathName, $enabled)
+    $named = [regex]::Matches($line, $enabled)
     if ($named.Count -eq 0 -or
         @($named[$named.Count - 1].Groups['v'].Value -split ',' |
                 ForEach-Object { $_.Trim() }) -notcontains 'textfile') {
@@ -422,7 +439,7 @@ function Test-Metrics {
     }
     $pattern = '(?:"--collector\.textfile\.director(?:y|ies)=(?<v>[^"]*)"|' +
     '--collector\.textfile\.director(?:y|ies)(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
-    $found = [regex]::Matches($service[0].PathName, $pattern)
+    $found = [regex]::Matches($line, $pattern)
     if ($found.Count -eq 0) { return 'the exporter names no textfile directory' }
     $read = $found[$found.Count - 1].Groups['v'].Value -split ',' |
         ForEach-Object { $_.Trim().TrimEnd('\') }

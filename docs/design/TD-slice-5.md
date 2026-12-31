@@ -314,7 +314,7 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 
 | item | passes when |
 |---|---|
-| bind | Ollama's port has a listener, every one is on a loopback address, and one is on the address in the sidecar's `ollama_url` |
+| bind | Ollama's port has a listener, every one is on a loopback address, one is on the address in the sidecar's `ollama_url`, and every one on that address belongs to the `seriatim-ollama` service's process tree |
 | owner | every listener on 11434 belongs to the `seriatim-node` service's process tree, and one is not on loopback |
 | single | exactly one sidecar runs. The venv's `python.exe` starts a second process on Windows, so a parent and its child count as one |
 | autostart | no profile has a tray auto-start entry, and no `ollama app.exe` runs |
@@ -362,12 +362,14 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   parent is no newer and only launched the child: the console script starting the venv's
   Python, or the venv's Python starting the base one with the same arguments.
 - **Loaded settings.** Each service must have started after its XML, and the sidecar also
-  after its `SERIATIM_NODE_CONFIG` file, last changed. A service gets the machine's variables
+  after its `SERIATIM_NODE_CONFIG` file, last changed. A file's last change is the later of its
+  modification time and its NTFS change time, so a restored copy that keeps an old modification
+  time still counts. A service gets the machine's variables
   as `services.exe` read them when it started, so **Decided:** any later write to them,
   also to `PATH`, fails `copies` until Windows restarts. An installer (S5-4) that writes one
   restarts Windows before this check.
-- **Decided:** the exporter's command line must name `textfile` in `--collectors.enabled`,
-  which is not a default collector. A collector enabled only in a `--config.file` fails.
+- **Decided:** the running exporter's command line, not the service's saved one, must name
+  `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
 - A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
   resolved from the profile's own directory, or a redirected one that can't be read, fails
   `autostart`.

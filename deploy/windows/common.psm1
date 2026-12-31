@@ -75,9 +75,7 @@ function Get-SeriatimService {
     param([Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Name)
     Get-CimInstance -ClassName Win32_Service -Filter "Name = '$Name'" -ErrorAction Stop |
         ForEach-Object {
-            [pscustomobject]@{
-                Name = $_.Name; ProcessId = [int]$_.ProcessId; PathName = [string]$_.PathName
-            }
+            [pscustomobject]@{ Name = $_.Name; ProcessId = [int]$_.ProcessId }
         }
 }
 
@@ -243,6 +241,31 @@ function Get-SeriatimEnvironmentTime {
     }
 }
 
+function Get-SeriatimFileTime {
+    # When a file last changed: the later of its modification time and NTFS's change time. A
+    # restored copy can keep an old modification time, but writing or renaming it moves the
+    # change time, which only the handle API gives.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not ('Seriatim.Files' -as [type])) {
+        Add-Type -Namespace Seriatim -Name Files -MemberDefinition (
+            '[DllImport("kernel32.dll")] public static extern bool GetFileInformationByHandleEx(' +
+            'Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, ' +
+            '[Out] long[] info, int size);')
+    }
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        # FILE_BASIC_INFO (class 0): creation, access, write and change times, then attributes.
+        $info = New-Object long[] 5
+        $handle = $stream.SafeFileHandle
+        if (-not [Seriatim.Files]::GetFileInformationByHandleEx($handle, 0, $info, 40)) {
+            throw 'a file time could not be read'
+        }
+        return [DateTime]::FromFileTimeUtc([Math]::Max($info[2], $info[3]))
+    } finally {
+        $stream.Close()
+    }
+}
+
 function Get-SeriatimMachineEnvironment {
     # The variables every service gets, as a table with case-blind names.
     $table = @{}
@@ -401,4 +424,4 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
     Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
-    Get-SeriatimEnvironmentTime
+    Get-SeriatimEnvironmentTime, Get-SeriatimFileTime
