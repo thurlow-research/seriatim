@@ -47,10 +47,3 @@ Describe 'Read-SeriatimDeployConfig' {
             Should -Throw "the deploy config can't be read*"
     }
 }
-
-Describe 'the acceptance probe' {
-    # Removed before review: shows that a failing Pester test turns `test` red (#686).
-    It 'fails on purpose' {
-        $true | Should -BeFalse
-    }
-}
