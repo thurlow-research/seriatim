@@ -425,11 +425,12 @@ uploads it as `junit-bats`, and `td-test-ids` reads it under the same rules as t
 | MI1 | a good install does §5's steps in order; every file an installed plist names exists; `init-state` runs as the node account; the node job starts only after `policy_holds`, and not when it fails; the guard is loaded before the check; maintenance is installed disabled before the commit and enabled after it |
 | MI2 | a failure in phase 1 changes nothing that serves |
 | MI3 | a failure at each phase 2 step of a first install restores the app, auto-starts, ACLs, store file owners, jobs, the firewall entry and the `pf` reference; the anchor is not flushed, the reference not released and the guard not removed while a sidecar process is left; the app never starts as root; a logged-out user's auto-start is disabled or held, a `/Library/LaunchAgents` one is held, and each is restored; an archive that is short, unreadable or different keeps the original app; a standalone server run by a launchd job (no app) is started again and answers at its old address and port |
-| MI4 | an unsafe path (owner, mode, ACL or link), a writable checkout parent included, a writable or missing toolchain, a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the README's commands before the first `sudo` of a checkout script are §11's parent check, the clone and the checkout check, in that order; the token is in no command line, file or log |
+| MI4 | an unsafe path (owner, mode, ACL or link), a writable checkout parent included, a writable or missing toolchain, a failed verification, a checkout mismatch or a wrong pin stops before phase 2; the token is in no command line, file or log |
 | MI5 | `--rollback` completes an unfinished journal; a failed step stays pending; `--all` restores the node; without `--not-in-gateway` it refuses |
 | MI6 | the plists (`HOME` included), `node.toml`, modes and ACLs are §2's and §3's, with no ACL entry outside the store, and the settings loader accepts `node.toml` |
 | MI7 | no `--direct-users-moved`, an open direct connection, a refused app rename or an unwritable store, a store with a parent the Ollama account can't search, or one holding a symbolic or hard link or another file system (no ACL is added anywhere), a port held by another program, a hand-started Ollama, the app's own binary included (nothing is stopped) or an Ollama without GPU memory (the test model chosen as §6 says; none listed or `size_vram` 0 fails, partial and full placement pass) refuses or rolls back before the sidecar starts |
 | MI10 | an interruption after the first app rename, or between the archive and the removal, is undone by a rerun or `--rollback`; a destination directory replaced or turned into a link publishes nothing and stays pending, and a user's app and held plist are removed and restored as that user; `/Applications` is published by one exclusive rename; an Ollama copy that is unsigned, altered or signed by another team is refused before it starts |
+| MI11 | the README gives §11's toolchain check, parent check, clone and checkout check, in that order, before its first `sudo` of a checkout script |
 | MI8 | an upgrade from a running managed install (`ollama serve` a child of `logpipe.py` under `org.seriatim.ollama`) passes §2's running-server check, neither journals nor disables that job as a legacy one, and succeeds; a hand-started server on the same node, or a job whose plist differs from the recorded one, is refused with nothing stopped; a failed upgrade changes no live file before the jobs stop, restores each one, and leaves the guards |
 | MI9 | `requirements.txt` matches `uv.lock` |
 | MU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
@@ -455,7 +456,7 @@ names.
 | S6-5 | `install.sh` phase 1, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI2, MI4, MI9 | 5, 70 KB |
 | S6-6 | `install.sh` phase 2, upgrade and `--rollback` | MI1, MI3, MI5–MI8, MI10 | 4, 120 KB |
 | S6-7 | `update-models.sh`, `maintenance.sh`; before S6-6 | MU1–MU3 | 3, 30 KB |
-| S6-9 | `measure-cancel.sh`, the README; `Enforced: yes`; after S6-6 | the PR's own gates | 4, 25 KB |
+| S6-9 | `measure-cancel.sh`, the README; `Enforced: yes`; after S6-6 | MI11 and the PR's own gates | 4, 25 KB |
 
 ## 11. The manual node run
 
@@ -502,7 +503,7 @@ sudo /usr/bin/find /usr/local/seriatim-src/<tag> \( ! -user root -o -perm -020 -
 ```
 
 If the clone failed, or anything is printed, stop: run no script from that directory. Otherwise
-run from the checkout. The README repeats these checks.
+run from the checkout. The README repeats all of §11's checks before the installer.
 
 ```
 cd /usr/local/seriatim-src/<tag>
