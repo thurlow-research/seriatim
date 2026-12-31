@@ -9,7 +9,9 @@
 param(
     # The install directory (%ProgramFiles%\seriatim): by default, the one above this script's.
     [string]$Root,
-    [string]$ConfigPath
+    [string]$ConfigPath,
+    # The data directory (%ProgramData%\seriatim).
+    [string]$DataRoot
 )
 
 Set-StrictMode -Version 2.0
@@ -18,6 +20,7 @@ Import-Module (Join-Path $PSScriptRoot 'common.psm1')
 
 # $PSScriptRoot is empty in a parameter's default under `powershell -File` on 5.1.
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+if (-not $DataRoot) { $DataRoot = Join-Path $env:ProgramData 'seriatim' }
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'seriatim-deploy.json' }
 
 $SidecarPort = 11434
@@ -228,16 +231,27 @@ function Test-Environment {
     Test-Loaded $OllamaService @()
 }
 
-# Whether a running service started after everything it reads at start last changed. A service
-# gets the machine's variables as they were when Windows started.
+# Whether a running service started after everything it reads at start last changed, and
+# recorded that content as it started: a copy can bring old file times with it. A service gets
+# the machine's variables as they were when Windows started.
 function Test-Loaded([string]$Service, [string[]]$Files) {
     $found = @(Get-SeriatimService -Name $Service)
     if ($found.Count -ne 1 -or $found[0].ProcessId -eq 0) { return "the $Service service is not running" }
     $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $found[0].ProcessId })
     $started = $process[0].CreationDate.ToUniversalTime()
+    # The service writes its record into its own log directory, after its process starts.
+    $path = Join-Path $DataRoot "logs\$Service\loaded"
+    if ($started -gt (Get-Item -LiteralPath $path).LastWriteTimeUtc) {
+        return "the $Service service did not record its settings files at this start"
+    }
+    $record = @(Get-Content -LiteralPath $path -Encoding UTF8)
     foreach ($file in @(Join-Path $Root "winsw\$Service.xml") + $Files) {
         if ($started -lt (Get-SeriatimFileTime -Path $file)) {
             "the $Service service started before a settings file last changed"
+            break
+        }
+        if ($record -notcontains (Get-SeriatimFileLine -Path $file)) {
+            "the $Service service did not start with a settings file's present content"
             break
         }
     }
