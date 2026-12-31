@@ -3643,21 +3643,29 @@ command output, and never just says "tests pass".
       anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
       straight under a line of text fails; the tag and underline rules read a line after
       any indent, quote or list marker, so they hold in a list or quote too.
-    - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
-      (`--junitxml`), with each test's `td` IDs recorded as properties by
-      `tests/conftest.py`: the `test-linux` job
-      (artifact `junit-test-ubuntu`) and the `ppe` job (artifact `junit-ppe`, the PPE
-      behaviour tests, so P1–P7 can be discharged from S1). The windows and macos `test`
-      legs upload theirs too (`junit-test-windows-latest`, `junit-test-macos-latest`, also
-      when the tests fail, if pytest ran), for per-test timings only; `td-test-ids` never
-      reads them. `td-test-ids` has `needs: [test-linux, test, ppe]` and downloads exactly
-      `junit-test-ubuntu` and `junit-ppe` from the same run, never another workflow's
+    - **Discharge by execution only.** `td-test-ids` reads three JUnit XML reports, with each
+      test's `td` IDs recorded as properties: the `test-linux` job's
+      (artifact `junit-test-ubuntu`), the `ppe` job's (artifact `junit-ppe`, the PPE
+      behaviour tests, so P1–P7 can be discharged from S1) and the Windows `test` leg's
+      Pester report (artifact `junit-pester`). pytest writes the first two (`--junitxml`)
+      and `tests/conftest.py` records their IDs. **Pester** runs in the Windows `test` leg on
+      Windows PowerShell 5.1, from a package pinned by version and SHA-256, over
+      `tests/deploy/windows`; a failed test, block or file fails the leg. A Pester test
+      starts its `It` name with its IDs in brackets (`[WC1]`), never a `Describe` or
+      `Context` name, and `tools/ci/pester_td.py` adds the `td` properties to Pester's JUnit
+      report. The leg uploads it also when a test failed; a missing, empty or malformed
+      Pester report writes nothing and fails the leg. The windows and macos `test`
+      legs upload their pytest reports too (`junit-test-windows-latest`,
+      `junit-test-macos-latest`, also when the tests fail, if pytest ran), for per-test
+      timings only; `td-test-ids` never reads those. `td-test-ids` has
+      `needs: [test-linux, test, ppe]` and downloads exactly `junit-test-ubuntu`,
+      `junit-ppe` and `junit-pester` from the same run, never another workflow's
       results. An ID counts only through a test case with no failure, error or skip;
       skipped, xfailed (`xfail_strict` is on) and uncollected tests leave it unresolved. A
       missing, empty or malformed JUnit file fails, each one on its own; it never means
       "nothing to check".
-      **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or either
-      report is missing, empty or malformed, `td-test-ids` fails, even while every TD says
+      **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or any
+      of the three reports is missing, empty or malformed, `td-test-ids` fails, even while every TD says
       `Enforced: no`. It never counts fewer IDs instead. A test that names an ID absent from
       every TD fails.
     - **For an enforced TD,** every ID without a passing test fails, with the tests that

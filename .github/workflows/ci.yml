@@ -36,6 +36,9 @@ env:
   # For the VMs: the release's asset digest, checked before install.
   COMPOSE_VERSION: "5.5.1"
   COMPOSE_SHA256: db1889184726840f75c4f9c001048430d4f25b3be3cb084d3ddd762bc0aed576
+  # For the Windows leg's Pester (TD-slice-5 §9): the gallery package, checked before import.
+  PESTER_VERSION: "5.7.1"
+  PESTER_SHA256: 4a27904c6814a5fbe4758f8e49861f6a1994aee77b71165a5c43c0371ba6c580
 
 jobs:
   lint:
@@ -202,6 +205,52 @@ jobs:
           overwrite: true  # a rerun uploads under the same run id
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: warn
+          retention-days: 7
+      # The Windows deploy scripts' tests (TD-slice-5 §9), on Windows PowerShell 5.1 because
+      # that is where the scripts run. They run also when pytest failed. Any failed test,
+      # block or file fails the step.
+      - name: Install the pinned Pester
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'pester.zip'
+          $uri = "https://www.powershellgallery.com/api/v2/package/Pester/$env:PESTER_VERSION"
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $env:PESTER_SHA256) {
+              throw 'the Pester package does not match its pinned SHA-256'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'Pester')
+      - name: Pester on Windows PowerShell 5.1
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module (Join-Path $env:RUNNER_TEMP 'Pester\Pester.psd1')
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'tests/deploy/windows'
+          $config.Run.Throw = $true
+          $config.Output.Verbosity = 'Detailed'
+          $config.TestResult.Enabled = $true
+          $config.TestResult.OutputFormat = 'JUnitXml'
+          $config.TestResult.OutputPath = Join-Path $env:RUNNER_TEMP 'pester.xml'
+          Invoke-Pester -Configuration $config
+      # The report td-test-ids reads, also when a Pester test failed. No report is an error.
+      # The tool is standard library only, so it needs no environment from uv.
+      - name: Add the TD test IDs to the Pester report
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: >-
+          python -I tools/ci/pester_td.py
+          "${{ runner.temp }}/pester.xml" "${{ runner.temp }}/junit-pester.xml"
+      - name: Upload the Pester report
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-pester
+          overwrite: true  # a rerun uploads under the same run id
+          path: ${{ runner.temp }}/junit-pester.xml
+          if-no-files-found: error
           retention-days: 7
 
   # The PPE (SPEC §8.3; #9): CPU-only micro-models in Docker Compose, started through the guard.
@@ -415,6 +464,10 @@ jobs:
         with:
           name: junit-ppe
           path: ${{ runner.temp }}/junit-ppe
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: junit-pester
+          path: ${{ runner.temp }}/junit-pester
       # The body as it is now, not the event's copy, so a rerun sees a waiver added since.
       - name: Read the pull request's current body
         if: github.event_name == 'pull_request'
@@ -433,7 +486,8 @@ jobs:
           if [ -f "$RUNNER_TEMP/pr-body.txt" ]; then export PR_BODY_FILE="$RUNNER_TEMP/pr-body.txt"; fi
           python3 -I tools/ci/td_test_ids.py \
             --junit "$RUNNER_TEMP/junit/junit.xml" \
-            --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml"
+            --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml" \
+            --junit "$RUNNER_TEMP/junit-pester/junit-pester.xml"
 
   # The mutation gate, sharded (#239; TD-slice-1 Appendix B): mutation-plan lists the changed
   # files' mutants, keeps those in scope (#240: a PR's changed functions; on main, all of
