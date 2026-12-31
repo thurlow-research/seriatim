@@ -54,11 +54,17 @@ else.
 | `%ProgramFiles%\seriatim\winsw` | the WinSW executables and XML | Administrators | users |
 | `%ProgramFiles%\seriatim\scripts` | the scripts | Administrators | users |
 | `%ProgramFiles%\seriatim\scripts\seriatim-deploy.json` | the scripts' config and admin key | Administrators, SYSTEM | Administrators, SYSTEM |
+| `%ProgramData%\seriatim` | the root of the four rows below | Administrators | users |
+| `%ProgramData%\seriatim\run` | the sidecar's singleton lock (REQ-12b) | the node service, Administrators | the same |
 | `%ProgramData%\seriatim\node.toml` | the sidecar's config (key hashes only) | Administrators | the node service |
 | `%ProgramData%\seriatim\state` | admin state (REQ-19a) | the node service, Administrators | the same |
 | `%ProgramData%\seriatim\logs\<service>` | service and script logs | that service, Administrators | the same |
 | `%ProgramData%\seriatim\install-journal.json` | what to undo (§5) | Administrators | Administrators |
 
+- **The `%ProgramData%\seriatim` root is made safe first.** Any user can create folders in
+  `%ProgramData%`, so the installer sets the owner to Administrators and replaces the
+  inherited permissions. If the root exists and no journal of ours does, it stops and says so,
+  because a planted journal would steer an elevated `-Rollback`.
 - **Nothing a service account can write is ever run by SYSTEM or an administrator.** The
   weekly task runs as SYSTEM, so its scripts, its Python and its config are writable by
   Administrators only.
@@ -69,11 +75,13 @@ else.
   account can't run, and which that user can change. **Decided:** the installer copies that
   program directory to `%ProgramFiles%\seriatim\ollama\<version>` and runs the copy. An
   Ollama upgrade (REQ-56) is then a deliberate re-run of the installer, never the tray
-  app's updater.
+  app's updater. Without `-OllamaDir` it is the directory of the running `ollama.exe`; the
+  installer stops if there is none, or more than one.
 - **Models stay where they are.** `-OllamaModels <dir>` names the existing directory, and the
-  installer grants the Ollama service modify rights on it, inherited. Without it the default
-  is `%ProgramData%\seriatim\models`. **Decided,** because moving many gigabytes makes both
-  the install and going back slow and fragile.
+  installer grants the Ollama service modify rights on it, inherited. It is required, unless
+  `-NewModelStore` asks for an empty store at `%ProgramData%\seriatim\models`. **Decided,**
+  because a silent default would leave a moved node with no models, and moving many gigabytes
+  makes the install and going back slow and fragile.
 - **Python** must be 3.12 or later, installed for all users. If there is none, the installer
   installs it with `winget --scope machine`, and stops if that fails.
 
@@ -100,7 +108,12 @@ time. Each can be set in the deploy config.
 them, and then the sidecar's `SERIATIM_NODE_*` copy is written from the same value.
 
 **`seriatim-node`** depends on `seriatim-ollama`, runs the venv's Python with
-`-m seriatim_node`, and sets `SERIATIM_NODE_CONFIG`.
+`-m seriatim_node`, and sets `SERIATIM_NODE_CONFIG`. `node.toml` sets:
+
+- `SERIATIM_NODE_LISTEN_HOST` `0.0.0.0` (the default is loopback, which no gateway reaches)
+  and `SERIATIM_NODE_LISTEN_PORT` 11434;
+- `SERIATIM_NODE_OLLAMA_URL`, the loopback address at Ollama's port;
+- the keys, the metrics directory (§4), and the copies of the Ollama settings.
 
 Both restart on failure, roll their logs by size in WinSW, and stay on **manual** start until
 the install's final check passes. Then they are set to automatic.
@@ -109,14 +122,16 @@ the install's final check passes. Then they are set to automatic.
 
 ```
 install.ps1 -Tag vX.Y.Z[-rc.N] -KeysFile <file> -GatewayAddress <address[,…]>
-            -DirectUsersMoved [-OllamaDir <dir>] [-OllamaModels <dir>] [-OllamaPort <n>]
+            -DirectUsersMoved (-OllamaModels <dir> | -NewModelStore)
+            [-OllamaDir <dir>] [-OllamaPort <n>]
 ```
 
 `-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client.
 The installer also generates one `admin` key for the node's own scripts, puts its hash in
 `node.toml`, and puts the key only in `seriatim-deploy.json`.
 
-**Phase 1, prepare. Nothing that serves changes.** A failure here leaves the node as it was.
+**Phase 1, prepare. Nothing that serves changes.** A failure here rolls back what was
+journalled (§5), and the node serves as before.
 
 1. Require an elevated session, `git`, `gh` with a working login, and `nvidia-smi` or the
    deploy config's `cpu-only`.
@@ -127,11 +142,16 @@ The installer also generates one `admin` key for the node's own scripts, puts it
 4. Create the venv. Install `requirements.txt` with `--require-hashes`, then the wheel with
    `--no-deps`.
 5. Download WinSW and compare it with `winsw.sha256`.
-6. Copy Ollama, write the XML files and configs, set the ACLs, run
-   `seriatim-node init-state`, and set up metrics (below).
+6. Copy Ollama, write the XML files and configs, and register both services with WinSW,
+   manual start, with their accounts and dependency. Then set the ACLs, run
+   `seriatim-node init-state`, and set up metrics (below). **Decided:** registration comes
+   first, because `NT SERVICE\<name>` doesn't resolve until the service exists.
 7. Require `-DirectUsersMoved` (#195: direct users move first). Also refuse, naming only a
    count, if a connection to 11434 is open from an address that is neither this host nor
-   the gateway.
+   the gateway. And refuse if the firewall item (§6) could not pass after step 11: a profile
+   is off or allows inbound by default; a Group Policy rule reaches either port; or an
+   any-port, any-program rule does. The last is listed for the operator, never disabled by
+   the script, because it may carry their remote session.
 
 **Phase 2, cut over (#195's order).**
 
@@ -153,27 +173,35 @@ installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, 
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
 says so. It never changes the exporter.
 
-**Upgrade.** The same command with a newer tag on an installed node: phase 1 builds the new
-venv beside the old one, then `seriatim-node` stops, its XML points at the new venv, it
-starts, and the check runs. A failure points it back at the old venv.
+**Upgrade.** The same command on an installed node, with a newer tag, a newer `-OllamaDir`
+(REQ-56 step 3), or both. Phase 1 builds the new venv or Ollama copy beside the old one. Then
+the services stop, their XML points at the new directories, they start, any tray auto-start
+that the Ollama installer added is removed (step 8), and the check runs. A failure points the
+XML back at the old directories. Each run has its own journal, and the first install's is
+kept.
 
 ## 5. Going back
 
 - **The journal is written before each change,** with what was there: the auto-start
-  entries, firewall rules disabled or added, ACL entries added, services registered, files
-  and directories created, and the previous venv.
-- **Any failure after step 7 rolls back** in reverse order, automatically: stop and remove the
-  services, remove the added rule, re-enable the disabled rules, restore the auto-start
-  entries, remove the added ACL entries, and start the tray app if the operator's session
-  had it running. The node then serves as it did before, on 11434, directly.
-- **`install.ps1 -Rollback`** does the same later, or after an interrupted run. A new
-  install refuses to start while an unfinished journal exists.
+  entries, firewall rules disabled or added, ACL entries added, services registered, the
+  weekly task, files and directories created, and the previous venv and Ollama copy.
+- **Any failure, from the first journalled change on, rolls back** in reverse order,
+  automatically: remove the weekly task, stop and remove the services, remove the added rule,
+  re-enable the disabled rules, restore the auto-start entries, remove the added ACL entries,
+  and start the tray app again (below). The node then serves as it did before, on 11434,
+  directly.
+- **The tray app is never started from the elevated session,** which would give it, and the
+  Ollama it starts, more rights than before. The script runs it once, with limited rights, in
+  the session of the user who had it running.
+- **`install.ps1 -Rollback`** undoes the latest journal, later or after an interrupted run:
+  after an upgrade, that is the previous version. `-Rollback -All` undoes every journal, back
+  to the node before Seriatim. A new install refuses to start while an unfinished journal
+  exists.
 - **The installer never changes a user or machine environment variable,** so the old Ollama
   reads the same settings it did before.
 - **A rollback step that fails** doesn't stop the others. The script lists each one left
   undone and exits non-zero.
-- **If another session's tray app was stopped,** it can't be started from here. The script
-  says that the user must start Ollama again.
+- **If that user has no session,** the script says that they must start Ollama again.
 - **A reboot during an unfinished cut-over** leaves the node not serving (manual start, no
   auto-start). `-Rollback` restores it.
 - State, logs and models are never deleted.
@@ -187,14 +215,14 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 | item | passes when |
 |---|---|
 | bind | Ollama's port has a listener, and every one is on a loopback address |
-| owner | every listener on 11434 belongs to the `seriatim-node` service's process tree |
+| owner | every listener on 11434 belongs to the `seriatim-node` service's process tree, and one is not on loopback |
 | single | exactly one sidecar runs. The venv's `python.exe` starts a second process on Windows, so a parent and its child count as one |
 | autostart | no profile has a tray auto-start entry, and no `ollama app.exe` runs |
 | environment | the service sets `OLLAMA_HOST` (loopback) and `OLLAMA_NUM_PARALLEL=1`, and started after its XML last changed |
 | copies | each of the five settings in §3 is unset on both sides or equal |
 | order | numeric `CUDA_VISIBLE_DEVICES` comes with `CUDA_DEVICE_ORDER=PCI_BUS_ID` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service |
-| firewall | no enabled inbound allow rule reaches Ollama's port, and only the installer's rule reaches 11434 |
+| firewall | every profile is on and blocks inbound by default; no allow rule reaches Ollama's port; only the installer's rule reaches 11434 |
 | metrics | a set metrics directory is one the exporter reads; `N/A` when unset |
 | exposure | `/seriatim/status` reports exposure `local_only` (#195) |
 
@@ -204,8 +232,10 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   service's effective environment. It prints the resolved non-secret settings as JSON, so
   PowerShell never re-implements the precedence.
 - **A rule "reaches" a port** when it is enabled, inbound, allow, TCP or any protocol, its
-  port is that one or any, its program is any or an `ollama.exe`, and it names no service or
-  package.
+  port is that one or any, it names no service or package, and its program is any, an
+  `ollama.exe`, or the program of a process listening on that port (for the sidecar, the
+  venv's or the base `python.exe`, which Windows' "allow this app" prompt commonly admits).
+  Rules are read from the active policy store, so Group Policy's are included.
 - **The metrics item** is the native form of REQ-53's mount check. A native Windows node has
   no container; a containerised one is not a supported install.
 
@@ -254,22 +284,22 @@ that file too.
 | SC1 | `show-config` prints the resolved settings, environment over file, and no key or hash |
 | WC1 | every item passes on a stubbed good node, exit 0 |
 | WC2 | bind: a non-loopback or missing listener fails |
-| WC3 | owner and single: a foreign listener or a second sidecar fails; the venv's parent and child pass |
+| WC3 | owner and single: a foreign or loopback-only listener, or a second sidecar, fails; the venv's parent and child pass |
 | WC4 | autostart: each kind of entry and a running tray app fail |
 | WC5 | environment: each missing or wrong value, a machine variable that the XML doesn't override, and a stale service fail |
 | WC6 | copies and order: unequal, one-sided and index-without-order cases fail |
 | WC7 | service and metrics: a wrong service name or directory fails; unset metrics is `N/A` |
-| WC8 | firewall: a port rule, an any-port rule and an `ollama.exe` rule fail; a service-scoped rule doesn't |
+| WC8 | firewall: a port rule, an any-port rule, an `ollama.exe` rule, a `python.exe` rule, a policy rule, a profile that is off or allows by default, each fail; a service-scoped rule doesn't |
 | WC9 | exposure: anything but `local_only`, and no answer, fail |
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
 | WI1 | a good install does §4's steps in order and sets automatic start only after the check |
-| WI2 | a failure in phase 1 changes nothing that serves |
-| WI3 | a failure at each phase 2 step restores auto-start, rules, ACLs and services |
+| WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
+| WI3 | a failure at each phase 2 step restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated |
 | WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2 |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` completes it, and one failed step doesn't stop the others |
-| WI6 | the XML sets §3's values, the ACLs are §2's, and the node's key is only in the deploy config |
-| WI7 | a missing `-DirectUsersMoved` or an open direct connection refuses before the cut-over |
-| WI8 | a failed upgrade points the service back at the old venv |
+| WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory and a root that already exists included), registration precedes them, and the node's key is only in the deploy config |
+| WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass refuses before the cut-over |
+| WI8 | a failed upgrade points both services back; `-Rollback` undoes one journal and `-Rollback -All` every one |
 | WI9 | `requirements.txt` matches `uv.lock` |
 | WU1 | each listed model is pulled once through the sidecar; the key is not on a command line |
 | WU2 | a failed pull still runs the others and the check, and exits non-zero |
@@ -285,7 +315,7 @@ Each is filed as its own issue when this TD merges.
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1` | a deliberately failing Pester test turns `test` red, and a missing report turns `td-test-ids` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
 | S5-4 | `install.ps1`, templates, pins, going back | WI1–WI9 |
-| S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, the operator README; `Enforced: yes` | WU1–WU3 |
+| S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run
 
@@ -297,7 +327,7 @@ to the gateway (#195). The node is idle.
 
 On the node, in an elevated Windows PowerShell, in a clone checked out at the tag:
 
-1. `.\deploy\windows\install.ps1 -Tag <tag> -KeysFile <file> -GatewayAddress <address> -DirectUsersMoved`
+1. `.\deploy\windows\install.ps1 -Tag <tag> -KeysFile <file> -GatewayAddress <address> -DirectUsersMoved -OllamaModels <dir>`
 2. `& "$env:ProgramFiles\seriatim\scripts\check-local-only.ps1"`
 3. Send one short generation through the gateway. While the model is loaded, read
    `/seriatim/status`: `capacity` shows Ollama's memory on the GPU, not an error. This proves
@@ -308,6 +338,11 @@ On the node, in an elevated Windows PowerShell, in a clone checked out at the ta
 7. `.\deploy\windows\install.ps1 -Rollback`, confirm Ollama answers as before, then repeat
    steps 1 and 2.
 
-**Paste on #41:** the output of steps 1, 2, 4, 6 and 7; step 3's `capacity` object; step 5's
-two results; the latency of a busy `429` (SPEC REQ-3); and #195's metrics checks. Remove host
-names and addresses first.
+8. `& "$env:ProgramFiles\seriatim\scripts\measure-cancel.ps1"`. It starts a long generation
+   through the sidecar, closes the connection, and prints how long Ollama took to stop
+   (SPEC REQ-10 asks S5 to measure this, to check `SERIATIM_NODE_DRAIN_S`).
+
+**Paste on #41:** the output of steps 1, 2, 4, 6, 7 and 8; step 3's `capacity` object; step 5's
+two results; the latency of a busy `429` (SPEC REQ-3); any address the exposure check's log
+says it couldn't probe (TD-slice-4a Q5), by interface kind only; and #195's metrics checks.
+Remove host names and addresses first.

@@ -2567,7 +2567,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
 - **REQ-57.** `deploy/windows/install.ps1` does the following:
   - creates the state directory `%ProgramData%\seriatim\state`, with an ACL for the
     sidecar's service account and Administrators only, and runs `seriatim-node init-state`
-    (REQ-19a);
+    (REQ-19a). It creates the lock directory `%ProgramData%\seriatim\run` the same way
+    (REQ-12b), under a root that only administrators can write;
   - if `windows_exporter` is installed with its textfile collector, reads its directory from
     the service's `--collector.textfile.directories`, sets
     `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants the sidecar's service account modify
