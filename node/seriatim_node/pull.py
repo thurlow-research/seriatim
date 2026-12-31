@@ -197,12 +197,20 @@ async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None
 
 class _Output:
     """Writes lines from a thread of its own, so a reader that stops reading can't hold up the
-    event loop and its timeouts. Progress is dropped when the reader is far behind."""
+    event loop and its timeouts. Progress is dropped when the reader is far behind.
+
+    A real file or pipe is written through its descriptor: a thread left stuck inside the
+    stream object would hold its lock, and the interpreter needs that lock to exit."""
 
     def __init__(self, out: TextIO) -> None:
         self._out = out
         self._lines: queue.Queue[str | None] = queue.Queue(PROGRESS_BACKLOG)
         self._failed = False
+        try:
+            out.flush()
+            self._fd: int | None = out.fileno()
+        except (OSError, ValueError):  # in memory, or closed
+            self._fd = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -227,9 +235,18 @@ class _Output:
         while (line := self._lines.get()) is not None:
             if not self._failed:
                 try:
-                    print(line, file=self._out, flush=True)
+                    self._write(line + "\n")
                 except (OSError, ValueError):  # closed, or an encoding that can't hold it
                     self._failed = True
+
+    def _write(self, text: str) -> None:
+        if self._fd is None:
+            self._out.write(text)
+            self._out.flush()
+            return
+        data = text.encode(self._out.encoding or "utf-8", "backslashreplace")
+        while data:
+            data = data[os.write(self._fd, data) :]
 
 
 class _Parser(argparse.ArgumentParser):

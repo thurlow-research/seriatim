@@ -399,3 +399,41 @@ def test_python_m_dispatches_both(tmp_path: Path, argv: list[str], code: int) ->
         check=False,
     )
     assert done.returncode == code, done.stderr
+
+
+# `pull_command` on the real stdout, with more progress than a pipe holds.
+CHILD = """
+import sys, httpx
+from seriatim_node import pull
+
+pull.OUTPUT_GRACE_S = 0.5
+body = b'{"status":"%s"}\\n' % (b"x" * 1000) * 500 + b'{"status":"success"}\\n'
+
+
+def handle(request):
+    if request.url.path == "/api/pull":
+        return httpx.Response(200, content=body)
+    return httpx.Response(200, json={"models": [{"name": "m"}]})
+
+
+argv = ["--url", "http://sidecar.invalid", "--model", "m"]
+transport = httpx.MockTransport(handle)
+sys.exit(pull.pull_command(argv, sys.stdout, {pull.KEY_VAR: "k"}, transport))
+"""
+
+
+@pytest.mark.process
+@pytest.mark.td("PV4")
+@pytest.mark.parametrize(("reading", "code"), [(True, 0), (False, 1)])
+def test_the_process_ends_whether_or_not_its_output_is_read(reading: bool, code: int) -> None:
+    with subprocess.Popen(  # nosec B603 # this interpreter and the package under test
+        [sys.executable, "-c", CHILD], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as child:
+        assert child.stdout is not None
+        try:
+            out = child.stdout.read() if reading else b""
+            assert child.wait(timeout=60) == code
+        finally:
+            child.kill()
+    if reading:
+        assert out.splitlines()[-1] == b"pulled m"
