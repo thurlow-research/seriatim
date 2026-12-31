@@ -2495,6 +2495,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
   - the firewall has no rule that admits Ollama's port;
+  - on macOS, the packet filter is on and holds exactly the installer's rules, and the guard
+    that keeps them is loaded (TD-slice-6 §7);
   - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
     interface that routes to the gateway is on the profile that rule applies to; every
     firewall profile is on, blocks inbound by default and excludes no non-loopback interface
@@ -2617,10 +2619,19 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - creates `/Library/Application Support/seriatim/run` and `.../state` owned by that
     account (mode 0700), with every parent owned by `root:wheel`, then runs
     `seriatim-node init-state` as that account (REQ-12b, REQ-19a);
-  - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`;
-  - removes the Ollama.app login item;
-  - adds an application-firewall rule;
-  - runs the local-only check.
+  - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`. Each
+    runs as its own dedicated account, and Ollama runs a copy that only root can change. The
+    Ollama plist sets the same variables explicitly as REQ-57's service;
+  - removes the Ollama.app login item, by moving the app out of `Applications`, and disables
+    other auto-starts of Ollama;
+  - adds an application-firewall rule, and packet-filter rules that admit 11434 from loopback
+    and the gateway's address only (#195) and block Ollama's port on every interface but
+    loopback. A root LaunchDaemon, `org.seriatim.guard`, keeps them loaded and is the only
+    thing that starts the sidecar, so it never starts before they hold (TD-slice-6 §4);
+  - refuses to cut over a node whose daemon-run Ollama doesn't use the GPU;
+  - runs the local-only check;
+  - on any failure after it starts changing what serves, undoes its changes, so the node
+    serves as it did before; `--rollback` does the same later (TD-slice-6 §5).
 
   Slice S6 tests whether Metal works under a LaunchDaemon, and records the result. The weekly
   job uses `StartCalendarInterval`.
