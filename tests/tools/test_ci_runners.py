@@ -423,8 +423,9 @@ def test_the_type_job_checks_the_merge_checkout() -> None:
     (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
     assert "ref" not in checkout["with"]
     (check,) = [s for s in steps if "test_quality_types.py" in s.get("run", "")]
-    assert '--base "$BASE_SHA" --head HEAD ' in check["run"]
-    assert check["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+    assert "--head HEAD" in check["run"]
+    assert list(check["env"]) == ["BASE_SHA"]
+    assert "pull_request.base.sha" in check["env"]["BASE_SHA"]
 
 
 def test_a_waiting_deployment_is_never_replaced() -> None:

@@ -59,8 +59,8 @@ def ports(monkeypatch):
     `socket` name is replaced, so no other thread's sockets are touched."""
     FakeSocket.made = []
     monkeypatch.setattr(harness, "_HANDED_OUT", set())
-    monkeypatch.setattr(harness, "_CLAIMS", [])
-    monkeypatch.setattr(harness, "_claim", lambda port: FakeClaim())
+    monkeypatch.setattr(harness, "_CLAIMS", [])  # quality-ok: fake claim #461
+    monkeypatch.setattr(harness, "_claim", lambda port: FakeClaim())  # quality-ok: fake claim #461
     fake = types.SimpleNamespace(
         socket=FakeSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
     )
@@ -145,7 +145,8 @@ def test_a_port_claimed_elsewhere_is_skipped(
     ports: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ports(5000, 5001)
-    monkeypatch.setattr(harness, "_claim", lambda port: None if port == 5000 else FakeClaim())
+    taken = lambda port: None if port == 5000 else FakeClaim()  # noqa: E731
+    monkeypatch.setattr(harness, "_claim", taken)  # quality-ok: fake claim #461
     assert harness.reserve_socket().getsockname()[1] == 5001
     assert [s.closed for s in FakeSocket.made] == [True, False]
 
