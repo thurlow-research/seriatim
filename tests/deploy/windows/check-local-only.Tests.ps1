@@ -466,13 +466,15 @@ Describe 'check-local-only' {
                     $seen.Peer = $server.AcceptTcpClient()
                     $reply = [Text.Encoding]::ASCII.GetBytes(
                         "HTTP/1.1 200 OK`r`n`r`n{`"ollama`": {`"exposure`": `"local_only`"}}")
-                    $seen.Peer.GetStream().Write($reply, 0, $reply.Length)
+                    # Taken before the shutdown: GetStream refuses a socket that has been shut down.
+                    $seen.Stream = $seen.Peer.GetStream()
+                    $seen.Stream.Write($reply, 0, $reply.Length)
                     $seen.Peer.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
                     return $true
                 }
                 $status.ollama.exposure | Should -Be 'local_only'
                 $seen.Peers | Should -Contain $PID
-                $request = (New-Object System.IO.StreamReader($seen.Peer.GetStream())).ReadToEnd()
+                $request = (New-Object System.IO.StreamReader($seen.Stream)).ReadToEnd()
                 $request | Should -Match 'Authorization: Bearer not-a-real-key'
                 $seen.Peer.Close()
             } finally {
