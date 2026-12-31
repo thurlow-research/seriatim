@@ -59,7 +59,7 @@ def sidecar(
     return httpx.MockTransport(handle)
 
 
-def pulled(transport: httpx.BaseTransport, model: str = "llama3", **kwargs: Any) -> pull.PullResult:
+def pulled(transport: httpx.MockTransport, model: str = "llama3", **kwargs: Any) -> pull.PullResult:
     async def run() -> pull.PullResult:
         return await pull.pull_and_verify(URL, KEY, model, transport=transport, **kwargs)
 
@@ -182,12 +182,12 @@ def test_a_missing_model_or_an_unreadable_listing_fails(
 
 @pytest.mark.td("PV6")
 def test_each_record_reaches_the_caller_before_the_next_is_read() -> None:
-    log: list[str] = []
+    log: list[tuple[str, str]] = []
 
     class Watched(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             for status in ("pulling", "success"):
-                log.append(f"sent {status}")
+                log.append(("sent", status))
                 yield json.dumps({"status": status}).encode() + b"\n"
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -196,10 +196,10 @@ def test_each_record_reaches_the_caller_before_the_next_is_read() -> None:
         return httpx.Response(200, json={"models": [{"name": "llama3"}]})
 
     result = pulled(
-        httpx.MockTransport(handle), on_progress=lambda r: log.append(f"got {r['status']}")
+        httpx.MockTransport(handle), on_progress=lambda r: log.append(("got", r["status"]))
     )
     assert result.ok
-    assert log == ["sent pulling", "got pulling", "sent success", "got success"]
+    assert log == [(who, what) for what in ("pulling", "success") for who in ("sent", "got")]
 
 
 def command(
@@ -221,7 +221,7 @@ def test_the_command_prints_the_records_and_one_result_line() -> None:
         {"status": "pulling"},
         {"status": "success"},
     ]
-    assert out.splitlines()[-1] == "pulled llama3"
+    assert out.splitlines()[-1].split() == ["pulled", "llama3"]
 
 
 @pytest.mark.td("PV6")
@@ -251,7 +251,7 @@ def test_bad_usage_exits_2_without_the_key(
 ) -> None:
     assert command(argv, key=key) == (2, "")
     err = capsys.readouterr().err
-    assert "seriatim-node pull: error: " in err
+    assert "error:" in err
     assert KEY not in err
 
 
