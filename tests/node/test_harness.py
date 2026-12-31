@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import harness
@@ -140,7 +141,9 @@ def test_a_failed_bind_closes_its_socket(ports, monkeypatch, helper, method):
     assert harness._HANDED_OUT == set()
 
 
-def test_a_port_claimed_elsewhere_is_skipped(ports, monkeypatch):
+def test_a_port_claimed_elsewhere_is_skipped(
+    ports: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
     ports(5000, 5001)
     monkeypatch.setattr(harness, "_claim", lambda port: None if port == 5000 else FakeClaim())
     assert harness.reserve_socket().getsockname()[1] == 5001
@@ -175,7 +178,7 @@ print(bool(steered), got if helper == "closed_port" else got.getsockname()[1])
 
 
 @pytest.mark.parametrize("helper", ["reserve_socket", "closed_port"])
-def test_another_process_never_takes_a_closed_port(helper):
+def test_another_process_never_takes_a_closed_port(helper: str) -> None:
     port = harness.closed_port()
     done = subprocess.run(
         [sys.executable, "-c", _OTHER_PROCESS, str(port), helper],

@@ -225,7 +225,7 @@ def test_the_file_passes_promtool_and_node_exporter_serves_it(
         if os.environ.get("CI"):
             pytest.fail("SERIATIM_BASE_URL is not set in CI: MX1 would not run")
         pytest.skip("SERIATIM_BASE_URL is not set: the PPE only")
-    # Both tools first: a download between the request and the scrape gives the model time to unload.
+    # Both tools first: a download after the request gives the model time to unload.
     run(tool("promtool"), "check", "rules", RULES)
     node_exporter = tool("node_exporter")
     file_after_a_request()
