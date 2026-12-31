@@ -847,7 +847,9 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     assert pulled == ["qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m"]
     assert (isolated / "data" / "capture").is_dir()
     if os.name != "nt":  # node-a, root with no capability, writes it
-        assert (isolated / "data" / "metrics").stat().st_mode & 0o777 == 0o777
+        metrics = isolated / "data" / "metrics"
+        assert (metrics / "textfile").stat().st_mode & 0o777 == 0o777
+        assert metrics.stat().st_mode & 0o777 == 0o700  # no other account gets that far
     assert not started["path"].parent.exists()  # the private directory is removed afterwards
 
 
@@ -2587,7 +2589,8 @@ def test_up_refuses_before_starting_anything(isolated, good, monkeypatch, capsys
 
 
 @pytest.mark.parametrize(
-    "which", ["data", "data/ollama", "data/capture", "data/metrics", "data/config"]
+    "which",
+    ["data", "data/ollama", "data/capture", "data/metrics", "data/metrics/textfile", "data/config"],
 )
 def test_up_refuses_a_symlinked_data_directory_before_touching_it(
     isolated, good, monkeypatch, capsys, tmp_path, which
@@ -2598,6 +2601,7 @@ def test_up_refuses_a_symlinked_data_directory_before_touching_it(
     elsewhere.chmod(0o755)
     before = elsewhere.stat().st_mode
     link = isolated / which
+    link.parent.mkdir(parents=True, exist_ok=True)
     if which == "data":
         shutil.rmtree(link)
     try:
@@ -3038,7 +3042,7 @@ def test_the_committed_compose_file_passes_the_guard():
     # The metrics directory is a host directory a collector can read (SPEC REQ-67), writable.
     metrics = mounts["/var/lib/seriatim-metrics"]
     assert metrics["type"] == "bind" and not metrics.get("read_only")
-    assert metrics["source"] == os.path.realpath(ROOT / "ppe/data/metrics")
+    assert metrics["source"] == os.path.realpath(ROOT / "ppe/data/metrics/textfile")
     published = {
         (p["host_ip"], int(p["published"]), p["target"])
         for p in config["services"]["ollama-a"]["ports"]

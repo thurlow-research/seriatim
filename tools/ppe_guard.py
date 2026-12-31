@@ -40,8 +40,8 @@ refuses to start if any of these holds:
   secret file) whose real path is outside ppe/, or contains `$` (Compose interpolates the
   checked file again at `up`);
 - ppe/data, or its ollama/, capture/, metrics/ or config/, is a symlink or resolves outside
-  ppe/ (checked before anything is created; capture/ and metrics/ are opened up only after
-  the guard passes);
+  ppe/ (checked before anything is created, metrics/textfile/ included; capture/ and
+  metrics/textfile/ are opened up only after the guard passes);
 - a Docker endpoint (`DOCKER_HOST`, or the current Docker context) that is not a local unix
   socket.
 `up` writes the configuration it checked, with the resolved bind sources, to a file of mode
@@ -1406,14 +1406,15 @@ def _up() -> None:
     check_compose_start_wait()
     capture = DATA_DIR / "capture"
     metrics = DATA_DIR / "metrics"
+    textfile = metrics / "textfile"
     node_toml = DATA_DIR / "config" / "node.toml"
-    own_dirs = (DATA_DIR / "ollama", capture, metrics, DATA_DIR / "config")
+    own_dirs = (DATA_DIR / "ollama", capture, metrics, textfile, DATA_DIR / "config")
     check_data_dirs(PPE_DIR, (DATA_DIR, *own_dirs))
     check_key_files((node_toml, DATA_DIR / "keys.json"))
     # Created before rendering, so the bind sources resolve to paths that exist.
     (DATA_DIR / "ollama").mkdir(parents=True, exist_ok=True)
     capture.mkdir(parents=True, exist_ok=True)
-    metrics.mkdir(parents=True, exist_ok=True)
+    textfile.mkdir(parents=True, exist_ok=True)
     (DATA_DIR / "config").mkdir(parents=True, exist_ok=True)
     if node_toml.is_symlink() or not node_toml.is_file():
         # A key-less stand-in, so node-a's bind source exists when it is resolved. The keys
@@ -1424,7 +1425,11 @@ def _up() -> None:
     if problems:
         raise GuardError("refusing to start:\n  - " + "\n  - ".join(problems))
     capture.chmod(0o777)  # tcpdump runs as root with no capability but NET_RAW/NET_ADMIN
-    metrics.chmod(0o777)  # node-a runs as root with no capability, so as any other user
+    # node-a runs as root with no capability, so as any other user: textfile/ is writable by
+    # all, inside a parent only this account can enter. The bind mount reaches textfile/
+    # without passing through the parent, so no other local account can.
+    metrics.chmod(0o700)
+    textfile.chmod(0o777)
     for vol in (config.get("volumes") or {}).values():
         # A bind device, resolved and checked inside ppe/data/, which a `purge` deleted: made
         # again, as Docker's local driver mounts only a device that exists (#250 F21).

@@ -32,7 +32,7 @@ KEYS_FILE = Path(os.environ.get("SERIATIM_PPE_KEYS", str(ROOT / "ppe" / "data" /
 BASE_URL = os.environ.get("SERIATIM_BASE_URL")
 MODEL = "qwen2.5:0.5b"
 # The host side of node-a's metrics bind mount (ppe/compose.yaml).
-METRICS_DIR = ROOT / "ppe" / "data" / "metrics"
+METRICS_DIR = ROOT / "ppe" / "data" / "metrics" / "textfile"
 METRICS_FILE = METRICS_DIR / "seriatim_node.prom"
 # The file is rewritten every 15 s, and /api/ps is read on the same beat (TD-slice-4d §2.3).
 WAIT_S = 90.0

@@ -125,9 +125,10 @@ services:
       SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH: "2048"
     volumes:
       # The metrics directory, a bind mount of the host directory the collector reads, as on a
-      # node (SPEC REQ-67): the MX1 check points node_exporter at it. `ppe/ppe up` makes it.
+      # node (SPEC REQ-67): the MX1 check points node_exporter at it. `ppe/ppe up` makes it,
+      # inside data/metrics, which only the account that ran `up` can enter.
       - type: bind
-        source: ./data/metrics
+        source: ./data/metrics/textfile
         target: /var/lib/seriatim-metrics
       - type: bind
         source: ./data/node
