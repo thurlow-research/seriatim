@@ -398,8 +398,9 @@ at the next start if the node was off.
 Pester stubs every system call through `common.psm1`'s wrappers, so no test changes a
 machine. **Decided:** Pester runs in the `test (windows-latest)` job, on Windows PowerShell
 5.1, because that is where the scripts run. A test's name starts with its ID in brackets;
-`tools/ci/pester_td.py` adds the `td` property to Pester's JUnit, and `td-test-ids` reads
-that file too.
+Only the `It` name declares it. Pester's JUnit writer joins block and test names with dots, so
+`tools/ci/run_pester.ps1` writes each test's name and result, `tools/ci/pester_td.py` writes
+them as JUnit with the `td` property, and `td-test-ids` reads that file too.
 
 **The report's contract.** The `test (windows-latest)` job uploads it as the artifact
 `junit-pester`, also when a test fails. `td-test-ids` downloads that artifact from the same run

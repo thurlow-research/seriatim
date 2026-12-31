@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -28,25 +29,17 @@ pester_td = load("pester_td")
 td_test_ids = load("td_test_ids")
 
 
-def report(*cases: tuple[str, str | None]) -> str:
-    """A report shaped as Pester 5.7.1's JUnit writer shapes it: (path, outcome element)."""
-    body = ""
-    for name, outcome in cases:
-        status = {None: "Passed", "failure": "Failed", "skipped": "Skipped"}[outcome]
-        child = f'<{outcome} message="m">trace</{outcome}>' if outcome else ""
-        attributes = f'name="{name}" status="{status}" classname="C.Tests.ps1"'
-        body += f"<testcase {attributes}>{child}</testcase>"
-    return (
-        '<?xml version="1.0" encoding="utf-8"?><testsuites name="Pester">'
-        f'<testsuite name="C.Tests.ps1"><properties/>{body}</testsuite></testsuites>'
+def report(*cases: tuple[str, str]) -> str:
+    """Results shaped as run_pester.ps1 writes them: (`It` name, result), with its BOM."""
+    return "\ufeff" + json.dumps(
+        [{"name": n, "path": f"d.{n}", "file": "C.Tests.ps1", "result": r} for n, r in cases]
     )
 
 
-def annotated(tmp_path: Path, text: str) -> Path:
-    source, target = tmp_path / "pester.xml", tmp_path / "junit-pester.xml"
+def converted(tmp_path: Path, text: str, *extra: str) -> tuple[int, Path]:
+    source, target = tmp_path / "pester.json", tmp_path / "junit-pester.xml"
     source.write_text(text, encoding="utf-8")
-    assert pester_td.main([str(source), str(target)]) == 0
-    return target
+    return pester_td.main([str(source), str(target), *extra]), target
 
 
 def test_the_id_shape_matches_td_test_ids() -> None:
@@ -56,45 +49,61 @@ def test_the_id_shape_matches_td_test_ids() -> None:
 @pytest.mark.parametrize(
     "name, ids",
     [
-        ("check.[WC1] a good node passes", ["WC1"]),
-        ("check.on a node.[WC2] [WC3]listeners", ["WC2", "WC3"]),
-        ("check.[WC2][WC2] twice", ["WC2"]),
-        ("check.reads a [string] value", []),
-        ("check.[string] value", []),
-        ("check.mentions [WC1] later", []),
-        ("[WC1] a top block.does a thing", []),
-        ("check.reads node.toml", []),
+        ("[WC1] a good node passes", ["WC1"]),
+        ("[WC2] [WC3]listeners", ["WC2", "WC3"]),
+        ("[WC2][WC2] twice", ["WC2"]),
+        ("[string] value", []),
+        ("reads a [string] value", []),
+        ("mentions [WC1] later", []),
+        ("mentions a dot.[WC1] later", []),
+        ("", []),
     ],
 )
 def test_ids_are_read_from_the_start_of_an_it_name(name: str, ids: list[str]) -> None:
     assert pester_td.test_ids(name) == ids
 
 
+def test_a_block_name_in_the_path_declares_nothing(tmp_path: Path) -> None:
+    case = {"name": "keeps its log", "path": "d.[WC1] network.keeps its log"}
+    text = json.dumps([case | {"file": "C.Tests.ps1", "result": "Passed"}])
+    code, out = converted(tmp_path, text)
+    assert code == 0
+    assert td_test_ids.junit_results(out) == ({}, {}, 1)
+
+
 @pytest.mark.td("PT1")
 def test_only_a_passing_pester_test_discharges_its_id(tmp_path: Path) -> None:
-    out = annotated(
+    code, out = converted(
         tmp_path,
         report(
-            ("d.[WC1] passes", None),
-            ("d.[WC2] fails", "failure"),
-            ("d.[WC3] skips", "skipped"),
-            ("d.no id", None),
+            ("[WC1] passes", "Passed"),
+            ("[WC2] fails", "Failed"),
+            ("[WC3] skips", "Skipped"),
+            ("[WC4] not run", "NotRun"),
+            ("no id", "Passed"),
         ),
     )
+    assert code == 0
     passed, other, count = td_test_ids.junit_results(out)
     assert set(passed) == {"WC1"}
-    assert set(other) == {"WC2", "WC3"}
-    assert count == 4
+    assert set(other) == {"WC2", "WC3", "WC4"}
+    assert count == 5
+
+
+@pytest.mark.parametrize("ids, code", [(["WC1"], 0), (["WC1", "WC2"], 1), (["WC2"], 1)])
+def test_expect_requires_exactly_the_passing_ids(tmp_path: Path, ids: list[str], code: int) -> None:
+    text = report(("[WC1] passes", "Passed"), ("[WC2] fails", "Failed"))
+    assert converted(tmp_path, text, "--expect", *ids)[0] == code
 
 
 @pytest.mark.td("PT1")
 @pytest.mark.parametrize(
     "text",
-    [None, "", "<testsuites><testsuite>", "<html/>", "<testsuites/>"],
-    ids=["missing", "empty", "truncated", "wrong root", "no cases"],
+    [None, "", "[{", "{}", "[]", "[1]", '[{"name": "n"}]'],
+    ids=["missing", "empty", "truncated", "not a list", "no cases", "not a case", "short"],
 )
 def test_a_bad_pester_report_fails_and_writes_nothing(tmp_path: Path, text: str | None) -> None:
-    source, target = tmp_path / "pester.xml", tmp_path / "junit-pester.xml"
+    source, target = tmp_path / "pester.json", tmp_path / "junit-pester.xml"
     if text is not None:
         source.write_text(text, encoding="utf-8")
     assert pester_td.main([str(source), str(target)]) == 1
@@ -126,7 +135,9 @@ def test_a_bad_pester_report_fails_td_test_ids(
 
 
 def test_a_wrong_argument_count_is_refused() -> None:
-    assert pester_td.main(["one"]) == 2
+    with pytest.raises(SystemExit) as e:
+        pester_td.main(["one"])
+    assert e.value.code == 2
 
 
 def jobs() -> dict[str, Any]:
@@ -152,21 +163,14 @@ def test_pester_runs_on_windows_powershell_from_a_pinned_package() -> None:
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
     assert re.fullmatch(r"[0-9a-f]{64}", workflow["env"]["PESTER_SHA256"])
     steps = workflow["jobs"]["test"]["steps"]
-    (run,) = [s for s in steps if "Invoke-Pester" in s.get("run", "")]
-    # Windows PowerShell, not pwsh, and a failure throws.
-    assert run["shell"] == "powershell"
-    assert "Run.Throw=$true" in run["run"].replace(" ", "")
-    assert "continue-on-error" not in run
+    run, names = [s for s in steps if "run_pester.ps1" in s.get("run", "")]
+    # Windows PowerShell, not pwsh, and a failure isn't ignored.
+    for step in (run, names):
+        assert step["shell"] == "powershell"
+        assert "continue-on-error" not in step
+    assert "tests/deploy/windows" in run["run"]
     (install,) = [s for s in steps if "Expand-Archive" in s.get("run", "")]
     # The hash is compared before the package is unpacked.
     script = install["run"]
     assert script.index("$env:PESTER_SHA256") < script.index("Expand-Archive")
     assert "Get-FileHash" in script[: script.index("Expand-Archive")]
-
-
-def test_no_pester_block_name_starts_with_an_id() -> None:
-    """A block's bracket would be read as each of its tests' IDs (pester_td.py)."""
-    files = sorted((ROOT / "tests" / "deploy" / "windows").glob("*.Tests.ps1"))
-    assert files
-    block = re.compile(r"""^\s*(?:Describe|Context)\s+['"]\[""", re.M | re.I)
-    assert [f.name for f in files if block.search(f.read_text(encoding="utf-8"))] == []

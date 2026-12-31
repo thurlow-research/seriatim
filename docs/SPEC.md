@@ -3653,10 +3653,14 @@ command output, and never just says "tests pass".
       and `tests/conftest.py` records their IDs. **Pester** runs in the Windows `test` leg on
       Windows PowerShell 5.1, from a package pinned by version and SHA-256, over
       `tests/deploy/windows`; a failed test, block or file fails the leg. A Pester test
-      starts its `It` name with its IDs in brackets (`[WC1]`), never a `Describe` or
-      `Context` name, and `tools/ci/pester_td.py` adds the `td` properties to Pester's JUnit
-      report. The leg uploads it also when a test failed; a missing, empty or malformed
-      Pester report writes nothing and fails the leg. The windows and macos `test`
+      starts its `It` name with its IDs in brackets (`[WC1]`). Only that name, as written,
+      declares them: a bracket in a `Describe` or `Context` name, later in a title or from
+      `-ForEach` data declares nothing. `tools/ci/run_pester.ps1` writes each test's name
+      and result, and `tools/ci/pester_td.py` turns them into the JUnit report with the
+      `td` properties (Pester's own report joins the names with dots, so it isn't used).
+      The same leg checks this on a real Pester run over `tests/tools/pester_names`. The
+      leg uploads the report also when a test failed; missing, empty or malformed results
+      write nothing and fail the leg. The windows and macos `test`
       legs upload their pytest reports too (`junit-test-windows-latest`,
       `junit-test-macos-latest`, also when the tests fail, if pytest ran), for per-test
       timings only; `td-test-ids` never reads those. `td-test-ids` has

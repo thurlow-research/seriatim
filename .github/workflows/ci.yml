@@ -225,24 +225,34 @@ jobs:
       - name: Pester on Windows PowerShell 5.1
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Import-Module (Join-Path $env:RUNNER_TEMP 'Pester\Pester.psd1')
-          $config = New-PesterConfiguration
-          $config.Run.Path = 'tests/deploy/windows'
-          $config.Run.Throw = $true
-          $config.Output.Verbosity = 'Detailed'
-          $config.TestResult.Enabled = $true
-          $config.TestResult.OutputFormat = 'JUnitXml'
-          $config.TestResult.OutputPath = Join-Path $env:RUNNER_TEMP 'pester.xml'
-          Invoke-Pester -Configuration $config
+        run: >-
+          tools/ci/run_pester.ps1 -Path tests/deploy/windows
+          -Results "$env:RUNNER_TEMP\pester.json"
       # The report td-test-ids reads, also when a Pester test failed. No report is an error.
       # The tool is standard library only, so it needs no environment from uv.
       - name: Add the TD test IDs to the Pester report
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: >-
           python -I tools/ci/pester_td.py
-          "${{ runner.temp }}/pester.xml" "${{ runner.temp }}/junit-pester.xml"
+          "${{ runner.temp }}/pester.json" "${{ runner.temp }}/junit-pester.xml"
+      # A real Pester run over names that must and must not declare an ID, with one test that
+      # fails: the script must throw for it, after writing the results. Never uploaded.
+      - name: Check which Pester names declare an ID
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = Join-Path $env:RUNNER_TEMP 'names.json'
+          $threw = $false
+          try {
+              tools/ci/run_pester.ps1 -Path tests/tools/pester_names -Results $results -CIFormat None
+          } catch {
+              Write-Host "expected: $_"
+              $threw = $true
+          }
+          if (-not $threw) { throw 'run_pester.ps1 did not fail on a failing test' }
+          python -I tools/ci/pester_td.py $results (Join-Path $env:RUNNER_TEMP 'names.xml') --expect ZZ1 ZZ2 ZZ3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload the Pester report
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
