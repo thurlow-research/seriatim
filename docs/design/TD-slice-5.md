@@ -362,18 +362,12 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   parent is no newer and only launched the child: the console script starting the venv's
   Python, or the venv's Python starting the base one with the same arguments.
 - **Loaded settings.** Each service must have started after its XML, and the sidecar also
-  after its `SERIATIM_NODE_CONFIG` file, last changed (the later of the modification time and
-  the NTFS change time). Times alone can't show this: copying a file over another on Windows
-  can keep the source's old times. **Decided:** each service also records what it starts with.
-  Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
-  those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
-  the service's account can write; S5-4 adds the step to the XML templates, and makes a failed
-  step stop the start. A missing record, one older than the service's process, or a file whose
-  content isn't in it, fails the item. A file changed between WinSW reading its XML and the
-  step running isn't seen.
-  A service gets the machine's variables as `services.exe` read them when it started, so
-  **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
-  An installer (S5-4) that writes one restarts Windows before this check.
+  after its `SERIATIM_NODE_CONFIG` file, last changed. A file's last change is the later of its
+  modification time and its NTFS change time, so a restored copy that keeps an old modification
+  time still counts. A service gets the machine's variables
+  as `services.exe` read them when it started, so **Decided:** any later write to them,
+  also to `PATH`, fails `copies` until Windows restarts. An installer (S5-4) that writes one
+  restarts Windows before this check.
 - **Decided:** the running exporter's command line, not the service's saved one, must name
   `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
 - A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
@@ -464,7 +458,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WC3 | owner and single: a foreign or loopback-only listener, or a second sidecar, fails; the venv's parent and child pass |
 | WC4 | autostart: each kind of entry and a running tray app fail |
 | WC5 | environment: each missing or wrong value, a machine variable that the XML doesn't override, and a stale service fail |
-| WC6 | copies and order: unequal, one-sided and index-without-order cases fail, as does a settings file changed after its service started, also one that keeps an older modification time, or one its service did not record as it started |
+| WC6 | copies and order: unequal, one-sided and index-without-order cases fail, as does a settings file changed after its service started, also one that keeps an older modification time |
 | WC7 | service and metrics: a wrong service name or directory, a stopped exporter, a textfile collector not enabled, and running arguments that are unreadable or lack what the saved ones have fail; unset metrics is `N/A` |
 | WC8 | firewall: a port rule, an any-port rule, an `ollama.exe` rule, a `python.exe` rule, a port range, a rule scoped to our service, a policy rule, a profile that is off or allows by default, an excluded secondary adapter or an exclusion list that can't be read, a gateway interface that isn't Private, and an altered installer rule each fail; a rule for an unrelated program or service doesn't |
 | WC9 | exposure: anything but `local_only`, and no answer, fail |
