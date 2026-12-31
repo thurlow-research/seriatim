@@ -454,12 +454,12 @@ rows for the gate, and `docs/CI-CD.md`.
 | SC1 | `show-config` prints the resolved settings, environment over file, and no key or hash; `pull` and `show-config` dispatch from both `seriatim-node` and `python -m seriatim_node` |
 | PT1 | a missing, empty or malformed Pester report fails `td-test-ids`, and a failing or skipped Pester test discharges no ID |
 | WC1 | every item passes on a stubbed good node, exit 0 |
-| WC2 | bind: a non-loopback or missing listener fails |
+| WC2 | bind: a non-loopback or missing listener, or one outside the Ollama service's process tree, fails; the service's child passes |
 | WC3 | owner and single: a foreign or loopback-only listener, or a second sidecar, fails; the venv's parent and child pass |
 | WC4 | autostart: each kind of entry and a running tray app fail |
 | WC5 | environment: each missing or wrong value, a machine variable that the XML doesn't override, and a stale service fail |
-| WC6 | copies and order: unequal, one-sided and index-without-order cases fail |
-| WC7 | service and metrics: a wrong service name or directory fails; unset metrics is `N/A` |
+| WC6 | copies and order: unequal, one-sided and index-without-order cases fail, as does a settings file changed after its service started, also one that keeps an older modification time |
+| WC7 | service and metrics: a wrong service name or directory, a stopped exporter, a textfile collector not enabled, and running arguments that are unreadable or lack what the saved ones have fail; unset metrics is `N/A` |
 | WC8 | firewall: a port rule, an any-port rule, an `ollama.exe` rule, a `python.exe` rule, a port range, a rule scoped to our service, a policy rule, a profile that is off or allows by default, an excluded secondary adapter or an exclusion list that can't be read, a gateway interface that isn't Private, and an altered installer rule each fail; a rule for an unrelated program or service doesn't |
 | WC9 | exposure: anything but `local_only`, and no answer, fail |
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
