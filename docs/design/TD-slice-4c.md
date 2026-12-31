@@ -489,8 +489,8 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   previous one (a new name, a new size, a later offline period, or a runner that left a
   listing, with others still listed or none with VRAM, or an empty list whose GPU probe proved
   nothing, and is back: its departure was seen,
-  so its return is a new allocation, #373 F1; a listing the window reads but doesn't measure
-  still becomes the previous one) adds its whole rise, though
+  so its return is a new allocation, #373 F1; that holds for an empty list wherever it is
+  read, a pass's first read too, #374) adds its whole rise, though
   another runner's rise on the device is the same size (#373 F1); a reading with no listing,
   a share seen after the empty list, is told only by its rise, and only of an earlier reading
   with no listing that measured a share on the same device: the first one there after a listing
@@ -515,8 +515,11 @@ total, with Ollama's measured share at 0, and no timeout that turns red.
   that, not from the untrimmed figure (#380 F1). A nonempty
   listing ends the run though no GPU source is measured with it (source `none`), so
   the history is reset when the listing is read, not only when a measured one is merged (#375 F1).
-  That listing also becomes the previous one, so a runner it lacks has left and its return adds
-  its own rise (#375 F1).
+  A listing that is read but not measured (no GPU source, or nothing new in the window) keeps,
+  as the previous one, only the runners the release already had and it still names: one it lacks
+  has left, so its return adds its own rise (#375 F1), and one it newly names has had no rise
+  counted, so its first measured rise adds (#377). An entry of unknown `size_vram` keeps the
+  runner of its name, and hides no other entry (#378).
   A reading after the
   empty list that measures no Ollama share on a device ends this deduplication on that
   device, keeping the targets: the runners read there are gone, so a later allocation, named or
