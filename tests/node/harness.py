@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
@@ -125,15 +126,39 @@ def wait_for(predicate: Callable[[], object], timeout: float = WAIT_S) -> None:
 # Every port `closed_port` has handed out in this process. The OS may hand a just-freed port
 # to the next bind of port 0, so a server reserved after a `closed_port()` could land on the
 # "dead" upstream's port and answer for it (#160). `reserve_socket` and `closed_port` never
-# take one of these. The suite runs in one process (no xdist), so a process-wide set is enough.
+# take one of these.
 _HANDED_OUT: set[int] = set()
+# Other processes running this harness (mutmut's workers) share the port namespace but not the
+# set (#461). So a handed-out port is also claimed with a UDP socket on the same number, held
+# until the process exits: every process sees it, and a TCP connect is still refused.
+_CLAIMS: list[socket.socket] = []
 _HANDED_OUT_LOCK = threading.Lock()
-# How many ephemeral ports one call may skip before it gives up.
-_PORT_TRIES = 64
+# How many ephemeral ports one call may skip before it gives up. It is large because Windows
+# reserves UDP ports in blocks of 100, often side by side, where TCP is not reserved: no claim
+# can be made in them, and port 0 binds walk through them one port at a time.
+_PORT_TRIES = 1024
+# The errno of each refused claim, so that giving up says why.
+_REFUSED: Counter[int | None] = Counter()
 
 
-def _bind_fresh() -> socket.socket:
-    """A TCP socket bound to an ephemeral loopback port that `closed_port` never handed out.
+def _claim(port: int) -> socket.socket | None:
+    """The claim on `port`, or None when someone holds it already."""
+    claim = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        claim.bind((LOOPBACK, port))
+    except OSError as err:
+        claim.close()
+        _REFUSED[err.errno] += 1
+        return None
+    except BaseException:
+        claim.close()
+        raise
+    return claim
+
+
+def _bind_fresh() -> tuple[socket.socket, socket.socket]:
+    """A TCP socket bound to an ephemeral loopback port that no `closed_port` call, in this
+    process or another, has handed out, and the claim on that port.
     The caller holds `_HANDED_OUT_LOCK`. A skipped socket is closed at once, not held: held
     bound but not listening, a dead upstream's port would drop a SYN on macOS instead of
     refusing it, for as long as the search took. A bind that fails closes its socket before
@@ -143,13 +168,16 @@ def _bind_fresh() -> socket.socket:
         try:
             sock.bind((LOOPBACK, 0))
             port = sock.getsockname()[1]
+            claim = None if port in _HANDED_OUT else _claim(port)
         except BaseException:
             sock.close()
             raise
-        if port not in _HANDED_OUT:
-            return sock
+        if claim is not None:
+            return sock, claim
         sock.close()
-    raise RuntimeError(f"no fresh loopback port in {_PORT_TRIES} tries")
+    raise RuntimeError(
+        f"no fresh loopback port in {_PORT_TRIES} tries; refused claims by errno: {dict(_REFUSED)}"
+    )
 
 
 def reserve_socket() -> socket.socket:
@@ -159,7 +187,9 @@ def reserve_socket() -> socket.socket:
     needs the refusal itself uses `closed_port`. The port is never one `closed_port` handed
     out (#160)."""
     with _HANDED_OUT_LOCK:
-        return _bind_fresh()
+        sock, claim = _bind_fresh()
+        claim.close()  # the bound socket holds the port from here
+        return sock
 
 
 def closed_port() -> int:
@@ -169,7 +199,9 @@ def closed_port() -> int:
     subprocess sidecar, whose listen port comes from this function, nor an in-process server
     lands on a dead upstream's port (#160)."""
     with _HANDED_OUT_LOCK:
-        with _bind_fresh() as sock:
+        sock, claim = _bind_fresh()
+        _CLAIMS.append(claim)  # taken before the TCP socket lets the port go
+        with sock:
             port: int = sock.getsockname()[1]
         _HANDED_OUT.add(port)
         return port

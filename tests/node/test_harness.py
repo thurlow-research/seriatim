@@ -9,7 +9,11 @@ and that every port it skipped was closed again.
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 import types
+from collections.abc import Callable
+from pathlib import Path
 
 import harness
 import pytest
@@ -44,12 +48,19 @@ class FakeSocket:
         self.close()
 
 
+class FakeClaim:
+    def close(self) -> None:
+        pass
+
+
 @pytest.fixture
 def ports(monkeypatch):
     """Script the ports the OS hands out, with an empty handed-out set. Only the harness's own
     `socket` name is replaced, so no other thread's sockets are touched."""
     FakeSocket.made = []
     monkeypatch.setattr(harness, "_HANDED_OUT", set())
+    monkeypatch.setattr(harness, "_CLAIMS", [])  # quality-ok: fake claim #461
+    monkeypatch.setattr(harness, "_claim", lambda port: FakeClaim())  # quality-ok: fake claim #461
     fake = types.SimpleNamespace(
         socket=FakeSocket, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM
     )
@@ -128,6 +139,70 @@ def test_a_failed_bind_closes_its_socket(ports, monkeypatch, helper, method):
     assert len(FakeSocket.made) == 1
     assert FakeSocket.made[0].closed
     assert harness._HANDED_OUT == set()
+
+
+def test_a_port_claimed_elsewhere_is_skipped(
+    ports: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports(5000, 5001)
+    taken = lambda port: None if port == 5000 else FakeClaim()  # noqa: E731
+    monkeypatch.setattr(harness, "_claim", taken)  # quality-ok: fake claim #461
+    assert harness.reserve_socket().getsockname()[1] == 5001
+    assert [s.closed for s in FakeSocket.made] == [True, False]
+
+
+def test_a_long_run_of_unclaimable_ports_is_walked_past(
+    ports: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows reserves adjacent blocks of 100 UDP ports, which no process can claim."""
+    ports(*range(5000, 5301))
+    reserved = lambda port: None if port < 5300 else FakeClaim()  # noqa: E731
+    monkeypatch.setattr(harness, "_claim", reserved)  # quality-ok: fake claim #461
+    assert harness.closed_port() == 5300
+
+
+# Run in a second interpreter: its first TCP bind of port 0 is steered onto the given port, as
+# if the OS had handed that port out again, and it prints the port the helper then returns.
+_OTHER_PROCESS = """
+import socket, sys, types
+import harness
+
+target, helper = int(sys.argv[1]), sys.argv[2]
+steered = []
+
+class Steered(socket.socket):
+    def bind(self, addr):
+        if self.type == socket.SOCK_STREAM and not steered:
+            steered.append(True)
+            addr = (addr[0], target)
+        super().bind(addr)
+
+harness.socket = types.SimpleNamespace(
+    socket=Steered,
+    AF_INET=socket.AF_INET,
+    SOCK_STREAM=socket.SOCK_STREAM,
+    SOCK_DGRAM=socket.SOCK_DGRAM,
+)
+got = getattr(harness, helper)()
+print(bool(steered), got if helper == "closed_port" else got.getsockname()[1])
+"""
+
+
+@pytest.mark.parametrize("helper", ["reserve_socket", "closed_port"])
+def test_another_process_never_takes_a_closed_port(helper: str) -> None:
+    port = harness.closed_port()
+    done = subprocess.run(
+        [sys.executable, "-c", _OTHER_PROCESS, str(port), helper],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    steered, got = done.stdout.split()
+    assert steered == "True"
+    assert int(got) != port
 
 
 def test_the_real_helpers_never_collide():
