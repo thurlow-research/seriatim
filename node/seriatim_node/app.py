@@ -64,6 +64,7 @@ from seriatim_node.config import (
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
 from seriatim_node.num_ctx import LimitsError
+from seriatim_node.pull import pull_command
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
     from seriatim_node.admin import AdminSwitch, Light, Result
@@ -1494,7 +1495,23 @@ def acquire_singleton(settings: Settings) -> None:
     _SINGLETON_FD = fd
 
 
-USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state]"
+USAGE = (
+    "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state"
+    " | pull --url <sidecar> --model <name> | show-config]"
+)
+
+
+def show_config_command() -> int:
+    """`seriatim-node show-config` (TD-slice-5 §6): the resolved settings as JSON, so no script
+    re-implements their precedence. The keys are left out whole. Exit 2 for invalid
+    configuration. It never takes the lock or starts uvicorn."""
+    try:
+        settings = load_settings()
+    except ConfigError as e:
+        print(f"seriatim-node: {e}", file=sys.stderr)
+        return 2
+    print(settings.model_dump_json(exclude={"keys"}))
+    return 0
 
 
 def init_state_command() -> int:
@@ -1531,13 +1548,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     uvicorn has stopped.
 
     `argv` defaults to `sys.argv[1:]`. With no arguments it serves; `keygen …` prints a new key
-    and never loads the settings, takes the lock or starts uvicorn (TD-slice-2 §7); anything
-    else prints `USAGE` on stderr and returns 2."""
+    and never loads the settings, takes the lock or starts uvicorn (TD-slice-2 §7); `pull` and
+    `show-config` are TD-slice-5's (§7, §6); anything else prints `USAGE` on stderr and returns
+    2."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["keygen"]:
         return keygen(args[1:], sys.stdout)
     if args == ["init-state"]:
         return init_state_command()
+    if args == ["show-config"]:
+        return show_config_command()
+    if args[:1] == ["pull"]:
+        return pull_command(args[1:], sys.stdout)
     if args:
         print(USAGE, file=sys.stderr)
         return 2

@@ -1,0 +1,221 @@
+"""Pull a model through a sidecar and verify it (SPEC REQ-54a; TD-slice-5 §7).
+
+The one implementation of REQ-54's stream rule, for `update-models` (`seriatim-node pull`) and
+for the gateway's model rollout (REQ-71). It never reports success for a timeout, a broken
+stream or an answer it can't read (G5), and no failure reason carries the key.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, TextIO
+from urllib.parse import urlsplit
+
+import anyio
+import httpx
+
+from seriatim_node.num_ctx import normalise_name
+
+KEY_VAR = "SERIATIM_PULL_KEY"
+TOTAL_TIMEOUT_S = 3600.0
+STALL_TIMEOUT_S = 300.0
+MAX_RECORD_BYTES = 64 * 1024
+MAX_TAGS_BYTES = 16 * 1024 * 1024
+SUCCESS = {"status": "success"}
+
+Progress = Callable[[dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class PullResult:
+    """`step` is where it failed: `pull` (the request), `stream` or `verify`; empty on success."""
+
+    ok: bool
+    step: str = ""
+    reason: str = ""
+
+
+class _Failed(Exception):
+    pass
+
+
+async def pull_and_verify(
+    url: str,
+    key: str,
+    model: str,
+    *,
+    on_progress: Progress | None = None,
+    total_timeout_s: float = TOTAL_TIMEOUT_S,
+    stall_timeout_s: float = STALL_TIMEOUT_S,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> PullResult:
+    """REQ-54a's five steps for one sidecar, its admin key and one model."""
+    step = "pull"
+    try:
+        with anyio.move_on_after(total_timeout_s):
+            # No proxies from the environment and no redirects: the key goes to `url` only.
+            async with httpx.AsyncClient(
+                base_url=url,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=None,  # nosec B113 # every wait is bounded by anyio, total and stall
+                trust_env=False,
+                transport=transport,
+            ) as client:
+                request = client.build_request("POST", "/api/pull", json={"model": model})
+                with anyio.fail_after(stall_timeout_s):
+                    response = await client.send(request, stream=True)
+                try:
+                    if response.status_code != 200:
+                        raise _Failed(f"HTTP {response.status_code}")
+                    step = "stream"
+                    await _read_stream(response, on_progress, stall_timeout_s)
+                finally:
+                    await response.aclose()
+                step = "verify"
+                await _verify(client, model, stall_timeout_s)
+                return PullResult(True)
+        return PullResult(False, step, "total timeout")
+    except _Failed as e:
+        return PullResult(False, step, str(e))
+    except TimeoutError:
+        return PullResult(False, step, "stall timeout")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
+        # The type only: h11's message for a bad header value quotes it, key and all.
+        return PullResult(False, step, type(e).__name__)
+
+
+async def _lines(response: httpx.Response, stall_s: float) -> AsyncIterator[bytes]:
+    """The stream's non-blank lines. The stall clock restarts at each complete line."""
+    chunks = response.aiter_bytes()
+    pending = b""
+    while True:
+        with anyio.fail_after(stall_s):
+            while b"\n" not in pending:
+                if len(pending) > MAX_RECORD_BYTES:
+                    raise _Failed("a progress record is too long")
+                chunk = await anext(chunks, None)
+                if chunk is None:
+                    break
+                pending += chunk
+        line, newline, pending = pending.partition(b"\n")
+        if len(line) > MAX_RECORD_BYTES:
+            raise _Failed("a progress record is too long")
+        if line.strip():
+            yield line
+        if not newline:
+            return
+
+
+async def _read_stream(
+    response: httpx.Response, on_progress: Progress | None, stall_s: float
+) -> None:
+    last: dict[str, Any] | None = None
+    async for line in _lines(response, stall_s):
+        last = _object(line, "a progress record is not a JSON object")
+        if on_progress is not None:
+            on_progress(last)
+        if "error" in last:
+            raise _Failed(f"the stream reported an error: {json.dumps(last['error'])[:500]}")
+    if last != SUCCESS:
+        raise _Failed("the stream did not end with success")
+
+
+def _object(raw: bytes, failure: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise _Failed(failure) from None
+    if not isinstance(value, dict):
+        raise _Failed(failure)
+    return value
+
+
+async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None:
+    body = bytearray()
+    with anyio.fail_after(stall_s):
+        async with client.stream("GET", "/api/tags") as response:
+            if response.status_code != 200:
+                raise _Failed(f"the model listing answered HTTP {response.status_code}")
+            async for chunk in response.aiter_bytes():
+                body += chunk
+                if len(body) > MAX_TAGS_BYTES:
+                    raise _Failed("the model listing is too long")
+    listed = _object(bytes(body), "the model listing can't be read").get("models")
+    if not isinstance(listed, list):
+        raise _Failed("the model listing can't be read")
+    wanted = normalise_name(model)
+    for entry in listed:
+        if isinstance(entry, dict):
+            name = entry.get("name")
+            if isinstance(name, str) and normalise_name(name) == wanted:
+                return
+    raise _Failed("the model is not listed")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        raise _Failed(message)
+
+
+def _seconds(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return value
+
+
+def pull_command(
+    argv: Sequence[str],
+    out: TextIO,
+    environ: Mapping[str, str] = os.environ,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    """`seriatim-node pull --url <sidecar> --model <name>`: progress records as they arrive,
+    then one result line. Exit 0 on success, 1 on a failed pull, 2 for bad usage."""
+    parser = _Parser(prog="seriatim-node pull", add_help=False, allow_abbrev=False)
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--total-timeout", type=_seconds, default=TOTAL_TIMEOUT_S)
+    parser.add_argument("--stall-timeout", type=_seconds, default=STALL_TIMEOUT_S)
+    key = environ.get(KEY_VAR, "")
+    try:
+        args = parser.parse_args(list(argv))
+        parts = urlsplit(args.url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+            raise _Failed("--url must be an http or https URL with no user info")
+        if not (key.isascii() and key.isprintable() and key.strip() == key and key):
+            raise _Failed(f"set the node's admin key in {KEY_VAR}")
+    except (_Failed, ValueError) as e:
+        # Not echoed with the key in it, should someone pass it as an argument.
+        message = str(e).replace(key, "***") if key else str(e)
+        print(parser.format_usage() + f"seriatim-node pull: error: {message}", file=sys.stderr)
+        return 2
+
+    def show(record: dict[str, Any]) -> None:
+        print(json.dumps(record).replace(key, "***"), file=out, flush=True)
+
+    async def run() -> PullResult:
+        return await pull_and_verify(
+            args.url,
+            key,
+            args.model,
+            on_progress=show,
+            total_timeout_s=args.total_timeout,
+            stall_timeout_s=args.stall_timeout,
+            transport=transport,
+        )
+
+    result = anyio.run(run)
+    line = (
+        f"pulled {args.model}"
+        if result.ok
+        else f"failed {args.model}: {result.step}: {result.reason}"
+    )
+    print(line.replace(key, "***"), file=out, flush=True)
+    return 0 if result.ok else 1

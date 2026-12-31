@@ -1,0 +1,311 @@
+"""`seriatim-node pull` and `show-config` (TD-slice-5 §9: PV1-PV6, SC1)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import anyio
+import httpx
+import pytest
+
+from seriatim_node import app, pull
+
+KEY = "seriatim_test_pull_key"
+URL = "http://sidecar.invalid:8000"
+OK = b'{"status":"pulling"}\n{"status":"success"}\n'
+
+
+class Chunks(httpx.AsyncByteStream):
+    """A body sent in pieces; `hang` then never ends it, and `gap` waits before each piece."""
+
+    def __init__(self, *chunks: bytes, hang: bool = False, gap: float = 0) -> None:
+        self.chunks = chunks
+        self.hang = hang
+        self.gap = gap
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            await anyio.sleep(self.gap)
+            yield chunk
+        if self.hang:
+            await anyio.Event().wait()
+
+
+def sidecar(
+    stream: bytes | Chunks = OK,
+    status: int = 200,
+    tags: Any = None,
+    tags_status: int = 200,
+    seen: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    listing = {"models": [{"name": "llama3:latest"}]} if tags is None else tags
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        if request.url.path == "/api/pull":
+            if isinstance(stream, Chunks):
+                return httpx.Response(status, stream=stream)
+            return httpx.Response(status, content=stream)
+        body = listing if isinstance(listing, bytes) else json.dumps(listing).encode()
+        return httpx.Response(tags_status, content=body)
+
+    return httpx.MockTransport(handle)
+
+
+def pulled(transport: httpx.BaseTransport, model: str = "llama3", **kwargs: Any) -> pull.PullResult:
+    async def run() -> pull.PullResult:
+        return await pull.pull_and_verify(URL, KEY, model, transport=transport, **kwargs)
+
+    return anyio.run(run)
+
+
+@pytest.mark.td("PV1")
+@pytest.mark.parametrize("model", ["llama3", "Llama3:latest", "registry.ollama.ai/library/llama3"])
+def test_a_good_stream_and_a_listed_model_succeed(model: str) -> None:
+    seen: list[httpx.Request] = []
+    assert pulled(sidecar(seen=seen), model) == pull.PullResult(True)
+    assert [(r.method, str(r.url)) for r in seen] == [
+        ("POST", f"{URL}/api/pull"),
+        ("GET", f"{URL}/api/tags"),
+    ]
+    assert {r.headers["authorization"] for r in seen} == {f"Bearer {KEY}"}
+    assert json.loads(seen[0].content) == {"model": model}
+
+
+@pytest.mark.td("PV1")
+def test_the_key_does_not_follow_a_redirect() -> None:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(307, headers={"location": "http://other.invalid/api/pull"})
+
+    assert pulled(httpx.MockTransport(handle)) == pull.PullResult(False, "pull", "HTTP 307")
+    assert [r.url.host for r in seen] == ["sidecar.invalid"]
+
+
+@pytest.mark.td("PV2")
+@pytest.mark.parametrize(
+    ("stream", "status", "step", "reason"),
+    [
+        (b'{"error":"no such model"}\n', 200, "stream", "reported an error"),
+        (b'{"error":""}\n{"status":"success"}\n', 200, "stream", "reported an error"),
+        (OK, 500, "pull", "HTTP 500"),
+        (b'not json\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
+        (b'["a"]\n{"status":"success"}\n', 200, "stream", "not a JSON object"),
+        (b"\xff\n", 200, "stream", "not a JSON object"),
+        (b"x" * (pull.MAX_RECORD_BYTES + 1), 200, "stream", "too long"),
+        (b"x" * (pull.MAX_RECORD_BYTES + 1) + b"\n", 200, "stream", "too long"),
+    ],
+)
+def test_an_error_a_bad_status_and_a_bad_record_fail(
+    stream: bytes, status: int, step: str, reason: str
+) -> None:
+    result = pulled(sidecar(stream, status))
+    assert (result.ok, result.step) == (False, step)
+    assert reason in result.reason
+
+
+@pytest.mark.td("PV3")
+@pytest.mark.parametrize(
+    "stream",
+    [
+        b"",
+        b'{"status":"pulling"}\n',
+        b'{"status":"success"}\n{"status":"pulling"}\n',
+        b'{"status":"success","more":1}\n',
+    ],
+)
+def test_a_stream_that_does_not_end_with_success_fails(stream: bytes) -> None:
+    assert pulled(sidecar(stream)) == pull.PullResult(
+        False, "stream", "the stream did not end with success"
+    )
+
+
+@pytest.mark.td("PV3")
+def test_a_final_success_needs_no_newline_and_may_arrive_in_pieces() -> None:
+    stream = Chunks(b'{"status":"pull', b'ing"}\n\n{"status":', b'"success"}')
+    assert pulled(sidecar(stream)).ok
+
+
+@pytest.mark.td("PV3")
+def test_a_broken_stream_fails() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError(f"broken {KEY}")
+
+    assert pulled(httpx.MockTransport(handle)) == pull.PullResult(
+        False, "pull", "RemoteProtocolError"
+    )
+
+
+@pytest.mark.td("PV4")
+def test_a_stall_fails() -> None:
+    stream = Chunks(b'{"status":"pulling"}\n', hang=True)
+    result = pulled(sidecar(stream), stall_timeout_s=0.05, total_timeout_s=30)
+    assert result == pull.PullResult(False, "stream", "stall timeout")
+
+
+@pytest.mark.td("PV4")
+def test_an_overrun_fails_though_records_keep_arriving() -> None:
+    stream = Chunks(*[b'{"status":"pulling"}\n'] * 1000, gap=0.02)
+    result = pulled(sidecar(stream), stall_timeout_s=30, total_timeout_s=0.2)
+    assert result == pull.PullResult(False, "stream", "total timeout")
+
+
+@pytest.mark.td("PV5")
+@pytest.mark.parametrize(
+    ("tags", "status", "reason"),
+    [
+        ({"models": []}, 200, "not listed"),
+        ({"models": [{"name": "llama3:8b"}, {"name": 1}, "llama3"]}, 200, "not listed"),
+        ({"models": None}, 200, "can't be read"),
+        ({}, 200, "can't be read"),
+        (b"<html>", 200, "can't be read"),
+        ({"models": [{"name": "llama3"}]}, 503, "HTTP 503"),
+        (b" " * (pull.MAX_TAGS_BYTES + 1), 200, "too long"),
+    ],
+)
+def test_a_missing_model_or_an_unreadable_listing_fails(
+    tags: Any, status: int, reason: str
+) -> None:
+    result = pulled(sidecar(tags=tags, tags_status=status))
+    assert (result.ok, result.step) == (False, "verify")
+    assert reason in result.reason
+
+
+@pytest.mark.td("PV6")
+def test_each_record_reaches_the_caller_before_the_next_is_read() -> None:
+    log: list[str] = []
+
+    class Watched(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for status in ("pulling", "success"):
+                log.append(f"sent {status}")
+                yield json.dumps({"status": status}).encode() + b"\n"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/pull":
+            return httpx.Response(200, stream=Watched())
+        return httpx.Response(200, json={"models": [{"name": "llama3"}]})
+
+    result = pulled(
+        httpx.MockTransport(handle), on_progress=lambda r: log.append(f"got {r['status']}")
+    )
+    assert result.ok
+    assert log == ["sent pulling", "got pulling", "sent success", "got success"]
+
+
+def command(
+    argv: list[str], transport: httpx.MockTransport | None = None, key: str = KEY
+) -> tuple[int, str]:
+    out = io.StringIO()
+    code = pull.pull_command(argv, out, {pull.KEY_VAR: key}, transport)
+    return code, out.getvalue()
+
+
+ARGS = ["--url", URL, "--model", "llama3"]
+
+
+@pytest.mark.td("PV6")
+def test_the_command_prints_the_records_and_one_result_line() -> None:
+    code, out = command(ARGS, sidecar())
+    assert code == 0
+    assert [*map(json.loads, out.splitlines()[:-1])] == [
+        {"status": "pulling"},
+        {"status": "success"},
+    ]
+    assert out.splitlines()[-1] == "pulled llama3"
+
+
+@pytest.mark.td("PV6")
+def test_a_failure_names_its_step_and_never_prints_the_key() -> None:
+    code, out = command(ARGS, sidecar(json.dumps({"error": f"bad {KEY}"}).encode()))
+    assert code == 1
+    assert out.splitlines()[-1].startswith("failed llama3: stream: ")
+    assert KEY not in out
+
+
+@pytest.mark.td("PV6")
+@pytest.mark.parametrize(
+    ("argv", "key"),
+    [
+        ([], KEY),
+        ([*ARGS, "--key", KEY], KEY),
+        ([*ARGS, "--stall-timeout", "0"], KEY),
+        ([*ARGS, "--total-timeout", "nan"], KEY),
+        (["--url", "http://user@sidecar.invalid", "--model", "m"], KEY),
+        (["--url", "ftp://sidecar.invalid", "--model", "m"], KEY),
+        (ARGS, ""),
+        (ARGS, f"{KEY}\n"),
+    ],
+)
+def test_bad_usage_exits_2_without_the_key(
+    argv: list[str], key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert command(argv, key=key) == (2, "")
+    err = capsys.readouterr().err
+    assert "seriatim-node pull: error: " in err
+    assert KEY not in err
+
+
+def environment(tmp_path: Path) -> dict[str, str]:
+    config = tmp_path / "node.toml"
+    config.write_text(
+        'slots = 3\nretry_after_s = 20\n[[keys]]\nid = "a"\nscope = "admin"\n'
+        f'sha256 = "{"ab" * 32}"\n'
+    )
+    return {"SERIATIM_NODE_CONFIG": str(config), "SERIATIM_NODE_SLOTS": "2"}
+
+
+@pytest.mark.td("SC1")
+def test_show_config_prints_the_resolved_settings_and_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    assert app.main(["show-config"]) == 0
+    out = capsys.readouterr().out
+    shown = json.loads(out)
+    assert (shown["slots"], shown["retry_after_s"], shown["listen_port"]) == (2, 20, 11434)
+    assert "keys" not in shown and "abab" not in out
+
+
+@pytest.mark.td("SC1")
+def test_show_config_refuses_an_invalid_configuration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SERIATIM_NODE_SLOTS", "0")
+    assert app.main(["show-config"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "SERIATIM_NODE_SLOTS" in captured.err
+
+
+@pytest.mark.td("SC1")
+def test_main_dispatches_pull(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(pull.KEY_VAR, raising=False)
+    assert app.main(["pull", *ARGS]) == 2
+    assert pull.KEY_VAR in capsys.readouterr().err
+
+
+@pytest.mark.process
+@pytest.mark.td("SC1")
+@pytest.mark.parametrize(("argv", "code"), [(["show-config"], 0), (["pull"], 2)])
+def test_python_m_dispatches_both(tmp_path: Path, argv: list[str], code: int) -> None:
+    done = subprocess.run(  # nosec B603 # this interpreter and the package under test
+        [sys.executable, "-m", "seriatim_node", *argv],
+        env=environment(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == code, done.stderr

@@ -355,6 +355,16 @@ comes from the environment variable `SERIATIM_PULL_KEY`, never the command line.
 progress records as they arrive and one result line, and exits 0 only on success. Total
 timeout 3600 s and stall timeout 300 s, both options.
 
+**Details fixed by the code (S5-1).** The options are `--total-timeout` and `--stall-timeout`,
+in seconds. Exit 1 is a failed pull and 2 is bad usage, including a missing key. The result
+line is `pulled <model>`, or `failed <model>: <step>: <reason>`, where the step is `pull`,
+`stream` or `verify`. The stall clock restarts at each complete record, and the listing as a
+whole gets one stall timeout. A record over 64 KiB fails the pull. A listed name matches as
+`num_ctx` matches names (TD-slice-3): case, the default registry and a missing `:latest` don't
+matter. Proxy settings from the environment are ignored and redirects aren't followed, so the
+key goes to `--url` only. `show-config` leaves the `keys` table out whole and exits 2 for an
+invalid configuration.
+
 **Execution policy.** Every script is run as `powershell.exe -NoProfile -ExecutionPolicy
 Bypass -File <script>`, by the operator, by another script and by the weekly task.
 **Decided,** because the default policy on a Windows client refuses all scripts, this changes
