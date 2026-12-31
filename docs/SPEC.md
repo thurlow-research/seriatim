@@ -2589,8 +2589,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - disables the Ollama tray app's auto-start;
   - adds a firewall rule for inbound TCP 11434 on the Private profile, from the gateway's
     address only (#195), and disables other inbound allow rules that reach 11434 or Ollama's
-    port. It never starts the sidecar before that restriction holds, and going back stops
-    the sidecar before widening it;
+    port. It never starts the sidecar before that restriction holds, and going back disables
+    and stops the sidecar before widening it. It refuses when a firewall profile excludes a
+    non-loopback interface;
+  - runs only from a checkout under `%ProgramFiles%` that administrators alone can write, and
+    stages the scripts SYSTEM runs from the verified commit (TD-slice-5 §2, §4);
   - runs the local-only check;
   - on any failure after it starts changing what serves, undoes its changes, so the node
     serves as it did before; `-Rollback` does the same later (TD-slice-5 §5). Going back to
