@@ -2974,7 +2974,7 @@ def _scripted(ollama: FakeOllama, script: dict[int, tuple[int, list[str]]]) -> N
 
 
 @pytest.mark.td("AS23")
-def test_an_empty_first_read_on_a_retry_is_a_departure(sdir):
+def test_an_empty_first_read_on_a_retry_is_a_departure(sdir: Path) -> None:
     """#374: b measured, a failed read, a retry that first lists nothing, then b again: a new
     allocation, so red waits for its rise too."""
     ollama = FakeOllama("a")
@@ -3001,7 +3001,7 @@ def test_an_empty_first_read_on_a_retry_is_a_departure(sdir):
 
 
 @pytest.mark.td("AS23")
-def test_a_runner_first_listed_with_no_gpu_source_adds_its_rise_when_measured(sdir):
+def test_a_runner_first_listed_with_no_gpu_source_adds_its_rise_when_measured(sdir: Path) -> None:
     """#377: b is listed with no reading that measures it, then measured on a retry:
     its first measured rise is new, not a reread."""
     ollama = FakeOllama("a")
@@ -3033,7 +3033,9 @@ def test_a_runner_first_listed_with_no_gpu_source_adds_its_rise_when_measured(sd
     [(["b", "c"], True), (["c"], False)],
     ids=["b still listed", "b gone"],
 )
-def test_an_unknown_size_hides_no_other_runners_presence(sdir, partial, back):
+def test_an_unknown_size_hides_no_other_runners_presence(
+    sdir: Path, partial: list[str], back: bool
+) -> None:
     """#378: a listing with c's size unknown keeps b if it still names it, so b's share isn't
     counted twice; one without b is b's departure, so its return adds its rise again."""
     ollama = FakeOllama("a")
@@ -3063,7 +3065,7 @@ def test_an_unknown_size_hides_no_other_runners_presence(sdir, partial, back):
 
 
 @pytest.mark.td("AS23")
-def test_a_dropped_failed_baseline_still_shows_who_left(sdir):
+def test_a_dropped_failed_baseline_still_shows_who_left(sdir: Path) -> None:
     """#374: c's baseline fails and its unload is refused, so nothing is kept from it; b was
     still seen to leave, and its return adds its rise."""
     ollama = FakeOllama("a")
@@ -3092,7 +3094,7 @@ def test_a_dropped_failed_baseline_still_shows_who_left(sdir):
 
 
 @pytest.mark.td("AS23")
-def test_a_runner_the_window_could_not_measure_is_measured_at_its_next_read(sdir):
+def test_a_runner_the_window_could_not_measure_is_measured_at_its_next_read(sdir: Path) -> None:
     """#377: b is listed with no GPU source, then listed again with one: measured then, though
     the window saw it before."""
     ollama = FakeOllama("a")
@@ -3116,7 +3118,7 @@ def test_a_runner_the_window_could_not_measure_is_measured_at_its_next_read(sdir
 
 
 @pytest.mark.td("AS23")
-def test_a_listing_with_nothing_on_the_gpu_reads_no_runner_again(sdir):
+def test_a_listing_with_nothing_on_the_gpu_reads_no_runner_again(sdir: Path) -> None:
     """A share read with a CPU-only listing is a runner loaded after that read, not a listed
     one again, so it adds its whole rise."""
     ollama = FakeOllama("a")
