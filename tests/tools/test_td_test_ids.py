@@ -622,7 +622,8 @@ def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
     (repo / "tools" / "ci").mkdir(parents=True)
     shutil.copy(ROOT / "tools" / "ci" / "td_test_ids.py", repo / "tools" / "ci")
     temp = repo / "runner-temp"
-    for sub, name in (("junit", "junit.xml"), ("junit-ppe", "junit-ppe.xml")):
+    for name in ("junit.xml", "junit-ppe.xml", "junit-pester.xml"):
+        sub = name.removesuffix(".xml")
         (temp / sub).mkdir(parents=True)
         (temp / sub / name).write_text(junit(PASSING[:1]))
     body = "€" * 45000 + "\nTD-ID-REMOVED: C2 - merged into C1\n"
@@ -642,6 +643,12 @@ def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
     )
     assert r.returncode == 0, r.stdout + r.stderr
     assert "every check passed" in r.stdout
+    # The step reads the Pester report too: without it, it fails (PT1).
+    (temp / "junit-pester" / "junit-pester.xml").unlink()
+    r = subprocess.run(
+        ["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True, text=True, check=False
+    )
+    assert r.returncode == 1, r.stdout + r.stderr
 
 
 # --- the td marker hook -------------------------------------------------------------------

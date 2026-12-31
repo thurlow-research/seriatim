@@ -58,7 +58,7 @@ required check yet, so it shows red without blocking a merge.
 | `lint` | ruff, format check, hash-pinned package build | no |
 | `typecheck` | `mypy --strict` | no |
 | `test-linux` | the unit and component suites on Linux, then combined and branch coverage at or above the [threshold](#thresholds) | yes |
-| `test` | the same suites on Windows and macOS | yes |
+| `test` | the same suites on Windows and macOS; on Windows also the deploy scripts' Pester tests, on Windows PowerShell 5.1 | yes |
 | `ppe` | behaviour tests against real micro-models in Docker Compose, then, on a pull request, three runs of each changed behaviour test | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
