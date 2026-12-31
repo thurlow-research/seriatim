@@ -1215,10 +1215,12 @@ def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
         two_gpus(2800, 0, 4000, 0),  # empty: a's runner gone, its memory not back
     )
     reads: list[int] = []
+    measured: list[int] = []
 
     def client() -> None:
         reads.append(1)
         if len(reads) == 2:
+            ollama._leaving.clear()  # or the fake drops the new `a` as the unloaded one (#347)
             ollama.loaded[:] = ["a"]
             ollama.vram["a"] = 1000 * MIB
         elif len(reads) == 3:
@@ -1228,10 +1230,18 @@ def test_a_changed_listing_with_the_same_summed_size_is_measured(sdir):
 
     async def main() -> None:
         async with rig(sdir, ollama, capacity=capacity) as r:
+            measure = r.sw._measure_in_window
+
+            async def spy() -> Baseline | None:
+                measured.append(len(reads))
+                return await measure()
+
+            r.sw._measure_in_window = spy  # type: ignore[method-assign]
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
             assert r.light() == Light("yellow", not_back(800, " on device 1"), None)
             assert capacity.ps_reads_at[:3] == [1, 2, 3]
+            assert measured == [2]  # the changed listing itself was measured
 
     run(main)
 
@@ -2942,6 +2952,229 @@ def test_a_runner_leaving_and_returning_inside_the_window_is_a_new_allocation(sd
         async with rig(sdir, ollama, capacity=capacity) as r:
             await r.sw.set_offline(None, "ops")
             await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+def _scripted(ollama: FakeOllama, script: dict[int, tuple[int, list[str]]]) -> None:
+    """From each `/api/ps` read numbered in `script` on: that status and those models."""
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if (step := script.get(len(reads))) is not None:
+            ollama._leaving.clear()
+            ollama.ps_status, ollama.loaded[:] = step
+
+    ollama.on_ps = client
+
+
+@pytest.mark.td("AS23")
+def test_an_empty_first_read_on_a_retry_is_a_departure(sdir: Path) -> None:
+    """#374: b measured, a failed read, a retry that first lists nothing, then b again: a new
+    allocation, so red waits for its rise too."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        gpu(8400, 600, 12000),  # b back: stacked 9,960
+        gpu(9600, 0, 12000),
+    )
+    _scripted(ollama, {2: (200, ["b"]), 3: (500, []), 4: (200, []), 5: (200, ["b"]), 6: (200, [])})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+            capacity.docs = [gpu(9960, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_runner_first_listed_with_no_gpu_source_adds_its_rise_when_measured(sdir: Path) -> None:
+    """#377: b is listed with no reading that measures it, then measured on a retry:
+    its first measured rise is new, not a reread."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        {"source": "none"},
+        gpu(8000, 600, 12000),  # b measured: stacked 9,480
+        gpu(9300, 0, 12000),
+    )
+    _scripted(ollama, {2: (200, ["b"]), 3: (503, ["b"]), 4: (200, ["b"])})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 3)
+            assert r.light() == Light("yellow", not_back(180, ON_0), None)
+            capacity.docs = [gpu(9480, 0, 12000)]
+            await r.time.advance(60)
+            assert r.light().light == "red"
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+@pytest.mark.parametrize(
+    ("partial", "back"),
+    [(["b", "c"], True), (["c"], False)],
+    ids=["b still listed", "b gone"],
+)
+def test_an_unknown_size_hides_no_other_runners_presence(
+    sdir: Path, partial: list[str], back: bool
+) -> None:
+    """#378: a listing with c's size unknown keeps b if it still names it, so b's share isn't
+    counted twice; one without b is b's departure, so its return adds its rise again."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, c=None)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        {"source": "none"},  # the listing with c
+        gpu(8400, 600, 12000),  # b alone again
+        gpu(9600, 0, 12000),
+    )
+    _scripted(ollama, {2: (200, ["b"]), 3: (200, partial), 4: (200, ["b"]), 5: (200, [])})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
+            expected = (
+                Light("red", None, r.light().cleared_at)
+                if back
+                else Light("yellow", not_back(360, ON_0), None)
+            )
+            assert r.light() == expected
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_dropped_failed_baseline_still_shows_who_left(sdir: Path) -> None:
+    """#374: c's baseline fails and its unload is refused, so nothing is kept from it; b was
+    still seen to leave, and its return adds its rise."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, c=100 * MIB)
+    ollama.rejecting.add("c")
+    unread = {"source": "unavailable", "error": "no probe"}
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        *[unread] * BASELINE_TRIES,  # c's
+        gpu(8400, 600, 12000),  # b back: stacked 9,960
+        gpu(9600, 0, 12000),
+    )
+    _scripted(
+        ollama, {2: (200, ["b"]), 3: (500, []), 4: (200, ["c"]), 5: (200, ["b"]), 6: (200, [])}
+    )
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 8)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_runner_the_window_could_not_measure_is_measured_at_its_next_read(sdir: Path) -> None:
+    """#377: b is listed with no GPU source, then listed again with one: measured then, though
+    the window saw it before."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        {"source": "none"},
+        gpu(8000, 600, 12000),  # b measured: stacked 9,480
+        gpu(9000, 0, 12000),
+    )
+    _scripted(ollama, {2: (200, ["b"]), 4: (200, [])})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(480, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_a_listing_with_nothing_on_the_gpu_reads_no_runner_again(sdir: Path) -> None:
+    """A share read with a CPU-only listing is a runner loaded after that read, not a listed
+    one again, so it adds its whole rise."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB, d=0)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        gpu(8400, 600, 12000),  # d listed, another 600 MiB share: stacked 9,960
+        gpu(9600, 0, 12000),
+    )
+    _scripted(ollama, {2: (200, ["b"]), 3: (200, ["d"]), 4: (200, [])})
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 1)
+            assert r.light() == Light("yellow", not_back(360, ON_0), None)
+
+    run(main)
+
+
+@pytest.mark.td("AS23")
+def test_an_unknown_size_keeps_no_credit_for_its_own_name(sdir: Path) -> None:
+    """#650 F1: a listing gives b no size, so the b listed after it may be a replacement: its
+    rise adds, and red waits for it."""
+    ollama = FakeOllama("a")
+    ollama.vram.update(a=5000 * MIB, b=600 * MIB)
+    capacity = FakeCapacity(
+        ollama,
+        gpu(5000, 5000, 12000),  # a's baseline: 9,000 MiB
+        gpu(8000, 600, 12000),  # b: stacked 9,480
+        {"source": "none"},  # the listing with b's size unknown
+        gpu(8400, 600, 12000),  # the replacement: stacked 9,960
+        gpu(9600, 0, 12000),
+    )
+    script: dict[int, tuple[list[str], int | None]] = {
+        2: (["b"], 600 * MIB),
+        3: (["b"], None),
+        4: (["b"], 600 * MIB),
+        5: ([], 600 * MIB),
+    }
+    reads: list[int] = []
+
+    def client() -> None:
+        reads.append(1)
+        if (step := script.get(len(reads))) is not None:
+            ollama._leaving.clear()
+            ollama.loaded[:], ollama.vram["b"] = step
+
+    ollama.on_ps = client
+
+    async def main() -> None:
+        async with rig(sdir, ollama, capacity=capacity) as r:
+            await r.sw.set_offline(None, "ops")
+            await r.time.advance(UNLOAD_CONFIRM_S + 2)
             assert r.light() == Light("yellow", not_back(360, ON_0), None)
             capacity.docs = [gpu(9960, 0, 12000)]
             await r.time.advance(60)

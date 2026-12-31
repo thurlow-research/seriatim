@@ -297,7 +297,8 @@ class Baseline:
         # runner again (#375).
         # A runner absent from the previous listing was observed to leave, so its return is
         # new, however many listings carried it before.
-        listed_again = new.last is not None and new.last <= (self.last or frozenset())
+        # A listing with nothing on the GPU reads no runner again: a share read with it is new.
+        listed_again = new.last is not None and bool(new.last) and new.last <= (self.last or set())
 
         applied: dict[str, int] = {}  # uuid -> what this reading added to the target (#375)
 
@@ -474,6 +475,19 @@ def gpu_seen(doc: dict[str, object]) -> Devices | None:
     return seen
 
 
+def _still_listed(
+    last: frozenset[tuple[int, str, int]] | None,
+    period: int,
+    entries: frozenset[tuple[str, int]],
+) -> frozenset[tuple[int, str, int]]:
+    """What the pending release's latest listing keeps after a listing of `entries` that no
+    reading measured: the runners it already had and that are still listed, so one it lacks has
+    been seen to leave, and one it newly names hasn't had its rise counted (#374, #377). Only
+    an entry giving the same name and size shows a runner is still listed: one of unknown size
+    may be its replacement, so it keeps nothing (#650 F1)."""
+    return frozenset(e for e in last or () if e[0] == period and (e[1], e[2]) in entries)
+
+
 class UnloadError(Exception):
     """An unload or a `/api/ps` read failed, or a model stayed listed past
     `UNLOAD_CONFIRM_S` (TD-slice-4c §2.3). Its text is the light's `unload failed: <error>`."""
@@ -562,6 +576,9 @@ class AdminSwitch:
         self._ps_models = 0  # how many models it listed with VRAM (#342 F4)
         # The last read's (name, size_vram) entries (#342 F13), None when a size is missing.
         self._ps_listing: frozenset[tuple[str, int]] | None = None
+        # The same read's entries of known size, so one unknown size hides no other entry
+        # (#378).
+        self._ps_entries: frozenset[tuple[str, int]] = frozenset()
         self._measuring: anyio.CancelScope | None = None  # a confirmation read's measurement
 
     # --- reads (synchronous, on the event loop) ----------------------------------------------
@@ -856,7 +873,12 @@ class AdminSwitch:
         # the first failure is the one reported (#306 F3).
         first: UnloadError | None = None
         names = await self._ps()
-        base = await self._note_listed() if names else None
+        base = None
+        if names:
+            base = await self._note_listed()
+        else:
+            # An empty list is a departure wherever it is read, a pass's first too (#374).
+            self._note_departure()
         started = False
         try:
             for name in names:
@@ -877,6 +899,8 @@ class AdminSwitch:
             # A failed one only once an unload may have started (#342 F5).
             if base is not None and (started or base.error is None):
                 self._hold(base)
+            elif base is not None:
+                self._note_unmeasured()  # its listing was read all the same
         if first is not None:
             raise first
         # The confirmation window bounds its reads and sleeps together (#306 F5): a read still
@@ -887,7 +911,9 @@ class AdminSwitch:
         # On macOS, or with `cpu-only`, `_gpu_free` takes no reading (#313, #317 F2).
         deadline = self._clock() + UNLOAD_CONFIRM_S
         self._confirm_by = deadline
-        last = self._ps_listing  # the most recent listing, which the last measurement covered
+        # The most recent listing, if a measurement covered it: an unmeasured one is no
+        # reference, so the next read of the same runners measures them (#377).
+        last = None if base is None else self._ps_listing
         emptied = False  # an empty read in this window since the last measurement
         listed: list[str] = []
         held: str | None = None
@@ -898,16 +924,20 @@ class AdminSwitch:
                     listed = await self._ps()
                     if listed:
                         now = self._ps_listing
+                        covered = now
                         if emptied or now is None or last is None or not now <= last:
                             # An entry the last listing lacked (#342 F3, F13): measured and
                             # kept at once, since it isn't unloaded here, a late answer too
                             # (F17).
-                            self._hold(await self._measure_in_window())
+                            measured = await self._measure_in_window()
+                            self._hold(measured)
+                            if measured is None:
+                                covered = None
                         else:
-                            self._note_departure(now)
+                            self._note_departure()
                         # Every listing is the next one's reference, one that shrank too, so
                         # a model back after leaving it is measured again (#342 F15).
-                        last, emptied = now, False
+                        last, emptied = covered, False
                     if self._clock() >= deadline:
                         break
                     if not listed:
@@ -915,7 +945,7 @@ class AdminSwitch:
                         # An empty list is a departure for named runners whatever the GPU
                         # probe after it shows, so one back later is a new allocation
                         # (#373 F1).
-                        self._note_departure(frozenset())
+                        self._note_departure()
                         held = await self._gpu_free()
                         if self._clock() >= deadline:
                             held = None  # a reading after the window confirms nothing
@@ -978,11 +1008,9 @@ class AdminSwitch:
             source = doc.get("source")
             if source != "nvidia-smi" and source != "unavailable":
                 # No release to prove: `gpu_held` judges these sources alone. The listing was
-                # read all the same, so it ends the unnamed run (#375 F1) and becomes the
-                # previous listing, so a runner it lacks has been seen to leave (#375 F1b).
-                if pending is not None and pending.error is None:
-                    seen = frozenset((period, *e) for e in self._ps_listing or () if e[1] > 0)
-                    self._pending = replace(pending, unnamed={}, last=seen)
+                # read all the same, so it ends the unnamed run (#375 F1), and a runner it
+                # lacks has been seen to leave (#375 F1b).
+                self._note_unmeasured()
                 return None
             devices = (
                 _read_devices(doc, estimate=True)
@@ -1003,14 +1031,22 @@ class AdminSwitch:
             return base
         return pending.merged(base, None if isinstance(devices, str) else devices)
 
-    def _note_departure(self, now: frozenset[tuple[str, int]]) -> None:
-        """A listing the window read but didn't measure, because nothing in it is new: it becomes
-        the pending release's latest one, so a runner it lacks has been seen to leave, and its
+    def _note_unmeasured(self) -> None:
+        """A listing that named models and set no target: it ends the unnamed run (#375 F1) and
+        is a departure for any runner it lacks."""
+        pending = self._pending
+        if pending is not None and pending.error is None:
+            seen = _still_listed(pending.last, self._period, self._ps_entries)
+            self._pending = replace(pending, unnamed={}, last=seen)
+
+    def _note_departure(self) -> None:
+        """A listing read but not measured (an empty one, or one with nothing new): a runner the
+        pending release's latest listing had and this one lacks has been seen to leave, and its
         return is a new allocation (#373 F1)."""
         pending = self._pending
         if pending is not None and pending.error is None:
-            listing = frozenset((self._period, *e) for e in now if e[1] > 0)
-            self._pending = replace(pending, last=listing)
+            seen = _still_listed(pending.last, self._period, self._ps_entries)
+            self._pending = replace(pending, last=seen)
 
     async def _measure_in_window(self) -> Baseline | None:
         """`_note_listed` for a model listed during confirmation or at the red re-check,
@@ -1115,6 +1151,9 @@ class AdminSwitch:
             self._ps_vram = sum(vram) if known else None
             self._ps_models = sum(1 for v in vram if not _count(v) or v > 0)
             self._ps_listing = frozenset(zip(names, vram, strict=True)) if known else None
+            self._ps_entries = frozenset(
+                (n, v) for n, v in zip(names, vram, strict=True) if _count(v)
+            )
             return names
         except (ValueError, KeyError, TypeError, RecursionError) as e:  # nesting too: #209
             raise UnloadError("GET /api/ps: unreadable body") from e
