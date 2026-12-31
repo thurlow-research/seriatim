@@ -170,7 +170,11 @@ function Get-BaseDirectory([string]$Venv) {
 # of them takes an argument. A launcher and what it launched are one sidecar.
 function Test-Single {
     $serving = @{}
+    # WinSW's wrapper is named after its service (seriatim-node.exe) and is no sidecar.
+    $wrappers = Join-Path $Root 'winsw'
     foreach ($process in @(Get-Processes)) {
+        if ($process.ExecutablePath -and
+            (Split-Path -Parent $process.ExecutablePath) -eq $wrappers) { continue }
         if ($process.Name -notmatch '^(pythonw?[\d.]*|seriatim-node)\.exe$') { continue }
         if ($null -eq $process.CommandLine) { return "a Python process's command line can't be read" }
         if ($process.CommandLine -match '(\s-m\s*"?seriatim_node|seriatim-node(\.exe|-script\.py)?)"?\s*$') {
@@ -233,7 +237,9 @@ function Test-Current {
     $files = @()
     if ($node.ContainsKey('SERIATIM_NODE_CONFIG')) { $files += $node['SERIATIM_NODE_CONFIG'] }
     Test-Loaded $NodeService $files
-    if ((Get-SeriatimEnvironmentTime) -ge (Get-SeriatimBootTime)) {
+    # services.exe reads the variables once, as it starts; Windows writes some before that.
+    $manager = @(Get-Processes | Where-Object { $_.Name -eq 'services.exe' })
+    if ((Get-SeriatimEnvironmentTime) -ge $manager[0].CreationDate.ToUniversalTime()) {
         'a machine variable changed since Windows started, so restart Windows'
     }
 }

@@ -220,11 +220,6 @@ function Get-SeriatimStartupEntry {
     }
 }
 
-function Get-SeriatimBootTime {
-    return (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).
-        LastBootUpTime.ToUniversalTime()
-}
-
 function Get-SeriatimEnvironmentTime {
     # When the machine's variables were last written. Only the registry API says.
     if (-not ('Seriatim.Registry' -as [type])) {
@@ -400,5 +395,5 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
-    Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus, Get-SeriatimBootTime,
+    Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
     Get-SeriatimEnvironmentTime

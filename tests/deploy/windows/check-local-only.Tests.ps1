@@ -18,6 +18,7 @@ BeforeAll {
             '{"admin_key": "not-a-real-key", "gateway_addresses": ["192.0.2.10"]}')
         $started = (Get-Date).AddMinutes(5)
         $script:Scripts = Join-Path $venv 'Scripts'
+        $wrapper = Join-Path $root 'winsw\seriatim-node.exe'
 
         $script:Fake = @{
             Root         = $root
@@ -44,11 +45,12 @@ BeforeAll {
                 'seriatim-ollama' = [pscustomobject]@{ ProcessId = 20; PathName = 'x' }
             }
             Processes    = @(
-                New-Process 10 1 'seriatim-node-winsw.exe' 'winsw' $started
+                New-Process 10 1 'seriatim-node.exe' """$wrapper""" $started $wrapper
                 New-Process 11 10 'python.exe' """$python"" -m seriatim_node" $started $python
                 New-Process 12 11 'python.exe' '"C:\Python312\python.exe" -m seriatim_node' $started `
                     'C:\Python312\python.exe'
                 New-Process 20 1 'ollama-winsw.exe' 'winsw' $started
+                New-Process 4 1 'services.exe' $null (Get-Date).AddDays(-1)
             )
             Run          = @()
             Startup      = @()
@@ -67,7 +69,6 @@ BeforeAll {
             Peer         = 12
             Asked        = 0
             EnvironmentTime = (Get-Date).ToUniversalTime().AddDays(-2)
-            BootTime     = (Get-Date).ToUniversalTime().AddDays(-1)
         }
         Write-Xml 'seriatim-ollama' 'C:\ollama\ollama.exe' $script:Fake.OllamaXml
         Write-Xml 'seriatim-node' $python @{}
@@ -142,7 +143,6 @@ Describe 'check-local-only' {
         }
         Mock Get-SeriatimPeer { $Fake.Peer }
         Mock Get-SeriatimEnvironmentTime { $Fake.EnvironmentTime }
-        Mock Get-SeriatimBootTime { $Fake.BootTime }
         New-GoodNode
     }
 
@@ -481,12 +481,10 @@ Describe 'check-local-only' {
         }
     }
 
-    It '[WC6] reads when Windows started and when a machine variable was last written' {
+    It '[WC6] reads when a machine variable was last written' {
         InModuleScope common {
-            $now = [DateTime]::UtcNow
-            Get-SeriatimBootTime | Should -BeLessThan $now
             $written = Get-SeriatimEnvironmentTime
-            $written | Should -BeLessThan $now
+            $written | Should -BeLessThan ([DateTime]::UtcNow)
             $written.Year | Should -BeGreaterThan 2000
         }
     }

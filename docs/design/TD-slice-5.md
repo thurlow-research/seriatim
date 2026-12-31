@@ -231,7 +231,8 @@ journal is unfinished.
 writes a file that inherits the directory's ACL, which gives the node service modify rights, so
 the service can replace it. §11 proves that with an `offline` and `online` through the sidecar.
 
-**Metrics.** If the `windows_exporter` service has `--collector.textfile.directories`, the
+**Metrics.** If the `windows_exporter` service is running, names `textfile` in
+`--collectors.enabled` and has `--collector.textfile.directories` (§6's condition), the
 installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
 says so. It never changes the exporter.
@@ -362,8 +363,9 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   Python, or the venv's Python starting the base one with the same arguments.
 - **Loaded settings.** Each service must have started after its XML, and the sidecar also
   after its `SERIATIM_NODE_CONFIG` file, last changed. A service gets the machine's variables
-  as they were when Windows started, so **Decided:** any later write to them fails `copies`
-  until Windows restarts.
+  as `services.exe` read them when it started, so **Decided:** any later write to them,
+  also to `PATH`, fails `copies` until Windows restarts. An installer (S5-4) that writes one
+  restarts Windows before this check.
 - **Decided:** the exporter's command line must name `textfile` in `--collectors.enabled`,
   which is not a default collector. A collector enabled only in a `--config.file` fails.
 - A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
