@@ -151,6 +151,16 @@ def test_a_port_claimed_elsewhere_is_skipped(
     assert [s.closed for s in FakeSocket.made] == [True, False]
 
 
+def test_a_long_run_of_unclaimable_ports_is_walked_past(
+    ports: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows reserves adjacent blocks of 100 UDP ports, which no process can claim."""
+    ports(*range(5000, 5301))
+    reserved = lambda port: None if port < 5300 else FakeClaim()  # noqa: E731
+    monkeypatch.setattr(harness, "_claim", reserved)  # quality-ok: fake claim #461
+    assert harness.closed_port() == 5300
+
+
 # Run in a second interpreter: its first TCP bind of port 0 is steered onto the given port, as
 # if the OS had handed that port out again, and it prints the port the helper then returns.
 _OTHER_PROCESS = """

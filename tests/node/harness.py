@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
@@ -132,8 +133,12 @@ _HANDED_OUT: set[int] = set()
 # until the process exits: every process sees it, and a TCP connect is still refused.
 _CLAIMS: list[socket.socket] = []
 _HANDED_OUT_LOCK = threading.Lock()
-# How many ephemeral ports one call may skip before it gives up.
-_PORT_TRIES = 64
+# How many ephemeral ports one call may skip before it gives up. It is large because Windows
+# reserves UDP ports in blocks of 100, often side by side, where TCP is not reserved: no claim
+# can be made in them, and port 0 binds walk through them one port at a time.
+_PORT_TRIES = 1024
+# The errno of each refused claim, so that giving up says why.
+_REFUSED: Counter[int | None] = Counter()
 
 
 def _claim(port: int) -> socket.socket | None:
@@ -141,8 +146,9 @@ def _claim(port: int) -> socket.socket | None:
     claim = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         claim.bind((LOOPBACK, port))
-    except OSError:
+    except OSError as err:
         claim.close()
+        _REFUSED[err.errno] += 1
         return None
     except BaseException:
         claim.close()
@@ -169,7 +175,9 @@ def _bind_fresh() -> tuple[socket.socket, socket.socket]:
         if claim is not None:
             return sock, claim
         sock.close()
-    raise RuntimeError(f"no fresh loopback port in {_PORT_TRIES} tries")
+    raise RuntimeError(
+        f"no fresh loopback port in {_PORT_TRIES} tries; refused claims by errno: {dict(_REFUSED)}"
+    )
 
 
 def reserve_socket() -> socket.socket:
