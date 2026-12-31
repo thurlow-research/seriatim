@@ -41,7 +41,10 @@ Filter each panel by `instance`. Every metric name starts with `seriatim_node_`.
 | Tokens by model | `sum by (instance, model, direction) (rate(seriatim_node_model_tokens_total[5m]))` |
 | Slots | `seriatim_node_slots` |
 | Capacity | `seriatim_node_capacity_usable_bytes`, `seriatim_node_device_memory_bytes`, `time() - seriatim_node_capacity_measured_timestamp_seconds` |
-| Models resident | `seriatim_node_model_resident_bytes`, `seriatim_node_model_size_bytes`, `seriatim_node_model_context_length` |
+| Models resident | `seriatim_node_model_resident`, `seriatim_node_model_residents_unlabelled`, `seriatim_node_model_resident_bytes`, `seriatim_node_model_size_bytes`, `seriatim_node_model_context_length` |
 | Model loads | `sum by (instance, model) (increase(seriatim_node_model_loads_total[1h]))` |
 
-A figure the node can't measure is left out of the file, so its panel is empty rather than 0.
+A figure the node can't measure is left out of the file, so its query returns nothing rather than 0.
+In the Models resident panel, `seriatim_node_model_resident` lists each loaded model that has a
+label, even when it reports no size or context length. `seriatim_node_model_residents_unlabelled`
+counts the loaded models the file cannot name.
