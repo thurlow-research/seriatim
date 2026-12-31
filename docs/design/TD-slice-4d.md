@@ -498,8 +498,17 @@ S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a d
 change, and if it adds an image to the mirror's allowlist, that loosens a gate. Adding a PPE
 check alone only tightens one and would not need it.
 
-Before S4d closes, each node's exporter is checked to have its textfile collector on and to be
-scraped. That is a release checklist item for the migration (#195).
+Each node's exporter is checked as that node moves behind Seriatim. It is a release checklist
+item for the migration (#195), and it has three parts:
+
+- `SERIATIM_NODE_METRICS_TEXTFILE_DIR` is the directory the exporter reads, and its textfile
+  collector is on;
+- Prometheus scrapes that exporter, and `seriatim_node_up` shows for the node;
+- the scrape target carries the label `seriatim="node"`, which `SeriatimNodeMissing` needs.
+
+Decided: S4d closes before this check, because no node has moved behind Seriatim yet. The check
+is due at each node's move, whether the sidecar is installed by hand or by the S5 and S6
+scripts.
 
 Decided while building S4d-4: the PPE check fetches `promtool` (Prometheus 3.17.0) and
 `node_exporter` (1.13.1) as upstream release archives, checked against a SHA-256 pinned in
