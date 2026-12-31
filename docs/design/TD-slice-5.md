@@ -1,6 +1,6 @@
 # TD — Slice 5: deploying the sidecar on a Windows node
 
-**Status:** draft; Revision 2. **SPEC changes in the same PR:** REQ-19a (how `init-state` runs on
+**Status:** draft; Revision 3. **SPEC changes in the same PR:** REQ-19a (how `init-state` runs on
 Windows), REQ-53 (Ollama's port is the configured one; what the firewall must hold) and REQ-57
 (residency settings, service accounts, the gateway-only rule, going back, upgrade). **Date:** 2026-12-31. The design for ADR-001 §10's S5 row
 (issue #41, part of #31): SPEC REQ-53, REQ-54, REQ-54a, REQ-55 and REQ-57, for Windows.
@@ -176,21 +176,25 @@ journalled (§5), and the node serves as before.
    against the listeners the install will create (their program paths and service names are
    known now): a profile is off or allows inbound by default; the interface that routes to a
    gateway address is not on the Private profile; a Group Policy rule reaches either port; or
-   a local rule reaches one and also admits something else (see step 11). Each is listed for
+   a local rule reaches one and also admits something else (see step 10). Each is listed for
    the operator, and the script changes neither the profile nor such a rule.
 
-**Phase 2, cut over (#195's order).**
+**Phase 2, cut over (#195's order).** The installer never starts `seriatim-node` unless §6's
+firewall item passes: on a first install, on an upgrade and on going back to an earlier
+version.
 
 8. On an installed node, first set both services to manual start and disable the weekly task.
    Stop the Ollama tray app and its server. Remove its auto-start for every profile (Startup
    folder shortcut and `Run` value), keeping each in the journal.
 9. Start `seriatim-ollama`. Require its `/api/version`, on its loopback port, to answer.
-10. Start `seriatim-node`, which takes port 11434.
-11. Disable every existing inbound allow rule that reaches Ollama's port or 11434 (§6,
-    WC8) and admits nothing else: its local ports are only those two, or its program is an
-    `ollama.exe` or the venv's Python, or its service is one of ours. Then add one rule: TCP 11434, Private profile, remote address `-GatewayAddress`
-    only. **Decided:** the gateway's address is required, because #195 allows only the
-    gateway.
+10. **Restrict the port before anything listens on it for the network.** Disable every
+    existing inbound allow rule that reaches Ollama's port or 11434 (§6, WC8) and admits
+    nothing else: its local ports are only those two, or its program is an `ollama.exe` or
+    the venv's Python, or its service is one of ours. Then add one rule: TCP 11434, Private
+    profile, remote address `-GatewayAddress` only. Then require §6's firewall item to pass
+    against the listeners the install creates. **Decided:** the gateway's address is
+    required, because #195 allows only the gateway.
+11. Start `seriatim-node`, which takes port 11434.
 12. Run the local-only check. Only if it passes, commit, in this order: register the weekly
     task disabled; mark the journal complete (one atomic replace of the file); set both
     services to automatic and enable the task.
@@ -219,11 +223,13 @@ newer tag, a newer `-OllamaDir` (REQ-56 step 3), or both, from a clone at that t
 builds only what changes, beside the old one. With the installed tag, the running venv is
 reused untouched (steps 3 and 4 are skipped). Without `-OllamaDir`, the current Ollama copy is
 kept. Then
-the services stop, the staged files replace the live ones, so their XML points at the new directories, they start, any tray auto-start
-that the Ollama installer added is removed (step 8), and the check runs. A failure stops the
-services, restores each replaced file's earlier content (the XML, `node.toml`, the deploy config
-and the scripts, so the old sidecar never reads a key it doesn't know) and starts them again. Each run has its own journal, and the first install's is
-kept.
+the services stop; the tray app and any auto-start entry that the Ollama installer added are
+removed (step 8); the staged files replace the live ones, so their XML points at the new
+directories; the firewall is restricted and checked (step 10); the services start; and the
+check runs. A failure goes back to the previous version (§5), which restores each replaced
+file's earlier content (the XML, `node.toml`, the deploy config and the scripts, so the old
+sidecar never reads a key it doesn't know). Each run has its own journal, and the first
+install's is kept.
 
 ## 5. Going back
 
@@ -233,10 +239,26 @@ kept.
   entries, firewall rules disabled or added, ACL entries added, services registered, the
   weekly task, files and directories created, and the previous venv and Ollama copy.
 - **Any failure, from the first journalled change on, rolls back** in reverse order,
-  automatically: remove the weekly task, stop and remove the services, remove the added rule,
-  re-enable the disabled rules, restore the auto-start entries, remove the added ACL entries,
-  and start the tray app again (below). The node then serves as it did before, on 11434,
-  directly.
+  automatically. When that removes Seriatim (a first install), it removes the weekly task,
+  stops and removes the services, removes the added rule, re-enables the disabled rules,
+  restores the auto-start entries, removes the added ACL entries, and starts the tray app
+  again (below). The node then serves as it did before, on 11434, directly.
+- **The sidecar is stopped before the firewall widens.** A rollback that changes a live
+  service, file or rule first sets both services to manual start and disables the task, then
+  stops `seriatim-node` and confirms that none of its processes is left. Only then does it
+  remove or change a rule, or re-enable one. If that can't be confirmed, the firewall is left
+  as it is, the tray app isn't started, and those entries stay pending. An interruption at
+  any point therefore leaves the sidecar either stopped or behind the restriction, and not
+  starting at boot.
+- **Going back to an earlier version keeps the guards.** When the node stays deployed (a
+  failed upgrade, or `-Rollback` of an upgrade's journal), the rollback restores the previous
+  Seriatim files, configs, services and installer rule. It does not restore auto-start
+  entries, re-enable the rules that run disabled, or start the tray app, even one the Ollama
+  installer had added again: a second Ollama outside the sidecar would break the local-only
+  check. The journal marks those entries `kept`, which is not pending. It then starts the
+  services with their earlier start types, `seriatim-node` only if §6's firewall item
+  passes. Only a rollback that removes Seriatim restores `kept` entries, from every journal,
+  and it starts the tray app only if the first install found it running.
 - **The tray app is never started from the elevated session,** which would give it, and the
   Ollama it starts, more rights than before. If it was running, the script starts it once
   through a one-shot task for the recorded user, with limited rights, that runs only while
@@ -250,7 +272,8 @@ kept.
   the gateway first. `-Rollback` says so and requires `-NotInGateway` for that case.
 - **The installer never changes a user or machine environment variable,** so the old Ollama
   reads the same settings it did before.
-- **A rollback step that fails** doesn't stop the others. Each entry is marked undone or
+- **A rollback step that fails** doesn't stop the others, except that the firewall and the
+  tray app wait for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
 - **If the recorded user has no session,** the tray start stays pending: the script names the
@@ -366,12 +389,12 @@ rows for the gate, and `docs/CI-CD.md`.
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
-| WI3 | a failure at each phase 2 step restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated |
+| WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar stopped or restricted, and not starting at boot |
 | WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2 |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass refuses before the cut-over |
-| WI8 | a failed upgrade changes no live file before the services stop, and restores each replaced file's earlier content; `-Rollback` undoes one journal and `-Rollback -All` every one |
+| WI8 | a failed upgrade changes no live file before the services stop, and restores each replaced file's earlier content; with a tray entry that the vendor installer added again, the failed upgrade leaves no auto-start entry and no tray app, and the autostart item passes; disabled rules stay disabled and the sidecar starts only behind the firewall item; `-Rollback` undoes one journal, and `-Rollback -All` every one, `kept` entries included |
 | WI9 | `requirements.txt` matches `uv.lock` |
 | WI10 | a Group Policy that blocks scripts, or a task probe with no marker, stops the install before phase 2; the probe runs from `staged`, not the checkout |
 | WI11 | an interruption before and after each of step 12's writes leaves nothing starting at boot, or a checked install that a re-run finishes; an upgrade is manual-start until its commit; maintenance refuses an unfinished journal |
@@ -426,7 +449,16 @@ for `"$env:ProgramFiles\seriatim\scripts`.
    the connection, and prints how long Ollama took to stop (SPEC REQ-10 asks S5 to measure
    this, to check `SERIATIM_NODE_DRAIN_S`).
 
+**Evidence of a request** (steps 3 and 4, the `offline` and `online` calls, and the busy
+`429`) is exactly these fields, written out by hand or by a script that picks them: the UTC
+time, the method and path, the HTTP status, the latency, the response's `X-Request-Id`, and
+from the sidecar's log line with that `request_id` only its `request_id`, `status` and
+`outcome`. **Never post** a captured request or response, a header dump, a whole log line or a
+verbose client trace: they can carry the bearer key.
+
 **Paste on #41:** the output of steps 1, 2, 5, 7, 8 and 9; step 3's `capacity` object; the
-request and response pairs of steps 3 and 4; step 6's two results; the latency of a busy `429` (SPEC REQ-3); any address the exposure check's log
+evidence of each request above; step 6's two results; any address the exposure check's log
 says it couldn't probe (TD-slice-4a Q5), by interface kind only; and #195's metrics checks.
-Remove host names and addresses first.
+The issue is public, so first read what you are about to paste and remove every
+`Authorization` header, key, key hash and key id, host name, address, user name, user SID and
+path under a user profile.
