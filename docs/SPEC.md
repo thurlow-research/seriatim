@@ -1107,7 +1107,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - on POSIX, mode 0700 for the directory and 0600 for the file. On Windows the
       directory's ACL (REQ-57) protects it, because a file mode means nothing there.
     - **`seriatim-node init-state`** is a first-install step. It creates the directory and an
-      online state with a new epoch.
+      online state with a new epoch. It runs as the service account, except on Windows: there
+      the elevated installer runs it with the service's config, because no session can enter a
+      virtual account, and the file inherits the directory's ACL (TD-slice-5 §4).
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Refused installation:** on POSIX it checks what it cannot repair itself before it
@@ -1185,7 +1187,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       lookup before the rename finds it gone. A start
       with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
-      `init-state` as the service account (REQ-57, REQ-58). In test mode
+      `init-state` (REQ-57, REQ-58; who runs it is above). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
       a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
       install step or a container volume makes it with the default umask. On POSIX, a path
@@ -2478,7 +2480,8 @@ Every script reads its configuration from a config file beside it, holds no host
 repository, is idempotent, logs with timestamps, and exits non-zero on any failure.
 
 - **REQ-53. Local-only check** (`deploy/<os>/check-local-only`). It checks all of these:
-  - port 11435 listens on loopback only;
+  - Ollama's port (the one `SERIATIM_NODE_OLLAMA_URL` names, 11435 by default) listens on
+    loopback only;
   - port 11434 belongs to the sidecar process, and exactly one sidecar process is running;
   - Ollama's own auto-start (the tray app or login item) is disabled;
   - the Ollama service environment sets `OLLAMA_HOST` and `OLLAMA_NUM_PARALLEL=1`;
@@ -2491,7 +2494,11 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
-  - the firewall has no rule for 11435;
+  - the firewall has no rule that admits Ollama's port;
+  - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
+    interface that routes to the gateway is on the profile that rule applies to; every
+    firewall profile is on, blocks inbound by default and excludes no non-loopback interface
+    (TD-slice-5 §6);
   - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
     directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
     build this check.
@@ -2566,7 +2573,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
 - **REQ-57.** `deploy/windows/install.ps1` does the following:
   - creates the state directory `%ProgramData%\seriatim\state`, with an ACL for the
     sidecar's service account and Administrators only, and runs `seriatim-node init-state`
-    (REQ-19a);
+    (REQ-19a). It creates the lock directory `%ProgramData%\seriatim\run` the same way
+    (REQ-12b), under a root that only administrators can write;
   - if `windows_exporter` is installed with its textfile collector, reads its directory from
     the service's `--collector.textfile.directories`, sets
     `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants the sidecar's service account modify
@@ -2575,13 +2583,26 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - puts the config in `%ProgramData%\seriatim\`, with an ACL for the service account and
     Administrators;
   - registers two services with WinSW: `seriatim-ollama` (`ollama serve`, with `OLLAMA_HOST`,
-    `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_MODELS`) and `seriatim-node`, which depends on it;
+    `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MODELS`, and `OLLAMA_MAX_LOADED_MODELS`,
+    `OLLAMA_KEEP_ALIVE` and `OLLAMA_MAX_QUEUE` set explicitly) and `seriatim-node`, which
+    depends on it. Both run as their own virtual service accounts, and run a copy of Ollama
+    that only administrators can change;
   - disables the Ollama tray app's auto-start;
-  - adds a firewall rule for inbound TCP 11434 on the Private profile;
-  - runs the local-only check.
+  - adds a firewall rule for inbound TCP 11434 on the Private profile, from the gateway's
+    address only (#195), and disables other inbound allow rules that reach 11434 or Ollama's
+    port. It never starts the sidecar before that restriction holds, and going back disables
+    and stops the sidecar before widening it. It refuses when a firewall profile excludes a
+    non-loopback interface;
+  - runs only from a checkout under `%ProgramFiles%` that administrators alone can write, and
+    stages the scripts SYSTEM runs from the verified commit (TD-slice-5 §2, §4);
+  - runs the local-only check;
+  - on any failure after it starts changing what serves, undoes its changes, so the node
+    serves as it did before; `-Rollback` does the same later (TD-slice-5 §5). Going back to
+    an earlier version of an installed node keeps the tray app and the other rules disabled.
 
-  The weekly task runs from Task Scheduler. To upgrade Seriatim: stop `seriatim-node`,
-  install the new tagged release, start the service, then run the local-only check.
+  The weekly task runs from Task Scheduler. To upgrade Seriatim, Ollama's copy or both, run
+  `install.ps1` again: it stages beside the running version, switches the services, runs the
+  local-only check and goes back on a failure (TD-slice-5 §4). There is no manual procedure.
 
 ### 7.4 macOS (Apple Silicon node)
 
