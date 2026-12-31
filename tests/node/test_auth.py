@@ -1100,7 +1100,10 @@ def test_keygen_refuses_bad_arguments(keygen_only, capsys, argv, error) -> None:
 @pytest.mark.td("A5")
 @pytest.mark.parametrize("argv", [["nope"], ["serve"], ["--id", "a"], ["", "keygen"]])
 def test_main_refuses_any_other_command(keygen_only, capsys, argv) -> None:
-    usage = "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state]\n"
+    usage = (
+        "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state"
+        " | pull --url <sidecar> --model <name> | show-config]\n"
+    )
     assert app.USAGE + "\n" == usage
     assert capsys.readouterr() == ("", "")
     assert app.main(argv) == 2
