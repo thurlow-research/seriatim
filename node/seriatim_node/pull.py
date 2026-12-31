@@ -175,6 +175,7 @@ def _object(raw: bytes, failure: str) -> dict[str, Any]:
 
 async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None:
     body = bytearray()
+    deadline = time.monotonic() + stall_s  # for the whole step: decoding and matching too
     with anyio.fail_after(stall_s):
         async with client.stream("GET", "/api/tags") as response:
             if response.status_code != 200:
@@ -191,6 +192,8 @@ async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None
         if isinstance(entry, dict):
             name = entry.get("name")
             if isinstance(name, str) and normalise_name(name) == wanted:
+                if time.monotonic() >= deadline:  # buffered answers never wait
+                    raise TimeoutError
                 return
     raise _Failed("the model is not listed")
 
@@ -220,16 +223,16 @@ class _Output:
         except queue.Full:
             pass
 
-    def finish(self, line: str) -> bool:
-        """Writes the last line. False if the output didn't all get there."""
-        end = time.monotonic() + OUTPUT_GRACE_S
+    def finish(self, line: str, deadline: float = math.inf) -> bool:
+        """Writes the last line. False if the output didn't all get there before `deadline`."""
+        end = min(time.monotonic() + OUTPUT_GRACE_S, deadline)
         try:
-            self._lines.put(line, timeout=OUTPUT_GRACE_S)
+            self._lines.put(line, timeout=max(0.0, end - time.monotonic()))
             self._lines.put(None, timeout=max(0.0, end - time.monotonic()))
         except queue.Full:
             return False
         self._thread.join(max(0.0, end - time.monotonic()))
-        return not (self._thread.is_alive() or self._failed)
+        return not (self._thread.is_alive() or self._failed) and time.monotonic() < deadline
 
     def _run(self) -> None:
         while (line := self._lines.get()) is not None:
@@ -304,11 +307,13 @@ def pull_command(
             transport=transport,
         )
 
+    deadline = time.monotonic() + args.total_timeout
     result = anyio.run(run)
     line = (
         f"pulled {args.model}"
         if result.ok
         else f"failed {args.model}: {result.step}: {result.reason}"
     )
-    written = output.finish(line.replace(key, "***"))
+    # A success counts only if delivered within the total timeout; a failure gets the full grace.
+    written = output.finish(line.replace(key, "***"), deadline if result.ok else math.inf)
     return 0 if result.ok and written else 1

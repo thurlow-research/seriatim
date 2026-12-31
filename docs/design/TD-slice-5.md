@@ -362,7 +362,7 @@ line is `pulled <model>`, or `failed <model>: <step>: <reason>`, where the step 
 restart it), and the listing as a whole gets one stall timeout. A run that ends after the total
 timeout fails, whether or not anything had to wait. The command writes its output from a thread
 of its own: a reader that falls behind loses progress records, and output that can't be written
-exits 1. A record over 64 KiB, or with `NaN` or `Infinity` in it, fails the pull. A listed name matches as
+exits 1. So does a success whose result line isn't written within the total timeout. A record over 64 KiB, or with `NaN` or `Infinity` in it, fails the pull. A listed name matches as
 `num_ctx` matches names (TD-slice-3): case, the default registry and a missing `:latest` don't
 matter. Proxy settings from the environment are ignored and redirects aren't followed, so the
 key goes to `--url` only. `show-config` leaves the `keys` table out whole and exits 2 for an

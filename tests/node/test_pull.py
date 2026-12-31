@@ -200,6 +200,29 @@ def test_a_reader_that_stops_reading_does_not_hold_up_the_timeout(
     assert time.monotonic() - start < 10
 
 
+@pytest.mark.td("PV4")
+def test_a_listing_matched_after_the_stall_timeout_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(name: str) -> str:
+        time.sleep(0.15)
+        return name
+
+    monkeypatch.setattr(pull, "normalise_name", slow)
+    result = pulled(sidecar(tags={"models": [{"name": "llama3"}]}), stall_timeout_s=0.2)
+    assert result == pull.PullResult(False, "verify", "stall timeout")
+
+
+@pytest.mark.td("PV4")
+def test_a_reader_that_resumes_after_the_total_timeout_gets_no_success() -> None:
+    class Late(io.StringIO):
+        def write(self, text: str) -> int:
+            if text.startswith("pulled"):
+                time.sleep(0.6)
+            return super().write(text)
+
+    argv = [*ARGS, "--total-timeout", "0.3"]
+    assert pull.pull_command(argv, Late(), {pull.KEY_VAR: KEY}, sidecar()) == 1
+
+
 @pytest.mark.td("PV6")
 def test_output_that_cannot_be_written_is_not_a_success() -> None:
     out = io.StringIO()
