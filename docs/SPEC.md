@@ -2478,7 +2478,8 @@ Every script reads its configuration from a config file beside it, holds no host
 repository, is idempotent, logs with timestamps, and exits non-zero on any failure.
 
 - **REQ-53. Local-only check** (`deploy/<os>/check-local-only`). It checks all of these:
-  - port 11435 listens on loopback only;
+  - Ollama's port (the one `SERIATIM_NODE_OLLAMA_URL` names, 11435 by default) listens on
+    loopback only;
   - port 11434 belongs to the sidecar process, and exactly one sidecar process is running;
   - Ollama's own auto-start (the tray app or login item) is disabled;
   - the Ollama service environment sets `OLLAMA_HOST` and `OLLAMA_NUM_PARALLEL=1`;
@@ -2491,7 +2492,7 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
-  - the firewall has no rule for 11435;
+  - the firewall has no rule that admits Ollama's port;
   - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
     directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
     build this check.
@@ -2575,10 +2576,17 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - puts the config in `%ProgramData%\seriatim\`, with an ACL for the service account and
     Administrators;
   - registers two services with WinSW: `seriatim-ollama` (`ollama serve`, with `OLLAMA_HOST`,
-    `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_MODELS`) and `seriatim-node`, which depends on it;
+    `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MODELS`, and `OLLAMA_MAX_LOADED_MODELS`,
+    `OLLAMA_KEEP_ALIVE` and `OLLAMA_MAX_QUEUE` set explicitly) and `seriatim-node`, which
+    depends on it. Both run as their own virtual service accounts, and run a copy of Ollama
+    that only administrators can change;
   - disables the Ollama tray app's auto-start;
-  - adds a firewall rule for inbound TCP 11434 on the Private profile;
-  - runs the local-only check.
+  - adds a firewall rule for inbound TCP 11434 on the Private profile, from the gateway's
+    address only (#195), and disables other inbound allow rules that reach 11434 or Ollama's
+    port;
+  - runs the local-only check;
+  - on any failure after it starts changing what serves, undoes its changes, so the node
+    serves as it did before; `-Rollback` does the same later (TD-slice-5 §5).
 
   The weekly task runs from Task Scheduler. To upgrade Seriatim: stop `seriatim-node`,
   install the new tagged release, start the service, then run the local-only check.
