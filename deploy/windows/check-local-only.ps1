@@ -113,6 +113,12 @@ function Test-Bind {
     if (@($listeners | Where-Object { -not (Test-Loopback $_.LocalAddress) }).Count -gt 0) {
         return "Ollama's port listens on <other>, not only on loopback"
     }
+    # The sidecar connects to one address: another loopback address doesn't serve it.
+    $target = [System.Net.IPAddress]::Parse(([Uri](Get-Settings).ollama_url).DnsSafeHost)
+    $served = @($listeners | Where-Object {
+            $target.Equals([System.Net.IPAddress]::Parse($_.LocalAddress))
+        })
+    if ($served.Count -eq 0) { "Ollama does not listen on the address the sidecar connects to" }
 }
 
 function Test-Owner {
@@ -131,9 +137,37 @@ function Test-Owner {
     }
 }
 
+function Get-ArgumentText([string]$CommandLine) {
+    return ($CommandLine -replace '^\s*("[^"]*"|\S+)\s*', '').Trim()
+}
+
+# Whether one process only launched the other: the console script starts the venv's python.exe,
+# and on Windows that one starts the base python.exe with the same arguments.
+function Test-Launch($Parent, $Child) {
+    # An older child is not one: Windows reuses process ids.
+    if ($Parent.CreationDate -gt $Child.CreationDate) { return $false }
+    if (-not ($Parent.ExecutablePath -and $Child.ExecutablePath)) { return $false }
+    $folder = Split-Path -Parent $Parent.ExecutablePath
+    $name = Split-Path -Leaf $Parent.ExecutablePath
+    if ($name -eq 'seriatim-node.exe') {
+        return (Split-Path -Parent $Child.ExecutablePath) -eq $folder -and
+            (Split-Path -Leaf $Child.ExecutablePath) -match '^pythonw?\.exe$'
+    }
+    if ($name -notmatch '^pythonw?\.exe$' -or (Split-Path -Leaf $folder) -ne 'Scripts') { return $false }
+    $venv = Split-Path -Parent $folder
+    if (-not (Test-Path -LiteralPath (Join-Path $venv 'pyvenv.cfg'))) { return $false }
+    return $Child.ExecutablePath -eq (Join-Path (Get-BaseDirectory $venv) $name) -and
+        (Get-ArgumentText $Parent.CommandLine) -ceq (Get-ArgumentText $Child.CommandLine)
+}
+
+function Get-BaseDirectory([string]$Venv) {
+    $line = @(Get-Content -LiteralPath (Join-Path $Venv 'pyvenv.cfg') -Encoding UTF8 |
+            Where-Object { $_ -match '^\s*home\s*=' })
+    return ($line[0] -split '=', 2)[1].Trim()
+}
+
 # A serving sidecar's command line ends at the module or the console script: every other use
-# of them takes an argument. The venv's python.exe starts a second process on Windows, so a
-# chain of parent and child is one sidecar.
+# of them takes an argument. A launcher and what it launched are one sidecar.
 function Test-Single {
     $serving = @{}
     foreach ($process in @(Get-Processes)) {
@@ -143,11 +177,15 @@ function Test-Single {
             $serving[$process.ProcessId] = $process
         }
     }
-    $roots = @($serving.Values | Where-Object { -not $serving.ContainsKey($_.ParentProcessId) })
-    $forks = @($serving.Values | Where-Object { $serving.ContainsKey($_.ParentProcessId) } |
-            Group-Object ParentProcessId | Where-Object { $_.Count -gt 1 })
     if ($serving.Count -eq 0) { return 'no sidecar runs' }
-    if ($roots.Count -ne 1 -or $forks.Count -gt 0) { return 'more than one sidecar runs' }
+    $launched = @($serving.Values | Where-Object {
+            $serving.ContainsKey($_.ParentProcessId) -and
+            (Test-Launch $serving[$_.ParentProcessId] $_)
+        })
+    $forks = @($launched | Group-Object ParentProcessId | Where-Object { $_.Count -gt 1 })
+    if ($serving.Count - $launched.Count -ne 1 -or $forks.Count -gt 0) {
+        return 'more than one sidecar runs'
+    }
 }
 
 function Test-Autostart {
@@ -172,10 +210,31 @@ function Test-Environment {
     if ($service.Count -ne 1 -or $service[0].ProcessId -eq 0) {
         return 'the Ollama service is not running'
     }
-    $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $service[0].ProcessId })
-    $xml = Get-Item -LiteralPath (Join-Path $Root "winsw\$OllamaService.xml")
-    if ($process[0].CreationDate.ToUniversalTime() -lt $xml.LastWriteTimeUtc) {
-        'the Ollama service started before its XML last changed'
+    Test-Loaded $OllamaService @()
+}
+
+# Whether a running service started after everything it reads at start last changed. A service
+# gets the machine's variables as they were when Windows started.
+function Test-Loaded([string]$Service, [string[]]$Files) {
+    $found = @(Get-SeriatimService -Name $Service)
+    if ($found.Count -ne 1 -or $found[0].ProcessId -eq 0) { return "the $Service service is not running" }
+    $process = @(Get-Processes | Where-Object { $_.ProcessId -eq $found[0].ProcessId })
+    $started = $process[0].CreationDate.ToUniversalTime()
+    foreach ($file in @(Join-Path $Root "winsw\$Service.xml") + $Files) {
+        if ($started -lt (Get-Item -LiteralPath $file).LastWriteTimeUtc) {
+            "the $Service service started before a settings file last changed"
+            break
+        }
+    }
+}
+
+function Test-Current {
+    $node = Get-ServiceEnvironment $NodeService
+    $files = @()
+    if ($node.ContainsKey('SERIATIM_NODE_CONFIG')) { $files += $node['SERIATIM_NODE_CONFIG'] }
+    Test-Loaded $NodeService $files
+    if ((Get-SeriatimEnvironmentTime) -ge (Get-SeriatimBootTime)) {
+        'a machine variable changed since Windows started, so restart Windows'
     }
 }
 
@@ -191,6 +250,8 @@ function ConvertTo-Setting([string]$Name, $Value) {
 }
 
 function Test-Copies {
+    Test-Current
+    Test-Loaded $OllamaService @()
     $environment = Get-ServiceEnvironment $OllamaService
     $settings = Get-Settings
     $pairs = [ordered]@{
@@ -250,9 +311,15 @@ function Test-Reach($Rule, [int]$Port, [string[]]$Programs, [string]$Service) {
     return $false
 }
 
+# A single address: the host-length suffix of its own family is the only one allowed.
 function ConvertTo-Address([string]$Text) {
-    $bare = $Text -replace '/(32|128|255\.255\.255\.255)$', ''
-    return [System.Net.IPAddress]::Parse($bare).ToString()
+    $bare, $suffix = $Text -split '/', 2
+    $address = [System.Net.IPAddress]::Parse($bare)
+    if ($null -ne $suffix) {
+        $hosts = if ($address.AddressFamily -eq 'InterNetwork') { '32', '255.255.255.255' } else { '128' }
+        if (@($hosts) -notcontains $suffix) { throw 'not a single address' }
+    }
+    return $address.ToString()
 }
 
 # The installer's rule, with every filter as §4 step 10 writes it.
@@ -263,6 +330,8 @@ function Test-GatewayRule($Rule, [string[]]$Gateways) {
         return $false
     }
     if ($Rule.Package -or (@($Rule.RemotePort) -join ',') -ne 'Any') { return $false }
+    # A dynamic keyword adds sources that the address filter doesn't show.
+    if (@($Rule.RemoteKeyword).Count -gt 0) { return $false }
     if ((@($Rule.LocalAddress) -join ',') -ne 'Any') { return $false }
     try {
         $remote = @($Rule.RemoteAddress | ForEach-Object { ConvertTo-Address $_ } | Sort-Object -Unique)
@@ -273,7 +342,11 @@ function Test-GatewayRule($Rule, [string[]]$Gateways) {
 }
 
 function Test-Firewall {
-    $gateways = @((Get-DeployConfig).gateway_addresses |
+    $configured = @((Get-DeployConfig).gateway_addresses)
+    if (@($configured | Where-Object { ([string]$_).Contains('/') }).Count -gt 0) {
+        return 'a gateway in the deploy config is not a single address'
+    }
+    $gateways = @($configured |
             ForEach-Object { ConvertTo-Address $_ } | Sort-Object -Unique)
     if ($gateways.Count -eq 0) { return 'the deploy config names no gateway' }
 
@@ -306,9 +379,7 @@ function Test-Firewall {
     $python = Get-NodePython
     $programs = @($python)
     $venv = Split-Path -Parent (Split-Path -Parent $python)
-    $base = @(Get-Content -LiteralPath (Join-Path $venv 'pyvenv.cfg') -Encoding UTF8 |
-            Where-Object { $_ -match '^\s*home\s*=' })
-    $programs += Join-Path ($base[0] -split '=', 2)[1].Trim() 'python.exe'
+    $programs += Join-Path (Get-BaseDirectory $venv) 'python.exe'
 
     $rules = @(Get-SeriatimFirewallRule)
     $ollamaPort = Get-OllamaPort
@@ -333,6 +404,16 @@ function Test-Metrics {
     if (-not $directory) { return $NotApplicable }
     $service = @(Get-SeriatimService -Name 'windows_exporter')
     if ($service.Count -ne 1) { return 'the exporter is not installed' }
+    if ($service[0].ProcessId -eq 0) { return 'the exporter is not running' }
+    # The textfile collector is not one of the exporter's defaults, so it has to be named.
+    $enabled = '(?:"--collectors\.enabled=(?<v>[^"]*)"|' +
+    '--collectors\.enabled(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
+    $named = [regex]::Matches($service[0].PathName, $enabled)
+    if ($named.Count -eq 0 -or
+        @($named[$named.Count - 1].Groups['v'].Value -split ',' |
+                ForEach-Object { $_.Trim() }) -notcontains 'textfile') {
+        return "the exporter's command line does not enable the textfile collector"
+    }
     $pattern = '(?:"--collector\.textfile\.director(?:y|ies)=(?<v>[^"]*)"|' +
     '--collector\.textfile\.director(?:y|ies)(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
     $found = [regex]::Matches($service[0].PathName, $pattern)
@@ -351,7 +432,20 @@ function Test-Exposure {
     if (@(Test-Owner).Count -gt 0) {
         return "$SidecarPort is not confirmed as the sidecar's, so it was not asked"
     }
-    $status = Get-SeriatimStatus -Url "http://127.0.0.1:$SidecarPort/seriatim/status" -Key $key
+    # The listener can change between that test and the request, so the far end of the
+    # request's own connection is tested before the key is written to it.
+    $confirm = {
+        param([int]$ClientPort)
+        $cache.Remove('processes')
+        $service = @(Get-SeriatimService -Name $NodeService)
+        if ($service.Count -ne 1 -or $service[0].ProcessId -eq 0) { return $false }
+        $peers = @(Get-SeriatimPeer -Port $SidecarPort -ClientPort $ClientPort)
+        $tree = Get-ProcessTree $service[0].ProcessId
+        return $peers.Count -gt 0 -and
+            @($peers | Where-Object { -not $tree.ContainsKey($_) }).Count -eq 0
+    }
+    $status = Get-SeriatimStatus -Port $SidecarPort -Key $key -ConfirmPeer $confirm
+    if ($null -eq $status) { return "the connection to $SidecarPort is not the sidecar's" }
     if ([string]$status.ollama.exposure -cne 'local_only') {
         'the sidecar does not report local_only'
     }

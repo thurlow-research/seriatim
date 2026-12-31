@@ -313,16 +313,16 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 
 | item | passes when |
 |---|---|
-| bind | Ollama's port has a listener, and every one is on a loopback address |
+| bind | Ollama's port has a listener, every one is on a loopback address, and one is on the address in the sidecar's `ollama_url` |
 | owner | every listener on 11434 belongs to the `seriatim-node` service's process tree, and one is not on loopback |
 | single | exactly one sidecar runs. The venv's `python.exe` starts a second process on Windows, so a parent and its child count as one |
 | autostart | no profile has a tray auto-start entry, and no `ollama app.exe` runs |
 | environment | the service sets `OLLAMA_HOST` (loopback) and `OLLAMA_NUM_PARALLEL=1`, and started after its XML last changed |
-| copies | each of the five settings in §3 is unset on both sides or equal |
+| copies | each of the five settings in §3 is unset on both sides or equal, and what was compared is what the running services loaded |
 | order | numeric `CUDA_VISIBLE_DEVICES` comes with `CUDA_DEVICE_ORDER=PCI_BUS_ID` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service |
 | firewall | every profile is on, blocks inbound by default and excludes no interface but loopback; the interface that routes to each gateway address is on Private; no allow rule reaches Ollama's port; the only one that reaches 11434 is the installer's, unaltered |
-| metrics | a set metrics directory is one the exporter reads; `N/A` when unset |
+| metrics | a set metrics directory is one a running exporter reads with its textfile collector enabled; `N/A` when unset |
 | exposure | `/seriatim/status` reports exposure `local_only` (#195) |
 
 - **Effective environment.** A service gets the machine's variables as well as its XML's. The
@@ -357,10 +357,24 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 - **Decided:** a failed line names no rule, path or interface, only a count, because the output
   is meant to be pasted.
 - A serving sidecar is a `python.exe` or `seriatim-node.exe` whose command line ends at
-  `-m seriatim_node` or the console script.
+  `-m seriatim_node` or the console script. A parent and child count as one only when the
+  parent is no newer and only launched the child: the console script starting the venv's
+  Python, or the venv's Python starting the base one with the same arguments.
+- **Loaded settings.** Each service must have started after its XML, and the sidecar also
+  after its `SERIATIM_NODE_CONFIG` file, last changed. A service gets the machine's variables
+  as they were when Windows started, so **Decided:** any later write to them fails `copies`
+  until Windows restarts.
+- **Decided:** the exporter's command line must name `textfile` in `--collectors.enabled`,
+  which is not a default collector. A collector enabled only in a `--config.file` fails.
+- A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
+  resolved from the profile's own directory, or a redirected one that can't be read, fails
+  `autostart`.
+- A gateway address is a single address with no prefix. The installer's rule may write one
+  with its own family's host length, and has no dynamic keyword address.
 - The lines are followed by one timestamped summary line.
-- `exposure` asks the sidecar only when the `owner` item's test passes, so the admin key never
-  goes to another process. It reads `ollama.exposure` from the status document.
+- `exposure` asks the sidecar only when the `owner` item's test passes. It then opens the
+  connection, checks that the process at the far end is in the sidecar service's tree, and only
+  then writes the admin key to that connection. It reads `ollama.exposure` from the status document.
 - To read the `Run` key of a user who is logged off, the check loads that hive and unloads it,
   retrying for a few seconds. It changes no setting.
 

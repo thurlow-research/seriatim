@@ -86,6 +86,7 @@ function Get-SeriatimProcess {
         [pscustomobject]@{
             ProcessId = [int]$_.ProcessId; ParentProcessId = [int]$_.ParentProcessId
             Name = [string]$_.Name; CommandLine = $_.CommandLine; CreationDate = $_.CreationDate
+            ExecutablePath = $_.ExecutablePath
         }
     }
 }
@@ -123,19 +124,21 @@ function Dismount-SeriatimHive {
     throw 'a user hive could not be unloaded'
 }
 
-function Get-SeriatimRunEntry {
-    # The `Run` values of the machine and of every profile. A profile that is not logged on
-    # has its hive loaded for the read and unloaded again.
-    $run = 'Microsoft\Windows\CurrentVersion\Run'
-    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\$run"
-    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\$run"
+function Invoke-SeriatimUserHive {
+    # Call a reader once for every profile, with the profile and its registry root. A profile
+    # that is not logged on has its hive loaded for the call and unloaded again. The root is
+    # $null for a profile with no hive.
+    param([Parameter(Mandatory = $true)][scriptblock]$Reader)
     foreach ($user in @(Get-SeriatimUserProfile)) {
         if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($user.Sid)" -ErrorAction Stop) {
-            Read-SeriatimRunKey "Registry::HKEY_USERS\$($user.Sid)\Software\$run"
+            & $Reader $user "Registry::HKEY_USERS\$($user.Sid)"
             continue
         }
         $hive = Join-Path $user.LocalPath 'NTUSER.DAT'
-        if (-not (Test-Path -LiteralPath $hive -ErrorAction Stop)) { continue }
+        if (-not (Test-Path -LiteralPath $hive -ErrorAction Stop)) {
+            & $Reader $user $null
+            continue
+        }
         $mount = "seriatim-read-$($user.Sid)"
         # A mount left by an earlier run would stop the load.
         if (Test-Path -LiteralPath "Registry::HKEY_USERS\$mount" -ErrorAction Stop) {
@@ -144,21 +147,65 @@ function Get-SeriatimRunEntry {
         &"$env:SystemRoot\System32\reg.exe" load "HKU\$mount" $hive | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'a user hive could not be loaded' }
         try {
-            Read-SeriatimRunKey "Registry::HKEY_USERS\$mount\Software\$run"
+            & $Reader $user "Registry::HKEY_USERS\$mount"
         } finally {
             Dismount-SeriatimHive -Mount $mount
         }
     }
 }
 
-function Get-SeriatimStartupEntry {
-    # Every file in every profile's Startup folder and the all-users one; a shortcut's Data is
-    # what it starts.
-    $folders = @([Environment]::GetFolderPath('CommonStartup'))
-    foreach ($user in @(Get-SeriatimUserProfile)) {
-        $folders += Join-Path $user.LocalPath (
-            'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')
+function Get-SeriatimRunEntry {
+    # The `Run` values of the machine and of every profile.
+    $run = 'Microsoft\Windows\CurrentVersion\Run'
+    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\$run"
+    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\$run"
+    Invoke-SeriatimUserHive {
+        param($user, $root)
+        if ($root) { Read-SeriatimRunKey "$root\Software\Microsoft\Windows\CurrentVersion\Run" }
     }
+}
+
+function Read-SeriatimShellFolder {
+    # A user's `Startup` shell folder as stored, unexpanded; nothing when it isn't set.
+    param([Parameter(Mandatory = $true)][string]$Key)
+    if (-not (Test-Path -LiteralPath $Key -ErrorAction Stop)) { return }
+    $item = Get-Item -LiteralPath $Key -ErrorAction Stop
+    try {
+        return $item.GetValue(
+            'Startup', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $item.Close()
+    }
+}
+
+function Get-SeriatimStartupFolder {
+    # The folders whose files start at a logon: all users', and every profile's own, which can
+    # be redirected away from the default.
+    [Environment]::GetFolderPath('CommonStartup')
+    Invoke-SeriatimUserHive {
+        param($user, $root)
+        $default = Join-Path $user.LocalPath (
+            'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')
+        $value = $null
+        if ($root) {
+            $value = Read-SeriatimShellFolder (
+                "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        }
+        if (-not $value) { return $default }
+        # Only the profile's own directory is known here; this session's variables are not
+        # the user's.
+        $path = $value -replace '%USERPROFILE%', $user.LocalPath.Replace('$', '$$')
+        if ($path.Contains('%')) { throw 'a Startup folder could not be resolved' }
+        if ($path -ne $default -and -not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
+            throw 'a redirected Startup folder could not be read'
+        }
+        return $path
+    }
+}
+
+function Get-SeriatimStartupEntry {
+    # Every file in every Startup folder; a shortcut's Data is what it starts.
+    $folders = @(Get-SeriatimStartupFolder)
     $shell = New-Object -ComObject WScript.Shell
     foreach ($folder in $folders) {
         if (-not (Test-Path -LiteralPath $folder -ErrorAction Stop)) { continue }
@@ -170,6 +217,34 @@ function Get-SeriatimStartupEntry {
             }
             [pscustomobject]@{ Name = $file.Name; Data = $data }
         }
+    }
+}
+
+function Get-SeriatimBootTime {
+    return (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).
+        LastBootUpTime.ToUniversalTime()
+}
+
+function Get-SeriatimEnvironmentTime {
+    # When the machine's variables were last written. Only the registry API says.
+    if (-not ('Seriatim.Registry' -as [type])) {
+        Add-Type -Namespace Seriatim -Name Registry -MemberDefinition (
+            '[DllImport("advapi32.dll")] public static extern int RegQueryInfoKey(' +
+            'Microsoft.Win32.SafeHandles.SafeRegistryHandle key, IntPtr a, IntPtr b, IntPtr c, ' +
+            'IntPtr d, IntPtr e, IntPtr f, IntPtr g, IntPtr h, IntPtr i, IntPtr j, ' +
+            'out long lastWriteTime);')
+    }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+    try {
+        $time = [long]0
+        $none = [IntPtr]::Zero
+        $code = [Seriatim.Registry]::RegQueryInfoKey($key.Handle, $none, $none, $none, $none,
+            $none, $none, $none, $none, $none, $none, [ref]$time)
+        if ($code -ne 0) { throw 'the variables key could not be queried' }
+        return [DateTime]::FromFileTimeUtc($time)
+    } finally {
+        $key.Close()
     }
 }
 
@@ -243,6 +318,13 @@ function ConvertTo-SeriatimFilterTable {
     return $table
 }
 
+function Get-SeriatimRemoteKeyword {
+    # A rule's dynamic keyword sources. A Windows without them has no such property.
+    param([Parameter(Mandatory = $true)]$Rule)
+    $property = $Rule.PSObject.Properties['RemoteDynamicKeywordAddresses']
+    if ($property) { $property.Value | Where-Object { $_ } }
+}
+
 function Get-SeriatimFirewallRule {
     # Every enabled inbound allow rule in the active policy store (Group Policy's included),
     # with its filters joined on.
@@ -262,28 +344,55 @@ function Get-SeriatimFirewallRule {
             Service = [string]$service[$id].Service
             LocalAddress = @($address[$id].LocalAddress)
             RemoteAddress = @($address[$id].RemoteAddress)
+            RemoteKeyword = @(Get-SeriatimRemoteKeyword $_)
+        }
+    }
+}
+
+function Get-SeriatimPeer {
+    # The process at the far end of a loopback connection that this process opened.
+    param(
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][int]$ClientPort
+    )
+    $loopback = '^(::ffff:)?127\.0\.0\.1$'
+    foreach ($item in @(Get-NetTCPConnection -State Established -ErrorAction Stop)) {
+        if ($item.LocalPort -eq $Port -and $item.RemotePort -eq $ClientPort -and
+            $item.LocalAddress -match $loopback -and $item.RemoteAddress -match $loopback) {
+            [int]$item.OwningProcess
         }
     }
 }
 
 function Get-SeriatimStatus {
-    # GET the sidecar's status with a key, through no proxy and following no redirect.
+    # GET the sidecar's status with a key over one loopback connection. The key is written only
+    # once -ConfirmPeer, given the connection's local port, accepts the far end; otherwise
+    # nothing is sent and nothing is returned. No proxy is used and no redirect followed.
     param(
-        [Parameter(Mandatory = $true)][string]$Url,
-        [Parameter(Mandatory = $true)][string]$Key
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][scriptblock]$ConfirmPeer
     )
-    $request = [System.Net.HttpWebRequest]::Create($Url)
-    $request.Proxy = $null
-    $request.AllowAutoRedirect = $false
-    $request.Timeout = 30000
-    $request.Headers.Add('Authorization', "Bearer $Key")
-    $response = $request.GetResponse()
+    if ($Key -cnotmatch '^[\x21-\x7E]+$') { throw 'the key is not printable ASCII' }
+    $client = New-Object System.Net.Sockets.TcpClient
     try {
-        $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
-        return ConvertFrom-Json -InputObject $reader.ReadToEnd()
+        $client.SendTimeout = 30000
+        $client.ReceiveTimeout = 30000
+        $client.Connect([System.Net.IPAddress]::Loopback, $Port)
+        if (-not (& $ConfirmPeer $client.Client.LocalEndPoint.Port)) { return }
+        # HTTP/1.0, so the body ends where the connection does and is never chunked.
+        $bytes = [Text.Encoding]::ASCII.GetBytes(
+            "GET /seriatim/status HTTP/1.0`r`nHost: 127.0.0.1:$Port`r`n" +
+            "Authorization: Bearer $Key`r`nConnection: close`r`n`r`n")
+        $stream = $client.GetStream()
+        $stream.Write($bytes, 0, $bytes.Length)
+        $text = (New-Object System.IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd()
     } finally {
-        $response.Close()
+        $client.Close()
     }
+    $head, $body = $text -split "`r`n`r`n", 2
+    if ($head -notmatch '^HTTP/1\.[01] 200 ') { throw 'the status request was refused' }
+    return ConvertFrom-Json -InputObject $body
 }
 
 Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
@@ -291,4 +400,5 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
-    Get-SeriatimFirewallRule, Get-SeriatimStatus
+    Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus, Get-SeriatimBootTime,
+    Get-SeriatimEnvironmentTime

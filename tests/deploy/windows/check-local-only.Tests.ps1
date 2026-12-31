@@ -17,6 +17,7 @@ BeforeAll {
         Set-Content -LiteralPath $config -Encoding UTF8 -Value (
             '{"admin_key": "not-a-real-key", "gateway_addresses": ["192.0.2.10"]}')
         $started = (Get-Date).AddMinutes(5)
+        $script:Scripts = Join-Path $venv 'Scripts'
 
         $script:Fake = @{
             Root         = $root
@@ -44,8 +45,9 @@ BeforeAll {
             }
             Processes    = @(
                 New-Process 10 1 'seriatim-node-winsw.exe' 'winsw' $started
-                New-Process 11 10 'python.exe' """$python"" -m seriatim_node" $started
-                New-Process 12 11 'python.exe' '"C:\Python312\python.exe" -m seriatim_node' $started
+                New-Process 11 10 'python.exe' """$python"" -m seriatim_node" $started $python
+                New-Process 12 11 'python.exe' '"C:\Python312\python.exe" -m seriatim_node' $started `
+                    'C:\Python312\python.exe'
                 New-Process 20 1 'ollama-winsw.exe' 'winsw' $started
             )
             Run          = @()
@@ -62,15 +64,19 @@ BeforeAll {
                     RemoteAddress = @('192.0.2.10')
                 })
             Exposure     = 'local_only'
+            Peer         = 12
+            Asked        = 0
+            EnvironmentTime = (Get-Date).ToUniversalTime().AddDays(-2)
+            BootTime     = (Get-Date).ToUniversalTime().AddDays(-1)
         }
         Write-Xml 'seriatim-ollama' 'C:\ollama\ollama.exe' $script:Fake.OllamaXml
         Write-Xml 'seriatim-node' $python @{}
     }
 
-    function New-Process($Id, $Parent, $Name, $CommandLine, $Created) {
+    function New-Process($Id, $Parent, $Name, $CommandLine, $Created, $Path = $null) {
         [pscustomobject]@{
             ProcessId = $Id; ParentProcessId = $Parent; Name = $Name
-            CommandLine = $CommandLine; CreationDate = $Created
+            CommandLine = $CommandLine; CreationDate = $Created; ExecutablePath = $Path
         }
     }
 
@@ -79,6 +85,7 @@ BeforeAll {
             Name = 'other'; Source = 'Local'; Profile = 'Any'; Protocol = 'TCP'
             LocalPort = @('Any'); RemotePort = @('Any'); Program = 'Any'; Package = ''
             Service = 'Any'; LocalAddress = @('Any'); RemoteAddress = @('Any')
+            RemoteKeyword = @()
         }
         foreach ($name in $Changes.Keys) { $rule[$name] = $Changes[$name] }
         [pscustomobject]$rule
@@ -129,8 +136,13 @@ Describe 'check-local-only' {
         Mock Get-SeriatimFirewallRule { $Fake.Rules }
         # The status document nests exposure under `ollama` (status.py).
         Mock Get-SeriatimStatus {
+            if (-not (& $ConfirmPeer 50000)) { return }
+            $Fake.Asked++
             [pscustomobject]@{ ollama = [pscustomobject]@{ exposure = $Fake.Exposure } }
         }
+        Mock Get-SeriatimPeer { $Fake.Peer }
+        Mock Get-SeriatimEnvironmentTime { $Fake.EnvironmentTime }
+        Mock Get-SeriatimBootTime { $Fake.BootTime }
         New-GoodNode
     }
 
@@ -155,6 +167,12 @@ Describe 'check-local-only' {
         $script:ExitCode | Should -Be 1
     }
 
+    It '[WC2] fails bind for a listener on the other loopback address' {
+        $script:Fake.Listeners[11435] = @(
+            [pscustomobject]@{ LocalAddress = '::1'; ProcessId = 20 })
+        (Invoke-Check)['bind'] | Should -Be 'FAIL'
+    }
+
     It '[WC3] passes the parent and child of the venv' {
         $result = Invoke-Check
         $result['owner'] | Should -Be 'PASS'
@@ -172,6 +190,28 @@ Describe 'check-local-only' {
 
     It '[WC3] fails single for a second sidecar' {
         $script:Fake.Processes += New-Process 30 1 'python.exe' 'python.exe -m seriatim_node' (Get-Date)
+        (Invoke-Check)['single'] | Should -Be 'FAIL'
+    }
+
+    It '[WC3] passes the console script, the venv python and the base python' {
+        $created = $script:Fake.Processes[1].CreationDate
+        $exe = Join-Path $script:Scripts 'seriatim-node.exe'
+        $script:Fake.Processes[1].ParentProcessId = 9
+        $script:Fake.Processes += New-Process 9 1 'seriatim-node.exe' """$exe""" $created $exe
+        (Invoke-Check)['single'] | Should -Be 'PASS'
+    }
+
+    It '[WC3] fails single for <Name>' -ForEach @(
+        @{ Name = 'a child older than its recorded parent'; Property = 'CreationDate' }
+        @{ Name = 'a child that is not the base python'; Property = 'ExecutablePath' }
+        @{ Name = 'a child with other arguments'; Property = 'CommandLine' }
+    ) {
+        $child = $script:Fake.Processes[2]
+        $child.$Property = switch ($Property) {
+            'CreationDate' { (Get-Date).AddHours(-1) }
+            'ExecutablePath' { 'C:\Other\python.exe' }
+            'CommandLine' { '"C:\Python312\python.exe" -I -m seriatim_node' }
+        }
         (Invoke-Check)['single'] | Should -Be 'FAIL'
     }
 
@@ -221,6 +261,25 @@ Describe 'check-local-only' {
         (Invoke-Check)['environment'] | Should -Be 'FAIL'
     }
 
+    It '[WC6] fails copies for a <Name> changed after the sidecar started' -ForEach @(
+        @{ Name = 'node config' }
+        @{ Name = 'node XML' }
+    ) {
+        $file = Join-Path $script:Fake.Root 'winsw\seriatim-node.xml'
+        if ($Name -eq 'node config') {
+            $file = Join-Path $script:Fake.Root 'node.toml'
+            Set-Content -LiteralPath $file -Value '# node'
+            Write-Xml 'seriatim-node' $script:Fake.Python @{ SERIATIM_NODE_CONFIG = $file }
+        }
+        (Get-Item -LiteralPath $file).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(1)
+        (Invoke-Check)['copies'] | Should -Be 'FAIL'
+    }
+
+    It '[WC6] fails copies for a machine variable changed since Windows started' {
+        $script:Fake.EnvironmentTime = (Get-Date).ToUniversalTime()
+        (Invoke-Check)['copies'] | Should -Be 'FAIL'
+    }
+
     It '[WC6] passes equal copies' {
         Set-OllamaVariable 'OLLAMA_FLASH_ATTENTION' '1'
         Set-OllamaVariable 'CUDA_VISIBLE_DEVICES' '0'
@@ -259,9 +318,24 @@ Describe 'check-local-only' {
     ) {
         $script:Fake.Settings.metrics_textfile_dir = 'C:\metrics'
         $script:Fake.Services['windows_exporter'] = [pscustomobject]@{
-            ProcessId = 50; PathName = "exporter.exe --collector.textfile.directories=$Read"
+            ProcessId = 50
+            PathName = 'exporter.exe --collectors.enabled="[defaults],textfile" ' +
+                "--collector.textfile.directories=$Read"
         }
         (Invoke-Check)['metrics'] | Should -Be $Want
+    }
+
+    It '[WC7] fails metrics for <Name>' -ForEach @(
+        @{ Name = 'a stopped exporter'; Id = 0; Enabled = '--collectors.enabled textfile' }
+        @{ Name = 'textfile left out'; Id = 50; Enabled = '--collectors.enabled cpu,os' }
+        @{ Name = 'only the default collectors'; Id = 50; Enabled = '' }
+    ) {
+        $script:Fake.Settings.metrics_textfile_dir = 'C:\metrics'
+        $script:Fake.Services['windows_exporter'] = [pscustomobject]@{
+            ProcessId = $Id
+            PathName = "exporter.exe $Enabled --collector.textfile.directories=C:\metrics"
+        }
+        (Invoke-Check)['metrics'] | Should -Be 'FAIL'
     }
 
     It '[WC8] fails firewall for <Name>' -ForEach @(
@@ -309,8 +383,26 @@ Describe 'check-local-only' {
         @{ Property = 'LocalPort'; Value = @('11434', '80') }
         @{ Property = 'Program'; Value = 'C:\x\other.exe' }
         @{ Property = 'Name'; Value = 'renamed' }
+        @{ Property = 'RemoteKeyword'; Value = @('{00000000-0000-0000-0000-000000000001}') }
+        @{ Property = 'RemoteAddress'; Value = @('192.0.2.10/128') }
     ) {
         $script:Fake.Rules[0].$Property = $Value
+        (Invoke-Check)['firewall'] | Should -Be 'FAIL'
+    }
+
+    It '[WC8] fails firewall for an IPv6 subnet written with a /<Suffix> suffix' -ForEach @(
+        @{ Suffix = '32' }
+        @{ Suffix = '255.255.255.255' }
+    ) {
+        Set-Content -LiteralPath $script:Fake.Config -Encoding UTF8 -Value (
+            '{"admin_key": "not-a-real-key", "gateway_addresses": ["2001:db8::10"]}')
+        $script:Fake.Rules[0].RemoteAddress = @("2001:db8::10/$Suffix")
+        (Invoke-Check)['firewall'] | Should -Be 'FAIL'
+    }
+
+    It '[WC8] fails firewall for a configured gateway with a prefix' {
+        Set-Content -LiteralPath $script:Fake.Config -Encoding UTF8 -Value (
+            '{"admin_key": "not-a-real-key", "gateway_addresses": ["192.0.2.10/32"]}')
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'
     }
 
@@ -332,6 +424,82 @@ Describe 'check-local-only' {
             [pscustomobject]@{ LocalAddress = '127.0.0.1'; ProcessId = 99 })
         (Invoke-Check)['exposure'] | Should -Be 'FAIL'
         Should -Invoke Get-SeriatimStatus -Times 0 -Exactly
+    }
+
+    It '[WC9] sends no key when the connection reaches another process' {
+        $script:Fake.Peer = 99
+        (Invoke-Check)['exposure'] | Should -Be 'FAIL'
+        $script:Fake.Asked | Should -Be 0
+    }
+
+    # In the module's scope, where the mocks above don't reach: these call the real wrappers.
+    It '[WC9] writes nothing to a peer that is not confirmed' {
+        InModuleScope common {
+            $server = New-Object System.Net.Sockets.TcpListener(
+                [System.Net.IPAddress]::Loopback, 0)
+            $server.Start()
+            try {
+                $port = $server.LocalEndpoint.Port
+                $status = Get-SeriatimStatus -Port $port -Key 'not-a-real-key' -ConfirmPeer { $false }
+                $status | Should -BeNullOrEmpty
+                $peer = $server.AcceptTcpClient()
+                $peer.GetStream().ReadByte() | Should -Be -1
+                $peer.Close()
+            } finally {
+                $server.Stop()
+            }
+        }
+    }
+
+    It '[WC9] names the peer of its connection and sends the key on that one' {
+        InModuleScope common {
+            $server = New-Object System.Net.Sockets.TcpListener(
+                [System.Net.IPAddress]::Loopback, 0)
+            $server.Start()
+            $seen = @{}
+            try {
+                $port = $server.LocalEndpoint.Port
+                # The reply is sent before the request, so that one thread can play both ends.
+                $status = Get-SeriatimStatus -Port $port -Key 'not-a-real-key' -ConfirmPeer {
+                    param([int]$ClientPort)
+                    $seen.Peers = @(Get-SeriatimPeer -Port $port -ClientPort $ClientPort)
+                    $seen.Peer = $server.AcceptTcpClient()
+                    $reply = [Text.Encoding]::ASCII.GetBytes(
+                        "HTTP/1.1 200 OK`r`n`r`n{`"ollama`": {`"exposure`": `"local_only`"}}")
+                    $seen.Peer.GetStream().Write($reply, 0, $reply.Length)
+                    $seen.Peer.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
+                    return $true
+                }
+                $status.ollama.exposure | Should -Be 'local_only'
+                $seen.Peers | Should -Contain $PID
+                $request = (New-Object System.IO.StreamReader($seen.Peer.GetStream())).ReadToEnd()
+                $request | Should -Match 'Authorization: Bearer not-a-real-key'
+                $seen.Peer.Close()
+            } finally {
+                $server.Stop()
+            }
+        }
+    }
+
+    It '[WC6] reads when Windows started and when a machine variable was last written' {
+        InModuleScope common {
+            $now = [DateTime]::UtcNow
+            Get-SeriatimBootTime | Should -BeLessThan $now
+            $written = Get-SeriatimEnvironmentTime
+            $written | Should -BeLessThan $now
+            $written.Year | Should -BeGreaterThan 2000
+        }
+    }
+
+    It '[WC4] reads a redirected Startup folder, and fails one it cannot resolve' {
+        InModuleScope common {
+            Mock Get-SeriatimUserProfile { [pscustomobject]@{ Sid = 'S-1'; LocalPath = 'C:\x' } }
+            Mock Test-Path { $true }
+            Mock Read-SeriatimShellFolder { '%USERPROFILE%\moved' }
+            @(Get-SeriatimStartupFolder)[-1] | Should -Be 'C:\x\moved'
+            Mock Read-SeriatimShellFolder { '%HOMESHARE%\moved' }
+            { Get-SeriatimStartupFolder } | Should -Throw
+        }
     }
 
     It '[WC4] fails on a Startup folder that cannot be read, not skips it' {
