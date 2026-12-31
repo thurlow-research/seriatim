@@ -350,10 +350,15 @@ function Get-SeriatimPeer {
         [Parameter(Mandatory = $true)][int]$Port,
         [Parameter(Mandatory = $true)][int]$ClientPort
     )
-    $loopback = '^(::ffff:)?127\.0\.0\.1$'
+    # IPv4 loopback, as itself or IPv4-mapped.
+    $isLoopback = {
+        $address = [System.Net.IPAddress]::Parse($args[0])
+        if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+        $address.Equals([System.Net.IPAddress]::Loopback)
+    }
     foreach ($item in @(Get-NetTCPConnection -State Established -ErrorAction Stop)) {
         if ($item.LocalPort -eq $Port -and $item.RemotePort -eq $ClientPort -and
-            $item.LocalAddress -match $loopback -and $item.RemoteAddress -match $loopback) {
+            (& $isLoopback $item.LocalAddress) -and (& $isLoopback $item.RemoteAddress)) {
             [int]$item.OwningProcess
         }
     }

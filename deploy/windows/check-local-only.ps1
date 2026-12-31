@@ -322,7 +322,7 @@ function ConvertTo-Address([string]$Text) {
     $bare, $suffix = $Text -split '/', 2
     $address = [System.Net.IPAddress]::Parse($bare)
     if ($null -ne $suffix) {
-        $hosts = if ($address.AddressFamily -eq 'InterNetwork') { '32', '255.255.255.255' } else { '128' }
+        $hosts = if ($address.AddressFamily -eq 'InterNetwork') { '32', [System.Net.IPAddress]::Broadcast.ToString() } else { '128' }
         if (@($hosts) -notcontains $suffix) { throw 'not a single address' }
     }
     return $address.ToString()

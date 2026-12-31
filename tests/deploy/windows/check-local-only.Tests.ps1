@@ -392,11 +392,11 @@ Describe 'check-local-only' {
 
     It '[WC8] fails firewall for an IPv6 subnet written with a /<Suffix> suffix' -ForEach @(
         @{ Suffix = '32' }
-        @{ Suffix = '255.255.255.255' }
+        @{ Suffix = [System.Net.IPAddress]::Broadcast.ToString() }
     ) {
         Set-Content -LiteralPath $script:Fake.Config -Encoding UTF8 -Value (
-            '{"admin_key": "not-a-real-key", "gateway_addresses": ["2001:db8::10"]}')
-        $script:Fake.Rules[0].RemoteAddress = @("2001:db8::10/$Suffix")
+            '{"admin_key": "not-a-real-key", "gateway_addresses": ["::ffff:192.0.2.10"]}')
+        $script:Fake.Rules[0].RemoteAddress = @("::ffff:192.0.2.10/$Suffix")
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'
     }
 
