@@ -732,7 +732,6 @@ jobs:
           docker compose version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -740,16 +739,17 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       - run: uv sync --locked
+      # HEAD, not the PR head: the merge checkout, so a changed test is typed against, and run
+      # with, the code it will merge into (#446).
       - env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # 15 of the job's 20 minutes, for the script's every subprocess together: checkout and
         # `uv sync` come first, and the budget ends the check with its own message before Actions
         # cancels the job.  The wrapper lets changed sandbox tests run rather than skip (#335).
         run: >-
           bash tools/ci/in_own_cgroup.sh
           uv run --frozen python tools/ci/test_quality_types.py
-          --base "$BASE_SHA" --head "$HEAD_SHA" --budget 900
+          --base "$BASE_SHA" --head HEAD --budget 900
 
   ci:
     if: always()

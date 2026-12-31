@@ -31,6 +31,11 @@ RULES = ROOT / "deploy" / "monitoring" / "seriatim-alerts.yml"
 KEYS_FILE = Path(os.environ.get("SERIATIM_PPE_KEYS", str(ROOT / "ppe" / "data" / "keys.json")))
 BASE_URL = os.environ.get("SERIATIM_BASE_URL")
 MODEL = "qwen2.5:0.5b"
+# The per-model series the generation below leaves in the file.
+WANTED = [
+    f'seriatim_node_request_duration_seconds_count{{kind="gated",model="{MODEL}"}}',
+    f'seriatim_node_model_resident{{model="{MODEL}"}}',
+]
 # The host side of node-a's metrics bind mount (ppe/compose.yaml).
 METRICS_DIR = ROOT / "ppe" / "data" / "metrics" / "textfile"
 METRICS_FILE = METRICS_DIR / "seriatim_node.prom"
@@ -168,18 +173,14 @@ def file_after_a_request() -> bytes:
         time.sleep(0.5)
     assert r.status_code == 200, r.text
     deadline = time.monotonic() + WAIT_S  # the generation may have taken most of the first
-    wanted = [
-        f'seriatim_node_request_duration_seconds_count{{kind="gated",model="{MODEL}"}}',
-        f'seriatim_node_model_resident{{model="{MODEL}"}}',
-    ]
     while True:
         data = node_file()
         written_at = samples(data.decode("utf-8")).get(
             ("seriatim_node_metrics_timestamp_seconds", frozenset()), 0.0
         )
-        if written_at >= started and all(w.encode() in data for w in wanted):
+        if written_at >= started and all(w.encode() in data for w in WANTED):
             return data
-        assert time.monotonic() < deadline, f"no file with {wanted}:\n{data.decode()}"
+        assert time.monotonic() < deadline, f"no file with {WANTED}:\n{data.decode()}"
         time.sleep(1)
 
 
@@ -224,19 +225,23 @@ def test_the_file_passes_promtool_and_node_exporter_serves_it(
         if os.environ.get("CI"):
             pytest.fail("SERIATIM_BASE_URL is not set in CI: MX1 would not run")
         pytest.skip("SERIATIM_BASE_URL is not set: the PPE only")
-    data = file_after_a_request()
+    # Both tools first: a download between the request and the scrape gives the model time to unload.
     run(tool("promtool"), "check", "rules", RULES)
+    node_exporter = tool("node_exporter")
+    file_after_a_request()
 
     # node_exporter reads the directory node-a writes. The file is replaced every 15 s, so a
-    # scrape counts only when the file read before it is still there after it.
-    node_exporter = tool("node_exporter")
+    # scrape counts only when the file read before it is still there after it, with the
+    # per-model series in it (#639).
     deadline = time.monotonic() + WAIT_S
     while True:
         data = node_file()
         text = scrape(node_exporter, METRICS_DIR, tmp_path / "node_exporter.log")
-        if node_file() == data:
+        if node_file() == data and all(w.encode() in data for w in WANTED):
             break
-        assert time.monotonic() < deadline, "the file changed under every scrape"
+        assert time.monotonic() < deadline, (
+            f"no scrape of an unchanged file with {WANTED}:\n{data.decode()}"
+        )
     run(tool("promtool"), "check", "metrics", stdin=data)
     served = samples(text)
     assert served["node_textfile_scrape_error", frozenset()] == 0

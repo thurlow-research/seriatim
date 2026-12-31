@@ -2916,12 +2916,10 @@ before S12. It is temporary.
         branch can still advance while this run is active, when another promotion merges after
         the fetch. The deployment that merge triggers can't overlap this one, because
         deployments on one branch never run at the same time. The
-        group keeps a single pending run, so a run still waiting when a further one enters the
-        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
-        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
-        of an older promotion enters later, keeps its original ref and SHA, and can replace a
-        newer one, so it then fails this check and the newer promotion stays undeployed (the
-        queue setting predates this guard: #444) (#251);
+        group queues its runs (`queue: max`, up to 100 pending) instead of keeping only one, so a
+        run still waiting is not replaced when a further one enters. A rerun of an older
+        promotion keeps its original ref and SHA; it waits its turn and then fails this check,
+        and the newer promotion's run still deploys (#444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
@@ -3915,7 +3913,8 @@ command output, and never just says "tests pass".
     stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
     counts.
   - a type check and a flake guard over changed tests (#325 part 2, #392). The
-    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only, over
+    the pull request's merge checkout, with the event's base SHA defining the change (#446); the
     `ci` roll-up requires it (skipped on a push to `main`). It runs under
     `tools/ci/in_own_cgroup.sh`, which gives the run a delegated cgroup and `bwrap`, with an
     AppArmor profile that lets `bwrap` alone past Ubuntu's restriction on unprivileged user

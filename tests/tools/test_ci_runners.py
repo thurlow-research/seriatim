@@ -415,3 +415,20 @@ def test_the_refusal_guards_every_use_of_a_secret() -> None:
     assert [step["name"] for step in readers] == ["Scan"]
     # With no condition of its own, a step is skipped once an earlier one has failed.
     assert "if" not in readers[0]
+
+
+def test_the_type_job_checks_the_merge_checkout() -> None:
+    """#446: a changed test is typed against the code it will merge into."""
+    steps = jobs("ci.yml")["test-quality-types"]["steps"]
+    (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert "ref" not in checkout["with"]
+    (check,) = [s for s in steps if "test_quality_types.py" in s.get("run", "")]
+    assert '--base "$BASE_SHA" --head HEAD ' in check["run"]
+    assert check["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+
+
+def test_a_waiting_deployment_is_never_replaced() -> None:
+    """#444: a rerun of an older promotion queues behind a newer one."""
+    loaded = yaml.safe_load((WORKFLOWS / "deploy.yml").read_text(encoding="utf-8"))
+    assert loaded["concurrency"]["queue"] == "max"
+    assert loaded["concurrency"]["cancel-in-progress"] is False
