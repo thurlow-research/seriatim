@@ -419,6 +419,15 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     (§8.3; ruling S4a-R16).
 
   *Tests:* C5, C11; TD-slice-2 §8: A4, A12; TD-slice-4a §8: X7.
+- **REQ-15a. Source check (macOS nodes; TD-slice-6 §4.3).** When
+  `SERIATIM_NODE_ALLOWED_PEERS` names one or more IP addresses, the sidecar MUST refuse a
+  connection whose socket peer is neither loopback nor one of them, before authentication or
+  any body read, and MUST NOT take the peer from a proxy header. An IPv4-mapped peer is judged
+  by its IPv4 address. An entry that isn't a single IP address exits 2. Unset, nothing changes.
+  The macOS installer sets it to the gateway's addresses, so that a lapse of the packet filter
+  admits no one else.
+
+  *Tests:* TD-slice-6 §9: NP1.
 
 ### 4.3 Sidecar: status, health, capacity, admin switch and exposure (slices S4a to S4c, as noted)
 
@@ -2495,8 +2504,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
   - the firewall has no rule that admits Ollama's port;
-  - on macOS, the packet filter is on and holds exactly the installer's rules, and the guard
-    that keeps them is loaded (TD-slice-6 §7);
+  - on macOS, the packet filter's effective policy admits the sidecar's port from loopback and
+    the gateway only, the guard that keeps it is loaded, and the sidecar's allowed peers
+    (REQ-15a) are the gateway's addresses (TD-slice-6 §4.1, §7);
   - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
     interface that routes to the gateway is on the profile that rule applies to; every
     firewall profile is on, blocks inbound by default and excludes no non-loopback interface
@@ -2627,9 +2637,12 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - adds an application-firewall rule, and packet-filter rules that admit 11434 from loopback
     and the gateway's address only (#195) and block Ollama's port on every interface but
     loopback. A root LaunchDaemon, `org.seriatim.guard`, keeps them loaded and is the only
-    thing that starts the sidecar, so it never starts before they hold (TD-slice-6 §4);
+    thing that starts the sidecar, so it never starts before they hold, and stops it when it
+    finds that they no longer do (TD-slice-6 §4). The sidecar also checks the source itself
+    (REQ-15a);
   - refuses to cut over a node whose daemon-run Ollama doesn't use the GPU, where there is a
-    local model to test it with (TD-slice-6 §6);
+    local model to test it with (TD-slice-6 §6). The node is not added to the gateway until
+    Metal has been proved with no one logged in (TD-slice-6 §11);
   - runs the local-only check;
   - on any failure after it starts changing what serves, undoes its changes, so the node
     serves as it did before; `--rollback` does the same later (TD-slice-6 §5).
