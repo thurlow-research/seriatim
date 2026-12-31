@@ -39,6 +39,9 @@ def pytest_run(tmp_path: Path, source: str) -> tuple[int, bytes]:
     pipe = tmp_path / "pipe"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST", "COV_"))}
     env["PYTHONPATH"] = str(HERE)
+    # The installed plugins are not what is tested, and loading them under the watcher, which
+    # runs at every instruction, took most of each run (#740).
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     with pipe.open("wb") as sink:
         env["MUTKILL_PIPE_FD"] = str(sink.fileno())
         env["MUTKILL_MODULE"] = str(tmp_path / "under_test.py")
