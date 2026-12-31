@@ -74,7 +74,7 @@ async def pull_and_verify(
                     if response.status_code != 200:
                         raise _Failed(f"HTTP {response.status_code}")
                     step = "stream"
-                    await _read_stream(response, on_progress, stall_timeout_s)
+                    await _read_stream(response, key, on_progress, stall_timeout_s)
                 finally:
                     await response.aclose()
                 step = "verify"
@@ -85,7 +85,7 @@ async def pull_and_verify(
         return PullResult(False, step, str(e))
     except TimeoutError:
         return PullResult(False, step, "stall timeout")
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError) as e:
         # The type only: h11's message for a bad header value quotes it, key and all.
         return PullResult(False, step, type(e).__name__)
 
@@ -112,16 +112,31 @@ async def _lines(response: httpx.Response, stall_s: float) -> AsyncIterator[byte
             return
 
 
+def _redact(value: Any, key: str) -> Any:
+    """`value` with the key replaced in every string. Done on the decoded strings, before any
+    escaping or cutting could hide the key, or part of it, from the match."""
+    if not key:
+        return value
+    if isinstance(value, str):
+        return value.replace(key, "***")
+    if isinstance(value, list):
+        return [_redact(item, key) for item in value]
+    if isinstance(value, dict):
+        return {_redact(name, key): _redact(item, key) for name, item in value.items()}
+    return value
+
+
 async def _read_stream(
-    response: httpx.Response, on_progress: Progress | None, stall_s: float
+    response: httpx.Response, key: str, on_progress: Progress | None, stall_s: float
 ) -> None:
     last: dict[str, Any] | None = None
     async for line in _lines(response, stall_s):
         last = _object(line, "a progress record is not a JSON object")
         if on_progress is not None:
-            on_progress(last)
+            on_progress(_redact(last, key))
         if "error" in last:
-            raise _Failed(f"the stream reported an error: {json.dumps(last['error'])[:500]}")
+            error = json.dumps(_redact(last["error"], key))[:500]
+            raise _Failed(f"the stream reported an error: {error}")
     if last != SUCCESS:
         raise _Failed("the stream did not end with success")
 
@@ -198,7 +213,7 @@ def pull_command(
         return 2
 
     def show(record: dict[str, Any]) -> None:
-        print(json.dumps(record).replace(key, "***"), file=out, flush=True)
+        print(json.dumps(record), file=out, flush=True)  # already redacted
 
     async def run() -> PullResult:
         return await pull_and_verify(

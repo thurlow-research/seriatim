@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -202,6 +203,30 @@ def test_each_record_reaches_the_caller_before_the_next_is_read() -> None:
     assert log == [(who, what) for what in ("pulling", "success") for who in ("sent", "got")]
 
 
+@pytest.mark.td("PV6")
+@pytest.mark.parametrize(
+    ("key", "error"),
+    [
+        (KEY, "x" * 480 + KEY),  # across the point where the reason is cut
+        ('quoted"\\key', 'bad quoted"\\key'),  # JSON escapes it
+        (KEY, {"nested": [KEY, {KEY: 1}]}),
+    ],
+)
+def test_no_part_of_the_key_reaches_a_reason_or_a_record(key: str, error: Any) -> None:
+    records: list[dict[str, Any]] = []
+
+    async def run() -> pull.PullResult:
+        stream = json.dumps({"error": error}).encode()
+        return await pull.pull_and_verify(
+            URL, key, "llama3", transport=sidecar(stream), on_progress=records.append
+        )
+
+    result = anyio.run(run)
+    shown = result.reason + json.dumps(records)
+    assert not result.ok
+    assert key[:6] not in shown and json.dumps(key)[1:7] not in shown
+
+
 def command(
     argv: list[str], transport: httpx.MockTransport | None = None, key: str = KEY
 ) -> tuple[int, str]:
@@ -278,6 +303,21 @@ def test_show_config_prints_the_resolved_settings_and_no_key(
 
 
 @pytest.mark.td("SC1")
+def test_show_config_writes_ascii_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in environment(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SERIATIM_NODE_OLLAMA_KV_CACHE_TYPE", "q8_0")
+    directory = tmp_path / "\u0141"
+    monkeypatch.setenv("SERIATIM_NODE_METRICS_TEXTFILE_DIR", str(directory))
+    assert app.main(["show-config"]) == 0
+    out = capsys.readouterr().out
+    assert out.isascii()
+    assert json.loads(out)["metrics_textfile_dir"] == str(directory)
+
+
+@pytest.mark.td("SC1")
 def test_show_config_refuses_an_invalid_configuration(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -300,9 +340,11 @@ def test_main_dispatches_pull(
 @pytest.mark.td("SC1")
 @pytest.mark.parametrize(("argv", "code"), [(["show-config"], 0), (["pull"], 2)])
 def test_python_m_dispatches_both(tmp_path: Path, argv: list[str], code: int) -> None:
+    # The rest is inherited: Windows can't import asyncio without SYSTEMROOT.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("SERIATIM_")}
     done = subprocess.run(  # nosec B603 # this interpreter and the package under test
         [sys.executable, "-m", "seriatim_node", *argv],
-        env=environment(tmp_path),
+        env=inherited | environment(tmp_path),
         capture_output=True,
         text=True,
         timeout=60,

@@ -1510,7 +1510,8 @@ def show_config_command() -> int:
     except ConfigError as e:
         print(f"seriatim-node: {e}", file=sys.stderr)
         return 2
-    print(settings.model_dump_json(exclude={"keys"}))
+    # ASCII only: a redirected stdout on Windows can't write every character (the code page).
+    print(json.dumps(settings.model_dump(mode="json", exclude={"keys"})))
     return 0
 
 
