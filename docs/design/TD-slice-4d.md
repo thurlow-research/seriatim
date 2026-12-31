@@ -506,8 +506,9 @@ item for the migration (#195), and it has three parts:
 - Prometheus scrapes that exporter, and `seriatim_node_up` shows for the node;
 - the scrape target carries the label `seriatim="node"`, which `SeriatimNodeMissing` needs.
 
-Decided: S4d closes before this check, because no node runs Seriatim until the deploy slices
-(S5, S6) and the migration, so no node can pass it now.
+Decided: S4d closes before this check, because no node has moved behind Seriatim yet. The check
+is due at each node's move, whether the sidecar is installed by hand or by the S5 and S6
+scripts.
 
 Decided while building S4d-4: the PPE check fetches `promtool` (Prometheus 3.17.0) and
 `node_exporter` (1.13.1) as upstream release archives, checked against a SHA-256 pinned in
