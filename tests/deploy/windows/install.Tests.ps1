@@ -44,7 +44,7 @@ BeforeAll {
             Top = $top; Programs = $programs; Checkout = $checkout; Data = Join-Path $top 'data'
             Winsw = $winsw; Calls = @(); Fail = ''; Status = ''; Head = $global:FakeCommit
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
-            Reparse = ''; Services = @{}; Probe = ''; ScriptWritable = ''
+            Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 OllamaModels = Join-Path $top 'models'; OllamaDir = Join-Path $top 'vendor'
@@ -94,7 +94,12 @@ BeforeAll {
         } elseif ($text -match '^python\.exe -I -m venv ') {
             New-File (Join-Path $Arguments[-1] 'Scripts\python.exe')
         } elseif ($text -match ' install$' -and $FilePath -match 'seriatim-') {
-            $global:Fake.Services[(Get-Item $FilePath).BaseName] = $true
+            $name = (Get-Item $FilePath).BaseName
+            $global:Fake.Services[$name] = $true
+            # WinSW registers the service with the start type of the XML beside it. The undo
+            # removes that file, so it is read at registration.
+            $xml = [IO.Path]::ChangeExtension($FilePath, 'xml')
+            $global:Fake.StartModes[$name] = ([xml](Get-Content -LiteralPath $xml -Raw)).service.startmode
         } elseif ($text -match ' uninstall$') {
             $global:Fake.Services.Remove((Get-Item $FilePath).BaseName)
         }
@@ -187,6 +192,9 @@ Describe 'install.ps1' {
         $calls = @($global:Fake.Calls)
         $registered = $calls.IndexOf('seriatim-node.exe install')
         $registered | Should -BeGreaterThan -1
+        # Disabled by the registration itself, not only by the call after it.
+        $global:Fake.StartModes['seriatim-node'] | Should -Be 'Disabled'
+        $global:Fake.StartModes['seriatim-ollama'] | Should -Be 'Manual'
         $calls | Should -Contain 'sc.exe config seriatim-node start= disabled'
         $calls | Should -Contain 'sc.exe config seriatim-node obj= NT SERVICE\seriatim-node'
         $state = @($calls | Where-Object { $_ -like 'init-state *node.toml' })
