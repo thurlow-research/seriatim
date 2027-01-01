@@ -83,7 +83,9 @@ import ipaddress, sys
 
 port, gateways = int(sys.argv[1]), sys.argv[2:]
 try:
-    addresses = sorted({str(ipaddress.ip_address(g)) for g in gateways})
+    # An IPv4-mapped gateway connects over IPv4, so it gets the IPv4 rule, as the sidecar reads it.
+    parsed = [ipaddress.ip_address(g) for g in gateways]
+    addresses = sorted({str(getattr(a, "ipv4_mapped", None) or a) for a in parsed})
 except ValueError:
     sys.exit(1)
 if not addresses or any("%" in a for a in addresses) or not 0 < port < 65536:
@@ -203,7 +205,8 @@ def could_match(tokens, ports):
             return False
     if "all" in tokens:
         return True
-    if "to" not in tokens:
+    # Only the destination clause has a "to" once words() has dropped the log options.
+    if tokens.count("to") != 1:
         raise Broken("a pf rule could not be parsed")
     rest = tokens[tokens.index("to") + 1 :]
     if "port" not in rest:
@@ -229,8 +232,10 @@ def children(path):
 
 
 def words(line):
-    """The words of a rule; what a label or a tag quotes is not rule syntax."""
-    return re.sub(r"\"[^\"]*\"", "_", line).split()
+    """The words of a rule; what a label or a tag quotes is not rule syntax, and the log
+    options in parentheses can name an interface with "to"."""
+    unquoted = re.sub(r"\"[^\"]*\"", "_", line)
+    return re.sub(r"\blog\s*\([^()]*\)", "log", unquoted).split()
 
 
 def check_line(line, parent, in_quick, depth):
@@ -296,7 +301,15 @@ def check():
             continue
         for line in lines:
             tokens = words(line)
-            if tokens[0] in ("nat", "binat", "no", "nat-anchor", "rdr-anchor", "binat-anchor"):
+            if tokens[0] in ("nat", "no", "nat-anchor", "rdr-anchor", "binat-anchor"):
+                continue
+            if tokens[0] == "binat":
+                # Bidirectional, and it names no port: with "pass", any TCP one skips the
+                # filter rules.
+                if tokens[1] == "pass":
+                    proto = tokens[tokens.index("proto") + 1] if "proto" in tokens else "tcp"
+                    if proto in ("tcp", "6", "{"):
+                        raise Broken("a binat pass rule could reach one of the ports")
                 continue
             if tokens[0] != "rdr":
                 raise Broken("a pf translation rule could not be parsed")

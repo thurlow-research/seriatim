@@ -38,7 +38,7 @@ ollama_plist() {
 node_plist() {
     plist "$NODE_PLIST" '{"Label": "org.seriatim.node",
         "ProgramArguments": ["'"$FIX"'/python", "/s/logpipe.py", "/l", "'"$FIX"'/python", "-m", "seriatim_node"],
-        "EnvironmentVariables": {'"${1:-}"'}}'
+        "EnvironmentVariables": {"SERIATIM_NODE_CONFIG": "'"$NODE_TOML"'"'"${1:+, $1}"'}}'
 }
 
 pf_anchor() { put "pf/rules.com.apple_000.seriatim" "$@"; }
@@ -109,6 +109,14 @@ print(plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"][int(sys.argv[2]
             "$3" "${2##*:}"
     }
     sys_launchctl() {
+        # rc.<target> makes a print fail; print.<domain>_<label> is one domain's job.
+        if [ "$1" = print ]; then
+            [ ! -f "$FIX/rc.${2//\//_}" ] || return "$(cat "$FIX/rc.${2//\//_}")"
+            [ ! -f "$FIX/print.${2//\//_}" ] || {
+                cat "$FIX/print.${2//\//_}"
+                return 0
+            }
+        fi
         case "$1" in
             print)
                 local name="${2##*/}"
@@ -229,7 +237,7 @@ again() {
 
 @test "[MC2] a second sidecar fails single" {
     echo "900 1 /v/python -m seriatim_node" >>"$FIX/ps"
-    fails single copies firewall
+    fails single copies service firewall
 }
 
 @test "[MC3] an app in either Applications fails autostart" {
@@ -280,12 +288,27 @@ again() {
     fails autostart
 }
 
+@test "[MC3] our label outside the system domain is another job" {
+    mkdir -p "$USERS_DIR/a"
+    put services.gui_501 "     812      - org.seriatim.ollama"
+    put print.gui_501_org.seriatim.ollama "	program = /opt/bin/ollama"
+    fails autostart
+}
+
 @test "[MC4] a job that runs other values than its plist's fails" {
     put env.100 "/v/python OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=4"
     fails environment copies
     again
     node_plist '"SERIATIM_NODE_OLLAMA_URL": "http://127.0.0.1:11435"'
-    fails copies
+    fails copies service
+}
+
+@test "[MC4] a setting launchd still supplies after it left the plist fails" {
+    put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML SERIATIM_NODE_OLLAMA_SERVICE=x"
+    fails copies service
+    again
+    put env.100 "/v/python /s/logpipe.py $ollama_env OLLAMA_FLASH_ATTENTION=1 OLLAMA_MODELS=/x"
+    fails environment copies
 }
 
 @test "[MC4] a wrong or missing environment value, and a stale job, fail" {
@@ -296,7 +319,7 @@ again() {
     fails environment copies
     again
     put lstart "Thu Jan  1 00:00:00 1998"
-    fails environment copies firewall
+    fails environment copies service firewall
 }
 
 @test "[MC4] a copy that differs, or a wrong service name, fails" {
@@ -399,20 +422,46 @@ pass in quick all' '1{h;d;}
     fails firewall
     again
     node_plist '"SERIATIM_NODE_ALLOWED_PEERS": "192.0.2.9"'
-    fails copies firewall
+    fails copies service firewall
     again
     put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML SERIATIM_NODE_ALLOWED_PEERS=x"
-    fails firewall
+    fails copies service firewall
     again
     put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=/elsewhere"
+    fails copies service firewall
+}
+
+@test "[MC5] a mapped gateway gets an IPv4 rule" {
+    run seriatim_pf_rules "$python" 11435 ::ffff:192.0.2.2
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"from 192.0.2.2 to any port 11434"* ]] || return 1
+    [[ "$output" != *ffff:* ]] || return 1
+}
+
+@test "[MC5] a log option's \"to\" is not the destination, and a binat pass fails" {
+    put pf/main 'pass in log (to pflog1) quick proto tcp from any port = 5000 to any port = 11434' \
+        'anchor "com.apple/*" all'
     fails firewall
+    again
+    put pf/main 'pass in quick proto tcp from any to any port = 22 to any' 'anchor "com.apple/*" all'
+    fails firewall
+    again
+    put pf/nat 'binat pass on en0 inet from 192.0.2.9 to any -> 192.0.2.8'
+    fails firewall
+    again
+    put pf/nat.com.apple_200.AirDrop 'binat pass on en0 proto tcp from 192.0.2.9 to any -> 192.0.2.8'
+    fails firewall
+    again
+    put pf/nat 'binat pass on en0 proto udp from 192.0.2.9 to any -> 192.0.2.8' \
+        'binat on en0 inet from 192.0.2.9 to any -> 192.0.2.8'
+    passes
 }
 
 @test "[MC5] a process older than node.toml, or a replaced node.toml with an old time, fails" {
     # The start time is later than the modification time but not than the change time.
     put lstart "Thu Jan  1 00:00:00 2026"
     touch -t 200001010000 "$NODE_TOML" "$NODE_PLIST" "$LAUNCH_DAEMONS/org.seriatim.ollama.plist"
-    fails environment copies firewall
+    fails environment copies service firewall
 }
 
 @test "[MC6] a wrong metrics directory fails, and an unset one is N/A" {
@@ -422,6 +471,33 @@ pass in quick all' '1{h;d;}
     settings '{"metrics_textfile_dir": null}'
     passes
     [[ "$output" == *"N/A metrics "* ]] || return 1
+}
+
+@test "[MC6] a collector that isn't running, or only an argument naming the exporter, fails" {
+    local exporter="300 1 /opt/node_exporter --collector.textfile.directory=$metrics"
+    put ps "$(grep -v '^300 ' "$FIX/ps")" "$exporter --collector.disable-defaults"
+    fails metrics
+    again
+    put ps "$(grep -v '^300 ' "$FIX/ps")" "$exporter --collector.disable-defaults --collector.textfile"
+    passes
+    again
+    put ps "$(grep -v '^300 ' "$FIX/ps")" \
+        "300 1 /bin/tail /opt/node_exporter --collector.textfile.directory=$metrics"
+    fails metrics
+}
+
+@test "[MC7] a launchd job or domain that can't be read fails autostart; a gone one doesn't" {
+    put services.system "       0      0 local.broken"
+    put rc.system_local.broken 1
+    fails autostart
+    put rc.system_local.broken 113
+    passes
+    again
+    mkdir -p "$USERS_DIR/a"
+    put rc.gui_501 1
+    fails autostart
+    put rc.gui_501 125
+    passes
 }
 
 @test "[MC6] anything but local_only, no answer, and a foreign far end fail exposure" {

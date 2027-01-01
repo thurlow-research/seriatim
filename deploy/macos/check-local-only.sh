@@ -161,20 +161,19 @@ sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
 }
 
 # runs_with PID PLIST: whether the process's environment is the plist's. launchd keeps the
-# definition it loaded, so a job restarted after an edit can still run the old values.
+# definition it loaded, so a job restarted after an edit can still run the old values, one
+# removed from the plist included. No setting of ours, Ollama's or CUDA's may come from elsewhere.
 runs_with() {
     local environment
     environment="$(sys_ps eww -o command= -p "$1")" || return 2
     printf '%s' "$environment" | "$PY" -I -c '
-import plistlib, sys
+import plistlib, re, sys
 
 with open(sys.argv[1], "rb") as f:
     want = plistlib.load(f).get("EnvironmentVariables", {})
 have = " " + sys.stdin.read().strip() + " "
-for name in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
-             "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
-    if name not in want and " %s=" % name in have:
-        sys.exit(1)
+if set(re.findall(r" ((?:SERIATIM_NODE_|OLLAMA_|CUDA_)\w*)=", have)) - set(want):
+    sys.exit(1)
 sys.exit(0 if all(" %s=%s " % item in have for item in want.items()) else 1)
 ' "$2"
 }
@@ -301,16 +300,21 @@ disabled() {
 # The labels of a launchd domain's loaded jobs.
 domain_jobs() {
     local text
-    text="$(sys_launchctl print "$1" 2>/dev/null)" || return 1
+    text="$(sys_launchctl print "$1" 2>/dev/null)" || return $?
     printf '%s\n' "$text" | awk '
         /^[ \t]*services = [{]/ { inside = 1; next }
         inside && /^[ \t]*[}]/ { exit }
         inside && NF >= 3 { print $3 }'
 }
 
-# Whether a loaded job's program or arguments name ollama.
+# Whether a loaded job's program or arguments name ollama: 0 yes; 1 no, or it is gone (113);
+# 2 it can't be read.
 runs_ollama() {
-    sys_launchctl print "$1" 2>/dev/null | awk '
+    local text status=0
+    text="$(sys_launchctl print "$1" 2>/dev/null)" || status=$?
+    [ "$status" != 113 ] || return 1
+    [ "$status" = 0 ] || return 2
+    printf '%s\n' "$text" | awk '
         /^[ \t]*program = / && tolower($0) ~ /ollama/ { found = 1 }
         /^[ \t]*arguments = [{]/ { inside = 1; next }
         inside && /^[ \t]*[}]/ { inside = 0 }
@@ -321,22 +325,32 @@ runs_ollama() {
 # The number of loaded jobs but ours that run ollama, in the system domain and in the domains
 # of each user who has them. A user who is logged out has none; their plists are read on disk.
 loaded_ollama_jobs() {
-    local domains="system" home uid domain label labels count=0
+    local domains="system" home uid domain label labels status count=0
     for home in "$USERS_DIR"/*; do
         [ -d "$home" ] || continue
         uid="$(sys_owner "$home")" || return 1
         [ "$uid" = 0 ] || domains="$domains gui/$uid user/$uid"
     done
     for domain in $domains; do
-        if ! labels="$(domain_jobs "$domain")"; then
-            [ "$domain" = system ] && return 1
-            continue
+        status=0
+        labels="$(domain_jobs "$domain")" || status=$?
+        if [ "$status" != 0 ]; then
+            [ "$domain" != system ] || return 1
+            case "$status" in
+                112 | 113 | 125) continue ;; # no such domain: the user is logged out
+                *) return 1 ;;
+            esac
         fi
         while IFS= read -r label; do
-            [ -n "$label" ] && [ "$label" != "$OLLAMA_JOB" ] || continue
-            if runs_ollama "$domain/$label" && ! disabled "$domain" "$label"; then
-                count=$((count + 1))
-            fi
+            # Only the system domain's job is ours.
+            [ -n "$label" ] && [ "$domain/$label" != "system/$OLLAMA_JOB" ] || continue
+            status=0
+            runs_ollama "$domain/$label" || status=$?
+            case "$status" in
+                0) disabled "$domain" "$label" || count=$((count + 1)) ;;
+                1) ;;
+                *) return 1 ;;
+            esac
         done <<<"$labels"
     done
     printf '%s\n' "$count"
@@ -454,7 +468,10 @@ check_copies() {
 check_order() { NOT_APPLICABLE="macOS has no GPU order to fix"; }
 
 check_service() {
-    local name
+    local name pid
+    pid="$(sidecar_pid)" || return 1
+    same_environment "$pid" "sidecar" "$NODE_PLIST" || return 1
+    loaded "$pid" "sidecar" "$NODE_TOML" "$NODE_PLIST" || return 1
     name="$(setting ollama_service)" || return 1
     if [ "$name" != "$OLLAMA_JOB" ]; then
         problem "SERIATIM_NODE_OLLAMA_SERVICE does not name $OLLAMA_JOB"
@@ -494,8 +511,12 @@ with open(sys.argv[1], "rb") as f:
     listed = tomllib.load(f).get("allowed_peers")
 if isinstance(listed, str):
     listed = [x.strip() for x in listed.split(",") if x.strip()]
-want = {ipaddress.ip_address(x) for x in sys.argv[2:]}
-sys.exit(0 if listed and {ipaddress.ip_address(x) for x in listed} == want else 3)
+def address(text):
+    parsed = ipaddress.ip_address(text)
+    return getattr(parsed, "ipv4_mapped", None) or parsed
+
+want = {address(x) for x in sys.argv[2:]}
+sys.exit(0 if listed and {address(x) for x in listed} == want else 3)
 ' "$NODE_TOML" "${addresses[@]}" 2>/dev/null || peers=$?
     case "$peers" in
         0) ;;
@@ -525,18 +546,22 @@ check_metrics() {
     fi
     [ -n "$PROCESSES" ] || return 1
     while read -r pid ppid command; do
-        case "$command" in
-            node_exporter | node_exporter\ * | */node_exporter | */node_exporter\ *)
-                found=" $command "
-                ;;
+        # The executable, not an argument that names it.
+        case "${command%% *}" in
+            node_exporter | */node_exporter) found=" $command " ;;
         esac
     done <<<"$PROCESSES"
     if [ -z "$found" ]; then
         problem "the exporter is not running"
         return 0
     fi
+    # On by default, unless turned off, or all defaults are and it isn't turned back on.
     case "$found" in
-        *" --no-collector.textfile "*)
+        *" --no-collector.textfile "* | *" --collector.textfile=false "*)
+            problem "the exporter's textfile collector is off"
+            ;;
+        *" --collector.textfile "* | *" --collector.textfile=true "*) ;;
+        *" --collector.disable-defaults "*)
             problem "the exporter's textfile collector is off"
             ;;
     esac

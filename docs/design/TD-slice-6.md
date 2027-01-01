@@ -203,8 +203,9 @@ block return in quick proto tcp to any port 11434
 block return in quick on ! lo0 proto tcp to any port <ollama port>
 ```
 
-The second line is repeated for each gateway address. Every rule is inbound, so the node's own
-connections to other machines aren't touched.
+The second line is repeated for each gateway address; an IPv4-mapped one is written as its IPv4
+address, as the sidecar reads it (§4.3). Every rule is inbound, so the node's own connections to
+other machines aren't touched.
 
 The node's exposure check reaches its own addresses over `lo0`, so the last rule doesn't hide an
 exposed Ollama from it. The installer also adds the application-firewall entry REQ-58 names
@@ -225,7 +226,8 @@ one function, from the same root-only copy (§2). It holds only if all of these 
    could match inbound TCP to either port. A rule could match unless it is `out` only, names
    another protocol, or names destination ports without either. A `pass` in an anchor that is
    itself called `quick` counts as `quick`. No translation rule (`pfctl -s nat`, anchors
-   included) has an `rdr pass` that could reach either port, since it skips the filter rules.
+   included) has an `rdr pass` that could reach either port, or a `binat pass` for TCP (it names
+   no port), since both skip the filter rules. Ports are read from the destination clause only.
    Nor may anything evaluated before our anchor have a `quick` `block` that could match inbound
    TCP to the sidecar's port, by the same test: it would shut the gateway out;
 5. our anchor holds exactly the expected rules.
@@ -406,9 +408,16 @@ Anything a command can't answer is a `FAIL`.
   far end is in the sidecar job's tree, and only then writes the admin key to it, as on Windows.
   The key is on no command line.
 - launchd keeps the definition it loaded at `bootstrap`, so `environment` and `copies` also
-  require the running job's environment (`ps eww`) to be its plist's.
+  require the running job's environment (`ps eww`) to be its plist's: every value of the plist,
+  and no `SERIATIM_NODE_*`, `OLLAMA_*` or `CUDA_*` variable that the plist lacks. `service`
+  requires the same of the sidecar, and that it started after its settings files changed.
 - `autostart` reads the loaded jobs too, with `launchctl print`, in the system domain and each
-  user's `gui` and `user` domains.
+  user's `gui` and `user` domains. Only `system/org.seriatim.ollama` is ours. A user domain that
+  `launchctl` says doesn't exist (exit 112, 113 or 125) is skipped, as is a job gone since it
+  was listed (113); any other failed read fails the item. These codes are confirmed on a real
+  Mac only in the manual run (§11).
+- `metrics` reads the exporter from the process whose executable is `node_exporter`, and needs
+  its textfile collector on: not turned off, and turned on again if all defaults are off.
 - An anchor that a rule calls and that can't be found means the policy doesn't hold.
 - The script sets `PATH` to the system's directories.
 
