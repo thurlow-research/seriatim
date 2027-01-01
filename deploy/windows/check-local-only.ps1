@@ -50,8 +50,9 @@ function Get-ServiceEnvironment([string]$Service) {
 }
 
 function Get-NodePython {
-    $node = (Get-ServiceXml $NodeService).SelectSingleNode('/service/executable')
-    return [Environment]::ExpandEnvironmentVariables($node.InnerText.Trim())
+    # The service's own executable is the start script's PowerShell.
+    $program = (Get-ServiceXml $NodeService).SelectSingleNode("/service/env[@name='SERIATIM_PROGRAM']")
+    return [Environment]::ExpandEnvironmentVariables($program.GetAttribute('value'))
 }
 
 # The sidecar's settings as it resolves them itself, so nothing here repeats the precedence.

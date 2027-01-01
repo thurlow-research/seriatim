@@ -1,0 +1,25 @@
+<!-- The WinSW v2.15.0 template of Ollama's service (TD-slice-5 §3). Get-SeriatimServiceXml
+     fills the values in double braces and adds the optional variables. -->
+<service>
+  <id>seriatim-ollama</id>
+  <name>seriatim-ollama</name>
+  <description>Ollama on loopback, behind the Seriatim sidecar</description>
+  <executable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
+  <arguments>-NoProfile -ExecutionPolicy Bypass -File "{{ROOT}}\scripts\start-service.ps1" -Service seriatim-ollama</arguments>
+  <env name="SERIATIM_PROGRAM" value="{{PROGRAM}}"/>
+  <env name="OLLAMA_HOST" value="127.0.0.1:{{OLLAMA_PORT}}"/>
+  <env name="OLLAMA_NUM_PARALLEL" value="1"/>
+  <env name="OLLAMA_MAX_LOADED_MODELS" value="{{MAX_LOADED_MODELS}}"/>
+  <env name="OLLAMA_KEEP_ALIVE" value="{{KEEP_ALIVE}}"/>
+  <env name="OLLAMA_MAX_QUEUE" value="{{MAX_QUEUE}}"/>
+  <env name="OLLAMA_MODELS" value="{{OLLAMA_MODELS}}"/>
+  <!-- Manual until the install's final check passes (§4 step 12). -->
+  <startmode>Manual</startmode>
+  <stoptimeout>60 sec</stoptimeout>
+  <onfailure action="restart" delay="10 sec"/>
+  <logpath>{{DATA}}\logs\seriatim-ollama</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>

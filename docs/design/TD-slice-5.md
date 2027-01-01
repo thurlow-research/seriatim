@@ -31,6 +31,7 @@ installing or changing `windows_exporter` (REQ-67); any change on the gateway.
 | `deploy/windows/common.psm1` | logging, the deploy config, and one wrapper for each system call |
 | `deploy/windows/install.ps1` | install, upgrade and `-Rollback` |
 | `deploy/windows/seriatim-ollama.xml`, `seriatim-node.xml` | WinSW templates |
+| `deploy/windows/start-service.ps1` | what each service launches: it records the files the service reads (§6) and runs the program |
 | `deploy/windows/winsw.sha256` | the pinned WinSW version, URL and SHA-256 |
 | `deploy/windows/requirements.txt` | the sidecar's dependencies with hashes, exported from `uv.lock` |
 | `deploy/windows/check-local-only.ps1` | REQ-53 |
@@ -45,7 +46,10 @@ the version and the URL. WinSW v2.15.0 has no prestart hook (its configuration r
 release notes name none), so §6's step can't be a hook. **Decided:** S5-4b's templates run each
 service through a start script, which records the files, fails the start if it can't, and then
 runs the program, because the only releases with a hook are 3.0 alphas. `task-probe.ps1` takes
-the marker's path as `-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
+the marker's path as `-Marker`.
+**Decided:** each template's executable is Windows PowerShell running `start-service.ps1`, and
+the program it runs is the XML's `SERIATIM_PROGRAM` variable, which `check-local-only.ps1` also
+reads for `show-config`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
 `uv export --frozen --package seriatim-node --no-dev --no-emit-workspace --no-header
 --format requirements-txt --output-file deploy/windows/requirements.txt`.
 
@@ -507,7 +511,7 @@ Each is filed as its own issue when this TD merges.
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1`, REQ-63, §7.9 and `docs/CI-CD.md` | PT1, and a deliberately failing Pester test turns `test` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
 | S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
-| S5-4b | `install.ps1` phase 1, the journal, the WinSW templates and start script | WI2, WI4, WI10 |
+| S5-4b | the WinSW templates and start script; then, in a second PR, `install.ps1` phase 1 and the journal | WI2, WI4, WI10 (second PR) |
 | S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 

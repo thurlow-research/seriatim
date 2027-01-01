@@ -622,7 +622,7 @@ def test_the_workflow_step_hands_a_long_body_to_the_checker(base_repo):
     (repo / "tools" / "ci").mkdir(parents=True)
     shutil.copy(ROOT / "tools" / "ci" / "td_test_ids.py", repo / "tools" / "ci")
     temp = repo / "runner-temp"
-    for name in ("junit.xml", "junit-ppe.xml", "junit-pester.xml"):
+    for name in ("junit.xml", "junit-ppe.xml", "junit-pester.xml", "junit-bats.xml"):
         sub = name.removesuffix(".xml")
         (temp / sub).mkdir(parents=True)
         (temp / sub / name).write_text(junit(PASSING[:1]))

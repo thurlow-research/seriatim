@@ -39,6 +39,8 @@ env:
   # For the Windows leg's Pester (TD-slice-5 §9): the gallery package, checked before import.
   PESTER_VERSION: "5.7.1"
   PESTER_SHA256: 4a27904c6814a5fbe4758f8e49861f6a1994aee77b71165a5c43c0371ba6c580
+  # For the macOS leg's bats (TD-slice-6 §9): bats-core v1.13.0, fetched by commit.
+  BATS_COMMIT: 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
 
 jobs:
   lint:
@@ -262,6 +264,49 @@ jobs:
           path: ${{ runner.temp }}/junit-pester.xml
           if-no-files-found: error
           retention-days: 7
+      # The macOS deploy scripts' tests (TD-slice-6 §9), on /bin/bash (3.2) because that is
+      # where the scripts run. They run also when pytest failed, and a failed test fails the
+      # step.
+      - name: Install the pinned bats
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          git init -q "$RUNNER_TEMP/bats"
+          git -C "$RUNNER_TEMP/bats" fetch -q --depth 1 https://github.com/bats-core/bats-core "$BATS_COMMIT"
+          git -C "$RUNNER_TEMP/bats" checkout -q "$BATS_COMMIT"
+      - name: bats on the system bash
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          mkdir "$RUNNER_TEMP/bats-report"
+          PATH="/bin:$PATH" /bin/bash "$RUNNER_TEMP/bats/bin/bats" --report-formatter junit \
+            --output "$RUNNER_TEMP/bats-report" tests/deploy/macos
+      # The report td-test-ids reads, also when a bats test failed. No report is an error.
+      - name: Add the TD test IDs to the bats report
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: >-
+          python3 -I tools/ci/bats_td.py
+          "$RUNNER_TEMP/bats-report/report.xml" "$RUNNER_TEMP/junit-bats.xml"
+      # A real bats run over names that must and must not declare an ID, with one test that
+      # fails: bats must fail for it, after writing the report. Never uploaded.
+      - name: Check which bats names declare an ID
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          mkdir "$RUNNER_TEMP/bats-names"
+          if PATH="/bin:$PATH" /bin/bash "$RUNNER_TEMP/bats/bin/bats" --report-formatter junit \
+              --output "$RUNNER_TEMP/bats-names" tests/tools/bats_names; then
+            echo "::error::bats did not fail on a failing test"
+            exit 1
+          fi
+          python3 -I tools/ci/bats_td.py "$RUNNER_TEMP/bats-names/report.xml" \
+            "$RUNNER_TEMP/names.xml" --expect ZZ1 ZZ2 ZZ3
+      - name: Upload the bats report
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-bats
+          overwrite: true  # a rerun uploads under the same run id
+          path: ${{ runner.temp }}/junit-bats.xml
+          if-no-files-found: error
+          retention-days: 7
 
   # The PPE (SPEC §8.3; #9): CPU-only micro-models in Docker Compose, started through the guard.
   # S0b checks that Ollama answers and the models are real; S1-14 adds the sidecar (node-a) and
@@ -478,6 +523,10 @@ jobs:
         with:
           name: junit-pester
           path: ${{ runner.temp }}/junit-pester
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: junit-bats
+          path: ${{ runner.temp }}/junit-bats
       # The body as it is now, not the event's copy, so a rerun sees a waiver added since.
       - name: Read the pull request's current body
         if: github.event_name == 'pull_request'
@@ -497,7 +546,8 @@ jobs:
           python3 -I tools/ci/td_test_ids.py \
             --junit "$RUNNER_TEMP/junit/junit.xml" \
             --junit "$RUNNER_TEMP/junit-ppe/junit-ppe.xml" \
-            --junit "$RUNNER_TEMP/junit-pester/junit-pester.xml"
+            --junit "$RUNNER_TEMP/junit-pester/junit-pester.xml" \
+            --junit "$RUNNER_TEMP/junit-bats/junit-bats.xml"
 
   # The mutation gate, sharded (#239; TD-slice-1 Appendix B): mutation-plan lists the changed
   # files' mutants, keeps those in scope (#240: a PR's changed functions; on main, all of
