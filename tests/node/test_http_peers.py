@@ -32,7 +32,7 @@ URL = "http://127.0.0.1:9"  # never contacted: every request here ends in the si
 
 
 def settings(peers: Sequence[str] | None = LISTED) -> Settings:
-    extra = {} if peers is None else {"allowed_peers": ",".join(peers)}
+    extra: dict[str, Any] = {} if peers is None else {"allowed_peers": ",".join(peers)}
     return make_settings(URL, keys=[("k", "infer", new_key())], **extra)
 
 
@@ -191,13 +191,14 @@ def test_a_bad_entry_exits_2(
 def test_a_bad_list_in_the_file_is_refused(toml: str, tmp_path: Path) -> None:
     path = tmp_path / "node.toml"
     path.write_text(f"allowed_peers = {toml}\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match=VAR):
+    with pytest.raises(ConfigError) as refusal:
         load_settings(
             {
                 "SERIATIM_NODE_CONFIG": str(path),
                 "SERIATIM_NODE_ALLOW_UNAUTHENTICATED": "true",
             }
         )
+    assert str(refusal.value).startswith(VAR)
 
 
 @pytest.mark.td("NP1")
