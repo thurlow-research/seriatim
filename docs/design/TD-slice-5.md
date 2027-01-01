@@ -39,6 +39,16 @@ installing or changing `windows_exporter` (REQ-67); any change on the gateway.
 | `deploy/windows/README.md` | the operator's steps |
 | `tests/deploy/windows/*.Tests.ps1` | Pester |
 
+**Details fixed by the code (S5-4a).** **Decided:** the pin is WinSW's self-contained x64
+build, because it needs no .NET runtime on the node; `winsw.sha256` is one line, the SHA-256,
+the version and the URL. WinSW v2.15.0 has no prestart hook (its configuration reference and
+release notes name none), so §6's step can't be a hook. **Decided:** S5-4b's templates run each
+service through a start script, which records the files, fails the start if it can't, and then
+runs the program, because the only releases with a hook are 3.0 alphas. `task-probe.ps1` takes
+the marker's path as `-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
+`uv export --frozen --package seriatim-node --no-dev --no-emit-workspace --no-header
+--format requirements-txt --output-file deploy/windows/requirements.txt`.
+
 **Decided:** the scripts run on Windows PowerShell 5.1, because every Windows node has it and
 nothing has to be installed to run them.
 
@@ -169,8 +179,11 @@ journalled (§5), and the node serves as before.
    so the scripts match the release.
 3. Download the wheel and checksum list, and verify them as REQ-68a requires. Any failure
    stops the install.
-4. Create the venv. Install `requirements.txt` with `--require-hashes`, then the wheel with
-   `--no-deps`.
+4. Create the venv. Install `requirements.txt` with `--require-hashes --only-binary :all:`,
+   then the wheel with `--no-deps`. **Decided:** wheels only, because the installer runs
+   elevated, and building a source archive runs its build code and fetches a build backend
+   that the hash list doesn't cover. A dependency with no wheel for the node's Python stops
+   the install here.
 5. Download WinSW and compare it with `winsw.sha256`. Write the scripts to `staged` from the
    Git objects of the commit step 2 verified (`git archive <commit>`), never by copying the
    working files, and prove the unattended call from that copy: register a
@@ -352,7 +365,7 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 **Details fixed by the code (S5-3).**
 
 - The check reads `gateway_addresses` (single addresses) and `admin_key` from
-  `scripts\seriatim-deploy.json`, which S5-4 writes. The service XML is read from
+  `scripts\seriatim-deploy.json`, which S5-4b writes. The service XML is read from
   `winsw\seriatim-ollama.xml` and `winsw\seriatim-node.xml` beside `scripts`.
 - The installer's rule is the one named `seriatim-node-gateway` (`common.psm1` holds the name).
 - **Decided:** a failed line names no rule, path or interface, only a count, because the output
@@ -367,13 +380,13 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   can keep the source's old times. **Decided:** each service also records what it starts with.
   Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
   those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
-  the service's account can write; S5-4 adds the step to the XML templates, and makes a failed
-  step stop the start. A missing record, one older than the service's process, or a file whose
+  the service's account can write; S5-4b runs the step from a start script that the XML templates
+  launch, and a failed step stops the start (§1). A missing record, one older than the service's process, or a file whose
   content isn't in it, fails the item. A file changed between WinSW reading its XML and the
   step running isn't seen.
   A service gets the machine's variables as `services.exe` read them when it started, so
   **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
-  An installer (S5-4) that writes one restarts Windows before this check.
+  An installer (S5-4b) that writes one restarts Windows before this check.
 - **Decided:** the running exporter's command line, not the service's saved one, must name
   `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
 - A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
@@ -472,7 +485,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
 | WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
-| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
+| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |
@@ -493,7 +506,9 @@ Each is filed as its own issue when this TD merges.
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1`, REQ-63, §7.9 and `docs/CI-CD.md` | PT1, and a deliberately failing Pester test turns `test` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
-| S5-4 | `install.ps1`, `task-probe.ps1`, templates, pins, going back | WI1–WI11 |
+| S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
+| S5-4b | `install.ps1` phase 1, the journal, the WinSW templates and start script | WI2, WI4, WI10 |
+| S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run
