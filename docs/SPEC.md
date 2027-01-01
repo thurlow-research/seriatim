@@ -1443,10 +1443,14 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     doubles up to it (REQ-19a). Anything else is exit code 2 naming it.
   - **The metrics directory** (slice S4d): `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, an absolute
     path, unset by default: no metrics file is written (REQ-67). A relative path exits 2.
+  - **The source check's list** (slice S6-8; TD-slice-6 §4.3): `SERIATIM_NODE_ALLOWED_PEERS`
+    (`allowed_peers` in the file), a comma-separated list of IP addresses without a zone,
+    unset by default: every peer is served (REQ-15a). An empty list, or an entry that isn't a
+    single such address, exits 2.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
-  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34; TD-slice-4d §6: MN1.
+  TD-slice-4b §8: CP1; TD-slice-4c §8: AS34; TD-slice-4d §6: MN1; TD-slice-6 §9: NP1.
 - **REQ-24. Errors after the response headers.** If Ollama fails, or the hold limit passes,
   after the headers were sent:
   - **Error record.** The sidecar MAY send one final error record, but only when it can be
