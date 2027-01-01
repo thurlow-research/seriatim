@@ -296,3 +296,24 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     done
     [ ! -s "$tmp/calls" ]
 }
+
+@test "a journal in a state that no run writes does not count as committed" {
+    three
+    seriatim_journal_commit "$python" "$file"
+    second="$(seriatim_journal_new "$python" "$dir")"
+    [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
+    entry() { printf '{"args": ["a"], "state": "%s"}' "$1"; }
+    for text in '"status": "complete", "going_back": true, "entries": []' \
+        "\"status\": \"rolledback\", \"going_back\": true, \"entries\": [$(entry pending)]" \
+        "\"status\": \"rolledback\", \"entries\": [$(entry undone)]" \
+        "\"status\": \"complete\", \"entries\": [$(entry undone)]" \
+        "\"status\": \"open\", \"entries\": [$(entry kept)]" \
+        '"status": "open", "going_back": false, "entries": []'; do
+        printf '{%s}' "$text" >"$second"
+        run seriatim_journal_state "$python" "$dir"
+        [ "$status" -eq 1 ]
+        run seriatim_journal_undo "$python" "$second" undo
+        [ "$status" -eq 1 ]
+    done
+    [ ! -s "$tmp/calls" ]
+}

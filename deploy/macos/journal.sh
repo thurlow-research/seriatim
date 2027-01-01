@@ -39,6 +39,14 @@ def load(path):
     for entry in journal["entries"]:
         need(entry["state"] in STATES)
         check_args(entry["args"])
+    # Only a rollback sets going_back, changes the state of an entry or ends rolledback, and it
+    # never ends with an entry pending or goes on to commit. Anything else was not written here.
+    states = {entry["state"] for entry in journal["entries"]}
+    if "going_back" in journal:
+        need(journal["going_back"] is True and journal["status"] != "complete")
+        need(journal["status"] != "rolledback" or "pending" not in states)
+    else:
+        need(journal["status"] != "rolledback" and states <= {"pending"})
     return journal
 
 

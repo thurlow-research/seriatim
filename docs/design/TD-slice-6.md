@@ -311,6 +311,9 @@ committed install it enables and loads the maintenance job if it isn't loaded.
   begun to go back is never read as committed. It records that it is going back, and from then
   on takes no new entry and cannot be committed. The install is committed only while no
   journal is unfinished and one is complete.
+- **Decided:** a journal whose status, entry states and rollback mark no run could have written
+  (a complete one that is going back, a rolled-back one with a pending entry) is refused as
+  unreadable, so it is never read as committed.
 
 **The policy outlives the sidecar.** The anchor flush, the release of our reference and the
 guard's removal happen only once the sidecar's processes are confirmed gone. If they aren't,
