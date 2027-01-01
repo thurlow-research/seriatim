@@ -385,6 +385,7 @@ try {
     if ([string](Get-Field $current 'tag') -cne $Tag) {
         $wheel = Get-Wheel $gh $commit $version $download
         if (Test-Path -LiteralPath $venv) { throw "$venv already exists" }
+        New-JournalledDirectory $journal (Split-Path -Parent $venv) $null
         Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $venv
         $null = Invoke-Step 'creating the venv' $python @('-I', '-m', 'venv', $venv)
         $pip = @('-I', '-m', 'pip', '--isolated', 'install')
@@ -416,8 +417,8 @@ try {
             $links = @(Get-ChildItem -LiteralPath $from -Recurse -Force | Where-Object {
                     $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
             if ($links.Count -gt 0) { throw "$from holds a reparse point" }
+            New-JournalledDirectory $journal (Split-Path -Parent $ollama) $null
             Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $ollama
-            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ollama)
             Copy-Item -LiteralPath $from -Destination $ollama -Recurse
         }
     }

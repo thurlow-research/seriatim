@@ -220,11 +220,24 @@ Describe 'install.ps1' {
             -ParameterFilter { $Name -match '^seriatim-task-probe-[0-9a-f]{32}$' }
     }
 
-    It '[WI4] takes the WinSW pin from the commit, also when the checkout changes during the run' {
-        Mock Save-SeriatimDownload {
-            Set-Content -LiteralPath "$($global:Fake.Checkout)\deploy\windows\winsw.sha256" -Value 'changed'
-            Copy-Item -LiteralPath $global:Fake.Winsw -Destination $Path
+    It '[WI4] takes the pins from the commit, also when the checkout changes during the run' {
+        Mock Invoke-SeriatimTool {
+            # After the archive is made, before either file is read.
+            if (($Arguments -join ' ') -like '-I -m venv *') {
+                foreach ($name in 'requirements.txt', 'winsw.sha256') {
+                    Set-Content -LiteralPath "$($global:Fake.Checkout)\deploy\windows\$name" -Value 'changed'
+                }
+            }
+            Invoke-FakeTool $FilePath $Arguments
         }
+        { Invoke-Install } | Should -Throw '*phase 2*'
+        @($global:Fake.Calls -match '--require-hashes')[0] |
+            Should -BeLike '*\download\source\deploy\windows\requirements.txt'
+    }
+
+    It '[WI2] can run again from an empty install root that was already there' {
+        New-Item -ItemType Directory -Path (Join-Path $global:Fake.Programs 'seriatim') | Out-Null
+        { Invoke-Install } | Should -Throw '*phase 2*'
         { Invoke-Install } | Should -Throw '*phase 2*'
     }
 

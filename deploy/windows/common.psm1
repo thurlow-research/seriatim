@@ -614,10 +614,11 @@ function Enter-SeriatimInstallLock {
     # the process ends. The caller closes what this returns.
     param([Parameter(Mandatory = $true)][string]$Path)
     try {
-        return New-Object System.IO.FileStream($Path, 'OpenOrCreate', 'ReadWrite', 'None', 1,
-            'DeleteOnClose')
+        # Typed values: as strings they match more than one constructor.
+        return New-Object System.IO.FileStream($Path, [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     } catch {
-        throw "another run of the installer holds $Path, or it can't be written"
+        throw "another run of the installer holds $Path, or it can't be written: $($_.Exception.Message)"
     }
 }
 
