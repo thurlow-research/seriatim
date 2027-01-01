@@ -445,6 +445,14 @@ Describe 'check-local-only' {
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'
     }
 
+    It '[WC8] fails firewall for a Private profile with <Property> False' -ForEach @(
+        @{ Property = 'AllowInboundRules' }
+        @{ Property = 'AllowLocalFirewallRules' }
+    ) {
+        $script:Fake.Profiles[1] | Add-Member -NotePropertyName $Property -NotePropertyValue 'False'
+        (Invoke-Check)['firewall'] | Should -Be 'FAIL'
+    }
+
     It '[WC8] fails firewall for a gateway interface that is not Private' {
         $script:Fake.Category = 'Public'
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'

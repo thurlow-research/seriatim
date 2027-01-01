@@ -331,6 +331,8 @@ function Get-SeriatimFirewallProfile {
             Name = [string]$_.Name; Enabled = [string]$_.Enabled
             DefaultInboundAction = [string]$_.DefaultInboundAction
             DisabledInterfaceAliases = $_.DisabledInterfaceAliases
+            AllowInboundRules = [string]$_.AllowInboundRules
+            AllowLocalFirewallRules = [string]$_.AllowLocalFirewallRules
         }
     }
 }
@@ -444,6 +446,11 @@ function Get-SeriatimProfileProblem {
         if ($item.DefaultInboundAction -ne 'Block') {
             "the $($item.Name) profile does not block inbound by default"
         }
+        # The gateway's rule is a local one on Private: a policy that ignores it admits no one.
+        if ($item.Name -eq 'Private' -and
+            ($item.AllowInboundRules -eq 'False' -or $item.AllowLocalFirewallRules -eq 'False')) {
+            'the Private profile ignores local inbound allow rules'
+        }
         if ($null -eq $item.DisabledInterfaceAliases) {
             "the $($item.Name) profile's excluded interfaces can't be read"
         }
@@ -462,10 +469,15 @@ function Get-SeriatimHostAddress {
 }
 
 function Get-SeriatimRemoteAddress {
-    # The far address of each open connection to a local port.
+    # The far address of each open connection to a local port, a half-closed one included: it
+    # can still carry bytes one way. Filtered here, because a query by state fails when nothing
+    # matches, as on a drained node.
     param([Parameter(Mandatory = $true)][int]$Port)
-    foreach ($item in @(Get-NetTCPConnection -State Established -ErrorAction Stop)) {
-        if ($item.LocalPort -eq $Port) { [string]$item.RemoteAddress }
+    $open = 'Established', 'CloseWait', 'FinWait1', 'FinWait2'
+    foreach ($item in @(Get-NetTCPConnection -ErrorAction Stop)) {
+        if ($item.LocalPort -eq $Port -and $open -contains [string]$item.State) {
+            [string]$item.RemoteAddress
+        }
     }
 }
 

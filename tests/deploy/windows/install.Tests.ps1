@@ -46,6 +46,7 @@ BeforeAll {
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
             Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
             Remote = @(); Category = 'Private'; Rules = @(); Excluded = @()
+            LocalRules = 'NotConfigured'
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 DirectUsersMoved = $true
@@ -172,6 +173,8 @@ Describe 'install.ps1' {
                 [pscustomobject]@{
                     Name = $name; Enabled = 'True'; DefaultInboundAction = 'Block'
                     DisabledInterfaceAliases = @($global:Fake.Excluded)
+                    AllowInboundRules = 'NotConfigured'
+                    AllowLocalFirewallRules = $global:Fake.LocalRules
                 }
             }
         }
@@ -537,6 +540,8 @@ Describe 'install.ps1' {
             change = { $global:Fake.Excluded = @('Ethernet 2') } }
         @{ name = 'a gateway on a public network'; message = '*not on the Private profile*'
             change = { $global:Fake.Category = 'Public' } }
+        @{ name = 'a Private profile that ignores local rules'; message = '*ignores local inbound*'
+            change = { $global:Fake.LocalRules = 'False' } }
         @{ name = 'a Group Policy rule'; message = '*Group Policy rule*'
             change = { $global:Fake.Rules = @(New-Rule @{ Source = 'GroupPolicy' }) } }
         @{ name = 'a rule that admits more'; message = '*admits more*'
