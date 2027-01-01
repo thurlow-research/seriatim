@@ -257,7 +257,8 @@ def test_a_failed_connect_is_timed_and_failed_and_a_refusal_is_neither(start: St
 
     sc = start(gate=None)  # a new gate is starting: a deliberate refusal
     with httpx.Client(base_url=sc.url) as client:
-        assert client.post(CHAT, content=BODY).status_code == 503
+        # No body: an unread one can reset the connection on Windows (#122).
+        assert client.post(CHAT, content=b"").status_code == 503
     ended(sc.app, 1)
     assert results(sc) == {}
     assert counts(sc.app, "request_duration_seconds_count") == {}
@@ -434,7 +435,8 @@ def test_an_auth_refusal_is_other_and_an_ungated_request_has_no_model_count(
     fake_ollama.script("GET", "/api/tags", status(200, b"{}"))
     sc = start(keys=[("client", "infer", key)])
     with httpx.Client(base_url=sc.url) as client:
-        assert client.post(CHAT, content=BODY).status_code == 401
+        # No body: an unread one can reset the connection on Windows (#122).
+        assert client.post(CHAT, content=b"").status_code == 401
         client.get("/api/tags", headers={"authorization": f"Bearer {key}"})
     ended(sc.app, 2)
     assert counts(sc.app, "model_requests_total") == {"other 4xx": 1}
