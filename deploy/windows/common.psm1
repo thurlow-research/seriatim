@@ -443,6 +443,38 @@ function Get-SeriatimStatus {
     return ConvertFrom-Json -InputObject $body
 }
 
+function Get-SeriatimServiceXml {
+    # A WinSW XML: a template with its {{NAME}} values filled in, and the optional variables
+    # added. A value is data, so it is escaped, and may not hold a %, which WinSW and the check
+    # would expand.
+    param(
+        [Parameter(Mandatory = $true)][string]$Template,
+        [Parameter(Mandatory = $true)][hashtable]$Values,
+        [hashtable]$Environment = @{}
+    )
+    $text = Get-Content -LiteralPath $Template -Raw -Encoding UTF8 -ErrorAction Stop
+    $text = [regex]::Replace($text, '\{\{([A-Z_]+)\}\}', {
+            param($match)
+            $name = $match.Groups[1].Value
+            $value = [string]$Values[$name]
+            if (-not $value -or $value.Contains('%')) { throw "no usable value for $name" }
+            [System.Security.SecurityElement]::Escape($value)
+        })
+    $xml = [xml]$text
+    foreach ($name in @($Environment.Keys | Sort-Object)) {
+        $value = [string]$Environment[$name]
+        if ($value.Contains('%')) { throw "no usable value for $name" }
+        if ($xml.SelectNodes("/service/env[@name='$name']").Count -gt 0) {
+            throw "the template already sets $name"
+        }
+        $entry = $xml.CreateElement('env')
+        $entry.SetAttribute('name', $name)
+        $entry.SetAttribute('value', $value)
+        $null = $xml.DocumentElement.AppendChild($entry)
+    }
+    return $xml.OuterXml
+}
+
 Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimGatewayRuleName, Get-SeriatimListener, Get-SeriatimService,
     Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
@@ -450,4 +482,4 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
     Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
-    Write-SeriatimLoadedRecord
+    Write-SeriatimLoadedRecord, Get-SeriatimServiceXml
