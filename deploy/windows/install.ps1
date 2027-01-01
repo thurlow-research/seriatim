@@ -25,11 +25,45 @@ param(
     [string]$ProgramFilesRoot,
     [string]$DataRoot,
     [string]$NvidiaSmi,
+    [string]$ScriptsTop,
     [int]$ProbeSeconds = 60
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+# A module runs as it loads. So before the two below are loaded, code that is here checks
+# them, this script's directory and each directory above it up to Program Files, by the rule
+# of Test-SeriatimProtected.
+$top = if ($ScriptsTop) { $ScriptsTop } elseif ($ProgramFilesRoot) { $ProgramFilesRoot } else {
+    $env:ProgramFiles
+}
+$top = [IO.Path]::GetFullPath($top).TrimEnd('\')
+$own = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
+if (-not $own.StartsWith("$top\", [StringComparison]::OrdinalIgnoreCase)) { throw "$own is not under $top" }
+$items = @()
+for ($item = $own; $item.Length -ge $top.Length; $item = Split-Path -Parent $item) { $items = @($item) + $items }
+$items += $PSCommandPath, (Join-Path $own 'common.psm1'), (Join-Path $own 'journal.psm1')
+$trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$write = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor
+0x40000000 -bor 0x10000000
+$sid = [System.Security.Principal.SecurityIdentifier]
+foreach ($item in $items) {
+    if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "$item is a reparse point"
+    }
+    $acl = Get-Acl -LiteralPath $item
+    if ($trusted -notcontains $acl.GetOwner($sid).Value) {
+        throw "$item has an owner that is not an administrator"
+    }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+        if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference.Value -and
+            -not ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            ([int]$rule.FileSystemRights -band $write)) {
+            throw "$item can be written by someone who is not an administrator"
+        }
+    }
+}
 Import-Module (Join-Path $PSScriptRoot 'common.psm1')
 Import-Module (Join-Path $PSScriptRoot 'journal.psm1')
 

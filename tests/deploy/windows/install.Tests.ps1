@@ -44,12 +44,14 @@ BeforeAll {
             Top = $top; Programs = $programs; Checkout = $checkout; Data = Join-Path $top 'data'
             Winsw = $winsw; Calls = @(); Fail = ''; Status = ''; Head = $global:FakeCommit
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
-            Reparse = ''; Services = @{}; Probe = ''
+            Reparse = ''; Services = @{}; Probe = ''; ScriptWritable = ''
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 OllamaModels = Join-Path $top 'models'; OllamaDir = Join-Path $top 'vendor'
                 Checkout = $checkout; ProgramFilesRoot = $programs; DataRoot = Join-Path $top 'data'
                 NvidiaSmi = Join-Path $top 'nvidia-smi.exe'; ProbeSeconds = 1
+                # The scripts under test are the repository's, not under the fake Program Files.
+                ScriptsTop = [IO.Path]::GetFullPath((Split-Path -Parent $global:FakeDeploy))
             }
         }
     }
@@ -106,6 +108,18 @@ Describe 'install.ps1' {
     }
     BeforeEach {
         New-Node
+        # What the installer reads before it loads a module: administrators only, unless a
+        # test names a path that another account can write.
+        Mock Get-Acl {
+            $security = New-Object System.Security.AccessControl.DirectorySecurity
+            $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+            if ("$LiteralPath" -eq $global:Fake.ScriptWritable) {
+                $users = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'
+                $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                            $users, 'Write', 'Allow')))
+            }
+            $security
+        }
         # No test changes the machine: every system call is a stub.
         Mock Test-SeriatimElevated { $true }
         Mock Get-SeriatimPolicyScope { $global:Fake.Policy }
@@ -331,6 +345,37 @@ Describe 'install.ps1' {
         $seen = @($global:Fake.Calls -like 'pipconfig=*')
         $seen.Count | Should -Be 2
         $seen | ForEach-Object { $_ | Should -BeExactly 'pipconfig=nul' }
+    }
+
+    It '[WI4] runs no module code when <name> can be written by a non-administrator' -ForEach @(
+        @{ name = 'a directory above the scripts'; path = '' }
+        @{ name = 'the script directory'; path = 'deploy\windows' }
+        @{ name = 'the installer'; path = 'deploy\windows\install.ps1' }
+        @{ name = 'common.psm1'; path = 'deploy\windows\common.psm1' }
+        @{ name = 'journal.psm1'; path = 'deploy\windows\journal.psm1' }
+    ) {
+        # A copy whose modules leave a marker as they load.
+        $copy = Join-Path $global:Fake.Top 'copy'
+        $scripts = Join-Path $copy 'deploy\windows'
+        New-Item -ItemType Directory -Force -Path $scripts | Out-Null
+        Copy-Item -Path "$global:FakeDeploy\*" -Destination $scripts
+        $marker = Join-Path $global:Fake.Top 'loaded'
+        foreach ($module in 'common.psm1', 'journal.psm1') {
+            Set-Content -LiteralPath (Join-Path $scripts $module) -Value "Set-Content -LiteralPath '$marker' -Value x"
+        }
+        $global:Fake.ScriptWritable = if ($path) { Join-Path $copy $path } else { $copy }
+        $arguments = $global:Fake.Arguments
+        $arguments.ScriptsTop = $copy
+        { & (Join-Path $scripts 'install.ps1') @arguments } | Should -Throw '*can be written by someone*'
+        Test-Path -LiteralPath $marker | Should -BeFalse
+        $global:Fake.Calls.Count | Should -Be 0
+    }
+
+    It '[WI4] refuses to run from outside Program Files, before loading a module' {
+        $global:Fake.Arguments.Remove('ScriptsTop')
+        { Invoke-Install } | Should -Throw '*is not under*'
+        Should -Invoke Get-Acl -Times 0 -Exactly
+        $global:Fake.Calls.Count | Should -Be 0
     }
 
     It '[WI4] refuses a checkout outside Program Files' {
