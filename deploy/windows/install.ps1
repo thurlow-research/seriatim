@@ -256,9 +256,18 @@ function Test-Probe($Journal, [string]$Scripts) {
 
 if (-not (Test-SeriatimElevated)) { throw 'run this from an elevated session' }
 Assert-SeriatimProtectedTree -Path $Checkout -Top $ProgramFilesRoot
+# The installer writes there, which would change the checkout under it.
+$separator = [IO.Path]::DirectorySeparatorChar
+$here = [IO.Path]::GetFullPath($Checkout).TrimEnd('\') + $separator
+$there = [IO.Path]::GetFullPath($Root).TrimEnd('\') + $separator
+if ($here.StartsWith($there, [StringComparison]::OrdinalIgnoreCase) -or
+    $there.StartsWith($here, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'clone the checkout outside the install directory, for example to seriatim-src'
+}
 $policy = @(Get-SeriatimPolicyScope | Where-Object { @('Restricted', 'AllSigned') -contains $_ })
 if ($policy.Count -gt 0) { throw 'Group Policy blocks scripts (Restricted or AllSigned)' }
 
+$dataExisted = Test-Path -LiteralPath $DataRoot
 $journals = @(Get-SeriatimJournalList -DataRoot $DataRoot)
 if (@($journals | Where-Object { $_.Status -eq 'open' }).Count -gt 0) {
     throw 'an earlier run left an unfinished journal'
@@ -284,6 +293,14 @@ $gateways = @($GatewayAddress | ForEach-Object { $_ -split ',' } | ForEach-Objec
     })
 $keys = @(Read-Keys)
 
+# Nothing in this user's environment steers Git or gh: a Git variable can name a program to
+# run, and GH_HOST decides which server vouches for the commit.
+foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' -or $_.Name -like 'GH_*' })) {
+    Remove-Item -LiteralPath "Env:$($item.Name)"
+}
+$env:GIT_CONFIG_GLOBAL = 'NUL'
+$env:GH_HOST = 'github.com'
+
 $git = Get-Program 'Git' 'cmd\git.exe'
 $gh = Get-Program 'GitHub CLI' 'gh.exe'
 $python = Find-Python
@@ -291,9 +308,6 @@ $null = Invoke-Step 'gh has no working login; gh auth status' $gh @('auth', 'sta
 
 # --- step 2: this checkout is the release --------------------------------------------------
 
-# No Git configuration of the user's is read: it can name programs to run.
-$env:GIT_CONFIG_GLOBAL = 'NUL'
-Remove-Item Env:GIT_DIR, Env:GIT_WORK_TREE -ErrorAction SilentlyContinue
 $dirty = Invoke-Step 'git status' $git @('-C', $Checkout, 'status', '--porcelain', '--untracked-files=all')
 if ($dirty.Trim()) { throw 'the checkout has changed or untracked files' }
 $head = (Invoke-Step 'git rev-parse' $git @('-C', $Checkout, 'rev-parse', 'HEAD')).Trim()
@@ -302,12 +316,16 @@ if ($head -cne $commit) { throw "the checkout is not at the commit $Tag names on
 
 # --- the journal: from here on, a failure undoes what was journalled ---------------------------
 
-if (-not (Test-Path -LiteralPath $DataRoot)) {
+if (-not $dataExisted) {
+    # Any user can make folders in ProgramData; one made since step 1 has not been checked.
+    if (Test-Path -LiteralPath $DataRoot) { throw "$DataRoot was made by someone else" }
     Protect-SeriatimPath -Path $DataRoot -Grant (Get-Grant @{ $Users = 'ReadAndExecute' })
     Assert-SeriatimProtected -Path $DataRoot
     if (@(Get-SeriatimChild -Path $DataRoot).Count -gt 0) { throw "$DataRoot was made by someone else" }
     Protect-SeriatimPath -Path (Join-Path $DataRoot 'journal') -Grant (Get-Grant)
 }
+Assert-SeriatimProtected -Path $DataRoot
+Assert-SeriatimProtected -Path (Join-Path $DataRoot 'journal')
 $journal = New-SeriatimJournal -DataRoot $DataRoot
 
 try {
@@ -496,11 +514,10 @@ try {
 
     # Step 7 and phase 2 (the cut-over) come with S5-4c.
     throw 'phase 1 succeeded, but phase 2 is not implemented yet, so it is undone'
-} catch {
-    $failure = $_
+} finally {
+    # Also on Ctrl+C, which runs no catch. Every run ends here until phase 2 exists.
     $pending = @(Undo-SeriatimJournal -Journal $journal)
     if ($pending.Count -gt 0) {
         Write-SeriatimLog -Level ERROR -Message "$($pending.Count) change(s) could not be undone; see the journal"
     }
-    throw $failure
 }

@@ -152,7 +152,7 @@ which have no `SERIATIM_NODE_` prefix (it rejects any other key):
   `listen_port = 11434`;
 - `ollama_url`, the loopback address at Ollama's port, and `ollama_service =
   "seriatim-ollama"`;
-- `[[keys]]`, `metrics_textfile_dir` (§4), and the copies of the Ollama settings:
+- `[[keys]]` and the copies of the Ollama settings (the metrics directory is set in the XML, §4):
   `ollama_context_length`, `ollama_kv_cache_type`, `ollama_flash_attention`,
   `cuda_visible_devices` and `cuda_device_order`;
 - `capacity_probe = "cpu-only"` when the deploy config says so.
@@ -167,7 +167,7 @@ restart that is already queued.
 ```
 install.ps1 -Tag vX.Y.Z[-rc.N] -KeysFile <file> -GatewayAddress <address[,…]>
             -DirectUsersMoved (-OllamaModels <dir> | -NewModelStore)
-            [-OllamaDir <dir>] [-OllamaPort <n>]
+            [-OllamaDir <dir>] [-OllamaPort <n>] [-DeployConfig <file>]
 ```
 
 `-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client, as

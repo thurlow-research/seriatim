@@ -3,10 +3,10 @@ BeforeAll {
     Import-Module (Join-Path $script:deploy 'common.psm1') -Force
     Import-Module (Join-Path $script:deploy 'journal.psm1') -Force
 
-    function New-Acl($Owner = 'S-1-5-32-544', $Rules = @(), $Reparse = $false) {
+    function global:New-Acl($Owner = 'S-1-5-32-544', $Rules = @(), $Reparse = $false) {
         return [pscustomobject]@{ ReparsePoint = $Reparse; Owner = $Owner; Rules = $Rules }
     }
-    function New-Rule($Mask, $Sid = 'S-1-5-32-545', $Allow = $true, $InheritOnly = $false) {
+    function global:New-Rule($Mask, $Sid = 'S-1-5-32-545', $Allow = $true, $InheritOnly = $false) {
         return [pscustomobject]@{ Sid = $Sid; Mask = $Mask; Allow = $Allow; InheritOnly = $InheritOnly }
     }
 }
@@ -17,14 +17,14 @@ Describe 'Test-SeriatimProtected' {
         @{ name = 'an administrator who can write'; mask = 0x1F01FF; sid = 'S-1-5-32-544'; only = $false }
         @{ name = 'an inherit-only rule'; mask = 0x10000000; sid = 'S-1-3-0'; only = $true }
     ) {
-        $script:acl = New-Acl -Rules @(New-Rule $mask $sid $true $only)
-        Mock Get-SeriatimAcl -ModuleName journal { $script:acl }
+        $global:FakeAcl = New-Acl -Rules @(New-Rule $mask $sid $true $only)
+        Mock Get-SeriatimAcl -ModuleName journal { $global:FakeAcl }
         Test-SeriatimProtected -Path 'x' | Should -BeNullOrEmpty
     }
 
     It 'fails a user right <_>' -ForEach 0x2, 0x4, 0x40, 0x10000, 0x40000, 0x80000, 0x40000000 {
-        $script:acl = New-Acl -Rules @(New-Rule $_)
-        Mock Get-SeriatimAcl -ModuleName journal { $script:acl }
+        $global:FakeAcl = New-Acl -Rules @(New-Rule $_)
+        Mock Get-SeriatimAcl -ModuleName journal { $global:FakeAcl }
         Test-SeriatimProtected -Path 'x' | Should -BeLike '*can be written*'
     }
 

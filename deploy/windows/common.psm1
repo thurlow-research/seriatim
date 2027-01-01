@@ -538,6 +538,11 @@ function Protect-SeriatimPath {
     foreach ($account in $Grant.Keys) {
         $security.AddAccessRule((New-SeriatimAccessRule $account $Grant[$account] (-not $File)))
     }
+    # Setting the rules of a junction would change its target's.
+    if ((Test-Path -LiteralPath $Path) -and
+        ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$Path is a reparse point"
+    }
     if ($File) {
         [IO.File]::SetAccessControl($Path, $security)
         return
@@ -583,7 +588,7 @@ function Save-SeriatimDownload {
         [Parameter(Mandatory = $true)][string]$Path)
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -ErrorAction Stop
+    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
 }
 
 function Test-SeriatimElevated {
