@@ -6,11 +6,16 @@
 # check's lines, and exits non-zero if either failed. No output line holds the key.
 # shellcheck shell=bash
 
-# The check's file gives the system PATH, the pinned and venv Pythons' trust rules, the deploy
-# config's path and lib.sh. Its own main does not run when it is sourced.
-SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Root runs only the system's tools, so this comes before anything runs.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+# The check's file gives the pinned and venv Pythons' trust rules, the deploy config's path and
+# lib.sh. Its own main does not run when it is sourced.
+
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 # shellcheck source=deploy/macos/check-local-only.sh
-source "$SCRIPTS/check-local-only.sh"
+source "$SCRIPTS/check-local-only.sh" || exit 1
 
 SIDECAR_URL="http://127.0.0.1:$SERIATIM_SIDECAR_PORT"
 
@@ -33,17 +38,31 @@ for m in models:
 ' "$CONFIG" 2>/dev/null
 }
 
+# Whether the sidecar job, and nothing else, listens where the key is about to be sent.
+sidecar_owns_port() {
+    PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 1
+    PROBLEMS=""
+    check_owner && [ -z "$PROBLEMS" ]
+}
+
 # pull_one VENV_PYTHON KEY MODEL: pull as the sidecar's account, never as root, and print the
-# result line. The key goes in the environment, not on a command line.
+# result line. The key goes on standard input and then into the environment: sudo logs its
+# command line and any variable it is asked to keep.
 pull_one() {
     local line status=0
+    sidecar_owns_port || {
+        printf 'failed %s: pull: port %s is not confirmed as the sidecar'\''s\n' \
+            "$3" "$SERIATIM_SIDECAR_PORT"
+        return 1
+    }
     line="$(
         set -o pipefail
         cd / || exit 1
-        export SERIATIM_PULL_KEY="$2"
-        sys_as_account "$NODE_ACCOUNT" --preserve-env=SERIATIM_PULL_KEY \
-            "$1" -I -m seriatim_node pull --url "$SIDECAR_URL" --model "$3" \
-            </dev/null 2>/dev/null | tail -n 1
+        printf '%s\n' "$2" |
+            sys_as_account "$NODE_ACCOUNT" /bin/bash -c \
+                'IFS= read -r SERIATIM_PULL_KEY && export SERIATIM_PULL_KEY && exec "$@" </dev/null' \
+                bash "$1" -I -m seriatim_node pull --url "$SIDECAR_URL" --model "$3" \
+                2>/dev/null | tail -n 1
     )" || status=$?
     case "$line" in
         "pulled $3")

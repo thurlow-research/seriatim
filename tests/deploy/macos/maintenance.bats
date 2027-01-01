@@ -20,8 +20,12 @@ update() {
     CONFIG="$FIX/deploy.json"
     find_python() { echo /venv/bin/python; }
     base_python() { echo "$hostpy"; }
+    check_owner() { [ -z "${FOREIGN:-}" ] || problem "a foreign listener"; }
+    sys_ps() { :; }
     sys_as_account() {
-        printf '%s key=%s\n' "$*" "${SERIATIM_PULL_KEY:-}" >>"$CALLS"
+        local key=""
+        IFS= read -r key
+        printf '%s key=%s\n' "${*//$'\n'/ }" "$key" >>"$CALLS"
         local model="${*: -1}"
         echo '{"status": "downloading"}'
         case "$model" in
@@ -76,7 +80,7 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
 
 @test "[MU1] the key is in the environment, as the node account, and on no command line" {
     run update
-    grep -q '^_seriatim-node --preserve-env=SERIATIM_PULL_KEY /venv/bin/python -I .* key=sk-secret$' "$CALLS"
+    grep -q '^_seriatim-node /bin/bash -c .* bash /venv/bin/python -I -m seriatim_node pull .* key=sk-secret$' "$CALLS"
     [ "$(grep -c -- 'sk-secret.*key=' "$CALLS")" -eq 0 ]
     [[ "$output" != *sk-secret* ]] || return 1
 }
@@ -97,6 +101,35 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
     printf '{"models": []}' >"$FIX/deploy.json"
     CHECK_STATUS=1 run update
     [ "$status" -ne 0 ]
+}
+
+@test "the key is not sent unless the sidecar owns the port" {
+    FOREIGN=1 run update
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"failed a:1: pull: port 11434 is not confirmed"* ]] || return 1
+    [ "$(cat "$CALLS")" = check ]
+}
+
+@test "the command the node account runs puts the key in the pull's environment" {
+    source "$macos/update-models.sh"
+    printf '#!/bin/sh\necho "pulled ${*##* } $SERIATIM_PULL_KEY"\n' >"$FIX/python"
+    chmod +x "$FIX/python"
+    sys_as_account() { shift; "$@"; }
+    sidecar_owns_port() { :; }
+    run pull_one "$FIX/python" sk-secret a:1
+    [[ "$output" == "failed a:1: pull: no result"* ]] || return 1
+    sys_as_account() { shift; "$@" | sed 's/ sk-secret$//'; }
+    run pull_one "$FIX/python" sk-secret a:1
+    [ "$output" = "pulled a:1" ]
+}
+
+@test "the scripts take no tool from the caller's PATH" {
+    printf '#!/bin/sh\ntouch "%s/ran"\n' "$FIX" >"$FIX/dirname"
+    chmod +x "$FIX/dirname"
+    for script in update-models maintenance; do
+        PATH="$FIX:$PATH" /bin/bash -c 'source "$1"' bash "$macos/$script.sh"
+    done
+    [ ! -e "$FIX/ran" ]
 }
 
 @test "an empty list pulls nothing and says so, and still runs the check" {

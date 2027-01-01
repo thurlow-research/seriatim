@@ -6,9 +6,13 @@
 # It exits non-zero if anything failed.
 # shellcheck shell=bash
 
-SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Root runs only the system's tools, so this comes before anything runs.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 # shellcheck source=deploy/macos/check-local-only.sh
-source "$SCRIPTS/check-local-only.sh"
+source "$SCRIPTS/check-local-only.sh" || exit 1
 
 LOG_DIR="/Library/Application Support/seriatim/logs/maintenance"
 
