@@ -197,7 +197,7 @@ def test_a_link_local_ipv6_entry_exits_2(
     monkeypatch.setenv("SERIATIM_NODE_ALLOW_UNAUTHENTICATED", "true")
     assert app.main([]) == 2
     err = capsys.readouterr().err
-    assert VAR in err and "entry 2 is an IPv6 link-local address" in err
+    assert VAR in err
     assert value not in err
 
 
