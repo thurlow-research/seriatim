@@ -389,7 +389,10 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     assert line["wait_ms"] is None  # no gate was asked (TD-slice-1 §2.3; #237 F20)
     # AS18: gated admin routes and unknown endpoints are refused the same way.
     for i, path in enumerate(("/api/create", "/api/new-feature")):
-        resp = call(car, "POST", path, f"as18-{i}", keys.admin, b"{}")
+        resp = refused(
+            lambda path=path, i=i: call(car, "POST", path, f"as18-{i}", keys.admin, b"{}"),
+            f"as18-{i}",
+        )
         assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE", path
     # Nothing reached Ollama but the unloader's own `/api/ps` reads (TD-slice-4c §2.3).
     assert [r for r in fake_ollama.requests if (r.method, r.raw_path) != ("GET", b"/api/ps")] == []
@@ -414,7 +417,7 @@ def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sideca
     hold.wait_entered()
     resp = call(car, "POST", OFFLINE, "as1-off-held", keys.control)
     assert resp.status_code == 200 and resp.json()["offline"] is True
-    resp = call(car, "POST", "/api/chat", "as1-later", keys.infer, CHAT)
+    resp = refused_chat(car, "as1-later", keys.infer)
     assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE"
     assert resp.headers.get_list("x-seriatim-gate") == ["refused"]
     assert not held.done()
