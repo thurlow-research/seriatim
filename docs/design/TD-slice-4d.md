@@ -1,6 +1,6 @@
 # TD: Slice S4d, node metrics
 
-Enforced: no
+Enforced: yes
 
 SPEC REQ-67, ADR-001 D15 and the §10 row for S4d. Issue #40; the maintainer approved its
 telemetry comments on 2026-12-09 (the per-service baseline, model names as labels, the
@@ -19,6 +19,7 @@ set the directory (S5, S6), and any scrape, storage or dashboard server.
 |---|---|
 | `node/seriatim_node/metrics.py` | new: the registry, the renderer and the writer |
 | `node/seriatim_node/usage.py` | new: reads the counts, and any error, from Ollama's final record |
+| `node/seriatim_node/observe.py` | new: each request's record and when its result is counted (§2.3, commit order) |
 | `node/seriatim_node/config.py` | `metrics_textfile_dir` |
 | `node/seriatim_node/app.py` | builds the registry, the writer and the Ollama reader; counts each request; the error observer |
 | `node/seriatim_node/proxy.py` | admissions, drains, holds, failures, latency, first byte, usage |
@@ -45,9 +46,12 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   §5.4 (`sidecar` or `both`).
 - `render(gauges) -> bytes`: the Prometheus text format, UTF-8, `# HELP` and `# TYPE` for
   every family, families and series in a stable order, a final newline, and no timestamps.
-  Label values escape `\`, `"` and newline.
+  Label values escape `\`, `"` and newline; `HELP` text escapes `\` and newline.
 - Gauges are not stored. The writer passes a snapshot to `render` each time, so a series that
   no longer applies (an unloaded model) is simply absent.
+- A NaN or infinite counter or histogram update is dropped: kept, it would spoil that series
+  until a restart. A NaN gauge is written as `NaN`. A negative counter increment is dropped
+  too: Prometheus reads a counter that falls as a reset.
 
 ### 2.2 `metrics.py`: the writer
 
@@ -58,16 +62,26 @@ add code to every node's process (ADR-001 T14) without giving the file, lock or 
   (`app._held`), it logs one `ERROR` naming the file and writes nothing until the sidecar
   restarts. Any other `OSError` (no directory, no permission) is a failed write, retried at
   the next interval.
+- **Replaced directory.** The lock holds only for the file it was taken on. Each write checks
+  that the lock file at the directory's path is still that one, before creating the temporary
+  file and again before the replace. If it isn't at the start of a write, the writer releases
+  the old lock and takes the one there, or stops as above if another process holds it. If it
+  isn't before the replace, that write fails, and the next one changes locks.
 - With the lock held, it removes leftover `.seriatim_node.prom.*.tmp` files.
-- **Write.** Create `.seriatim_node.prom.<pid>.tmp` with `O_CREAT | O_EXCL`, plus
+- **Write.** Create `.seriatim_node.prom.<pid>.<random>.tmp` (the random part is the writer's own) with `O_CREAT | O_EXCL`, plus
   `O_NOFOLLOW` and `O_BINARY` where the OS has them, set mode 0644 whatever the umask (on POSIX),
   write, close, then `os.replace`. On Windows a `PermissionError` from the replace is retried
-  5 times, 100 ms apart. **Every failure path removes the temporary file**, so one full disk
-  doesn't block all later writes. The old, complete file stays.
+  5 times, 100 ms apart. A write that makes no progress fails. **Every failure path removes the
+  temporary file at the path it was created at**, so one full disk doesn't block all later
+  writes. The old, complete file stays. If the directory is renamed during a write, that file
+  stays in the renamed directory: it doesn't end in `.prom`, so the collector never reads it.
 - No `fsync`: the file is rewritten every 15 s.
 - The file calls run in a daemon thread of the writer's own, as the capacity sampler's do, so
   a hung directory stalls neither the event loop nor shutdown. While a write is running, no
-  other is started.
+  other is started. A write that outlives shutdown releases the lock when it ends. The lock is
+  released in a thread too.
+- The 15 s run from one write's start to the next; a write that takes longer is followed at
+  once.
 - **Failure.** Any `Exception` from the snapshot, the render or the file calls is logged at
   `WARNING`, at most once a minute, and the loop goes on. Nothing from the writer, the
   Ollama reader or the capacity task reaches the lifespan's task group, so none can cancel the
@@ -90,8 +104,8 @@ count too.
   missing-`raw_path` `INTERNAL` and `BAD_PATH`.
 - `status` describes the response start the server accepted, not the log line's `status`.
   `__call__` wraps `send`, and records the status of `http.response.start` only when that
-  `send` returned without raising. The value is its class (`1xx` to `5xx`), or `none` when no
-  start was sent. So a refusal whose start fails to write is `none` although its line says 429,
+  `send` returned without raising. The value is its class (`1xx` to `5xx`; a code over 599 is
+  `5xx`, as RFC 9110 reads it), or `none` when no start was sent. So a refusal whose start fails to write is `none` although its line says 429,
   and a Starlette 500 is `5xx` although its line has a null status. The request log (REQ-22)
   is unchanged. uvicorn returns without raising once the client has disconnected, so a client
   that had already left can still be counted with the status; the wrapper cannot tell.
@@ -108,7 +122,9 @@ the requests they are divided by. It is committed as below (commit order); the p
 the request's record what it needs (sent, Ollama's status, an in-stream error, a missing or
 uncheckable terminal record, and any parse still running).
 
-**Commit order.** A result is committed exactly once, after the dispatcher's `finally` has run; a parse that ends later is ignored.
+**Commit order.** A result is committed exactly once, after the dispatcher's `finally` has run.
+A parse that ends before the commit counts, also one that ends after the request has; once
+the result is committed, a parse that ends later is ignored.
 If a failure has been seen by then, it is committed at once, since `failed` can't change back.
 Otherwise it waits until every parse of that request (§2.5) has ended, and whichever comes last
 commits. The parses run as tasks outside the request's cancel scope, and the commit is a
@@ -125,8 +141,14 @@ otherwise be `ok`, else not counted.
   terminal record (§2.5).
 - A failure already seen stays: a client that leaves after the error record arrived, before
   the response ended, doesn't turn it into an excluded disconnect.
+- A client that left includes one whose response's end could not be written (the write
+  failed or timed out), although Ollama's answer was complete. A server's write to a client
+  that has gone returns normally, so the sidecar also listens for the disconnect while the end
+  is written: from before the write when the answer has no declared length, and otherwise only
+  while the write waits on a slow client. A disconnect not yet read at the write isn't seen.
 - `unknown`: otherwise `ok`, but the route needs a terminal record (§2.5) that couldn't be
-  checked, the observer's budget (§2.5) dropped a line of the answer, or a parse was still running
+  checked, the observer's budget (§2.5) dropped a line of the answer, a parse couldn't be started
+  (the relay goes on and the line's budget is returned), or a parse was still running
   at shutdown. It is in neither side
   of the alert.
 - `ok`: not `failed` or `unknown`, sent to Ollama, answered in full with a status that isn't `4xx`, and,
@@ -188,7 +210,8 @@ Ollama series can then be up to one read older. Before the first read ends there
 connections: on the status client a metrics read could hold both, and a status request would
 report Ollama unreachable. No `before_ps` is passed, so a metrics read never touches the
 hand-over light. `ollama_reachable` comes from the version read. A failed or unreadable
-`/api/ps` leaves every residency series out. `loaded_models` checks only that each
+`/api/ps` leaves every residency series out. A refresh that raises replaces the last sample with
+a failed one: `ollama_reachable` is 0 and there are no residency series. `loaded_models` checks only that each
 entry is an object, so an entry without a non-empty string `name` gets no series (it is counted in
 `model_residents_unlabelled`), and a size or
 context length that isn't a non-negative integer (a boolean is not one) is left out.
@@ -204,18 +227,18 @@ A client chooses the `model` string, so it can't be a label value as sent.
 - The source is the parsed body's `model` (`Parsed.model`), not the holder's copy, which is
   cut for display, or a `/api/ps` entry's `name`. Both go through one function,
   `metrics.model_label(name)`.
-- It applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series.
-- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme, and
-  normalisation strips only the default registry. So when three `/`-separated parts remain,
-  the first is the host and is dropped, but only when it is a non-empty `host[:port]` (ASCII
-  letters, digits, `_`, `-`, `.`, then an optional `:` and digits). Otherwise the whole name is
-  `other`: `/team/model` is not `team/model`. A leading `library/` is then dropped (only that:
-  no second registry name is stripped), so `host/library/model` is `model:latest`, as the
-  default registry's form is. Two names that
-  differ only in the host then share a series, which is accepted.
+- **No registry address.** Ollama accepts `host/namespace/model:tag` with no URL scheme. The
+  parts are told apart in the name as sent, before any prefix is stripped. When there are
+  three `/`-separated parts, the first is the host and is dropped, but only when it is a
+  non-empty `host[:port]` (ASCII letters, digits, `_`, `-`, `.`, then an optional `:` and
+  digits). Otherwise the whole name is `other`: `/team/model` is not `team/model`. Two names
+  that differ only in the host then share a series, which is accepted.
 - What remains must be `model[:tag]` or `namespace/model[:tag]`, in ASCII letters, digits,
   `_` and `-`, with `.` allowed in the model and tag but not in the namespace (Ollama's own
-  rule). Anything else, a value over 256 characters included, is `other`.
+  rule). Anything else, four or more parts and a value over 256 characters included, is
+  `other`.
+- It then applies `num_ctx.normalise_name`, so `Llama3` and `llama3:latest` are one series,
+  and `host/library/model` is `model:latest`, as the default registry's form is.
 
 **Two bounds, kept apart.** A label is at most **256 characters**. The **known** set, which
 the counters and histograms use, holds at most **256 distinct labels**. A label joins it only
@@ -245,12 +268,12 @@ The relay stays byte for byte (REQ-7). With metrics unset, none of this section 
 type, a `Tail` is fed a copy of each chunk as it arrives from Ollama, before it is sent on.
 The error and completion checks below read it on all of them (a pull or a create reports a
 failure this way); token and load counts are read on gated inference routes only. It keeps
-only the last two non-empty lines, each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
+only the last two non-empty lines (in an event stream, the last two `data:` lines), each at most 4 MiB (and see the budget below). Ollama writes a whole JSON answer as
 one line and a stream as one record per line, so this holds the final record unless that line
 is longer than the cap. A longer line is dropped, and the `Tail` remembers it, so an earlier
 line is never read as the final record.
 
-When the response ends in full, `usage.counts` parses the final record with `json.loads`, in place up to 64 KiB and in a worker
+When the response ends in full, `Tail.end` takes the final record, whose `read` parses it with `json.loads`, in place up to 64 KiB and in a worker
 thread above that (so only a budgeted line is ever queued, below), and reads **only its own keys**:
 
 - native: `prompt_eval_count`, `eval_count`, `load_duration` and `done_reason`, at the top
@@ -300,11 +323,24 @@ is answered in full, these routes also need their terminal record, or the reques
 | `/v1/chat/completions`, `/v1/completions`, event stream only | be `data: [DONE]` |
 | `/v1/responses`, event stream only | follow the line `event: response.completed` |
 
-For `/v1/responses` the check reads the last `event:` line, which the `Tail` keeps even when
-the data line after it was dropped for its length (that event's data repeats the whole answer),
-so the 4 MiB cap doesn't matter here (a budget drop still gives `unknown`). A `data:` line, kept
-or dropped, must follow that event line. Pinned Ollama writes each event as one `event:` line and
-one `data:` line, and no `[DONE]`.
+In an event stream, both terminal records count only as a whole frame: a blank line must end it,
+with nothing after it but blank lines, and it holds one `data:` line. The end of the response
+does not end a frame, since a client never receives an unfinished one. For `/v1/responses` the
+`event:` line and the `data:` line after it are in that same frame, and the data parses as a JSON
+object. A data line dropped for its length (that event's data repeats the whole answer) still
+counts and isn't parsed, so the 4 MiB cap doesn't matter here (a budget drop still gives
+`unknown`). Pinned Ollama writes each event as one `event:` line, one `data:` line and a blank
+line, and no `[DONE]`.
+
+In an event stream the `Tail` ends a line at CR, LF or CR LF, as a client does, even when a
+chunk boundary falls inside a CR LF. A stream without a complete sentinel is `failed`, whatever
+was dropped, since a dropped line is too long to be one. The `data:` record before the
+sentinel, when there is one, must parse as a JSON object, or the request is `failed`; if it was
+dropped, the request is `unknown`. The sentinel alone is a complete answer.
+
+Token and load counts are read only when the required terminal record is there. An answer
+without it counts nothing; one that is `unknown` only because an earlier line was dropped for
+the budget keeps them.
 
 An unparsable final record fails the check. Apart from `/v1/responses`, a final record over the cap can't be checked, and
 neither can a response with no `Tail` (a content coding or another content type): such a
@@ -395,7 +431,7 @@ reach the host exporter sees which models the node runs and how much.
 | MX6 | a missing directory and a failing replace: serving is unaffected, one `WARNING` a minute | 67 |
 | MX7 | a `null` capacity figure and a failed `/api/ps` leave their series out | 67 |
 | MX8 | planted keys, key ids, client names, prompts and addresses never appear in the file | 67 |
-| MX9 | a second writer on one directory writes nothing and logs the `ERROR` | 67 |
+| MX9 | a second writer on one directory writes nothing and logs the `ERROR`; a replaced directory is written only under its own lock | 67 |
 | MN1 | unset: no file; a relative path exits 2 | 67 |
 | MN2 | each admission case of §2.3 counts once, with one `result`; a `num_ctx` refusal changes only `refused` | 67 |
 | MN3 | each drain cause; a clean end and a rejection count none | 67 |
@@ -455,15 +491,43 @@ byte by model, slots held, capacity, and models resident and loaded.
 |---|---|---|
 | S4d-1 | `metrics.py` (registry, renderer, writer), the setting | MX2, MX4–MX6, MX9, MN1, MN11, MN12 |
 | S4d-2 | requests, errors, admissions, drains, holds | MN2–MN5 |
-| S4d-3 | state gauges, Ollama and capacity reads, `usage.py`, latency, results and the per-model families | MX3, MX7, MX8, MN6–MN10, MN14, MN15 |
+| S4d-3a | state gauges, Ollama and capacity reads, the `model` label and the residency families | MX7; MN6, MN10 and MN14 in part |
+| S4d-3b | `usage.py`, not yet wired: the last lines, the counts, the terminal record, the in-stream error and the budget | MN7, MN8 and MN15 in part |
+| S4d-3c | the wiring: latency, results, the known set and the per-model families | MX3, MX8, MN6–MN10, MN14, MN15 |
 | S4d-4 | PPE check, alert rules, dashboard notes, `Enforced: yes` | MX1, MN13 |
 
 S4d-4 needs the maintainer's approval (#227): it adds files under `deploy/`, a deployment
 change, and if it adds an image to the mirror's allowlist, that loosens a gate. Adding a PPE
 check alone only tightens one and would not need it.
 
-Before S4d closes, each node's exporter is checked to have its textfile collector on and to be
-scraped. That is a release checklist item for the migration (#195).
+Each node's exporter is checked as that node moves behind Seriatim. It is a release checklist
+item for the migration (#195), and it has four parts:
+
+- only the monitoring server can reach the exporter's listener, checked before its textfile
+  collector is turned on ([who can read the metrics](../../deploy/monitoring/README.md#who-can-read-the-metrics));
+- `SERIATIM_NODE_METRICS_TEXTFILE_DIR` is the directory the exporter reads, and its textfile
+  collector is on;
+- Prometheus scrapes that exporter, and on that target `seriatim_node_up` reads 1 and
+  `seriatim_node_metrics_timestamp_seconds` is under 60 s old and has advanced between two
+  reads, taken further apart than a write (15 s) plus a scrape, with the node's and the
+  Prometheus server's clocks in step. That the series shows is not enough: a stopped
+  sidecar leaves `up 0`, or after a crash the last file with `up 1`, and Prometheus scrapes
+  either;
+- the scrape target carries the label `seriatim="node"`, which `SeriatimNodeMissing` needs.
+
+Decided: S4d closes before this check, because no node has moved behind Seriatim yet. The check
+is due at each node's move, whether the sidecar is installed by hand or by the S5 and S6
+scripts.
+
+Decided while building S4d-4: the PPE check fetches `promtool` (Prometheus 3.17.0) and
+`node_exporter` (1.13.1) as upstream release archives, checked against a SHA-256 pinned in
+`tests/behaviour/test_ppe_metrics.py`, so no image joins the mirror's allowlist. Nothing
+watches those pins. node-a writes its file into `ppe/data/metrics/textfile`, a bind mount as
+REQ-67 requires of a container, and the pinned `node_exporter` on the runner reads that
+directory. Its parent is mode 0700, so no other local account can write there.
+
+Decided while building S4d-3b: `/api/embeddings` carries no counts, so a final line of its own
+dropped for length is not counted in `model_usage_unobserved_total`.
 
 ## 8. Questions for the maintainer
 

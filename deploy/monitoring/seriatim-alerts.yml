@@ -1,0 +1,49 @@
+# Starter Prometheus alert rules for Seriatim nodes (SPEC REQ-67; TD-slice-4d §6.1).
+# Check them with `promtool check rules deploy/monitoring/seriatim-alerts.yml`.
+#
+# The scrape config labels each Seriatim node's exporter target `seriatim="node"`:
+# SeriatimNodeMissing finds nodes by that label (README.md, "Scrape config").
+#
+# SeriatimNodeStale compares the Prometheus server's clock with the node's, so keep them in
+# step: a node clock that is ahead delays the alert by as much (README.md, "Clocks").
+groups:
+  - name: seriatim-node
+    rules:
+      - alert: SeriatimNodeStale
+        expr: time() - seriatim_node_metrics_timestamp_seconds > 60
+        for: 2m
+        annotations:
+          summary: "{{ $labels.instance }}: the sidecar has stopped writing its metrics file"
+      - alert: SeriatimNodeDown
+        expr: seriatim_node_up == 0
+        for: 2m
+        annotations:
+          summary: "{{ $labels.instance }}: the sidecar is down"
+      - alert: SeriatimNodeMissing
+        expr: up{seriatim="node"} unless on (job, instance) seriatim_node_metrics_timestamp_seconds
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }}: the exporter target has no Seriatim metrics"
+      - alert: SeriatimOllamaExposed
+        expr: seriatim_node_exposure{state="exposed"} == 1
+        annotations:
+          summary: "{{ $labels.instance }}: Ollama answers on a network address"
+      - alert: SeriatimOllamaUnreachable
+        expr: seriatim_node_ollama_reachable == 0
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }}: the sidecar can't reach Ollama"
+      - alert: SeriatimSlotStuck
+        expr: seriatim_node_slots{state="stuck"} > 0
+        annotations:
+          summary: "{{ $labels.instance }}: a request slot is stuck"
+      # Real failures over those plus successes, for each target: refusals and `unknown`
+      # results are in neither side, so they can't hide a node that fails what it takes on.
+      - alert: SeriatimErrorRate
+        expr: >-
+          sum by (job, instance) (rate(seriatim_node_request_results_total{result="failed"}[10m]))
+          / sum by (job, instance) (rate(seriatim_node_request_results_total{result=~"ok|failed"}[10m]))
+          > 0.1
+        for: 10m
+        annotations:
+          summary: "{{ $labels.instance }}: more than 10% of requests are failing"

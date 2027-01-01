@@ -310,3 +310,85 @@ Neither is a kill, and either uses the attempt. Also:
   test asks for while it runs, in the call phase, so their errors are failures there.
 - The test that fails on the mutant must also run, and pass, in all 3 runs on the original: a test
   that only the mutated code defines, or names, is not a kill.
+
+**2026-12-29: how the sandbox is built, before any model call** (it fills in "Where a generated test
+runs" and changes none of it). `sandbox.py` holds it:
+
+- **Sandbox:** `bwrap`, Linux only. Of the host's files it shows `/usr`, the interpreter with its
+  standard library and packages, and what the harness mounts, all read-only. Nothing else in the
+  interpreter's prefix is shown, since a prefix may be shared and hold private files; an
+  interpreter that needs more does not start. The scratch directory is held in memory.
+- **Limits:** each run has its own cgroup, with 2 GiB of memory and no swap (the scratch directory
+  counts towards it) and 256 processes and threads. The supervisor reads the cgroup's own counters
+  to see that a limit was hit. It needs a delegated cgroup to itself
+  (`systemd-run --user --scope -p Delegate=yes`), and runs nothing without one, or without a
+  trial sandbox that starts.
+- **Keys:** a run can use none of the kernel's keys: a seccomp filter refuses the three key calls,
+  and calls made another way. Each run also starts with a new, empty session keyring. The harness
+  runs nothing if a key call in its trial run is not refused.
+- **Lost or stuck:** a run that sends more than 8 MiB of messages is `unobserved`. A run that has
+  not ended 10 seconds after it was killed is `infra`, and if its cgroup cannot be removed the
+  harness stops. A command that cannot be started is `infra`.
+- **Who was killed:** a signal that ends a process inside the sandbox is a `crash`; one that ends
+  `bwrap` itself, with no limit hit, came from outside the run and is `infra`, and so is a memory
+  kill while the run was within its own limit.
+- **In CI:** the tests that start a real sandbox skip on a host without `bwrap` and such a cgroup.
+  CI gives them both with `tools/ci/in_own_cgroup.sh`, on Linux only, and there they must run.
+  They are also run under `systemd-run` on the experiment's host before the first model call.
+
+**2026-12-29: how the bindings are watched, before any model call** (it fills in "Bindings while the
+test runs"). `bindings.py` holds it:
+
+- **The module's code on other names:** code equal to the module's that starts with globals other
+  than the module's (its source run again, a function rebuilt over a copy) is rejected too.
+- **The first import:** it is watched as it runs, so a name that other code rebinds before the
+  import ends (a circular import, say) is rejected. A run whose tests pass or fail without the
+  module's import having been watched is `unobserved`.
+  Only the import system's loading of the file counts as that import, not `runpy` or an `exec` of
+  its source, and either one before the import leaves the run `unobserved`. A second run of the body in the module's own names is a reload, whatever file name it
+  was compiled under. Dunders other than the interpreter's own, and any a `global` statement names,
+  are protected during the import as well.
+- **Threads:** while another thread is running, a change to a name the module has just stored
+  cannot be told from that thread's write, and the run is `unobserved`.
+- **When the watching ends:** at pytest's last cleanup, after every session-finish hook. The
+  names rebound are sent then, not as they happen; a run that never gets there does not count.
+- **What the watching cannot see, left to the reading of accepted files:** `sys.monitoring` is off
+  inside its own callbacks, so a signal handler, timer or finalizer that runs there goes unwatched.
+  A file that writes to the module under test from one is invalid.
+- **What it costs:** pure Python runs about a hundred times slower. The harness's time limit is set
+  from the sampled modules' own tests timed under the recorder, and recorded here before the first
+  call. An exception raised inside a callback (at the recursion limit, or by a signal handler that
+  lands there) leaves the run `unobserved`, as "fails closed" says.
+- **The module's own writes:** a change is the module's own only if the thread that sees it has
+  just run a `global` store or delete of that name, in code compiled with the module's body (during
+  the import, a store by the body itself too). This is narrower
+  than "the module's own code ran last": a write the module makes another way (through `globals()`,
+  say) is rejected, as is a native function a test hands the module to call. None of the sampled
+  modules writes its globals another way.
+- **Functions:** a name bound to a function, class or module when the import ends is not protected.
+  A callable object of another kind (a `functools.partial`, say) is.
+- **The word to the harness:** the recorder sends `rebound` for each name, and then `bindings`,
+  which says whether the watching lasted to the end. A run with such a name is `rebound`, not a
+  kill, and uses the attempt. A run without that last word, or one whose module was imported before
+  the watching began, is `unobserved`. A second import after a failed one counts as a second import.
+
+**2026-12-30: how a file is judged, before any model call** (it fills in "A valid kill"; the
+waiver rule is the one addition). `judge.py` holds it:
+
+- **Order:** the screen, then mypy, then 3 runs on the original, then 3 on the mutant. It stops at
+  the first check or run that fails, since no later one can make the file a kill.
+- **Where the file goes:** `tests/node/test_mutkill_kill.py`, in a copy of the recorded commit.
+- **mypy:** only errors in that file count. A mypy run that gives no answer (its time or memory
+  limit, say) fails the check and uses the attempt. The sandbox's mypy must first report the
+  version the recorded commit's `uv.lock` pins; with any other, the harness stops with an error
+  and records no verdict.
+- **Waivers:** a file fails the mypy check if it could leave running code unchecked: a
+  `# type: ignore` or `# mypy:` comment, a use of `no_type_check`, `TYPE_CHECKING`, `MYPY`, `PY2`,
+  `PY3`, `sys.platform` or `sys.version_info`, or `sys` imported under another name. So does a
+  mypy run whose output is too long to read whole, or that fails without naming an error.
+- **Encoding:** a leading byte order mark is dropped and every line ending becomes a newline; that
+  text is what is screened, type checked and run. The screen refuses a file declared as anything
+  but UTF-8, since Python would run other code than the screen read.
+- **Telling the mutant apart:** the two trees are placed and dated alike. A file can still read the
+  module's source, and one that does so to tell the mutant apart is invalid at the reading.
+- **The host's failures:** the mypy run and each test run are repeated at most 3 times each.

@@ -97,6 +97,8 @@ services:
     tmpfs:
       - /run/seriatim
     environment:
+      # SPEC REQ-67: node-a writes its metrics file, as a node with a textfile collector does.
+      SERIATIM_NODE_METRICS_TEXTFILE_DIR: /var/lib/seriatim-metrics
       PYTHONPATH: /opt/seriatim
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
@@ -122,6 +124,12 @@ services:
       # source none, as a CPU-only host does (TD-slice-4b §6, S4b-R1).
       SERIATIM_NODE_OLLAMA_CONTEXT_LENGTH: "2048"
     volumes:
+      # The metrics directory, a bind mount of the host directory the collector reads, as on a
+      # node (SPEC REQ-67): the MX1 check points node_exporter at it. `ppe/ppe up` makes it,
+      # inside data/metrics, which only the account that ran `up` can enter.
+      - type: bind
+        source: ./data/metrics/textfile
+        target: /var/lib/seriatim-metrics
       - type: bind
         source: ./data/node
         target: /opt/seriatim

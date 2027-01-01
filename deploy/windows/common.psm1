@@ -1,0 +1,453 @@
+# What the Windows deploy scripts share (TD-slice-5 §1): logging and the deploy config.
+# Each system call a script makes is wrapped here, so that Pester can stub it; a wrapper is
+# added with the first script that calls it. Windows PowerShell 5.1.
+
+Set-StrictMode -Version 2.0
+# A module doesn't get the calling script's preference. Without this, a path that can't be read
+# (access denied) reads as absent.
+$ErrorActionPreference = 'Stop'
+
+# The installer's one inbound rule (TD-slice-5 §4 step 10), which §6 requires unaltered.
+$script:GatewayRuleName = 'seriatim-node-gateway'
+
+function Write-SeriatimLog {
+    <#
+    .SYNOPSIS
+    Write one log line, "<UTC time> <level> <message>", to the output and to a log file.
+    A line break in the message becomes a space. Never pass a key or an address.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO',
+        [string]$Path
+    )
+    $time = [DateTime]::UtcNow.ToString(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    $line = '{0} {1} {2}' -f $time, $Level.ToUpperInvariant(), ($Message -replace '[\r\n]+', ' ')
+    if ($Path) {
+        Add-Content -LiteralPath $Path -Value $line -Encoding UTF8 -ErrorAction Stop
+    }
+    Write-Output $line
+}
+
+function Read-SeriatimDeployConfig {
+    <#
+    .SYNOPSIS
+    Read the deploy config, a JSON object. It holds a key, so no error repeats its content.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $text = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        throw "the deploy config can't be read: $Path"
+    }
+    # ConvertFrom-Json also takes an array or a bare value, and its error quotes its input.
+    if ($null -eq $text -or -not $text.TrimStart().StartsWith('{')) {
+        throw "the deploy config isn't a JSON object: $Path"
+    }
+    try {
+        $config = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+    } catch {
+        throw "the deploy config isn't valid JSON: $Path"
+    }
+    return $config
+}
+
+function Get-SeriatimGatewayRuleName {
+    return $script:GatewayRuleName
+}
+
+function Get-SeriatimListener {
+    # Every TCP listener on a port, as {LocalAddress, ProcessId}.
+    param([Parameter(Mandatory = $true)][int]$Port)
+    # Filtered here: asking for a port with no listener is an error, not an empty answer.
+    foreach ($item in @(Get-NetTCPConnection -State Listen -ErrorAction Stop)) {
+        if ($item.LocalPort -eq $Port) {
+            [pscustomobject]@{ LocalAddress = $item.LocalAddress; ProcessId = [int]$item.OwningProcess }
+        }
+    }
+}
+
+function Get-SeriatimService {
+    # A service, or nothing when there is none of that name. ProcessId is 0 when stopped.
+    param([Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Name)
+    Get-CimInstance -ClassName Win32_Service -Filter "Name = '$Name'" -ErrorAction Stop |
+        ForEach-Object {
+            [pscustomobject]@{ Name = $_.Name; ProcessId = [int]$_.ProcessId }
+        }
+}
+
+function Get-SeriatimProcess {
+    Get-CimInstance -ClassName Win32_Process -ErrorAction Stop | ForEach-Object {
+        [pscustomobject]@{
+            ProcessId = [int]$_.ProcessId; ParentProcessId = [int]$_.ParentProcessId
+            Name = [string]$_.Name; CommandLine = $_.CommandLine; CreationDate = $_.CreationDate
+            ExecutablePath = $_.ExecutablePath
+        }
+    }
+}
+
+function Get-SeriatimUserProfile {
+    Get-CimInstance -ClassName Win32_UserProfile -Filter 'Special = FALSE' -ErrorAction Stop |
+        ForEach-Object { [pscustomobject]@{ Sid = $_.SID; LocalPath = $_.LocalPath } }
+}
+
+function Read-SeriatimRunKey {
+    param([Parameter(Mandatory = $true)][string]$Key)
+    if (-not (Test-Path -LiteralPath $Key -ErrorAction Stop)) { return }
+    $item = Get-Item -LiteralPath $Key -ErrorAction Stop
+    try {
+        foreach ($name in $item.GetValueNames()) {
+            [pscustomobject]@{ Name = $name; Data = [string]$item.GetValue($name) }
+        }
+    } finally {
+        $item.Close()  # an open handle would stop a loaded hive from unloading
+    }
+}
+
+function Dismount-SeriatimHive {
+    # Unload a hive this module loaded, retrying while something (an antivirus scan) holds it.
+    param([Parameter(Mandatory = $true)][string]$Mount)
+    # Under 'Stop', 5.1 turns a redirected native error into a terminating one.
+    $ErrorActionPreference = 'Continue'
+    for ($try = 1; $try -le 10; $try++) {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        & "$env:SystemRoot\System32\reg.exe" unload "HKU\$Mount" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'a user hive could not be unloaded'
+}
+
+function Invoke-SeriatimUserHive {
+    # Call a reader once for every profile, with the profile and its registry root. A profile
+    # that is not logged on has its hive loaded for the call and unloaded again. The root is
+    # $null for a profile with no hive.
+    param([Parameter(Mandatory = $true)][scriptblock]$Reader)
+    foreach ($user in @(Get-SeriatimUserProfile)) {
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($user.Sid)" -ErrorAction Stop) {
+            & $Reader $user "Registry::HKEY_USERS\$($user.Sid)"
+            continue
+        }
+        $hive = Join-Path $user.LocalPath 'NTUSER.DAT'
+        if (-not (Test-Path -LiteralPath $hive -ErrorAction Stop)) {
+            & $Reader $user $null
+            continue
+        }
+        $mount = "seriatim-read-$($user.Sid)"
+        # A mount left by an earlier run would stop the load.
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\$mount" -ErrorAction Stop) {
+            Dismount-SeriatimHive -Mount $mount
+        }
+        &"$env:SystemRoot\System32\reg.exe" load "HKU\$mount" $hive | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'a user hive could not be loaded' }
+        try {
+            & $Reader $user "Registry::HKEY_USERS\$mount"
+        } finally {
+            Dismount-SeriatimHive -Mount $mount
+        }
+    }
+}
+
+function Get-SeriatimRunEntry {
+    # The `Run` values of the machine and of every profile.
+    $run = 'Microsoft\Windows\CurrentVersion\Run'
+    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\$run"
+    Read-SeriatimRunKey "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\$run"
+    Invoke-SeriatimUserHive {
+        param($user, $root)
+        if ($root) { Read-SeriatimRunKey "$root\Software\Microsoft\Windows\CurrentVersion\Run" }
+    }
+}
+
+function Read-SeriatimShellFolder {
+    # A user's `Startup` shell folder as stored, unexpanded; nothing when it isn't set.
+    param([Parameter(Mandatory = $true)][string]$Key)
+    if (-not (Test-Path -LiteralPath $Key -ErrorAction Stop)) { return }
+    $item = Get-Item -LiteralPath $Key -ErrorAction Stop
+    try {
+        return $item.GetValue(
+            'Startup', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $item.Close()
+    }
+}
+
+function Get-SeriatimStartupFolder {
+    # The folders whose files start at a logon: all users', and every profile's own, which can
+    # be redirected away from the default.
+    [Environment]::GetFolderPath('CommonStartup')
+    Invoke-SeriatimUserHive {
+        param($user, $root)
+        $default = Join-Path $user.LocalPath (
+            'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')
+        $value = $null
+        if ($root) {
+            $value = Read-SeriatimShellFolder (
+                "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+        }
+        if (-not $value) { return $default }
+        # Only the profile's own directory is known here; this session's variables are not
+        # the user's.
+        $path = $value -replace '%USERPROFILE%', $user.LocalPath.Replace('$', '$$')
+        if ($path.Contains('%')) { throw 'a Startup folder could not be resolved' }
+        if ($path -ne $default -and -not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
+            throw 'a redirected Startup folder could not be read'
+        }
+        return $path
+    }
+}
+
+function Get-SeriatimStartupEntry {
+    # Every file in every Startup folder; a shortcut's Data is what it starts.
+    $folders = @(Get-SeriatimStartupFolder)
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in $folders) {
+        if (-not (Test-Path -LiteralPath $folder -ErrorAction Stop)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction Stop)) {
+            $data = ''
+            if ($file.Extension -eq '.lnk') {
+                $link = $shell.CreateShortcut($file.FullName)
+                $data = '{0} {1}' -f $link.TargetPath, $link.Arguments
+            }
+            [pscustomobject]@{ Name = $file.Name; Data = $data }
+        }
+    }
+}
+
+function Get-SeriatimEnvironmentTime {
+    # When the machine's variables were last written. Only the registry API says.
+    if (-not ('Seriatim.Registry' -as [type])) {
+        Add-Type -Namespace Seriatim -Name Registry -MemberDefinition (
+            '[DllImport("advapi32.dll")] public static extern int RegQueryInfoKey(' +
+            'Microsoft.Win32.SafeHandles.SafeRegistryHandle key, IntPtr a, IntPtr b, IntPtr c, ' +
+            'IntPtr d, IntPtr e, IntPtr f, IntPtr g, IntPtr h, IntPtr i, IntPtr j, ' +
+            'out long lastWriteTime);')
+    }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+    try {
+        $time = [long]0
+        $none = [IntPtr]::Zero
+        $code = [Seriatim.Registry]::RegQueryInfoKey($key.Handle, $none, $none, $none, $none,
+            $none, $none, $none, $none, $none, $none, [ref]$time)
+        if ($code -ne 0) { throw 'the variables key could not be queried' }
+        return [DateTime]::FromFileTimeUtc($time)
+    } finally {
+        $key.Close()
+    }
+}
+
+function Get-SeriatimFileLine {
+    # A settings file as a service's loaded record holds it: its SHA-256, then its path.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # Not Get-FileHash, which is missing where pwsh starts powershell.exe.
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        "$([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-') $Path"
+    } finally {
+        $sha.Dispose()
+        $stream.Close()
+    }
+}
+
+function Write-SeriatimLoadedRecord {
+    # What a service is about to read, for the local-only check: the service's prestart step
+    # writes it (TD-slice-5 §6).
+    param([Parameter(Mandatory = $true)][string]$Record,
+        [Parameter(Mandatory = $true)][string[]]$Files)
+    # The last start's record goes first: a failure here must not leave it standing.
+    if (Test-Path -LiteralPath $Record) { Remove-Item -LiteralPath $Record -Force -ErrorAction Stop }
+    $lines = @($Files | ForEach-Object { Get-SeriatimFileLine -Path $_ })
+    Set-Content -LiteralPath $Record -Value $lines -Encoding UTF8 -ErrorAction Stop
+}
+
+function Get-SeriatimFileTime {
+    # When a file last changed: the later of its modification time and NTFS's change time. A
+    # restored copy can keep an old modification time, but writing or renaming it moves the
+    # change time, which only the handle API gives.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not ('Seriatim.Files' -as [type])) {
+        Add-Type -Namespace Seriatim -Name Files -MemberDefinition (
+            '[DllImport("kernel32.dll")] public static extern bool GetFileInformationByHandleEx(' +
+            'Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, ' +
+            '[Out] long[] info, int size);')
+    }
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        # FILE_BASIC_INFO (class 0): creation, access, write and change times, then attributes.
+        $info = New-Object long[] 5
+        $handle = $stream.SafeFileHandle
+        if (-not [Seriatim.Files]::GetFileInformationByHandleEx($handle, 0, $info, 40)) {
+            throw 'a file time could not be read'
+        }
+        return [DateTime]::FromFileTimeUtc([Math]::Max($info[2], $info[3]))
+    } finally {
+        $stream.Close()
+    }
+}
+
+function Get-SeriatimMachineEnvironment {
+    # The variables every service gets, as a table with case-blind names.
+    $table = @{}
+    $machine = [Environment]::GetEnvironmentVariables('Machine')
+    foreach ($name in $machine.Keys) { $table[$name] = [string]$machine[$name] }
+    return $table
+}
+
+function Invoke-SeriatimProgram {
+    # Run a program with exactly the given environment; return its exit code and stdout.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [Parameter(Mandatory = $true)][hashtable]$Environment,
+        [int]$TimeoutSeconds = 60
+    )
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FilePath
+    $info.Arguments = $Arguments
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables.Clear()
+    foreach ($name in $Environment.Keys) { $info.EnvironmentVariables[$name] = $Environment[$name] }
+    $process = [System.Diagnostics.Process]::Start($info)
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $null = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+        $process.Kill()
+        throw 'the program did not finish in time'
+    }
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $out.Result }
+}
+
+function Get-SeriatimFirewallProfile {
+    Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object {
+        [pscustomobject]@{
+            Name = [string]$_.Name; Enabled = [string]$_.Enabled
+            DefaultInboundAction = [string]$_.DefaultInboundAction
+            DisabledInterfaceAliases = $_.DisabledInterfaceAliases
+        }
+    }
+}
+
+function Get-SeriatimLoopbackAlias {
+    Get-NetIPAddress -ErrorAction Stop | Where-Object {
+        [System.Net.IPAddress]::IsLoopback(
+            [System.Net.IPAddress]::Parse(($_.IPAddress -split '%')[0]))
+    } | ForEach-Object { $_.InterfaceAlias } | Sort-Object -Unique
+}
+
+function Get-SeriatimNetworkCategory {
+    # The network profile of the interface that routes to an address.
+    param([Parameter(Mandatory = $true)][string]$Address)
+    $route = @(Find-NetRoute -RemoteIPAddress $Address -ErrorAction Stop)[0]
+    $network = Get-NetConnectionProfile -InterfaceIndex $route.InterfaceIndex -ErrorAction Stop
+    return [string]$network.NetworkCategory
+}
+
+function ConvertTo-SeriatimFilterTable {
+    # Filters by instance id. A shared id would give one rule another's filters.
+    param([object[]]$Filters)
+    $table = @{}
+    foreach ($filter in $Filters) {
+        if ($table.ContainsKey($filter.InstanceID)) { throw 'two firewall filters share an id' }
+        $table[$filter.InstanceID] = $filter
+    }
+    return $table
+}
+
+function Get-SeriatimRemoteKeyword {
+    # A rule's dynamic keyword sources. A Windows without them has no such property.
+    param([Parameter(Mandatory = $true)]$Rule)
+    $property = $Rule.PSObject.Properties['RemoteDynamicKeywordAddresses']
+    if ($property) { $property.Value | Where-Object { $_ } }
+}
+
+function Get-SeriatimFirewallRule {
+    # Every enabled inbound allow rule in the active policy store (Group Policy's included),
+    # with its filters joined on.
+    $store = @{ PolicyStore = 'ActiveStore'; ErrorAction = 'Stop' }
+    $port = ConvertTo-SeriatimFilterTable @(Get-NetFirewallPortFilter @store)
+    $program = ConvertTo-SeriatimFilterTable @(Get-NetFirewallApplicationFilter @store)
+    $service = ConvertTo-SeriatimFilterTable @(Get-NetFirewallServiceFilter @store)
+    $address = ConvertTo-SeriatimFilterTable @(Get-NetFirewallAddressFilter @store)
+    Get-NetFirewallRule @store -Direction Inbound -Enabled True -Action Allow | ForEach-Object {
+        $id = $_.InstanceID
+        [pscustomobject]@{
+            Name = [string]$_.Name; Source = [string]$_.PolicyStoreSourceType
+            Profile = [string]$_.Profile
+            Protocol = [string]$port[$id].Protocol
+            LocalPort = @($port[$id].LocalPort); RemotePort = @($port[$id].RemotePort)
+            Program = [string]$program[$id].Program; Package = [string]$program[$id].Package
+            Service = [string]$service[$id].Service
+            LocalAddress = @($address[$id].LocalAddress)
+            RemoteAddress = @($address[$id].RemoteAddress)
+            RemoteKeyword = @(Get-SeriatimRemoteKeyword $_)
+        }
+    }
+}
+
+function Get-SeriatimPeer {
+    # The process at the far end of a loopback connection that this process opened.
+    param(
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][int]$ClientPort
+    )
+    # IPv4 loopback, as itself or IPv4-mapped.
+    $isLoopback = {
+        $address = [System.Net.IPAddress]::Parse($args[0])
+        if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+        $address.Equals([System.Net.IPAddress]::Loopback)
+    }
+    foreach ($item in @(Get-NetTCPConnection -State Established -ErrorAction Stop)) {
+        if ($item.LocalPort -eq $Port -and $item.RemotePort -eq $ClientPort -and
+            (& $isLoopback $item.LocalAddress) -and (& $isLoopback $item.RemoteAddress)) {
+            [int]$item.OwningProcess
+        }
+    }
+}
+
+function Get-SeriatimStatus {
+    # GET the sidecar's status with a key over one loopback connection. The key is written only
+    # once -ConfirmPeer, given the connection's local port, accepts the far end; otherwise
+    # nothing is sent and nothing is returned. No proxy is used and no redirect followed.
+    param(
+        [Parameter(Mandatory = $true)][int]$Port,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][scriptblock]$ConfirmPeer
+    )
+    if ($Key -cnotmatch '^[\x21-\x7E]+$') { throw 'the key is not printable ASCII' }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $client.SendTimeout = 30000
+        $client.ReceiveTimeout = 30000
+        $client.Connect([System.Net.IPAddress]::Loopback, $Port)
+        if (-not (& $ConfirmPeer $client.Client.LocalEndPoint.Port)) { return }
+        # HTTP/1.0, so the body ends where the connection does and is never chunked.
+        $bytes = [Text.Encoding]::ASCII.GetBytes(
+            "GET /seriatim/status HTTP/1.0`r`nHost: 127.0.0.1:$Port`r`n" +
+            "Authorization: Bearer $Key`r`nConnection: close`r`n`r`n")
+        $stream = $client.GetStream()
+        $stream.Write($bytes, 0, $bytes.Length)
+        $text = (New-Object System.IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd()
+    } finally {
+        $client.Close()
+    }
+    $head, $body = $text -split "`r`n`r`n", 2
+    if ($head -notmatch '^HTTP/1\.[01] 200 ') { throw 'the status request was refused' }
+    return ConvertFrom-Json -InputObject $body
+}
+
+Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
+    Get-SeriatimGatewayRuleName, Get-SeriatimListener, Get-SeriatimService,
+    Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
+    Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
+    Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
+    Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
+    Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
+    Write-SeriatimLoadedRecord

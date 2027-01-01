@@ -788,8 +788,9 @@ seriatim-node keygen --id <id> --scope infer|control|admin
   exactly the form `harness.key_tables()` writes.
 - **`main(argv)`** dispatches on `argv[:1] == ["keygen"]`. Any other non-empty `argv`,
   including an empty first argument, prints `USAGE` (`usage: seriatim-node [keygen --id <id>
-  --scope infer|control|admin | init-state]`, in `app.py`; `control` from S4c-2a, `init-state`
-  from S4c-1) on stderr and returns 2. `keygen` gets `sys.stdout` as
+  --scope infer|control|admin | init-state | pull --url <sidecar> --model <name> |
+  show-config]`, in `app.py`; `control` from S4c-2a, `init-state` from S4c-1, `pull` and
+  `show-config` from S5-1) on stderr and returns 2. `keygen` gets `sys.stdout` as
   it is at the call, so pytest's `capsys` sees it.
 - **`main()` under pytest.** With no argument, `main()` reads `sys.argv[1:]`, which under
   pytest is pytest's own command line. So the A4 and C8 tests call `main([])`, and A5 sets

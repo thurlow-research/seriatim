@@ -314,8 +314,15 @@ merges is the approved head; reply to overrule. In order:
 
 What protects the secret: it reaches a run only for a head that passed both reviews, so a
 contributor can't use pull requests to probe the term list, and no fork code runs in a job that
-holds it. Every fork pull request needs the maintainer, because without his approval
+holds it. No fork is scanned without the maintainer, because without his approval
 `private-terms` stays red. No manual scan or push is asked of him.
+
+That approval must also hold until the merge. A green `private-terms` stays on the head if his
+approval is then dismissed, and on an unrestricted path the ruleset's one approval need not be
+his, so nothing above blocks the merge again. Intake needs a control that does: a fork's pull
+request can't merge without his current approval of that head, also when another eligible
+approval is present. It is not designed yet. **Intake stays disabled until the pilot proves
+one.**
 
 Needed before it is enabled, none of it tested: the old `ci-change-gate` is gone (section 10);
 the maintainer gets no review request before step 4, which needs `CODEOWNERS` narrowed, and a
@@ -669,6 +676,7 @@ blocked:
 | Changes a team-rule path | the overseer tells the contributor it isn't taken; it stays refused |
 | Opened before intake was installed | the reopen after approval runs the current workflow and passes |
 | Push after his approval | refused again on the new head; the approval dismissed |
+| His approval dismissed after the hold is released, another eligible approval present | merging is blocked |
 
 ### Measures
 

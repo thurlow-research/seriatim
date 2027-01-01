@@ -5,7 +5,10 @@ The supervisor gives ``classify`` what it saw of the test's process (``Observed`
 ``recorder.py`` sent.  A run is one of, the first that applies:
 
 * ``infra``, ``timeout``, ``crash``: what the supervisor saw, whatever was sent;
-* ``unobserved``: messages missing, repeated, out of order or at odds with the exit status;
+* ``unobserved``: messages dropped, missing, repeated, out of order or at odds with the exit status,
+  or the module's bindings not watched to the end; or tests that ran to a result without the
+  module's import having been watched;
+* ``rebound``: something other than the module under test rebound one of its names;
 * ``test_error``, ``pytest_error``, ``no_tests``;
 * ``failed``: a test fails in its call phase;
 * ``passed``: every test passes;
@@ -32,6 +35,7 @@ class Observed:
     infra: bool = False
     timed_out: bool = False
     hit_limit: bool = False  # the memory or the process limit
+    lost: bool = False  # some of what the run sent was dropped
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,8 @@ class _Report:
     runs_call: bool = False  # pytest's own report of its setup says "passed"
     subtests: frozenset[str] = frozenset()  # subtest outcomes waiting for their phase's report
     fixture_failed: bool = False  # a subtest failed in a fixture phase that never reported
+    rebound: bool = False
+    loaded: bool = False  # the module under test was imported, and watched
 
 
 def classify(seen: Observed, sent: bytes) -> Run:
@@ -59,7 +65,7 @@ def classify(seen: Observed, sent: bytes) -> Run:
         return Run("timeout")
     if seen.hit_limit or not 0 <= seen.exit_status <= 5:
         return Run("crash")
-    report = _read(sent, seen.exit_status)
+    report = None if seen.lost else _read(sent, seen.exit_status)
     if report is None:
         return Run("unobserved")
     return _outcome(report, seen.exit_status)
@@ -94,11 +100,17 @@ def _report(messages: list[Any], exit_status: int) -> _Report | None:
         return None
     if _field(last, "exitstatus", int) != exit_status:
         return None
+    # The last message before "finish" says whether the module's bindings were watched throughout.
+    if not body or body[-1]["event"] != "bindings" or not _field(body[-1], "intact", bool):
+        return None
     collected: list[str] | None = None
-    report = _Report([], {}, 0)
-    for message in body:
+    report = _Report([], {}, 0, loaded=_field(body[-1], "loaded", bool))
+    for message in body[:-1]:
         event = message["event"]
-        if event == "collect_error" and collected is None:
+        if event == "rebound":
+            _field(message, "name", str)
+            report.rebound = True
+        elif event == "collect_error" and collected is None:
             _field(message, "nodeid", str)
             report.collect_errors += 1
         elif event == "collected" and collected is None:
@@ -194,6 +206,8 @@ def _agrees(report: _Report, exit_status: int) -> bool:
 
 
 def _outcome(report: _Report, exit_status: int) -> Run:
+    if report.rebound:
+        return Run("rebound")
     reports = report.reports
     # ``fixture_failed`` also covers a run that stopped before the phase reported.
     if (
@@ -208,6 +222,9 @@ def _outcome(report: _Report, exit_status: int) -> Run:
         return Run("pytest_error")
     if not any(when == "call" for _, when in reports):
         return Run("no_tests")
+    # Only here, so that a run whose import failed still says how.
+    if not report.loaded:
+        return Run("unobserved")
     if exit_status == 1:
         return Run(
             "failed", frozenset(test for (test, _), (o, _) in reports.items() if o == "failed")

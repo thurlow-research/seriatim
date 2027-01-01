@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from difflib import unified_diff
@@ -109,7 +110,10 @@ SOURCE = (
 def git(root: Path, *args: str) -> str:
     who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false")
     command = ("git", "-C", str(root), *who, *args)
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+    # GIT_DIR, GIT_INDEX_FILE and the like override `-C`: the caller's must not reach the fixture.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(command, check=True, capture_output=True, text=True, env=env)
+    return done.stdout.strip()
 
 
 def tree(root: Path) -> tuple[Path, str]:
@@ -120,6 +124,22 @@ def tree(root: Path) -> tuple[Path, str]:
     git(root, "add", "-A")
     git(root, "commit", "-qm", "sources")
     return root, git(root, "rev-parse", "HEAD")
+
+
+def test_the_fixture_ignores_the_callers_git_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callers = tmp_path / "callers"
+    callers.mkdir()
+    git(callers, "init", "-q")
+    index = tmp_path / "callers-index"
+    monkeypatch.setenv("GIT_DIR", str(callers / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(callers))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    root, _ = tree(tmp_path / "fixture")
+    assert (root / ".git").is_dir()
+    assert not index.exists()
+    assert git(callers, "rev-list", "--all") == ""
 
 
 def survivor_files(directory: Path, diffs: dict[str, str]) -> Path:

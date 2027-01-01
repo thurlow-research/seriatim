@@ -846,6 +846,10 @@ def test_up_checks_then_starts_from_the_checked_configuration(isolated, good, mo
     pulled = [c[-1] for c in docker.calls if "pull" in c]
     assert pulled == ["qwen2.5:0.5b", "qwen2.5:1.5b", "all-minilm:22m"]
     assert (isolated / "data" / "capture").is_dir()
+    if os.name != "nt":  # node-a, root with no capability, writes it
+        metrics = isolated / "data" / "metrics"
+        assert (metrics / "textfile").stat().st_mode & 0o777 == 0o777
+        assert metrics.stat().st_mode & 0o777 == 0o700  # no other account gets that far
     assert not started["path"].parent.exists()  # the private directory is removed afterwards
 
 
@@ -2057,6 +2061,7 @@ def test_a_bind_device_outside_ppe_data_is_refused(good, ppe):
         ("ollama", False),
         ("ollama/models", False),
         ("capture", False),
+        ("metrics", False),
         ("config", False),
         ("keys.json", False),
         ("node", False),  # a service's bind source (CI stages ppe/data/node)
@@ -2086,7 +2091,8 @@ def test_a_bind_device_of_up_s_own_is_refused(good, ppe, where, ok):
         if ok
         else [
             f"volume v: bind device {os.path.realpath(device)} is ppe/data/, or overlaps "
-            "one of up's own paths there (ollama, capture, config, keys.json) or a service's "
+            "one of up's own paths there (ollama, capture, metrics, config, keys.json) or "
+            "a service's "
             "bind source; give it a directory of its own in ppe/data/"
         ]
     )
@@ -2582,7 +2588,10 @@ def test_up_refuses_before_starting_anything(isolated, good, monkeypatch, capsys
     assert list(isolated.parent.glob("seriatim-ppe-*")) == []  # nothing written
 
 
-@pytest.mark.parametrize("which", ["data", "data/ollama", "data/capture", "data/config"])
+@pytest.mark.parametrize(
+    "which",
+    ["data", "data/ollama", "data/capture", "data/metrics", "data/metrics/textfile", "data/config"],
+)
 def test_up_refuses_a_symlinked_data_directory_before_touching_it(
     isolated, good, monkeypatch, capsys, tmp_path, which
 ):
@@ -2592,6 +2601,7 @@ def test_up_refuses_a_symlinked_data_directory_before_touching_it(
     elsewhere.chmod(0o755)
     before = elsewhere.stat().st_mode
     link = isolated / which
+    link.parent.mkdir(parents=True, exist_ok=True)
     if which == "data":
         shutil.rmtree(link)
     try:
@@ -2919,7 +2929,13 @@ def test_a_failed_keys_json_write_leaves_the_old_keys_json(isolated, good, monke
     assert calls == ["node.toml", "keys.json"]
     assert (data / "keys.json").read_bytes() == old_keys
     assert (data / "config" / "node.toml").read_bytes() != old_toml  # replaced first
-    assert sorted(p.name for p in data.iterdir()) == ["capture", "config", "keys.json", "ollama"]
+    assert sorted(p.name for p in data.iterdir()) == [
+        "capture",
+        "config",
+        "keys.json",
+        "metrics",
+        "ollama",
+    ]
     assert sorted(p.name for p in (data / "config").iterdir()) == ["node.toml"]
 
 
@@ -3006,6 +3022,7 @@ def test_the_committed_compose_file_passes_the_guard():
     # The lock directory's tmpfs is the `tmpfs` key, which the first-init run need not copy
     # (#284); no tmpfs is a `volumes` entry.
     assert node["tmpfs"] == ["/run/seriatim"]
+    assert node_env["SERIATIM_NODE_METRICS_TEXTFILE_DIR"] == "/var/lib/seriatim-metrics"
     assert all(m["type"] != "tmpfs" for m in node["volumes"])
     # The state directory (TD-slice-4c §9): Linux's default, on the named volume, apart from
     # the tmpfs lock directory; no SERIATIM_NODE_STATE_DIR, which is test mode only.
@@ -3022,6 +3039,10 @@ def test_the_committed_compose_file_passes_the_guard():
     assert "SERIATIM_NODE_NUM_CTX_LIMITS" not in node_env
     assert mounts[config_file]["type"] == "bind" and mounts[config_file]["read_only"] is True
     assert mounts[config_file]["source"] == os.path.realpath(ROOT / "ppe/data/config/node.toml")
+    # The metrics directory is a host directory a collector can read (SPEC REQ-67), writable.
+    metrics = mounts["/var/lib/seriatim-metrics"]
+    assert metrics["type"] == "bind" and not metrics.get("read_only")
+    assert metrics["source"] == os.path.realpath(ROOT / "ppe/data/metrics/textfile")
     published = {
         (p["host_ip"], int(p["published"]), p["target"])
         for p in config["services"]["ollama-a"]["ports"]

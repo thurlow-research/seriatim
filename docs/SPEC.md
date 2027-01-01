@@ -419,6 +419,16 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     (§8.3; ruling S4a-R16).
 
   *Tests:* C5, C11; TD-slice-2 §8: A4, A12; TD-slice-4a §8: X7.
+- **REQ-15a. Source check (macOS nodes; TD-slice-6 §4.3).** When
+  `SERIATIM_NODE_ALLOWED_PEERS` names one or more IP addresses, the sidecar MUST refuse a
+  connection whose socket peer is neither loopback nor one of them, before authentication or
+  any body read, with 403 `PEER_NOT_ALLOWED`, logging a `peer_refused` event without the
+  address. It MUST NOT take the peer from a proxy header. An IPv4-mapped peer is judged
+  by its IPv4 address. An entry that isn't a single IP address exits 2. Unset, nothing changes.
+  The macOS installer sets it to the gateway's addresses, so that a lapse of the packet filter
+  admits no one else.
+
+  *Tests:* TD-slice-6 §9: NP1.
 
 ### 4.3 Sidecar: status, health, capacity, admin switch and exposure (slices S4a to S4c, as noted)
 
@@ -927,7 +937,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       passes and offline periods until free memory alone proves it, and a later release
       on a device where free memory alone doesn't show it adds to its target once: a share
       read again from the previous listing, with the same names and sizes in the same offline
-      period, adds nothing; a runner not in the previous listing (new, or gone and back) adds the reading's whole rise, though
+      period, adds nothing; a runner not in the previous listing (new, or gone and back), or listed there but never measured, or followed by a listing giving it no size, adds the reading's whole rise, though
       another's has the same size; a reading after the empty list with no share on a device ends that
       device's deduplication (a device the reading omits keeps its own, and one that still
       shows a share keeps its own), so a later allocation there adds its own rise whatever
@@ -1107,7 +1117,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     - on POSIX, mode 0700 for the directory and 0600 for the file. On Windows the
       directory's ACL (REQ-57) protects it, because a file mode means nothing there.
     - **`seriatim-node init-state`** is a first-install step. It creates the directory and an
-      online state with a new epoch.
+      online state with a new epoch. It runs as the service account, except on Windows: there
+      the elevated installer runs it with the service's config, because no session can enter a
+      virtual account, and the file inherits the directory's ACL (TD-slice-5 §4).
       - **Already initialised:** a valid file is left unchanged, and it exits 0 saying so.
       - **Unreadable file:** it is never overwritten; `init-state` exits non-zero.
       - **Refused installation:** on POSIX it checks what it cannot repair itself before it
@@ -1185,7 +1197,7 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
       lookup before the rename finds it gone. A start
       with the directory still missing fails closed (above). The
       recovery is the install scripts' step: create the directory as an administrator, then
-      `init-state` as the service account (REQ-57, REQ-58). In test mode
+      `init-state` (REQ-57, REQ-58; who runs it is above). In test mode
       (`SERIATIM_NODE_STATE_DIR`) a write recreates it with mode 0700. `init-state` creates
       a missing directory with mode 0700, and sets an existing one it owns to 0700, since an
       install step or a container volume makes it with the default umask. On POSIX, a path
@@ -2005,8 +2017,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   - **Writing.** Every 15 s, and at shutdown, the file is written atomically: a temporary
     file in the same directory, then a rename. The collector therefore never reads half a
     file.
-    - **The temporary name** is `.<file>.<pid>.tmp`. It doesn't end in `.prom`, so the
-      collector never reads it, and it is unique to the writer.
+    - **The temporary name** is `.<file>.<pid>.<random>.tmp`. It doesn't end in `.prom`, so
+      the collector never reads it. The random part makes it unique to the writer, even where
+      two processes have the same pid (two containers).
     - **No sample timestamps.** `node_exporter` rejects a whole file that has them.
       Freshness is the value of `metrics_timestamp_seconds`.
     - **On Windows** a reader can hold the file open. The rename is retried up to 5 times,
@@ -2477,7 +2490,8 @@ Every script reads its configuration from a config file beside it, holds no host
 repository, is idempotent, logs with timestamps, and exits non-zero on any failure.
 
 - **REQ-53. Local-only check** (`deploy/<os>/check-local-only`). It checks all of these:
-  - port 11435 listens on loopback only;
+  - Ollama's port (the one `SERIATIM_NODE_OLLAMA_URL` names, 11435 by default) listens on
+    loopback only;
   - port 11434 belongs to the sidecar process, and exactly one sidecar process is running;
   - Ollama's own auto-start (the tray app or login item) is disabled;
   - the Ollama service environment sets `OLLAMA_HOST` and `OLLAMA_NUM_PARALLEL=1`;
@@ -2490,7 +2504,14 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - the sidecar's `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service (on
     macOS, its launchd label), so the capacity probe reads the right process tree (REQ-16;
     TD-slice-4b Q8). S5 and S6 build this check;
-  - the firewall has no rule for 11435;
+  - the firewall has no rule that admits Ollama's port;
+  - on macOS, the packet filter's effective policy admits the sidecar's port from loopback and
+    the gateway only, the guard that keeps it is loaded, and the sidecar's allowed peers
+    (REQ-15a) are the gateway's addresses (TD-slice-6 §4.1, §7);
+  - on Windows, the only rule that admits 11434 is the installer's gateway-only rule, and the
+    interface that routes to the gateway is on the profile that rule applies to; every
+    firewall profile is on, blocks inbound by default and excludes no non-loopback interface
+    (TD-slice-5 §6);
   - when the sidecar runs in a container with `SERIATIM_NODE_METRICS_TEXTFILE_DIR` set, that
     directory is a bind mount of the directory the host's exporter reads (REQ-67). S5 and S6
     build this check.
@@ -2565,7 +2586,8 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
 - **REQ-57.** `deploy/windows/install.ps1` does the following:
   - creates the state directory `%ProgramData%\seriatim\state`, with an ACL for the
     sidecar's service account and Administrators only, and runs `seriatim-node init-state`
-    (REQ-19a);
+    (REQ-19a). It creates the lock directory `%ProgramData%\seriatim\run` the same way
+    (REQ-12b), under a root that only administrators can write;
   - if `windows_exporter` is installed with its textfile collector, reads its directory from
     the service's `--collector.textfile.directories`, sets
     `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants the sidecar's service account modify
@@ -2574,13 +2596,26 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - puts the config in `%ProgramData%\seriatim\`, with an ACL for the service account and
     Administrators;
   - registers two services with WinSW: `seriatim-ollama` (`ollama serve`, with `OLLAMA_HOST`,
-    `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_MODELS`) and `seriatim-node`, which depends on it;
+    `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MODELS`, and `OLLAMA_MAX_LOADED_MODELS`,
+    `OLLAMA_KEEP_ALIVE` and `OLLAMA_MAX_QUEUE` set explicitly) and `seriatim-node`, which
+    depends on it. Both run as their own virtual service accounts, and run a copy of Ollama
+    that only administrators can change;
   - disables the Ollama tray app's auto-start;
-  - adds a firewall rule for inbound TCP 11434 on the Private profile;
-  - runs the local-only check.
+  - adds a firewall rule for inbound TCP 11434 on the Private profile, from the gateway's
+    address only (#195), and disables other inbound allow rules that reach 11434 or Ollama's
+    port. It never starts the sidecar before that restriction holds, and going back disables
+    and stops the sidecar before widening it. It refuses when a firewall profile excludes a
+    non-loopback interface;
+  - runs only from a checkout under `%ProgramFiles%` that administrators alone can write, and
+    stages the scripts SYSTEM runs from the verified commit (TD-slice-5 §2, §4);
+  - runs the local-only check;
+  - on any failure after it starts changing what serves, undoes its changes, so the node
+    serves as it did before; `-Rollback` does the same later (TD-slice-5 §5). Going back to
+    an earlier version of an installed node keeps the tray app and the other rules disabled.
 
-  The weekly task runs from Task Scheduler. To upgrade Seriatim: stop `seriatim-node`,
-  install the new tagged release, start the service, then run the local-only check.
+  The weekly task runs from Task Scheduler. To upgrade Seriatim, Ollama's copy or both, run
+  `install.ps1` again: it stages beside the running version, switches the services, runs the
+  local-only check and goes back on a failure (TD-slice-5 §4). There is no manual procedure.
 
 ### 7.4 macOS (Apple Silicon node)
 
@@ -2595,10 +2630,23 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
   - creates `/Library/Application Support/seriatim/run` and `.../state` owned by that
     account (mode 0700), with every parent owned by `root:wheel`, then runs
     `seriatim-node init-state` as that account (REQ-12b, REQ-19a);
-  - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`;
-  - removes the Ollama.app login item;
-  - adds an application-firewall rule;
-  - runs the local-only check.
+  - adds launchd plists `org.seriatim.ollama` and `org.seriatim.node`, with `KeepAlive`. Each
+    runs as its own dedicated account, and Ollama runs a copy that only root can change. The
+    Ollama plist sets the same variables explicitly as REQ-57's service;
+  - removes the Ollama.app login item, by archiving the app and removing it from `Applications`, and disables
+    other auto-starts of Ollama;
+  - adds an application-firewall rule, and packet-filter rules that admit 11434 from loopback
+    and the gateway's address only (#195) and block Ollama's port on every interface but
+    loopback. A root LaunchDaemon, `org.seriatim.guard`, keeps them loaded and is the only
+    thing that starts the sidecar, so it never starts before they hold, and stops it when it
+    finds that they no longer do (TD-slice-6 §4). The sidecar also checks the source itself
+    (REQ-15a);
+  - refuses to cut over a node whose daemon-run Ollama doesn't use the GPU, where there is a
+    local model to test it with (TD-slice-6 §6). The node is not added to the gateway until
+    Metal has been proved with no one logged in (TD-slice-6 §11);
+  - runs the local-only check;
+  - on any failure after it starts changing what serves, undoes its changes, so the node
+    serves as it did before; `--rollback` does the same later (TD-slice-6 §5).
 
   Slice S6 tests whether Metal works under a LaunchDaemon, and records the result. The weekly
   job uses `StartCalendarInterval`.
@@ -2915,12 +2963,10 @@ before S12. It is temporary.
         branch can still advance while this run is active, when another promotion merges after
         the fetch. The deployment that merge triggers can't overlap this one, because
         deployments on one branch never run at the same time. The
-        group keeps a single pending run, so a run still waiting when a further one enters the
-        group is replaced, in queue-arrival order, not queued behind it; a replaced run never
-        deploys. Which promotion's run stays pending depends on arrival, not recency: a rerun
-        of an older promotion enters later, keeps its original ref and SHA, and can replace a
-        newer one, so it then fails this check and the newer promotion stays undeployed (the
-        queue setting predates this guard: #444) (#251);
+        group queues its runs (`queue: max`, up to 100 pending) instead of keeping only one, so a
+        run still waiting is not replaced when a further one enters. A rerun of an older
+        promotion keeps its original ref and SHA; it waits its turn and then fails this check,
+        and the newer promotion's run still deploys (#444) (#251);
       - the pushed commit `M` is a merge commit whose first parent is the branch's previous
         tip;
       - `M`'s tree equals its second parent's tree, so the merge adds nothing of its own;
@@ -3002,7 +3048,7 @@ The maintainer applies these settings; each slice's pull request says which rows
 | Environment `release` | the maintainer as required reviewer; deployment limited to `v*` tags; the only environment whose job holds publish permissions (REQ-68) | S0a; applied |
 | GHCR package | linked to this repository; write access only from this repository's Actions, written by the `release` job; no personal access token. GHCR's Actions access is granted to the repository, not to a job, so any job here with `packages: write` (today `ppe-mirror`'s `mirror` job, next row) can write this package too; what binds a release image to the `release` job is its attestation (REQ-68, REQ-68a) | S10 |
 | GHCR packages `ollama`, `netshoot`, `python` (the PPE mirror) | written by the `ppe-mirror` workflow's `GITHUB_TOKEN` (`packages: write`, in its `mirror` job only; its `plan` job reads the file with `contents: read`): on a push to `main` that changes `ppe/upstream/compose.yaml`, `tools/ci/ppe_mirror.py` or the workflow, and on dispatch from `main`, whose `ref` input may name another ref whose upstream file is read as data only. The job's "from `main`" condition stops a mistaken dispatch; it is not a boundary, because a branch's own workflow file can ask for the same permission (REQ-68, "What enforces this"). Package write access is the repository's, not the job's: this job's token can write every package that grants this repository Actions write access, the S10 `release` package included, and the planner's allowlist limits only what the workflow chooses to write (#334 F12). It looks each allowlisted image pinned there up in the mirror by digest: only a digest the registry reports absent is pulled from Docker Hub. Absent means the manifest request's own answer, which skopeo prints as `reading manifest <tag or digest> in <name>: …`, names that reference and is `MANIFEST_UNKNOWN`, `NAME_UNKNOWN` or a 404 whose body skopeo couldn't parse; a ping, token or transport failure (`fetching manifest …`) is never absence, even one that carries a 404 (#334 F10). The absent digest is copied by digest (`skopeo copy --all --preserve-digests`) and the copy's digest checked against the pin; a digest the mirror holds is never pulled from Docker Hub again, and if its tag points elsewhere the tag is moved by a copy within the mirror. Any other lookup failure (a timeout, a 5xx, a denied login) is tried three times and then fails the run, so an unknown answer never causes a Docker Hub pull (#334 F10). The tag is a label only: the PPE pulls by digest. Runs are serialized in one queue (`queue: max`, first in, first out, up to 100 pending), so no two runs copy at once and no pending request replaces another. A digest is ready when a run whose log names the source commit (its `plan` job prints `source commit <sha>`) and lists that digest has finished green, or when `skopeo inspect docker://ghcr.io/thurlow-research/<name>@<digest>` succeeds (once the package is public, or with a login). GHCR creates the packages private; the maintainer sets each one **public**, so the `ppe` job pulls them with no login, and checks each package's Actions access. No personal access token. The packages are public (2026-12-18), and `ppe/compose.yaml` pulls every PPE image from these names, with the same digests, so the `ppe` job makes no Docker Hub pull (#333, #327); `tools/ci/ppe_mirror.py check` refuses a Docker Hub name there, and the PPE lock's image is the mirror's `python` (§8.3) | #333 |
-| Dependabot | `.github/dependabot.yml`: the `uv` and `github-actions` ecosystems, and `docker-compose` (`directories: ["/ppe/upstream"]`, the image digests pinned in `ppe/upstream/compose.yaml`, the GHCR mirror's source, #333; `ppe/compose.yaml`, from S0b, pins the same digests at the mirror's names, so Dependabot doesn't watch it, and a test fails if the two files differ or `ppe/compose.yaml` names a Docker Hub image. A bump's PR is completed in three steps, and an `ollama` version bump in four: (1) the maintainer dispatches `ppe-mirror` (dispatching needs Actions write, which the worker's app does not hold) with the workflow ref `main`, which supplies the workflow and its `packages: write` token, and the `ref` input set to the exact commit SHA at the head of the Dependabot branch, never the branch name, which can move (`gh workflow run ppe-mirror.yml --ref main -f ref=<sha>`); the `ref` supplies only the upstream file to copy; (2) wait for that run to finish green, and check that its `source commit` is that SHA and its plan lists the pins the PR's `ppe/upstream/compose.yaml` now has; (3) only then the worker (or the maintainer) pushes a second commit that rewrites `ppe/compose.yaml` to those pins, so the test passes and the `ppe` job pulls the new digest from the mirror; (4) for an `ollama` version bump, that `ppe` run is still expected to fail in two required behaviour tests, by design: `test_ollama_answers_with_the_pinned_version` (the expected version) and `test_the_committed_fixtures_match_a_fresh_capture` (the committed capture). The bump is complete only when the worker (or the maintainer) commits that run's `ppe-capture` artifact as `tests/fixtures/ollama-<new version>.json`, after checking it with `tools/capture_fixtures.py compare` against the old capture and recording what changed, and moves the version and the fixture name everywhere they are read: `OLLAMA_VERSION` and `FIXTURES` in `tests/behaviour/test_ppe_s0b.py`, `tests/node/harness.py`, `tests/node/test_gate.py`, the `ppe` job in `.github/workflows/ci.yml` (the capture path, the `ppe-capture` upload and the models cache key), README's supported versions, §8's fixture name and TD-slice-1's S0b row. The old capture is deleted, and a capture too large for `pr-size` goes in its own PR first, unread, as #185 and #198 did. Neither test is skipped, loosened or made optional to get the bump green; a `ppe` that still fails after step 4 is a compatibility finding about the new Ollama, not a step to skip. A digest-only bump (the same version) needs no step 4. If the branch's upstream pins change after step 1 (a Dependabot rebase or a new version), steps 1 and 2 are repeated for the new SHA before step 3. If `ppe` fails because a digest is missing from the mirror, the fix is to finish steps 1 and 2 and then re-run `ppe`. Both files are limited to the compose subset `tools/ci/ppe_mirror.py` can verify: top-level `name`, `services`, `volumes` and `networks` only, and no `include`, `extends` or YAML merge key (`<<`), so each file's images are exactly its services' `image` values, and YAML nested no more than 64 levels deep as written, counting the root mapping and the innermost scalar (deeper nesting, even in an `x-` extension, is refused with an error rather than read, #334 F14; an alias use counts as one level where it is written, and the anchored subtree it refers to is counted only where that subtree is written, not again at each use, so a value built through aliases may be deeper and is still read, and one deep enough to exhaust Python's stack while it is built is refused with the same error, #336); the `python` image's minor and major bumps are ignored, because it tracks `UV_PYTHON` and a new Python is a migration across CI, the release and the PPE, #112), each in one weekly grouped PR; never auto-merged (no auto-merge is enabled on Dependabot PRs; they pass the same checks and review as any PR) | S0a part 2 |
+| Dependabot | `.github/dependabot.yml`: the `uv` and `github-actions` ecosystems, and `docker-compose` (`directories: ["/ppe/upstream"]`, the image digests pinned in `ppe/upstream/compose.yaml`, the GHCR mirror's source, #333; `ppe/compose.yaml`, from S0b, pins the same digests at the mirror's names, so Dependabot doesn't watch it, and a test fails if the two files differ or `ppe/compose.yaml` names a Docker Hub image. A bump's PR is completed in three steps, and an `ollama` version bump in four: (1) the maintainer dispatches `ppe-mirror` (dispatching needs Actions write, which the worker's app does not hold) with the workflow ref `main`, which supplies the workflow and its `packages: write` token, and the `ref` input set to the exact commit SHA at the head of the Dependabot branch, never the branch name, which can move (`gh workflow run ppe-mirror.yml --ref main -f ref=<sha>`); the `ref` supplies only the upstream file to copy; (2) wait for that run to finish green, and check that its `source commit` is that SHA and its plan lists the pins the PR's `ppe/upstream/compose.yaml` now has; (3) only then the worker (or the maintainer) pushes a second commit that rewrites `ppe/compose.yaml` to those pins, so the test passes and the `ppe` job pulls the new digest from the mirror; (4) for an `ollama` version bump, that `ppe` run is still expected to fail in two required behaviour tests, by design: `test_ollama_answers_with_the_pinned_version` (the expected version) and `test_the_committed_fixtures_match_a_fresh_capture` (the committed capture). The bump is complete only when the worker (or the maintainer) commits that run's `ppe-capture` artifact as `tests/fixtures/ollama-<new version>.json`, after checking it with `tools/capture_fixtures.py compare` against the old capture and recording what changed, and moves the version and the fixture name everywhere they are read: `OLLAMA_VERSION` and `FIXTURES` in `tests/behaviour/test_ppe_s0b.py`, `tests/node/harness.py`, `tests/node/test_gate.py`, the `ppe` job in `.github/workflows/ci.yml` (the capture path, the `ppe-capture` upload and the models cache key), README's supported versions, §8's fixture name and TD-slice-1's S0b row. The old capture is deleted, and a capture too large for `pr-size` goes in its own PR first, unread, as #185 and #198 did. Neither test is skipped, loosened or made optional to get the bump green; a `ppe` that still fails after step 4 is a compatibility finding about the new Ollama, not a step to skip. A digest-only bump (the same version) needs no step 4. If the branch's upstream pins change after step 1 (a Dependabot rebase or a new version), steps 1 and 2 are repeated for the new SHA before step 3. If `ppe` fails because a digest is missing from the mirror, the fix is to finish steps 1 and 2 and then re-run `ppe`. Both files are limited to the compose subset `tools/ci/ppe_mirror.py` can verify: top-level `name`, `services`, `volumes` and `networks` only, and no `include`, `extends` or YAML merge key (`<<`), so each file's images are exactly its services' `image` values, and YAML nested no more than 64 levels deep as written, counting the root mapping and the innermost scalar (deeper nesting, even in an `x-` extension, is refused with an error rather than read, #334 F14; an alias use counts as one level where it is written, and the anchored subtree it refers to is counted only where that subtree is written, not again at each use, so a value built through aliases may be deeper and is still read, and one deep enough to exhaust Python's stack while it is built is refused with the same error, #336); the `python` image's minor and major bumps are ignored, because it tracks `UV_PYTHON` and a new Python is a migration across CI, the release and the PPE, #112), each in one weekly grouped PR; never auto-merged (no auto-merge is enabled on Dependabot PRs; they pass the same checks and review as any PR). It doesn't watch the Pester package that `ci.yml` pins for `td-test-ids`'s third report (`PESTER_VERSION`, `PESTER_SHA256`; REQ-63): that pin is moved by hand, as is the Windows installer's WinSW pin (`deploy/windows/winsw.sha256`). A `uv` bump that changes a sidecar dependency also needs `deploy/windows/requirements.txt` exported again (TD-slice-5 §1), or its test (WI9) fails | S0a part 2 |
 | Auto-merge, delete branch on merge | on | now |
 
 ## 8. Test plan
@@ -3023,7 +3069,9 @@ command output, and never just says "tests pass".
   - The unit and component suites also run on `windows-latest` and `macos-latest`.
   - **Test-scenario IDs are part of the test contract.** Each slice's TD lists its test
     scenarios by ID (`C1`, `HL4`, `K-OAS1`: the first column of its test tables). A test
-    names the IDs it proves with `@pytest.mark.td("<ID>", ...)`. Once a TD says
+    names the IDs it proves with `@pytest.mark.td("<ID>", ...)`; a Pester test, which the
+    Windows leg also runs for the deploy scripts, starts its `It` name with them (`[WC1]`,
+    REQ-63). Once a TD says
     `Enforced: yes`, every ID in it must be discharged by a test that ran and passed in CI
     (`td-test-ids`, REQ-63). The coverage and mutation targets are unchanged; this check adds
     to them. Whether a tagged test really exercises its scenario stays a review job: the
@@ -3621,21 +3669,33 @@ command output, and never just says "tests pass".
       anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
       straight under a line of text fails; the tag and underline rules read a line after
       any indent, quote or list marker, so they hold in a list or quote too.
-    - **Discharge by execution only.** `td-test-ids` reads two JUnit XML reports
-      (`--junitxml`), with each test's `td` IDs recorded as properties by
-      `tests/conftest.py`: the `test-linux` job
-      (artifact `junit-test-ubuntu`) and the `ppe` job (artifact `junit-ppe`, the PPE
-      behaviour tests, so P1–P7 can be discharged from S1). The windows and macos `test`
-      legs upload theirs too (`junit-test-windows-latest`, `junit-test-macos-latest`, also
-      when the tests fail, if pytest ran), for per-test timings only; `td-test-ids` never
-      reads them. `td-test-ids` has `needs: [test-linux, test, ppe]` and downloads exactly
-      `junit-test-ubuntu` and `junit-ppe` from the same run, never another workflow's
+    - **Discharge by execution only.** `td-test-ids` reads three JUnit XML reports, with each
+      test's `td` IDs recorded as properties: the `test-linux` job's
+      (artifact `junit-test-ubuntu`), the `ppe` job's (artifact `junit-ppe`, the PPE
+      behaviour tests, so P1–P7 can be discharged from S1) and the Windows `test` leg's
+      Pester report (artifact `junit-pester`). pytest writes the first two (`--junitxml`)
+      and `tests/conftest.py` records their IDs. **Pester** runs in the Windows `test` leg on
+      Windows PowerShell 5.1, from a package pinned by version and SHA-256, over
+      `tests/deploy/windows`; a failed test, block or file fails the leg. A Pester test
+      starts its `It` name with its IDs in brackets (`[WC1]`). Only that name, as written,
+      declares them, and they end at the first thing that is not an ID: a bracket in a `Describe` or `Context` name, later in a title or from
+      `-ForEach` data declares nothing. `tools/ci/run_pester.ps1` writes each test's name
+      and result, and `tools/ci/pester_td.py` turns them into the JUnit report with the
+      `td` properties (Pester's own report joins the names with dots, so it isn't used).
+      The same leg checks this on a real Pester run over `tests/tools/pester_names`. The
+      leg uploads the report also when a test failed; missing, empty or malformed results
+      write nothing and fail the leg. The windows and macos `test`
+      legs upload their pytest reports too (`junit-test-windows-latest`,
+      `junit-test-macos-latest`, also when the tests fail, if pytest ran), for per-test
+      timings only; `td-test-ids` never reads those. `td-test-ids` has
+      `needs: [test-linux, test, ppe]` and downloads exactly `junit-test-ubuntu`,
+      `junit-ppe` and `junit-pester` from the same run, never another workflow's
       results. An ID counts only through a test case with no failure, error or skip;
       skipped, xfailed (`xfail_strict` is on) and uncollected tests leave it unresolved. A
       missing, empty or malformed JUnit file fails, each one on its own; it never means
       "nothing to check".
-      **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or either
-      report is missing, empty or malformed, `td-test-ids` fails, even while every TD says
+      **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or any
+      of the three reports is missing, empty or malformed, `td-test-ids` fails, even while every TD says
       `Enforced: no`. It never counts fewer IDs instead. A test that names an ID absent from
       every TD fails.
     - **For an enforced TD,** every ID without a passing test fails, with the tests that
@@ -3914,8 +3974,13 @@ command output, and never just says "tests pass".
     stands, in the tree scan (`--all`, the baseline test) as well, and only a real comment
     counts.
   - a type check and a flake guard over changed tests (#325 part 2, #392). The
-    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only; the
-    `ci` roll-up requires it (skipped on a push to `main`). Over the Python test files a pull
+    `test-quality-types` CI job runs `tools/ci/test_quality_types.py` on pull requests only, over
+    the pull request's merge checkout, with the event's base SHA defining the change (#446); the
+    `ci` roll-up requires it (skipped on a push to `main`). It runs under
+    `tools/ci/in_own_cgroup.sh`, which gives the run a delegated cgroup and `bwrap`, with an
+    AppArmor profile that lets `bwrap` alone past Ubuntu's restriction on unprivileged user
+    namespaces (the restriction stays on for everything else), so that the sandbox tests of `experiments/mutkill` run rather than skip (#335). `test-linux` runs those
+    tests the same way, in a step of their own. Over the Python test files a pull
     request adds, edits or renames, it runs mypy (the pinned version and the strict
     `[tool.mypy]` config) with the sidecar package, the typed test helpers (`tests/node`) and the
     file's own directory on `MYPYPATH`, that directory first as pytest puts it first on

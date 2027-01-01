@@ -46,7 +46,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route as StarletteRoute
 
-from seriatim_node import state
+from seriatim_node import __version__, state
 from seriatim_node.auth import Decision, Verdict, authorise, keygen
 from seriatim_node.config import (
     ALLOW_WARNING,
@@ -64,11 +64,13 @@ from seriatim_node.config import (
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
 from seriatim_node.num_ctx import LimitsError
+from seriatim_node.pull import pull_command
 
 if TYPE_CHECKING:  # exposure.py imports this module; it is imported at run time where used
     from seriatim_node.admin import AdminSwitch, Light, Result
     from seriatim_node.capacity import CapacitySampler, Host
     from seriatim_node.exposure import CheckResult, ExposureMonitor
+    from seriatim_node.metrics import Sources, Writer
 
 
 class ErrorCode(StrEnum):
@@ -189,8 +191,9 @@ class ErrorFactory:
     `retryable` and `replay_safe` always come from `ERROR_TABLE`, never from the call site.
     """
 
-    def __init__(self, node_id: str) -> None:
+    def __init__(self, node_id: str, made: Callable[[ErrorCode], None] | None = None) -> None:
         self.node_id = node_id
+        self.made = made  # told each code answered, for `errors_total` (TD-slice-4d §2.3)
 
     def response(
         self,
@@ -248,6 +251,8 @@ class ErrorFactory:
             (b"x-seriatim-node", self.node_id.encode()),
             (b"x-request-id", request_id.encode()),
         ]
+        if self.made is not None:
+            self.made(code)
         return spec.status, headers, body
 
 
@@ -365,6 +370,7 @@ _RID_KEY = "seriatim.request_id"  # where the dispatcher leaves the request id i
 PRINCIPAL_KEY = "seriatim.principal"
 # Where `_health` and `_status` leave their status for the log line.
 _STATUS_KEY = "seriatim.response_status"
+RECORD_KEY = "seriatim.record"  # the request's `observe.Record`, for the proxy
 _SERIATIM_OUTCOMES: Mapping[int | None, str] = MappingProxyType({200: "ok", 503: "degraded"})
 # The log line's gate timing for a request no gate was asked about (TD Appendix A).
 _NO_GATE: Mapping[str, None] = MappingProxyType({"wait_ms": None, "hold_ms": None})
@@ -488,7 +494,19 @@ class _Dispatcher:
         self.exposure = exposure  # the lifespan builds the real monitor if None
         self.capacity = capacity  # the lifespan builds the real sampler if None
         self.admin = admin  # the lifespan builds the real switch if None (TD-slice-4c §3)
-        self.errors = ErrorFactory(settings.id)
+        from seriatim_node.metrics import SIDECAR_CODES, node_registry  # it imports this module
+        from seriatim_node.observe import Results  # likewise
+
+        # Counted always; written only when a textfile directory is set (TD-slice-4d §4).
+        self.metrics = registry = node_registry(__version__)
+        self.sources: Sources | None = None  # the gauges' reads, only with a textfile directory
+        self.results = Results(registry)
+
+        def made(code: ErrorCode) -> None:
+            if code.value in SIDECAR_CODES:  # a metric never breaks a reply
+                registry.inc("errors_total", error_code=code.value)
+
+        self.errors = ErrorFactory(settings.id, made)
         self.log = RequestLog(settings.log_level, settings.id)
         self.proxy: Any = None  # set by the lifespan, which runs before any request
         # The dispatcher has already refused every other method (405), so the route lists none.
@@ -526,7 +544,16 @@ class _Dispatcher:
         self.health_client = new_health_client(s)
         self.status_client = new_status_client(s)
         self.proxy = Proxy(
-            s, self.gate, client, self.log, self.errors, self.limits, monitor, self.admin
+            s,
+            self.gate,
+            client,
+            self.log,
+            self.errors,
+            self.limits,
+            monitor,
+            self.admin,
+            self.metrics,
+            self._listed,
         )
         # The light reads the gate, and the unloader calls Ollama on the upstream client and
         # reads the GPU through the sampler (TD-slice-4c §2.3); a test's injected switch keeps
@@ -543,6 +570,7 @@ class _Dispatcher:
         # F2). A pinned `none` only turns the probe off, and a GPU may still be there.
         if s.capacity_probe == "cpu-only":
             admin.no_gpu = True
+        writer = self._new_writer()
         try:
             async with anyio.create_task_group() as tasks:
                 if s.allow_unauthenticated:  # keys or not (TD-slice-2 S2-R1)
@@ -552,13 +580,53 @@ class _Dispatcher:
                 await monitor.first_check()
                 tasks.start_soon(monitor.run)
                 tasks.start_soon(admin.run_unloader)
+                if writer is not None:
+                    assert self.sources is not None  # made with the writer
+                    tasks.start_soon(self.sources.run_ollama)
+                    tasks.start_soon(self.sources.run_capacity)
+                    tasks.start_soon(writer.run)
                 yield
                 tasks.cancel_scope.cancel()  # shutdown: no line after it
         finally:
+            self.results.flush()  # before the last snapshot (TD-slice-4d §2.3)
+            if writer is not None:  # after the tasks: the last write says `up 0`
+                await writer.close(s.close_timeout_s)
             await self.health_client.aclose()
             await self.status_client.aclose()
+            if self.sources is not None:
+                await self.sources.client.aclose()
             if owned:
                 await client.aclose()
+
+    def _listed(self) -> frozenset[str] | None:
+        return None if self.sources is None else self.sources.listed()
+
+    def _new_writer(self) -> Writer | None:
+        """The metrics file's writer (TD-slice-4d §2.2), or None when no directory is set."""
+        directory = self.settings.metrics_textfile_dir
+        if directory is None:
+            return None
+        from seriatim_node import metrics  # it imports this module
+
+        registry = self.metrics
+        gate, admin, exposure, capacity = self.gate, self.admin, self.exposure, self.capacity
+        assert gate is not None and admin is not None  # the lifespan
+        assert exposure is not None and capacity is not None  # likewise
+        sources = self.sources = metrics.Sources(
+            gate,
+            admin,
+            exposure,
+            capacity,
+            new_status_client(self.settings),  # two connections of its own
+            self.settings.health_probe_timeout_s,
+            self.log,
+            known=registry.known,
+        )
+
+        def snapshot(up: bool) -> bytes:
+            return registry.render([*metrics.liveness(up, time.time()), *sources.gauges()])
+
+        return metrics.Writer(directory, snapshot, time.monotonic, anyio.sleep, log=self.log)
 
     def _new_monitor(self) -> ExposureMonitor:
         """The real monitor (TD-slice-4a §2.3): the node's own addresses and TCP probes, or
@@ -769,6 +837,32 @@ class _Dispatcher:
         if scope["type"] != "http":  # lifespan (and anything else) goes to Starlette
             await self._router(scope, receive, send)
             return
+        # One count per request, whatever ends it (TD-slice-4d §2.3): the status is the one
+        # of a response start that `send` took, which the log line's may not be.
+        counted = {"kind": "unclassified", "status": "none"}
+        from seriatim_node.observe import Record  # it imports this module
+
+        record = scope[RECORD_KEY] = Record(self.results)
+
+        async def observed(message: MutableMapping[str, Any]) -> None:
+            await send(message)
+            if message["type"] == "http.response.start":
+                # A code over 599 is read as a 5xx (RFC 9110 §15); no other label exists.
+                counted["status"] = f"{min(message['status'] // 100, 5)}xx"
+
+        try:
+            await self._request(scope, receive, observed, counted)
+        finally:
+            self.metrics.inc("requests_total", **counted)
+            if counted["kind"] == Kind.GATED.value:
+                status = counted["status"]
+                self.metrics.inc("model_requests_total", model=record.model, status=status)
+            record.kind = counted["kind"]
+            record.close()
+
+    async def _request(
+        self, scope: Scope, receive: Receive, send: Send, counted: dict[str, str]
+    ) -> None:
         rid = request_id_from(scope["headers"])
         method = scope["method"]
         if scope["http_version"] != "1.1":
@@ -812,6 +906,7 @@ class _Dispatcher:
             await self.reply(send, ErrorCode.BAD_PATH, str(e), request_id=rid, method=method)
             return
         route = classify(method, raw_path)
+        counted["kind"] = route.kind.value
         where: _Where = {
             "path": raw_path.decode("latin-1"),
             "kind": route.kind.value,
@@ -1400,7 +1495,24 @@ def acquire_singleton(settings: Settings) -> None:
     _SINGLETON_FD = fd
 
 
-USAGE = "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state]"
+USAGE = (
+    "usage: seriatim-node [keygen --id <id> --scope infer|control|admin | init-state"
+    " | pull --url <sidecar> --model <name> | show-config]"
+)
+
+
+def show_config_command() -> int:
+    """`seriatim-node show-config` (TD-slice-5 §6): the resolved settings as JSON, so no script
+    re-implements their precedence. The keys are left out whole. Exit 2 for invalid
+    configuration. It never takes the lock or starts uvicorn."""
+    try:
+        settings = load_settings()
+    except ConfigError as e:
+        print(f"seriatim-node: {e}", file=sys.stderr)
+        return 2
+    # ASCII only: a redirected stdout on Windows can't write every character (the code page).
+    print(json.dumps(settings.model_dump(mode="json", exclude={"keys"})))
+    return 0
 
 
 def init_state_command() -> int:
@@ -1437,13 +1549,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     uvicorn has stopped.
 
     `argv` defaults to `sys.argv[1:]`. With no arguments it serves; `keygen …` prints a new key
-    and never loads the settings, takes the lock or starts uvicorn (TD-slice-2 §7); anything
-    else prints `USAGE` on stderr and returns 2."""
+    and never loads the settings, takes the lock or starts uvicorn (TD-slice-2 §7); `pull` and
+    `show-config` are TD-slice-5's (§7, §6); anything else prints `USAGE` on stderr and returns
+    2."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["keygen"]:
         return keygen(args[1:], sys.stdout)
     if args == ["init-state"]:
         return init_state_command()
+    if args == ["show-config"]:
+        return show_config_command()
+    if args[:1] == ["pull"]:
+        return pull_command(args[1:], sys.stdout)
     if args:
         print(USAGE, file=sys.stderr)
         return 2

@@ -34,6 +34,9 @@ permissions:
 concurrency:
   group: deploy-${{ github.ref_name }}
   cancel-in-progress: false
+  # Every run waits its turn: a rerun of an older promotion can't replace a newer pending one
+  # (#444). The older one then stops at the branch-tip check.
+  queue: max
 
 defaults:
   run:

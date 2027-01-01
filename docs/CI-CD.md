@@ -30,7 +30,7 @@ moved, deploys to `ppe` and tests again (REQ-70).
 | `ci` | pull requests, pushes to `main` | build, test, mutation and static checks (below) | `ci`, and `ppe` |
 | `security` | pull requests, pushes to `main`, Mondays | `ignore-lint`, `bandit`, `pip-audit` (three systems), `trivy` | `security` |
 | `secret-scan` | every push, pull requests, Mondays | `gitleaks`, full history | `gitleaks` |
-| `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret | `private-terms` |
+| `private-terms` | pull requests (from `main`'s copy), pushes to `main` | scans for private terms; holds a secret. A pull request from another repository is not scanned: it fails first with `maintainer scan needed`, and waits for [fork intake](design/ci-cd-integration.md), which is not built yet | `private-terms` |
 | `PR file checks` | pull requests into `main` (from `main`'s copy) | `Threshold changes`, below | not yet |
 | `promotion-source` | pull requests into `ppe` or `prod` | checks where a promotion came from | on `ppe` and `prod` |
 | `record-capacity` | pull requests that touch the recording scripts, the node package, lock, manifests or this workflow; manual | runs the scripts on three systems | no |
@@ -58,7 +58,7 @@ required check yet, so it shows red without blocking a merge.
 | `lint` | ruff, format check, hash-pinned package build | no |
 | `typecheck` | `mypy --strict` | no |
 | `test-linux` | the unit and component suites on Linux, then combined and branch coverage at or above the [threshold](#thresholds) | yes |
-| `test` | the same suites on Windows and macOS | yes |
+| `test` | the same suites on Windows and macOS; on Windows also the deploy scripts' Pester tests, on Windows PowerShell 5.1 | yes |
 | `ppe` | behaviour tests against real micro-models in Docker Compose, then, on a pull request, three runs of each changed behaviour test | yes |
 | `td-test-ids` | checks the test reports against the test IDs in the designs | no |
 | `mutation-plan` | lists the mutants in scope and splits them into at most 8 shards | no |
