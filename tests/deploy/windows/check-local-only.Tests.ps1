@@ -59,6 +59,7 @@ BeforeAll {
                     [pscustomobject]@{
                         Name = $name; Enabled = 'True'; DefaultInboundAction = 'Block'
                         DisabledInterfaceAliases = @('NotConfigured')
+                        AllowInboundRules = 'NotConfigured'; AllowLocalFirewallRules = 'NotConfigured'
                     }
                 })
             Category     = 'Private'
@@ -449,7 +450,7 @@ Describe 'check-local-only' {
         @{ Property = 'AllowInboundRules' }
         @{ Property = 'AllowLocalFirewallRules' }
     ) {
-        $script:Fake.Profiles[1] | Add-Member -NotePropertyName $Property -NotePropertyValue 'False'
+        $script:Fake.Profiles[1].$Property = 'False'
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'
     }
 
