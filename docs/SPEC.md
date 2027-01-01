@@ -3070,7 +3070,8 @@ command output, and never just says "tests pass".
   - **Test-scenario IDs are part of the test contract.** Each slice's TD lists its test
     scenarios by ID (`C1`, `HL4`, `K-OAS1`: the first column of its test tables). A test
     names the IDs it proves with `@pytest.mark.td("<ID>", ...)`; a Pester test, which the
-    Windows leg also runs for the deploy scripts, starts its `It` name with them (`[WC1]`,
+    Windows leg also runs for the deploy scripts, starts its `It` name with them (`[WC1]`),
+    and a bats test, which the macOS leg runs for them, starts its name with them (`[MC1]`,
     REQ-63). Once a TD says
     `Enforced: yes`, every ID in it must be discharged by a test that ran and passed in CI
     (`td-test-ids`, REQ-63). The coverage and mutation targets are unchanged; this check adds
@@ -3669,11 +3670,12 @@ command output, and never just says "tests pass".
       anywhere but the start of a line, a `<` after a comment's `-->`, or `---` or `===`
       straight under a line of text fails; the tag and underline rules read a line after
       any indent, quote or list marker, so they hold in a list or quote too.
-    - **Discharge by execution only.** `td-test-ids` reads three JUnit XML reports, with each
+    - **Discharge by execution only.** `td-test-ids` reads four JUnit XML reports, with each
       test's `td` IDs recorded as properties: the `test-linux` job's
       (artifact `junit-test-ubuntu`), the `ppe` job's (artifact `junit-ppe`, the PPE
-      behaviour tests, so P1–P7 can be discharged from S1) and the Windows `test` leg's
-      Pester report (artifact `junit-pester`). pytest writes the first two (`--junitxml`)
+      behaviour tests, so P1–P7 can be discharged from S1), the Windows `test` leg's
+      Pester report (artifact `junit-pester`) and the macOS `test` leg's bats report (artifact
+      `junit-bats`). pytest writes the first two (`--junitxml`)
       and `tests/conftest.py` records their IDs. **Pester** runs in the Windows `test` leg on
       Windows PowerShell 5.1, from a package pinned by version and SHA-256, over
       `tests/deploy/windows`; a failed test, block or file fails the leg. A Pester test
@@ -3684,18 +3686,23 @@ command output, and never just says "tests pass".
       `td` properties (Pester's own report joins the names with dots, so it isn't used).
       The same leg checks this on a real Pester run over `tests/tools/pester_names`. The
       leg uploads the report also when a test failed; missing, empty or malformed results
-      write nothing and fail the leg. The windows and macos `test`
+      write nothing and fail the leg. **bats** runs in the macOS `test` leg on `/bin/bash` (3.2),
+      fetched by pinned commit, over `tests/deploy/macos`; a failed test fails the leg. A bats
+      test's name starts with its IDs in brackets, read as a Pester name's are;
+      `tools/ci/bats_td.py` adds the `td` properties to bats' own JUnit report, and the same
+      leg checks this on a real bats run over `tests/tools/bats_names`. That report too is
+      uploaded when a test failed, and a missing, empty or malformed one fails the leg. The windows and macos `test`
       legs upload their pytest reports too (`junit-test-windows-latest`,
       `junit-test-macos-latest`, also when the tests fail, if pytest ran), for per-test
       timings only; `td-test-ids` never reads those. `td-test-ids` has
       `needs: [test-linux, test, ppe]` and downloads exactly `junit-test-ubuntu`,
-      `junit-ppe` and `junit-pester` from the same run, never another workflow's
+      `junit-ppe`, `junit-pester` and `junit-bats` from the same run, never another workflow's
       results. An ID counts only through a test case with no failure, error or skip;
       skipped, xfailed (`xfail_strict` is on) and uncollected tests leave it unresolved. A
       missing, empty or malformed JUnit file fails, each one on its own; it never means
       "nothing to check".
       **It fails closed:** if `test-linux`, `test` or `ppe` failed, was cancelled or was skipped, or any
-      of the three reports is missing, empty or malformed, `td-test-ids` fails, even while every TD says
+      of the four reports is missing, empty or malformed, `td-test-ids` fails, even while every TD says
       `Enforced: no`. It never counts fewer IDs instead. A test that names an ID absent from
       every TD fails.
     - **For an enforced TD,** every ID without a passing test fails, with the tests that
