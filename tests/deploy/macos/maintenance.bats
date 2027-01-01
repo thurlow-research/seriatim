@@ -112,7 +112,7 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
 
 @test "the command the node account runs puts the key in the pull's environment" {
     source "$macos/update-models.sh"
-    printf '#!/bin/sh\necho "pulled ${*##* } $SERIATIM_PULL_KEY"\n' >"$FIX/python"
+    printf '#!/bin/sh\nfor last; do :; done\necho "pulled $last $SERIATIM_PULL_KEY"\n' >"$FIX/python"
     chmod +x "$FIX/python"
     sys_as_account() { shift; "$@"; }
     sidecar_owns_port() { :; }
