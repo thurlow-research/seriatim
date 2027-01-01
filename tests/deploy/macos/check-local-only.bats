@@ -50,6 +50,8 @@ response() {
 setup() {
     FIX="$BATS_TEST_TMPDIR/node"
     mkdir -p "$FIX/pf" "$FIX/jobs" "$FIX/disabled"
+    # macOS's temporary directory is reached through a link, which no program's path may hold.
+    FIX="$(cd "$FIX" && pwd -P)"
     # Looked up once: sourcing the script narrows PATH, where macOS's own python3 has no
     # tomllib, and `again` runs setup a second time.
     python="${python:-$(command -v python3)}"
@@ -63,6 +65,8 @@ setup() {
     LAUNCH_AGENTS="$FIX/LaunchAgents"
     APPLICATIONS="$FIX/Applications"
     USERS_DIR="$FIX/Users"
+    PROGRAMS="$FIX"
+    printf '0\t%s\n' "$FIX/root" >"$FIX/accounts"
 
     printf '#!/bin/sh\nif [ "$3" = seriatim_node ]; then exec cat "%s"; fi\nexec "%s" "$@"\n' \
         "$FIX/settings.json" "$python" >"$FIX/python"
@@ -85,9 +89,10 @@ setup() {
         "201 200 /v/python -m seriatim_node" \
         "300 1 /opt/node_exporter --collector.textfile.directory=$metrics"
     put lstart "Fri Jan  1 00:00:00 2100"
-    put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML HOME=/x"
-    ollama_env="OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=8192"
-    put env.100 "/v/python /s/logpipe.py $ollama_env OLLAMA_FLASH_ATTENTION=1"
+    put env "SERIATIM_NODE_CONFIG=$NODE_TOML" "HOME=/x"
+    ollama_env=(OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=8192
+        OLLAMA_FLASH_ATTENTION=1)
+    put env.100 "${ollama_env[@]}"
     put listen.11434 p201 f3 "n*:11434"
     put listen.11435 p101 f3 "n127.0.0.1:11435"
     put client p999 f3 "n127.0.0.1:50000->127.0.0.1:11434" \
@@ -101,7 +106,8 @@ setup() {
     put pf/nat 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all'
     put pf/anchors "  com.apple" "  com.apple/000.seriatim" "  com.apple/200.AirDrop"
     seriatim_pf_rules "$python" 11435 192.0.2.1 ::ffff:192.0.2.2 >"$FIX/pf/rules.com.apple_000.seriatim"
-    put pf/references "TOKENS:" "PID      Process Name                 TOKEN" "77       pfctl   4242"
+    put pf/references "TOKENS:" "PID      Process Name      TOKEN      TIMESTAMP" \
+        "77       pfctl             4242       0 days 00:01:02"
 
     sys_plist_buddy() {
         "$python" -c 'import plistlib, sys
@@ -142,7 +148,10 @@ print(plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"][int(sys.argv[2]
     }
     sys_lsof() {
         case "$*" in
-            *-sTCP:LISTEN*) cat "$FIX/listen.${2##*:}" 2>/dev/null ;;
+            *-sTCP:LISTEN*)
+                cat "$FIX/listen.${2##*:}" 2>/dev/null || return 1
+                [ ! -f "$FIX/lsof.rc" ] || return "$(cat "$FIX/lsof.rc")"
+                ;;
             *-sTCP:ESTABLISHED*) cat "$FIX/established" ;;
             *) cat "$FIX/client" ;;
         esac
@@ -167,11 +176,22 @@ print(plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"][int(sys.argv[2]
     sys_ps() {
         case "$*" in
             -axww*) cat "$FIX/ps" ;;
-            *lstart=*) cat "$FIX/lstart" ;;
-            eww*) cat "$FIX/env.${!#}" 2>/dev/null || cat "$FIX/env" ;;
+            *lstart=*) [ "$TZ" = UTC0 ] && cat "$FIX/lstart" ;;
             *) return 1 ;;
         esac
     }
+    # The kernel's record: a count, the executable, padding, two arguments, the environment.
+    sys_procargs() {
+        local file="$FIX/env.$2"
+        [ -f "$file" ] || file="$FIX/env"
+        "$python" -c 'import struct, sys
+entries = b"".join(e + b"\0" for e in open(sys.argv[1], "rb").read().splitlines())
+head = struct.pack("i", 2) + b"/v/python\0\0\0\0/v/python\0A=argument\0"
+sys.stdout.buffer.write(head + entries + b"\0ptr_munge=\0")' "$file"
+    }
+    sys_accounts() { cat "$FIX/accounts"; }
+    sys_stat() { echo "0 755"; }
+    sys_acl() { echo "-rwxr-xr-x  1 root  wheel  1 Jan  1 00:00 x"; }
     sys_connect() {
         exec 3<"$FIX/response"
         exec 4>"$FIX/request"
@@ -296,7 +316,7 @@ again() {
 }
 
 @test "[MC4] a job that runs other values than its plist's fails" {
-    put env.100 "/v/python OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=4"
+    put env.100 OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=4
     fails environment copies
     again
     node_plist '"SERIATIM_NODE_OLLAMA_URL": "http://127.0.0.1:11435"'
@@ -304,10 +324,10 @@ again() {
 }
 
 @test "[MC4] a setting launchd still supplies after it left the plist fails" {
-    put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML SERIATIM_NODE_OLLAMA_SERVICE=x"
+    put env "SERIATIM_NODE_CONFIG=$NODE_TOML" SERIATIM_NODE_OLLAMA_SERVICE=x
     fails copies service
     again
-    put env.100 "/v/python /s/logpipe.py $ollama_env OLLAMA_FLASH_ATTENTION=1 OLLAMA_MODELS=/x"
+    put env.100 "${ollama_env[@]}" OLLAMA_MODELS=/x
     fails environment copies
 }
 
@@ -424,10 +444,10 @@ pass in quick all' '1{h;d;}
     node_plist '"SERIATIM_NODE_ALLOWED_PEERS": "192.0.2.9"'
     fails copies service firewall
     again
-    put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML SERIATIM_NODE_ALLOWED_PEERS=x"
+    put env "SERIATIM_NODE_CONFIG=$NODE_TOML" SERIATIM_NODE_ALLOWED_PEERS=x
     fails copies service firewall
     again
-    put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=/elsewhere"
+    put env "SERIATIM_NODE_CONFIG=/elsewhere"
     fails copies service firewall
 }
 
@@ -524,4 +544,115 @@ pass in quick all' '1{h;d;}
     [[ "$output" != *192.0.2.* ]] || return 1
     [[ "$output" != *ffff:* ]] || return 1
     [[ "$output" != *sk-secret* ]] || return 1
+}
+
+@test "[MC7] a listing with no whole services block, or a job that says nothing it runs, fails autostart" {
+    local listing
+    for listing in 'unrecognized' '	services = {' "$(printf '\tservices = {\n\todd\n\t}')"; do
+        again
+        put print.system "$listing"
+        fails autostart
+    done
+    again
+    put services.system "       0      0 local.odd"
+    put print.local.odd "	state = running"
+    fails autostart
+}
+
+@test "[MC4] a value that only begins like the plist's, up to a space, fails" {
+    put env.100 "${ollama_env[@]:0:2}" "OLLAMA_CONTEXT_LENGTH=8192 more" OLLAMA_FLASH_ATTENTION=1
+    fails environment copies
+}
+
+@test "[MC3] a home outside Users is scanned, and an unread account database fails autostart" {
+    printf '501\t%s\n' "$FIX/elsewhere home" >>"$FIX/accounts"
+    plist "$FIX/elsewhere home/Library/LaunchAgents/o.plist" \
+        '{"Label": "user.ollama", "Program": "/opt/bin/ollama"}'
+    fails autostart
+    again
+    mkdir -p "$FIX/elsewhere/Applications/Ollama.app"
+    printf '501\t%s\n' "$FIX/elsewhere" >>"$FIX/accounts"
+    fails autostart
+    again
+    sys_accounts() { return 1; }
+    fails autostart
+}
+
+@test "[MC7] only a program root alone can write is run" {
+    trusted_program "$FIX/python"
+    ln -s "$FIX/python" "$FIX/inside"
+    trusted_program "$FIX/inside"
+    ln -s /bin/sh "$FIX/outside"
+    run trusted_program "$FIX/outside"
+    [ "$status" -eq 1 ] || return 1
+    ln -s "$FIX" "$FIX/linked"
+    run trusted_program "$FIX/linked/python"
+    [ "$status" -eq 1 ] || return 1
+    local info
+    for info in "501 755" "0 775" "0 757"; do
+        sys_stat() { echo "$info"; }
+        run trusted_program "$FIX/python"
+        [ "$status" -eq 1 ] || return 1
+    done
+    sys_stat() { echo "0 755"; }
+    sys_acl() { printf '%s\n' '-rwxr-xr-x+ 1 root wheel 1 x' ' 0: user:dev allow write'; }
+    run trusted_program "$FIX/python"
+    [ "$status" -eq 1 ] || return 1
+}
+
+@test "[MC7] a node plist naming a program outside the installed ones is not run" {
+    PROGRAMS="$FIX/installed"
+    run main
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"FAIL firewall could not be read"* ]] || return 1
+    [ ! -e "$FIX/request" ]
+}
+
+@test "[MC5] a number that is not a token, and an unreadable reference row, fail" {
+    put pf/references "TOKENS:" "PID      Process Name      TOKEN      TIMESTAMP" \
+        "4242     pfctl             99         0 days 00:01:02"
+    fails firewall
+    again
+    echo "something else 4242" >>"$FIX/pf/references"
+    fails firewall
+}
+
+@test "[MC4] the start time is read as UTC, whatever the local zone is" {
+    local hour_ago
+    hour_ago="$("$python" -c 'import time
+print(time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(time.time() - 3600)))')"
+    put lstart "$hour_ago"
+    export TZ=Etc/GMT+12
+    fails environment copies service firewall
+}
+
+@test "[MC7] a listener list that lsof could not finish fails" {
+    put lsof.rc 1
+    fails bind owner exposure
+}
+
+@test "[MC4] on macOS the kernel's record keeps a value with spaces whole" {
+    [ "$(uname)" = Darwin ] || skip "needs the macOS sysctl"
+    source "$BATS_TEST_DIRNAME/../../../deploy/macos/lib.sh"
+    PY="$python"
+    env -i "OLLAMA_MODELS=/a b" "$python" -c 'import time; time.sleep(20)' 3>&- &
+    local pid=$!
+    sleep 2
+    process_environment "$pid" | tr '\0' '\n' >"$FIX/read"
+    kill "$pid"
+    grep -qx 'OLLAMA_MODELS=/a b' "$FIX/read"
+}
+
+@test "[MC3] each account of a shared home has its own domains" {
+    printf '88\t%s\n501\t%s\n' "$FIX/shared" "$FIX/shared" >>"$FIX/accounts"
+    put services.gui_501 "     812      - local.hidden"
+    put print.local.hidden "	program = /opt/bin/ollama"
+    fails autostart
+    again
+    printf '88\t%s\n501\t%s\n' "$FIX/shared" "$FIX/shared" >>"$FIX/accounts"
+    plist "$FIX/shared/Library/LaunchAgents/o.plist" \
+        '{"Label": "user.ollama", "Program": "/opt/bin/ollama"}'
+    put disabled/gui_88 '"user.ollama" => true'
+    put disabled/user_88 '"user.ollama" => true'
+    fails autostart
 }

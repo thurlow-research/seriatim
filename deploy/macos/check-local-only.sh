@@ -24,8 +24,57 @@ USERS_DIR="/Users"
 NODE_JOB="org.seriatim.node"
 OLLAMA_JOB="org.seriatim.ollama"
 GUARD_JOB="org.seriatim.guard"
+PROGRAMS="/usr/local/seriatim"
 
 problem() { PROBLEMS="${PROBLEMS:+$PROBLEMS; }$1"; }
+
+# Whether only root can write this one file or directory: root owns it, neither its group nor
+# others may write it, and no access control entry lets anyone write. A link's own permissions
+# don't matter.
+root_only() {
+    local info listing
+    info="$(sys_stat "$1")" || return 1
+    [ "${info%% *}" = 0 ] || return 1
+    if [ ! -L "$1" ]; then
+        (((8#${info##* } & 8#022) == 0)) || return 1
+    fi
+    listing="$(sys_acl "$1")" || return 1
+    if printf '%s\n' "$listing" | grep -Eq \
+        '^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'; then
+        return 1
+    fi
+}
+
+# Whether a program is one root may run (TD-slice-6 §2): it is in the installed programs, and
+# it, every parent of it and whatever a link leads to are root's alone. Only the program itself
+# may be a link, never a directory on its way.
+trusted_program() {
+    local path="$1" part hops=0
+    while [ "$hops" -lt 8 ]; do
+        case "$path" in
+            */../* | */./* | */.. | */.) return 1 ;;
+            "$PROGRAMS"/*) ;;
+            *) return 1 ;;
+        esac
+        root_only "$path" || return 1
+        part="$(dirname "$path")"
+        while [ "$part" != / ]; do
+            [ ! -L "$part" ] && root_only "$part" || return 1
+            part="$(dirname "$part")"
+        done
+        if [ ! -L "$path" ]; then
+            [ -f "$path" ] && [ -x "$path" ]
+            return
+        fi
+        part="$(sys_readlink "$path")" || return 1
+        case "$part" in
+            /*) path="$part" ;;
+            *) path="$(dirname "$path")/$part" ;;
+        esac
+        hops=$((hops + 1))
+    done
+    return 1
+}
 
 # The node plist's program arguments name the venv's Python just before "-m seriatim_node".
 # That Python reads every other file.
@@ -33,7 +82,7 @@ find_python() {
     local i=0 arg previous="" before=""
     while arg="$(sys_plist_buddy -c "Print :ProgramArguments:$i" "$NODE_PLIST" 2>/dev/null)"; do
         if [ "$previous" = "-m" ] && [ "$arg" = "seriatim_node" ]; then
-            [ -x "$before" ] || return 1
+            trusted_program "$before" || return 1
             printf '%s\n' "$before"
             return 0
         fi
@@ -127,7 +176,14 @@ in_list() { printf '%s\n' "$2" | grep -qx -- "$1"; }
 
 # "<pid> <address>" for each listener on a port; nothing when there is none.
 listeners() {
-    sys_lsof -nP "-iTCP:$1" -sTCP:LISTEN -Fpn 2>/dev/null | awk '
+    local found status=0
+    found="$(sys_lsof -nP "-iTCP:$1" -sTCP:LISTEN -Fpn 2>/dev/null)" || status=$?
+    if [ "$status" != 0 ]; then
+        # lsof exits 1 when nothing matches. Records with a failure are only part of the list.
+        [ "$status" = 1 ] && [ -z "$found" ]
+        return
+    fi
+    printf '%s\n' "$found" | awk '
         /^p/ { pid = substr($0, 2) }
         /^n/ { a = substr($0, 2); sub(/:[0-9]+$/, "", a); gsub(/[][]/, "", a); print pid, a }'
 }
@@ -150,11 +206,12 @@ sidecars() {
 # its change time, so a file moved or copied into place with an old time still counts.
 started_after() {
     local started
-    started="$(LC_ALL=C sys_ps -o lstart= -p "$1")" || return 2
+    # In UTC: a local time is said twice when the clocks go back.
+    started="$(TZ=UTC0 LC_ALL=C sys_ps -o lstart= -p "$1")" || return 2
     "$PY" -I -c '
-import os, sys, time
+import calendar, os, sys, time
 
-started = time.mktime(time.strptime(" ".join(sys.argv[1].split()), "%a %b %d %H:%M:%S %Y"))
+started = calendar.timegm(time.strptime(" ".join(sys.argv[1].split()), "%a %b %d %H:%M:%S %Y"))
 info = os.stat(sys.argv[2])
 sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
 ' "$started" "$2"
@@ -164,18 +221,35 @@ sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
 # definition it loaded, so a job restarted after an edit can still run the old values, one
 # removed from the plist included. No setting of ours, Ollama's or CUDA's may come from elsewhere.
 runs_with() {
-    local environment
-    environment="$(sys_ps eww -o command= -p "$1")" || return 2
-    printf '%s' "$environment" | "$PY" -I -c '
-import plistlib, re, sys
+    process_environment "$1" | "$PY" -I -c '
+import plistlib, sys
 
 with open(sys.argv[1], "rb") as f:
     want = plistlib.load(f).get("EnvironmentVariables", {})
-have = " " + sys.stdin.read().strip() + " "
-if set(re.findall(r" ((?:SERIATIM_NODE_|OLLAMA_|CUDA_)\w*)=", have)) - set(want):
+have = dict(x.split("=", 1) for x in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if "=" in x)
+if not have:
+    sys.exit(2)
+if any(k.startswith(("SERIATIM_NODE_", "OLLAMA_", "CUDA_")) and k not in want for k in have):
     sys.exit(1)
-sys.exit(0 if all(" %s=%s " % item in have for item in want.items()) else 1)
+sys.exit(0 if all(have.get(k) == str(v) for k, v in want.items()) else 1)
 ' "$2"
+}
+
+# process_environment PID: its environment's entries, each ended by a NUL. Prints nothing if
+# they can't be read.
+process_environment() {
+    sys_procargs "$PY" "$1" | "$PY" -I -c '
+import struct, sys
+
+record = sys.stdin.buffer.read()
+count = struct.unpack_from("i", record)[0]
+# The count, the executable, NULs to align, then the arguments and the environment.
+rest = record[record.index(b"\0", 4) :].lstrip(b"\0").split(b"\0")[count:]
+for entry in rest:
+    if not entry:
+        break
+    sys.stdout.buffer.write(entry + b"\0")
+' 2>/dev/null
 }
 
 # same_environment PID WHAT PLIST: a problem if the process runs other values than the plist's.
@@ -212,7 +286,7 @@ check_bind() {
     target="$(ollama_target)" || return 1
     host="${target% *}"
     port="${target#* }"
-    found="$(listeners "$port")"
+    found="$(listeners "$port")" || return 1
     if [ -z "$found" ]; then
         problem "nothing listens on Ollama's port"
         return 0
@@ -246,7 +320,7 @@ check_owner() {
         problem "the sidecar job is not running"
         return 0
     }
-    found="$(listeners "$SERIATIM_SIDECAR_PORT")"
+    found="$(listeners "$SERIATIM_SIDECAR_PORT")" || return 1
     if [ -z "$found" ]; then
         problem "nothing listens on $SERIATIM_SIDECAR_PORT"
         return 0
@@ -297,39 +371,63 @@ disabled() {
         END { exit !found }'
 }
 
-# The labels of a launchd domain's loaded jobs.
+# The labels of a launchd domain's loaded jobs. Fails with 3 unless the listing holds a whole
+# services block of lines it can read; an empty block is a domain with no jobs.
 domain_jobs() {
     local text
     text="$(sys_launchctl print "$1" 2>/dev/null)" || return $?
     printf '%s\n' "$text" | awk '
         /^[ \t]*services = [{]/ { inside = 1; next }
-        inside && /^[ \t]*[}]/ { exit }
-        inside && NF >= 3 { print $3 }'
+        inside && /^[ \t]*[}]/ { whole = 1; exit }
+        inside && NF >= 3 {
+            sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+/, "")
+            print
+            next
+        }
+        inside && NF { exit }
+        END { if (!whole) exit 3 }'
 }
 
 # Whether a loaded job's program or arguments name ollama: 0 yes; 1 no, or it is gone (113);
-# 2 it can't be read.
+# 2 it can't be read, or it says neither what it runs.
 runs_ollama() {
     local text status=0
     text="$(sys_launchctl print "$1" 2>/dev/null)" || status=$?
     [ "$status" != 113 ] || return 1
     [ "$status" = 0 ] || return 2
     printf '%s\n' "$text" | awk '
-        /^[ \t]*program = / && tolower($0) ~ /ollama/ { found = 1 }
+        /^[ \t]*program( identifier)? = / {
+            known = 1
+            if (tolower($0) ~ /ollama/) found = 1
+        }
         /^[ \t]*arguments = [{]/ { inside = 1; next }
-        inside && /^[ \t]*[}]/ { inside = 0 }
+        inside && /^[ \t]*[}]/ { inside = 0; known = 1 }
         inside && tolower($0) ~ /ollama/ { found = 1 }
-        END { exit !found }'
+        END { exit found ? 0 : known && !inside ? 1 : 2 }'
 }
 
-# The number of loaded jobs but ours that run ollama, in the system domain and in the domains
-# of each user who has them. A user who is logged out has none; their plists are read on disk.
-loaded_ollama_jobs() {
-    local domains="system" home uid domain label labels status count=0
+# "<user id> <tab> <home>" of every account, wherever its home is, and of each directory in
+# Users, which can be an account the database does not list.
+user_homes() {
+    local accounts home uid
+    accounts="$(sys_accounts "$PY")" || return 1
+    [ -n "$accounts" ] || return 1
     for home in "$USERS_DIR"/*; do
         [ -d "$home" ] || continue
         uid="$(sys_owner "$home")" || return 1
-        [ "$uid" = 0 ] || domains="$domains gui/$uid user/$uid"
+        accounts="$accounts"$'\n'"$uid"$'\t'"$home"
+    done
+    # By the whole row: service accounts share a home, and each has its own domains.
+    printf '%s\n' "$accounts" | awk '!seen[$0]++'
+}
+
+# The number of loaded jobs but ours that run ollama, in the system domain and in the domains
+# of each user in HOMES. A user who is logged out has none; their plists are read on disk.
+loaded_ollama_jobs() {
+    local domains="system" homes="$1" uid domain label labels status count=0
+    # Root's jobs are the system domain's. "nobody" has a number past 2^31 and no domain.
+    for uid in $(printf '%s\n' "$homes" | awk -F '\t' '$1 > 0 && $1 < 2147483648 && !seen[$1]++ { print $1 }'); do
+        domains="$domains gui/$uid user/$uid"
     done
     for domain in $domains; do
         status=0
@@ -357,11 +455,14 @@ loaded_ollama_jobs() {
 }
 
 check_autostart() {
-    local app plist label home uid job tree_pids="" pid ppid command apps=0 jobs=0 running=0
+    local app plist label home homes uid job tree_pids="" pid ppid command apps=0 jobs=0 running=0
     [ -n "$PROCESSES" ] || return 1
-    for app in "$APPLICATIONS"/Ollama.app "$USERS_DIR"/*/Applications/Ollama.app; do
+    homes="$(user_homes)" || return 1
+    if [ -e "$APPLICATIONS/Ollama.app" ]; then apps=1; fi
+    while IFS=$'\t' read -r uid home; do
+        app="$home/Applications/Ollama.app"
         if [ -e "$app" ]; then apps=$((apps + 1)); fi
-    done
+    done <<<"$homes"
     if [ "$apps" != 0 ]; then problem "an Ollama app is installed"; fi
 
     if job="$(job_pid "$OLLAMA_JOB")"; then tree_pids="$(tree "$job")"; fi
@@ -375,8 +476,7 @@ check_autostart() {
     done <<<"$PROCESSES"
     if [ "$running" = 1 ]; then problem "an Ollama that is not our job's runs"; fi
 
-    for plist in "$LAUNCH_DAEMONS"/*.plist "$LAUNCH_AGENTS"/*.plist \
-        "$USERS_DIR"/*/Library/LaunchAgents/*.plist; do
+    for plist in "$LAUNCH_DAEMONS"/*.plist "$LAUNCH_AGENTS"/*.plist; do
         [ -e "$plist" ] || continue
         [ "$plist" = "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" ] && continue
         label="$(ollama_label "$plist")" || return 1
@@ -385,18 +485,21 @@ check_autostart() {
             "$LAUNCH_DAEMONS"/*)
                 disabled system "$label" || jobs=$((jobs + 1))
                 ;;
-            "$LAUNCH_AGENTS"/*) jobs=$((jobs + 1)) ;;
-            *)
-                home="${plist%/Library/LaunchAgents/*}"
-                uid="$(sys_owner "$home")" || return 1
-                if ! disabled "gui/$uid" "$label" || ! disabled "user/$uid" "$label"; then
-                    jobs=$((jobs + 1))
-                fi
-                ;;
+            *) jobs=$((jobs + 1)) ;;
         esac
     done
+    while IFS=$'\t' read -r uid home; do
+        for plist in "$home"/Library/LaunchAgents/*.plist; do
+            [ -e "$plist" ] || continue
+            label="$(ollama_label "$plist")" || return 1
+            [ -n "$label" ] || continue
+            if ! disabled "gui/$uid" "$label" || ! disabled "user/$uid" "$label"; then
+                jobs=$((jobs + 1))
+            fi
+        done
+    done <<<"$homes"
     if [ "$jobs" != 0 ]; then problem "$jobs other job(s) would start Ollama"; fi
-    jobs="$(loaded_ollama_jobs)" || return 1
+    jobs="$(loaded_ollama_jobs "$homes")" || return 1
     if [ "$jobs" != 0 ]; then problem "$jobs other loaded job(s) run Ollama"; fi
 }
 
@@ -479,8 +582,27 @@ check_service() {
     if ! job_loaded "$OLLAMA_JOB"; then problem "the $OLLAMA_JOB job is not loaded"; fi
 }
 
+# reference_listed TOKEN TABLE: whether a row of "pfctl -s References" holds this token. A row
+# ends "<token> <n> days <time>"; the process id, its name and the age are not tokens.
+# Returns 1 if none does, 2 if the token or a line of the table can't be read.
+reference_listed() {
+    case "$1" in
+        "" | *[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$2" | awk -v token="$1" '
+        /^[ \t]*$/ || /^TOKENS:[ \t]*$/ { next }
+        !header && $1 == "PID" && /TOKEN/ { header = 1; next }
+        header && NF >= 6 && $1 ~ /^[0-9]+$/ && $(NF - 1) == "days" && $(NF - 3) ~ /^[0-9]+$/ {
+            # As text: a token has more digits than a number here keeps.
+            if (($(NF - 3) "") == (token "")) found = 1
+            next
+        }
+        { bad = 1 }
+        END { exit bad || !header ? 2 : found ? 0 : 1 }'
+}
+
 check_firewall() {
-    local gateways gateway target reason token references pid environment peers
+    local gateways gateway target reason token references listed pid environment peers
     local -a addresses=()
     gateways="$(seriatim_deploy_config "$PY" "$CONFIG" gateway_addresses 2>/dev/null)" || return 1
     while IFS= read -r gateway; do
@@ -497,9 +619,13 @@ check_firewall() {
 
     token="$(cat "$PF_TOKEN" 2>/dev/null)"
     references="$(sys_pfctl -s References 2>/dev/null)" || return 1
-    if [ -z "$token" ] || ! printf '%s\n' "$references" | grep -qw -- "$token"; then
-        problem "our pf reference is not listed"
-    fi
+    listed=0
+    reference_listed "$token" "$references" || listed=$?
+    case "$listed" in
+        0) ;;
+        1) problem "our pf reference is not listed" ;;
+        *) return 1 ;;
+    esac
     if ! job_loaded "$GUARD_JOB"; then problem "the guard is not loaded"; fi
 
     # The running sidecar's allowed peers, from what it started with.
@@ -526,13 +652,22 @@ sys.exit(0 if listed and {address(x) for x in listed} == want else 3)
     environment="$(plist_env "$NODE_PLIST" SERIATIM_NODE_ALLOWED_PEERS)" || return 1
     if [ -n "$environment" ]; then problem "the node plist overrides allowed_peers"; fi
     pid="$(sidecar_pid)" || return 1
-    environment=" $(sys_ps eww -o command= -p "$pid") " || return 1
+    environment="$(process_environment "$pid" | "$PY" -I -c '
+import os, sys
+
+have = dict(x.split(b"=", 1) for x in sys.stdin.buffer.read().split(b"\0") if b"=" in x)
+if not have:
+    sys.exit(1)
+if b"SERIATIM_NODE_ALLOWED_PEERS" in have:
+    print("peers")
+if have.get(b"SERIATIM_NODE_CONFIG") != os.fsencode(sys.argv[1]):
+    print("config")
+' "$NODE_TOML")" || return 1
     case "$environment" in
-        *" SERIATIM_NODE_ALLOWED_PEERS="*) problem "the running sidecar overrides allowed_peers" ;;
+        *peers*) problem "the running sidecar overrides allowed_peers" ;;
     esac
     case "$environment" in
-        *" SERIATIM_NODE_CONFIG=$NODE_TOML "*) ;;
-        *) problem "the running sidecar does not read node.toml" ;;
+        *config*) problem "the running sidecar does not read node.toml" ;;
     esac
     loaded "$pid" "sidecar" "$NODE_TOML" "$NODE_PLIST"
 }

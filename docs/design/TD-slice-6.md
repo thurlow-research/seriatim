@@ -381,7 +381,7 @@ The item ids and line format are TD-slice-5 §6's. What each means here:
 **The running sidecar's allowed peers** are judged from what it started with, not only from the
 file on disk, since a variable wins over the file and settings are read once. All of these:
 `node.toml`'s `allowed_peers` is the gateway addresses; neither the node plist nor the running
-process's environment (`ps eww`) sets `SERIATIM_NODE_ALLOWED_PEERS`; that environment's
+process's environment sets `SERIATIM_NODE_ALLOWED_PEERS`; that environment's
 `SERIATIM_NODE_CONFIG` names that `node.toml`; and the process started strictly later than both
 the modification time and the change time (`ctime`) of `node.toml` and of its plist, so a file
 moved or copied into place with an old time still counts as a change.
@@ -394,7 +394,8 @@ Anything a command can't answer is a `FAIL`.
   `/usr/local/etc/seriatim/seriatim-deploy.json`.
 - **Decided:** its Python is the venv's, named by the node plist's program arguments just before
   `-m seriatim_node`, read with `/usr/libexec/PlistBuddy`. So it never picks between installed
-  versions.
+  versions. It is run only if it is under `/usr/local/seriatim`, and it, every parent and what a
+  link leads to meet §2's rule for what root may run. Only the program may be a link.
 - `policy_holds PYTHON OLLAMA_PORT GATEWAY...` prints why it fails, with no address.
   **Decided:** it compares the anchor's rules with what `pfctl -n -v -f -` prints for the
   expected ones, so the comparison doesn't depend on how `pfctl` writes a rule. The main
@@ -402,20 +403,29 @@ Anything a command can't answer is a `FAIL`.
   `dummynet-anchor`; any other line but `pass`, `block` or `anchor` can't be parsed.
 - A serving sidecar is a process whose command ends in `-m seriatim_node` or `seriatim-node`;
   `logpipe.py`, which carries its child's command line, is not one.
-- The job started after a file changed when its `ps` start time, to the second, is later than
-  both the file's modification and change times.
+- The job started after a file changed when its `ps` start time, read in UTC and to the second,
+  is later than both the file's modification and change times.
+- A running process's environment is read from the kernel's record of it (`sysctl
+  KERN_PROCARGS2`), **not** from `ps eww`, which joins the arguments and the entries into one
+  line. A record with no environment fails the item.
+- `lsof`'s listener list is used only if it finished: exit 0, or 1 with no records.
+- `pf`'s reference is held when the token column of `pfctl -s References` has our token. A row
+  the check can't read fails the item.
+- The users scanned are every account in the account database, wherever its home is, plus each
+  directory in `/Users`.
 - **Decided:** `exposure` opens its own connection, finds with `lsof` that the process at the
   far end is in the sidecar job's tree, and only then writes the admin key to it, as on Windows.
   The key is on no command line.
 - launchd keeps the definition it loaded at `bootstrap`, so `environment` and `copies` also
-  require the running job's environment (`ps eww`) to be its plist's: every value of the plist,
+  require the running job's environment to be its plist's: every value of the plist,
   and no `SERIATIM_NODE_*`, `OLLAMA_*` or `CUDA_*` variable that the plist lacks. `service`
   requires the same of the sidecar, and that it started after its settings files changed.
 - `autostart` reads the loaded jobs too, with `launchctl print`, in the system domain and each
   user's `gui` and `user` domains. Only `system/org.seriatim.ollama` is ours. A user domain that
   `launchctl` says doesn't exist (exit 112, 113 or 125) is skipped, as is a job gone since it
-  was listed (113); any other failed read fails the item. These codes are confirmed on a real
-  Mac only in the manual run (§11).
+  was listed (113); any other failed read fails the item. So does a domain listing with no whole
+  `services` block, and a job that shows no program or arguments. These codes and this output
+  are confirmed on a real Mac only in the manual run (§11).
 - `metrics` reads the exporter from the process whose executable is `node_exporter`, and needs
   its textfile collector on: not turned off, and turned on again if all defaults are off.
 - An anchor that a rule calls and that can't be found means the policy doesn't hold.

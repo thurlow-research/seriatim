@@ -66,6 +66,46 @@ sys_ps() { /bin/ps "$@"; }
 sys_plist_buddy() { /usr/libexec/PlistBuddy "$@"; }
 # The user id that owns a directory.
 sys_owner() { /usr/bin/stat -f %u "$1"; }
+# "<owner's user id> <octal permissions>" of a file, of a link itself rather than its target.
+sys_stat() { /usr/bin/stat -f '%u %Lp' "$1"; }
+sys_readlink() { /usr/bin/readlink "$1"; }
+# A file's listing with its access control list.
+sys_acl() { /bin/ls -lde "$1"; }
+
+# sys_accounts PYTHON: "<user id> <tab> <home>" for every account in the account database.
+sys_accounts() {
+    "$1" -I -c '
+import pwd
+
+for a in pwd.getpwall():
+    print("%d\t%s" % (a.pw_uid, a.pw_dir))
+'
+}
+
+# sys_procargs PYTHON PID: the kernel's record of a process's arguments and environment
+# (sysctl KERN_PROCARGS2), raw. Unlike ps, it keeps where each entry ends.
+sys_procargs() {
+    "$1" -I -c '
+import ctypes, sys
+
+libc = ctypes.CDLL(None)
+
+
+def sysctl(mib, buffer):
+    size = ctypes.c_size_t(ctypes.sizeof(buffer))
+    names = (ctypes.c_int * len(mib))(*mib)
+    if libc.sysctl(names, len(mib), ctypes.byref(buffer), ctypes.byref(size), None, 0) != 0:
+        sys.exit(1)
+    return size.value
+
+
+largest = ctypes.c_int()
+sysctl((1, 8), largest)  # CTL_KERN, KERN_ARGMAX
+record = ctypes.create_string_buffer(largest.value)
+length = sysctl((1, 49, int(sys.argv[1])), record)  # CTL_KERN, KERN_PROCARGS2
+sys.stdout.buffer.write(record.raw[:length])
+' "$2"
+}
 # A connection to a loopback port: fd 3 reads it and fd 4 writes it.
 sys_connect() {
     exec 3<>"/dev/tcp/127.0.0.1/$1" || return 1
