@@ -183,6 +183,11 @@ The installer also generates one `admin` key for the node's own scripts, puts it
 **Phase 1, prepare. Nothing that serves changes.** A failure here rolls back what was
 journalled (§5), and the node serves as before.
 
+One installer runs at a time: after step 1 it holds `%ProgramFiles%\seriatim-install.lock`
+open until it ends. An existing `%ProgramFiles%\seriatim` must pass §2's checks, and on a node
+with no completed install it must be empty, and `node.toml` absent. A new `%ProgramData%\seriatim`
+is built beside its place with its first journal and renamed there.
+
 1. Require an elevated session, `git` and `gh` (protected, §2), `gh` with a working login, and
    `nvidia-smi` or the deploy config's `cpu-only`. Refuse if Group Policy sets the execution policy to
    `Restricted` or `AllSigned`, which a command-line policy can't override. Check an existing
@@ -198,7 +203,8 @@ journalled (§5), and the node serves as before.
    the install here.
 5. Download WinSW and compare it with `winsw.sha256`. Write the scripts to `staged` from the
    Git objects of the commit step 2 verified (`git archive <commit>`), never by copying the
-   working files, and prove the unattended call from that copy: register a
+   working files (`requirements.txt` and `winsw.sha256` are read from that copy too, which is
+   therefore made before step 3), and prove the unattended call from it: register a
    one-shot task as SYSTEM that runs `task-probe.ps1` as §7 runs a script, start it, require
    its marker within 60 s in a directory only administrators can write, and remove it.
 6. Copy Ollama, write the XML files and configs, and register both services with WinSW,
@@ -325,11 +331,17 @@ install's is kept.
   tray app wait for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
+- **An undo keeps what a pending one still needs:** a service's files while the service is
+  still registered, and a service while an access rule for its account is still to be removed.
+- **Access rules go back to what they were.** Before adding an account's rule, the journal
+  records the account's earlier explicit rules, and before replacing a directory's rules, all
+  of them.
 - **If the recorded user has no session,** the tray start stays pending: the script names the
   user, whose restored auto-start runs Ollama at their next logon.
 - **A reboot during an unfinished cut-over** leaves the node not serving (no automatic
   service, no auto-start). `-Rollback` restores it.
-- State, logs and models are never deleted.
+- State, logs and models are never deleted once a node has cut over. A run that never did
+  removes the `run`, `state` and `logs` directories it made itself, and never models.
 
 ## 6. The local-only check
 

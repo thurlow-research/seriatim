@@ -562,13 +562,63 @@ function Add-SeriatimAce {
     [IO.Directory]::SetAccessControl($Path, $security)
 }
 
-function Remove-SeriatimAce {
-    # Every explicit rule of one account.
+function Get-SeriatimAce {
+    # One account's explicit rules on a directory, each as "type|rights|inheritance|propagation".
     param([Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Account)
+    $type = [System.Security.Principal.SecurityIdentifier]
+    $sid = (ConvertTo-SeriatimIdentity $Account).Translate($type).Value
     $security = [IO.Directory]::GetAccessControl($Path)
-    $security.PurgeAccessRules((ConvertTo-SeriatimIdentity $Account))
+    @($security.GetAccessRules($true, $false, $type)) |
+        Where-Object { $_.IdentityReference.Value -eq $sid } | ForEach-Object {
+            '{0}|{1}|{2}|{3}' -f [int]$_.AccessControlType, [int]$_.FileSystemRights,
+            [int]$_.InheritanceFlags, [int]$_.PropagationFlags
+        }
+}
+
+function Remove-SeriatimAce {
+    # Put one account's explicit rules back to -Previous (from Get-SeriatimAce); none by default.
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Account,
+        [string[]]$Previous = @())
+    $identity = ConvertTo-SeriatimIdentity $Account
+    $security = [IO.Directory]::GetAccessControl($Path)
+    $security.PurgeAccessRules($identity)
+    foreach ($rule in @($Previous | Where-Object { $_ })) {
+        $type, $rights, $inherit, $propagate = [int[]]($rule -split '\|')
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    $identity, [System.Security.AccessControl.FileSystemRights]$rights,
+                    [System.Security.AccessControl.InheritanceFlags]$inherit,
+                    [System.Security.AccessControl.PropagationFlags]$propagate,
+                    [System.Security.AccessControl.AccessControlType]$type)))
+    }
     [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Get-SeriatimSddl {
+    # A directory's access rules, and whether it inherits, as SDDL.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return [IO.Directory]::GetAccessControl($Path).GetSecurityDescriptorSddlForm('Access')
+}
+
+function Set-SeriatimSddl {
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Sddl)
+    $security = [IO.Directory]::GetAccessControl($Path)
+    $security.SetSecurityDescriptorSddlForm($Sddl, 'Access')
+    [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Enter-SeriatimInstallLock {
+    # One installer at a time: a file held open with no sharing, deleted when it is closed or
+    # the process ends. The caller closes what this returns.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        return New-Object System.IO.FileStream($Path, 'OpenOrCreate', 'ReadWrite', 'None', 1,
+            'DeleteOnClose')
+    } catch {
+        throw "another run of the installer holds $Path, or it can't be written"
+    }
 }
 
 function Invoke-SeriatimTool {
@@ -579,8 +629,15 @@ function Invoke-SeriatimTool {
     )
     # Under 'Stop', 5.1 turns a redirected native error into a terminating one.
     $ErrorActionPreference = 'Continue'
-    $output = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
-    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
+    # A program that can't start sets no exit code, which would leave the last one standing.
+    $global:LASTEXITCODE = $null
+    try {
+        $output = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    } catch {
+        throw "$FilePath could not be started"
+    }
+    if ($null -eq $global:LASTEXITCODE) { throw "$FilePath could not be started" }
+    return [pscustomobject]@{ ExitCode = $global:LASTEXITCODE; Output = $output }
 }
 
 function Save-SeriatimDownload {
@@ -658,7 +715,11 @@ function Get-SeriatimExporterSetting {
     $directories = @()
     if ($found.Count -gt 0) {
         $directories = @($found[$found.Count - 1].Groups['v'].Value -split ',' |
-                ForEach-Object { $_.Trim().TrimEnd('\') })
+                ForEach-Object {
+                    $cut = $_.Trim().TrimEnd('\')
+                    # "D:" alone means the current directory on D:, not its root.
+                    if ($cut -match '^[A-Za-z]:$') { "$cut\" } else { $cut }
+                })
     }
     return [pscustomobject]@{ Enabled = $collects; Directories = $directories }
 }
@@ -672,6 +733,7 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
     Write-SeriatimLoadedRecord, Get-SeriatimServiceXml,
     Get-SeriatimAcl, Get-SeriatimChild, Protect-SeriatimPath, Add-SeriatimAce,
-    Remove-SeriatimAce, Invoke-SeriatimTool, Save-SeriatimDownload, Test-SeriatimElevated,
+    Remove-SeriatimAce, Get-SeriatimAce, Get-SeriatimSddl, Set-SeriatimSddl,
+    Enter-SeriatimInstallLock, Invoke-SeriatimTool, Save-SeriatimDownload, Test-SeriatimElevated,
     Get-SeriatimPolicyScope, Register-SeriatimTask, Start-SeriatimTask,
     Unregister-SeriatimTask, New-SeriatimKey, Get-SeriatimExporterSetting

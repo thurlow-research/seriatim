@@ -448,7 +448,8 @@ function Test-Metrics {
         return "the exporter's command line does not enable the textfile collector"
     }
     if ($setting.Directories.Count -eq 0) { return 'the exporter names no textfile directory' }
-    if ($setting.Directories -notcontains $directory.TrimEnd('\')) {
+    $read = @($setting.Directories | ForEach-Object { $_.TrimEnd('\') })
+    if ($read -notcontains $directory.TrimEnd('\')) {
         'the exporter does not read the metrics directory'
     }
 }

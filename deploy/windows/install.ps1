@@ -45,7 +45,8 @@ $Staged = Join-Path $Root 'staged'
 $OllamaService = 'seriatim-ollama'
 $NodeService = 'seriatim-node'
 $AdminKeyId = 'node-scripts'
-$ProbeTask = 'seriatim-task-probe'
+# Unique to this run, so that undoing it can't remove a task someone else registered.
+$ProbeTask = "seriatim-task-probe-$([guid]::NewGuid().ToString('N'))"
 $Administrators = 'S-1-5-32-544'
 $System = 'S-1-5-18'
 $Users = 'S-1-5-32-545'
@@ -214,10 +215,13 @@ function Get-OllamaVersion([string]$Directory) {
     return (Get-Hash $program).Substring(0, 12)
 }
 
-# Journal a path that is not there, then create it.
+# Journal what undoes this, then create the directory or replace its rules.
 function New-JournalledDirectory($Journal, [string]$Path, [hashtable]$Grant) {
     if (-not (Test-Path -LiteralPath $Path)) {
         Add-SeriatimJournalEntry -Journal $Journal -Kind path -Target $Path
+    } elseif ($Grant) {
+        Add-SeriatimJournalEntry -Journal $Journal -Kind acl -Target $Path `
+            -Previous (Get-SeriatimSddl -Path $Path)
     }
     if ($Grant) { Protect-SeriatimPath -Path $Path -Grant $Grant }
     else { $null = New-Item -ItemType Directory -Force -Path $Path }
@@ -273,6 +277,9 @@ if (@($journals | Where-Object { $_.Status -eq 'open' }).Count -gt 0) {
     throw 'an earlier run left an unfinished journal'
 }
 $installed = @($journals | Where-Object { $_.Status -eq 'complete' }).Count -gt 0
+if (-not $installed -and (Test-Path -LiteralPath (Join-Path $DataRoot 'node.toml'))) {
+    throw "$DataRoot already holds a node.toml that no install of this installer completed"
+}
 
 $current = $null
 if ($installed) { $current = Read-SeriatimDeployConfig -Path (Join-Path $Root 'scripts\seriatim-deploy.json') }
@@ -316,25 +323,60 @@ if ($head -cne $commit) { throw "the checkout is not at the commit $Tag names on
 
 # --- the journal: from here on, a failure undoes what was journalled ---------------------------
 
-if (-not $dataExisted) {
-    # Any user can make folders in ProgramData; one made since step 1 has not been checked.
-    if (Test-Path -LiteralPath $DataRoot) { throw "$DataRoot was made by someone else" }
-    Protect-SeriatimPath -Path $DataRoot -Grant (Get-Grant @{ $Users = 'ReadAndExecute' })
-    Assert-SeriatimProtected -Path $DataRoot
-    if (@(Get-SeriatimChild -Path $DataRoot).Count -gt 0) { throw "$DataRoot was made by someone else" }
-    Protect-SeriatimPath -Path (Join-Path $DataRoot 'journal') -Grant (Get-Grant)
-}
-Assert-SeriatimProtected -Path $DataRoot
-Assert-SeriatimProtected -Path (Join-Path $DataRoot 'journal')
-$journal = New-SeriatimJournal -DataRoot $DataRoot
-
+# Held until the process leaves the block below, so two runs can't share a journal or a
+# download directory.
+$lock = Enter-SeriatimInstallLock -Path (Join-Path $ProgramFilesRoot 'seriatim-install.lock')
+$journal = $null
 try {
+    # A tree this run would write and run files in has to be the administrators' already.
+    if (Test-Path -LiteralPath $Root) {
+        Assert-SeriatimProtectedTree -Path $Root -Top $ProgramFilesRoot
+        if (-not $installed -and @(Get-SeriatimChild -Path $Root).Count -gt 0) {
+            throw "$Root already exists and holds files no completed install put there"
+        }
+    }
+    if ($dataExisted) {
+        # Another run may have started since step 1 read the journals.
+        if (@(Get-SeriatimJournalList -DataRoot $DataRoot).Count -ne $journals.Count) {
+            throw 'another run of the installer has added a journal'
+        }
+        Assert-SeriatimProtected -Path (Join-Path $DataRoot 'journal')
+        $journal = New-SeriatimJournal -DataRoot $DataRoot
+    } else {
+        # Any user can make folders in ProgramData. The root is built beside its place, with its
+        # first journal, and renamed there: a rename fails when the target exists, and an
+        # interruption leaves no root without a journal.
+        $taken = "$DataRoot was made by someone else"
+        if (Test-Path -LiteralPath $DataRoot) { throw $taken }
+        $new = "$DataRoot.new-$([guid]::NewGuid().ToString('N'))"
+        try {
+            Protect-SeriatimPath -Path $new -Grant (Get-Grant @{ $Users = 'ReadAndExecute' })
+            Assert-SeriatimProtected -Path $new
+            Protect-SeriatimPath -Path (Join-Path $new 'journal') -Grant (Get-Grant)
+            $first = New-SeriatimJournal -DataRoot $new
+            try { [IO.Directory]::Move($new, $DataRoot) } catch { throw $taken }
+            $first.Path = Join-Path (Join-Path $DataRoot 'journal') '1.json'
+            $journal = $first
+        } finally {
+            if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
+        }
+    }
+
     New-JournalledDirectory $journal $Root $null
     $download = Join-Path $Root 'download'
     if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Recurse -Force }
     New-JournalledDirectory $journal $download (Get-Grant)
     if (Test-Path -LiteralPath $Staged) { Remove-Item -LiteralPath $Staged -Recurse -Force }
     New-JournalledDirectory $journal $Staged (Get-Grant)
+
+    # Everything this run takes from the checkout, from the verified commit's objects and never
+    # the working files, which can change under it.
+    $archive = Join-Path $download 'scripts.zip'
+    $null = Invoke-Step 'git archive' $git @(
+        '-C', $Checkout, 'archive', '--format=zip', '-o', $archive, $commit, 'deploy/windows')
+    $source = Join-Path $download 'source'
+    Expand-Archive -LiteralPath $archive -DestinationPath $source
+    $inputs = Join-Path $source 'deploy\windows'
 
     # --- steps 3 and 4: the venv, unless the installed tag's is kept ------------------------
     $version = $Tag.Substring(1) -replace '-rc\.', 'rc'
@@ -346,7 +388,7 @@ try {
         Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $venv
         $null = Invoke-Step 'creating the venv' $python @('-I', '-m', 'venv', $venv)
         $pip = @('-I', '-m', 'pip', '--isolated', 'install')
-        $requirements = Join-Path $Checkout 'deploy\windows\requirements.txt'
+        $requirements = Join-Path $inputs 'requirements.txt'
         # Wheels only: building a source archive runs its code, elevated.
         $null = Invoke-Step 'installing the dependencies (wheels only)' $venvPython (
             $pip + @('--require-hashes', '--only-binary', ':all:', '-r', $requirements))
@@ -354,20 +396,14 @@ try {
     }
 
     # --- step 5: WinSW, the staged scripts and the task probe --------------------------------
-    $pin = (Get-Content -LiteralPath (Join-Path $Checkout 'deploy\windows\winsw.sha256') -Raw).Trim() -split '\s+'
+    $pin = (Get-Content -LiteralPath (Join-Path $inputs 'winsw.sha256') -Raw).Trim() -split '\s+'
     $winsw = Join-Path $download 'WinSW-x64.exe'
     Save-SeriatimDownload -Uri $pin[2] -Path $winsw
     if ((Get-Hash $winsw) -ne $pin[0]) { throw 'WinSW does not match its pinned SHA-256' }
 
-    # From the verified commit's objects, never the working files.
-    $archive = Join-Path $download 'scripts.zip'
-    $null = Invoke-Step 'git archive' $git @(
-        '-C', $Checkout, 'archive', '--format=zip', '-o', $archive, $commit, 'deploy/windows')
-    $source = Join-Path $download 'source'
-    Expand-Archive -LiteralPath $archive -DestinationPath $source
     $stagedScripts = Join-Path $Staged 'scripts'
     $null = New-Item -ItemType Directory -Path $stagedScripts
-    Copy-Item -Path (Join-Path $source 'deploy\windows\*') -Destination $stagedScripts -Recurse
+    Copy-Item -Path (Join-Path $inputs '*') -Destination $stagedScripts -Recurse
     Test-Probe $journal $stagedScripts
 
     # --- step 6: Ollama's copy, the configs and the services ----------------------------------
@@ -455,7 +491,7 @@ try {
     }
 
     $configFile = Join-Path $configDirectory 'node.toml'
-    if (-not $installed -and -not (Test-Path -LiteralPath $configFile)) {
+    if (-not $installed) {
         Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $configFile
     }
     $entries = @($keys) + [pscustomobject]@{ id = $AdminKeyId; scope = 'admin'; sha256 = $adminHash }
@@ -485,15 +521,22 @@ try {
         $llm = "NT SERVICE\$OllamaService"
         Write-ProtectedFile $configFile $toml (Get-Grant @{ $node = 'Read' })
         foreach ($name in 'run', 'state') {
-            Protect-SeriatimPath -Path (Join-Path $DataRoot $name) -Grant (Get-Grant @{ $node = 'Modify' })
+            New-JournalledDirectory $journal (Join-Path $DataRoot $name) (Get-Grant @{ $node = 'Modify' })
         }
         $logs = Join-Path $DataRoot 'logs'
-        Protect-SeriatimPath -Path $logs -Grant (Get-Grant @{ $Users = 'ReadAndExecute' })
-        Protect-SeriatimPath -Path (Join-Path $logs $NodeService) -Grant (Get-Grant @{ $node = 'Modify' })
-        Protect-SeriatimPath -Path (Join-Path $logs $OllamaService) -Grant (Get-Grant @{ $llm = 'Modify' })
+        New-JournalledDirectory $journal $logs (Get-Grant @{ $Users = 'ReadAndExecute' })
+        New-JournalledDirectory $journal (Join-Path $logs $NodeService) (Get-Grant @{ $node = 'Modify' })
+        New-JournalledDirectory $journal (Join-Path $logs $OllamaService) (Get-Grant @{ $llm = 'Modify' })
         # Models are never deleted, so a new store is not journalled; only its access is.
-        if ($NewModelStore) { Protect-SeriatimPath -Path $models -Grant (Get-Grant) }
-        Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $models -Detail $llm
+        if ($NewModelStore) {
+            if (Test-Path -LiteralPath $models) {
+                Add-SeriatimJournalEntry -Journal $journal -Kind acl -Target $models `
+                    -Previous (Get-SeriatimSddl -Path $models)
+            }
+            Protect-SeriatimPath -Path $models -Grant (Get-Grant)
+        }
+        Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $models -Detail $llm `
+            -Previous @(Get-SeriatimAce -Path $models -Account $llm)
         Add-SeriatimAce -Path $models -Account $llm -Rights 'Modify'
 
         $environment = @{}
@@ -506,7 +549,8 @@ try {
         if ($run.ExitCode -ne 0) { throw 'init-state failed' }
 
         if ($metrics) {
-            Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $metrics -Detail $node
+            Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $metrics -Detail $node `
+                -Previous @(Get-SeriatimAce -Path $metrics -Account $node)
             Add-SeriatimAce -Path $metrics -Account $node -Rights 'Modify'
         }
     }
@@ -516,8 +560,15 @@ try {
     throw 'phase 1 succeeded, but phase 2 is not implemented yet, so it is undone'
 } finally {
     # Also on Ctrl+C, which runs no catch. Every run ends here until phase 2 exists.
-    $pending = @(Undo-SeriatimJournal -Journal $journal)
-    if ($pending.Count -gt 0) {
-        Write-SeriatimLog -Level ERROR -Message "$($pending.Count) change(s) could not be undone; see the journal"
+    try {
+        if ($journal) {
+            $pending = @(Undo-SeriatimJournal -Journal $journal)
+            if ($pending.Count -gt 0) {
+                Write-SeriatimLog -Level ERROR -Message (
+                    "$($pending.Count) change(s) could not be undone; see the journal")
+            }
+        }
+    } finally {
+        $lock.Close()
     }
 }

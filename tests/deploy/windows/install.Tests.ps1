@@ -81,6 +81,10 @@ BeforeAll {
             $tree = Join-Path $global:Fake.Top 'tree'
             New-Item -ItemType Directory -Force -Path "$tree\deploy\windows" | Out-Null
             Copy-Item -Path "$global:FakeDeploy\*" -Destination "$tree\deploy\windows"
+            foreach ($name in 'requirements.txt', 'winsw.sha256') {
+                Copy-Item -LiteralPath (Join-Path $global:Fake.Checkout "deploy\windows\$name") `
+                    -Destination "$tree\deploy\windows" -Force
+            }
             Compress-Archive -Path "$tree\deploy" -DestinationPath (
                 $Arguments[[array]::IndexOf($Arguments, '-o') + 1]) -Force
         } elseif ($text -match '^python\.exe -I -m venv ') {
@@ -117,6 +121,8 @@ Describe 'install.ps1' {
             if (-not $File) { New-Item -ItemType Directory -Force -Path $Path | Out-Null }
         }
         Mock Add-SeriatimAce { $global:Fake.Calls += "ace $Path $Account" }
+        # The service accounts don't exist here, so their rules can't be read.
+        Mock Get-SeriatimAce { }
         Mock Remove-SeriatimAce { $global:Fake.Calls += "unace $Path $Account" } -ModuleName journal
         Mock Get-SeriatimProcess { }
         Mock Get-SeriatimService {
@@ -165,6 +171,61 @@ Describe 'install.ps1' {
         $state = @($calls | Where-Object { $_ -like 'init-state *node.toml' })
         $state.Count | Should -Be 1
         $calls.IndexOf($state[0]) | Should -BeGreaterThan $registered
+    }
+
+    It '[WI2] leaves no config, state or logs of a run that never cut over' {
+        { Invoke-Install } | Should -Throw '*phase 2*'
+        foreach ($name in 'node.toml', 'run', 'state', 'logs') {
+            Test-Path -LiteralPath (Join-Path $global:Fake.Data $name) | Should -BeFalse -Because $name
+        }
+        Test-Path -Path "$($global:Fake.Data).new-*" | Should -BeFalse
+        # The journal stays, so the next run accepts the data directory.
+        { Invoke-Install } | Should -Throw '*phase 2*'
+        Test-Path -LiteralPath "$($global:Fake.Data)\journal\2.json" | Should -BeTrue
+    }
+
+    It '[WI2] refuses <name>, writing no journal' -ForEach @(
+        @{ name = 'a node.toml that no install completed'; path = 'data\node.toml'; message = '*node.toml*' }
+        @{ name = 'an install tree that no install completed'; path = 'programs\seriatim\x'; message = '*already exists*' }
+    ) {
+        New-File "$($global:Fake.Data)\journal\1.json" '{"status": "rolledback", "entries": []}'
+        New-File (Join-Path $global:Fake.Top $path)
+        { Invoke-Install } | Should -Throw $message
+        Test-Path -LiteralPath "$($global:Fake.Data)\journal\2.json" | Should -BeFalse
+    }
+
+    It '[WI4] refuses an install root that a non-administrator can write, writing nothing there' {
+        $root = Join-Path $global:Fake.Programs 'seriatim'
+        New-Item -ItemType Directory -Path $root | Out-Null
+        $global:Fake.Writable = $root
+        { Invoke-Install } | Should -Throw '*can be written by someone*'
+        @(Get-ChildItem -LiteralPath $root).Count | Should -Be 0
+    }
+
+    It '[WI2] refuses a second run while one holds the installer lock' {
+        $lock = Enter-SeriatimInstallLock -Path (Join-Path $global:Fake.Programs 'seriatim-install.lock')
+        try {
+            { Invoke-Install } | Should -Throw '*another run*'
+            Test-Path -LiteralPath $global:Fake.Data | Should -BeFalse
+        } finally {
+            $lock.Close()
+        }
+        { Invoke-Install } | Should -Throw '*phase 2*'
+    }
+
+    It '[WI2] leaves a task of another name alone when registering the probe fails' {
+        Mock Register-SeriatimTask { throw 'already there' }
+        { Invoke-Install } | Should -Throw '*already there*'
+        Should -Invoke Unregister-SeriatimTask -ModuleName journal -Times 1 `
+            -ParameterFilter { $Name -match '^seriatim-task-probe-[0-9a-f]{32}$' }
+    }
+
+    It '[WI4] takes the WinSW pin from the commit, also when the checkout changes during the run' {
+        Mock Save-SeriatimDownload {
+            Set-Content -LiteralPath "$($global:Fake.Checkout)\deploy\windows\winsw.sha256" -Value 'changed'
+            Copy-Item -LiteralPath $global:Fake.Winsw -Destination $Path
+        }
+        { Invoke-Install } | Should -Throw '*phase 2*'
     }
 
     It '[WI2] stops at a failed registration and removes the first service' {

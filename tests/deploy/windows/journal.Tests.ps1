@@ -66,6 +66,33 @@ Describe 'the journal' {
         @($read.Entries.state) | Should -Be @('undone', 'pending') -Because 'the path was undone'
     }
 
+    It '[WI2] keeps what a failed removal needs, and finishes on a later run' {
+        $journal = New-SeriatimJournal -DataRoot $script:data
+        $wrappers = Join-Path $script:data 'winsw'
+        New-Item -ItemType Directory -Path $wrappers | Out-Null
+        Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $wrappers
+        Add-SeriatimJournalEntry -Journal $journal -Kind service -Target 'a-service' `
+            -Detail (Join-Path $wrappers 'a-service.exe')
+        Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $script:data `
+            -Detail 'NT SERVICE\a-service'
+        Mock Get-SeriatimService -ModuleName journal { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
+        Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 0; Output = @() } }
+        Mock Remove-SeriatimAce -ModuleName journal { throw 'busy' }
+
+        # The account has a name only while its service exists, and the service its files.
+        @(Undo-SeriatimJournal -Journal $journal -WarningAction SilentlyContinue).Count | Should -Be 3
+        Should -Invoke Invoke-SeriatimTool -ModuleName journal -Times 0
+
+        Mock Remove-SeriatimAce -ModuleName journal { }
+        Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        @(Undo-SeriatimJournal -Journal $journal -WarningAction SilentlyContinue).Count | Should -Be 2
+        Test-Path -LiteralPath $wrappers | Should -BeTrue
+
+        Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 0; Output = @() } }
+        @(Undo-SeriatimJournal -Journal $journal).Count | Should -Be 0
+        Test-Path -LiteralPath $wrappers | Should -BeFalse
+    }
+
     It 'refuses a data directory with no journal' {
         { Get-SeriatimJournalList -DataRoot $script:data } | Should -Throw '*no journal*'
     }
@@ -83,7 +110,40 @@ Describe 'the journal' {
     }
 }
 
+Describe 'the system wrappers' {
+    It '[WI2] puts back the rules an account had before one was added' {
+        $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $directory | Out-Null
+        $users = 'S-1-5-32-545'
+        Add-SeriatimAce -Path $directory -Account $users -Rights 'Read'
+        $before = @(Get-SeriatimAce -Path $directory -Account $users)
+        $before.Count | Should -Be 1
+
+        Add-SeriatimAce -Path $directory -Account $users -Rights 'Modify'
+        @(Get-SeriatimAce -Path $directory -Account $users) | Should -Not -Be $before
+        Remove-SeriatimAce -Path $directory -Account $users -Previous $before
+        @(Get-SeriatimAce -Path $directory -Account $users) | Should -Be $before
+
+        Remove-SeriatimAce -Path $directory -Account $users
+        @(Get-SeriatimAce -Path $directory -Account $users).Count | Should -Be 0
+    }
+
+    It 'gives no exit code for a program that did not start' {
+        (Invoke-SeriatimTool -FilePath "$env:SystemRoot\System32\cmd.exe" -Arguments '/c', 'exit 0').ExitCode |
+            Should -Be 0
+        { Invoke-SeriatimTool -FilePath (Join-Path $TestDrive 'absent.exe') -Arguments 'x' } |
+            Should -Throw '*could not be started*'
+    }
+}
+
 Describe 'Get-SeriatimExporterSetting' {
+    It 'keeps the root of a drive absolute' {
+        $setting = Get-SeriatimExporterSetting -CommandLine (
+            'exporter.exe --collector.textfile.directories=D:\')
+        $setting.Directories | Should -Be 'D:\'
+    }
+
+
     It 'reads the collector and its directory' {
         $setting = Get-SeriatimExporterSetting -CommandLine (
             'exporter.exe --collectors.enabled "cpu,textfile" --collector.textfile.directories="C:\m\"')

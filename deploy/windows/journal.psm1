@@ -132,15 +132,17 @@ function New-SeriatimJournal {
 }
 
 function Add-SeriatimJournalEntry {
-    # Call this before the change. Kinds: path, service, ace, task.
+    # Call this before the change. Kinds: path, service, ace (one account's rules), acl (all of
+    # a directory's rules), task. -Previous is what an ace or acl undo puts back.
     param(
         [Parameter(Mandatory = $true)]$Journal,
-        [Parameter(Mandatory = $true)][ValidateSet('path', 'service', 'ace', 'task')][string]$Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('path', 'service', 'ace', 'acl', 'task')][string]$Kind,
         [Parameter(Mandatory = $true)][string]$Target,
-        [string]$Detail = ''
+        [string]$Detail = '',
+        [string[]]$Previous = @()
     )
     $Journal.Entries = @($Journal.Entries) + [pscustomobject]@{
-        kind = $Kind; target = $Target; detail = $Detail; state = 'pending'
+        kind = $Kind; target = $Target; detail = $Detail; previous = @($Previous); state = 'pending'
     }
     Save-SeriatimJournal -Journal $Journal
 }
@@ -163,7 +165,13 @@ function Undo-SeriatimEntry {
         }
         'ace' {
             if (Test-Path -LiteralPath $Entry.target) {
-                Remove-SeriatimAce -Path $Entry.target -Account $Entry.detail
+                Remove-SeriatimAce -Path $Entry.target -Account $Entry.detail `
+                    -Previous @($Entry.previous | Where-Object { $_ })
+            }
+        }
+        'acl' {
+            if (Test-Path -LiteralPath $Entry.target) {
+                Set-SeriatimSddl -Path $Entry.target -Sddl @($Entry.previous)[0]
             }
         }
         'task' { Unregister-SeriatimTask -Name $Entry.target }
@@ -171,17 +179,35 @@ function Undo-SeriatimEntry {
     }
 }
 
+function Test-SeriatimStillNeeded {
+    # Whether a later run needs what this entry's undo would take away: the files of a service
+    # that is still to be removed, or the service that gives an account its name.
+    param([Parameter(Mandatory = $true)]$Entry, [object[]]$Entries)
+    foreach ($other in @($Entries | Where-Object { $_.state -eq 'pending' })) {
+        if ($Entry.kind -eq 'path' -and $other.kind -eq 'service') {
+            $inside = $Entry.target + [IO.Path]::DirectorySeparatorChar
+            if ($other.detail.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+        if ($Entry.kind -eq 'service' -and $other.kind -eq 'ace' -and
+            $other.detail -eq "NT SERVICE\$($Entry.target)") { return $true }
+    }
+    return $false
+}
+
 function Undo-SeriatimJournal {
     <#
     .SYNOPSIS
-    Undo a journal's pending entries, newest first. A step that fails doesn't stop the others and
-    stays pending. Returns the entries still pending.
+    Undo a journal's pending entries, newest first. A step that fails doesn't stop the others,
+    except those it still needs, and stays pending. Returns the entries still pending.
     #>
     param([Parameter(Mandatory = $true)]$Journal)
     $entries = @($Journal.Entries)
     for ($index = $entries.Count - 1; $index -ge 0; $index--) {
         $entry = $entries[$index]
         if ($entry.state -ne 'pending') { continue }
+        if (Test-SeriatimStillNeeded -Entry $entry -Entries $entries) { continue }
         try {
             Undo-SeriatimEntry -Entry $entry
             $entry.state = 'undone'
