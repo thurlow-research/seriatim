@@ -231,7 +231,8 @@ journal is unfinished.
 writes a file that inherits the directory's ACL, which gives the node service modify rights, so
 the service can replace it. §11 proves that with an `offline` and `online` through the sidecar.
 
-**Metrics.** If the `windows_exporter` service has `--collector.textfile.directories`, the
+**Metrics.** If the `windows_exporter` service is running, names `textfile` in
+`--collectors.enabled` and has `--collector.textfile.directories` (§6's condition), the
 installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
 says so. It never changes the exporter.
@@ -313,16 +314,16 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 
 | item | passes when |
 |---|---|
-| bind | Ollama's port has a listener, and every one is on a loopback address |
+| bind | Ollama's port has a listener, every one is on a loopback address, one is on the address in the sidecar's `ollama_url`, and every one on that address belongs to the `seriatim-ollama` service's process tree |
 | owner | every listener on 11434 belongs to the `seriatim-node` service's process tree, and one is not on loopback |
 | single | exactly one sidecar runs. The venv's `python.exe` starts a second process on Windows, so a parent and its child count as one |
 | autostart | no profile has a tray auto-start entry, and no `ollama app.exe` runs |
 | environment | the service sets `OLLAMA_HOST` (loopback) and `OLLAMA_NUM_PARALLEL=1`, and started after its XML last changed |
-| copies | each of the five settings in §3 is unset on both sides or equal |
+| copies | each of the five settings in §3 is unset on both sides or equal, and what was compared is what the running services loaded |
 | order | numeric `CUDA_VISIBLE_DEVICES` comes with `CUDA_DEVICE_ORDER=PCI_BUS_ID` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service |
 | firewall | every profile is on, blocks inbound by default and excludes no interface but loopback; the interface that routes to each gateway address is on Private; no allow rule reaches Ollama's port; the only one that reaches 11434 is the installer's, unaltered |
-| metrics | a set metrics directory is one the exporter reads; `N/A` when unset |
+| metrics | a set metrics directory is one a running exporter reads with its textfile collector enabled; `N/A` when unset |
 | exposure | `/seriatim/status` reports exposure `local_only` (#195) |
 
 - **Effective environment.** A service gets the machine's variables as well as its XML's. The
@@ -347,6 +348,45 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   config's gateway addresses, and no program or service restriction.
 - **The metrics item** is the native form of REQ-53's mount check. A native Windows node has
   no container; a containerised one is not a supported install.
+
+**Details fixed by the code (S5-3).**
+
+- The check reads `gateway_addresses` (single addresses) and `admin_key` from
+  `scripts\seriatim-deploy.json`, which S5-4 writes. The service XML is read from
+  `winsw\seriatim-ollama.xml` and `winsw\seriatim-node.xml` beside `scripts`.
+- The installer's rule is the one named `seriatim-node-gateway` (`common.psm1` holds the name).
+- **Decided:** a failed line names no rule, path or interface, only a count, because the output
+  is meant to be pasted.
+- A serving sidecar is a `python.exe` or `seriatim-node.exe` whose command line ends at
+  `-m seriatim_node` or the console script. A parent and child count as one only when the
+  parent is no newer and only launched the child: the console script starting the venv's
+  Python, or the venv's Python starting the base one with the same arguments.
+- **Loaded settings.** Each service must have started after its XML, and the sidecar also
+  after its `SERIATIM_NODE_CONFIG` file, last changed (the later of the modification time and
+  the NTFS change time). Times alone can't show this: copying a file over another on Windows
+  can keep the source's old times. **Decided:** each service also records what it starts with.
+  Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
+  those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
+  the service's account can write; S5-4 adds the step to the XML templates, and makes a failed
+  step stop the start. A missing record, one older than the service's process, or a file whose
+  content isn't in it, fails the item. A file changed between WinSW reading its XML and the
+  step running isn't seen.
+  A service gets the machine's variables as `services.exe` read them when it started, so
+  **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
+  An installer (S5-4) that writes one restarts Windows before this check.
+- **Decided:** the running exporter's command line, not the service's saved one, must name
+  `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
+- A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
+  resolved from the profile's own directory, or a redirected one that can't be read, fails
+  `autostart`.
+- A gateway address is a single address with no prefix. The installer's rule may write one
+  with its own family's host length, and has no dynamic keyword address.
+- The lines are followed by one timestamped summary line.
+- `exposure` asks the sidecar only when the `owner` item's test passes. It then opens the
+  connection, checks that the process at the far end is in the sidecar service's tree, and only
+  then writes the admin key to that connection. It reads `ollama.exposure` from the status document.
+- To read the `Run` key of a user who is logged off, the check loads that hive and unloads it,
+  retrying for a few seconds. It changes no setting.
 
 ## 7. Model update and weekly maintenance
 
@@ -420,12 +460,12 @@ rows for the gate, and `docs/CI-CD.md`.
 | SC1 | `show-config` prints the resolved settings, environment over file, and no key or hash; `pull` and `show-config` dispatch from both `seriatim-node` and `python -m seriatim_node` |
 | PT1 | a missing, empty or malformed Pester report fails `td-test-ids`, and a failing or skipped Pester test discharges no ID |
 | WC1 | every item passes on a stubbed good node, exit 0 |
-| WC2 | bind: a non-loopback or missing listener fails |
+| WC2 | bind: a non-loopback or missing listener, or one outside the Ollama service's process tree, fails; the service's child passes |
 | WC3 | owner and single: a foreign or loopback-only listener, or a second sidecar, fails; the venv's parent and child pass |
 | WC4 | autostart: each kind of entry and a running tray app fail |
 | WC5 | environment: each missing or wrong value, a machine variable that the XML doesn't override, and a stale service fail |
-| WC6 | copies and order: unequal, one-sided and index-without-order cases fail |
-| WC7 | service and metrics: a wrong service name or directory fails; unset metrics is `N/A` |
+| WC6 | copies and order: unequal, one-sided and index-without-order cases fail, as does a settings file changed after its service started, also one that keeps an older modification time, or one its service did not record as it started |
+| WC7 | service and metrics: a wrong service name or directory, a stopped exporter, a textfile collector not enabled, and running arguments that are unreadable or lack what the saved ones have fail; unset metrics is `N/A` |
 | WC8 | firewall: a port rule, an any-port rule, an `ollama.exe` rule, a `python.exe` rule, a port range, a rule scoped to our service, a policy rule, a profile that is off or allows by default, an excluded secondary adapter or an exclusion list that can't be read, a gateway interface that isn't Private, and an altered installer rule each fail; a rule for an unrelated program or service doesn't |
 | WC9 | exposure: anything but `local_only`, and no answer, fail |
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
