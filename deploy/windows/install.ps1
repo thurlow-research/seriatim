@@ -311,6 +311,9 @@ foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' -o
 }
 $env:GIT_CONFIG_GLOBAL = 'NUL'
 $env:GH_HOST = 'github.com'
+# pip reads no configuration file, which could install outside the venv, where no undo reaches.
+# pip compares this with os.devnull, case and all, and --isolated doesn't cover it.
+$env:PIP_CONFIG_FILE = 'nul'
 
 $git = Get-Program 'Git' 'cmd\git.exe'
 $gh = Get-Program 'GitHub CLI' 'gh.exe'

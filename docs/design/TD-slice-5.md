@@ -200,7 +200,8 @@ is built beside its place with its first journal and renamed there.
    then the wheel with `--no-deps`. **Decided:** wheels only, because the installer runs
    elevated, and building a source archive runs its build code and fetches a build backend
    that the hash list doesn't cover. A dependency with no wheel for the node's Python stops
-   the install here.
+   the install here. Neither `pip` call reads a configuration file (`PIP_CONFIG_FILE=nul`),
+   which could install outside the venv, where the journal's undo doesn't reach.
 5. Download WinSW and compare it with `winsw.sha256`. Write the scripts to `staged` from the
    Git objects of the commit step 2 verified (`git archive <commit>`), never by copying the
    working files (`requirements.txt` and `winsw.sha256` are read from that copy too, which is
@@ -517,7 +518,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
 | WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
-| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
+| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read, and no `pip` configuration file is; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |

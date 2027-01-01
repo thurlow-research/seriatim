@@ -100,7 +100,7 @@ BeforeAll {
 
 Describe 'install.ps1' {
     AfterEach {
-        Remove-Item Env:GIT_CONFIG_GLOBAL, Env:GIT_CONFIG_COUNT, Env:GH_HOST -ErrorAction SilentlyContinue
+        Remove-Item Env:GIT_CONFIG_GLOBAL, Env:GIT_CONFIG_COUNT, Env:GH_HOST, Env:PIP_CONFIG_FILE -ErrorAction SilentlyContinue
     }
     BeforeEach {
         New-Node
@@ -306,6 +306,18 @@ Describe 'install.ps1' {
         $pip.Count | Should -Be 1
         $pip[0] | Should -BeLike '*--isolated install --require-hashes --only-binary :all: -r *requirements.txt'
         Should -Invoke Save-SeriatimDownload -Times 0
+    }
+
+    It "[WI4] lets no pip configuration file steer either install" {
+        Mock Invoke-SeriatimTool {
+            if ($Arguments -contains 'pip') { $global:Fake.Calls += "pipconfig=$env:PIP_CONFIG_FILE" }
+            Invoke-FakeTool $FilePath $Arguments
+        }
+        $env:PIP_CONFIG_FILE = Join-Path $global:Fake.Top 'pip.ini'
+        { Invoke-Install } | Should -Throw '*phase 2*'
+        $seen = @($global:Fake.Calls -like 'pipconfig=*')
+        $seen.Count | Should -Be 2
+        $seen | ForEach-Object { $_ | Should -BeExactly 'pipconfig=nul' }
     }
 
     It '[WI4] refuses a checkout outside Program Files' {
