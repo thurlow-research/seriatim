@@ -68,8 +68,8 @@ setup() {
     settings '{}'
     ollama_plist
     node_plist
-    put seriatim-deploy.json '{"gateway_addresses": ["192.0.2.1", "2001:db8::1"], "admin_key": "sk-secret"}'
-    put node.toml 'allowed_peers = ["192.0.2.1", "2001:db8::1"]'
+    put seriatim-deploy.json '{"gateway_addresses": ["192.0.2.1", "::ffff:192.0.2.2"], "admin_key": "sk-secret"}'
+    put node.toml 'allowed_peers = ["192.0.2.1", "::ffff:192.0.2.2"]'
     put pf.token 4242
 
     put jobs/org.seriatim.ollama 100
@@ -98,7 +98,7 @@ setup() {
     put pf/main 'scrub-anchor "com.apple/*" all fragment reassemble' 'anchor "com.apple/*" all'
     put pf/nat 'nat-anchor "com.apple/*" all' 'rdr-anchor "com.apple/*" all'
     put pf/anchors "  com.apple" "  com.apple/000.seriatim" "  com.apple/200.AirDrop"
-    seriatim_pf_rules "$python" 11435 192.0.2.1 2001:db8::1 >"$FIX/pf/rules.com.apple_000.seriatim"
+    seriatim_pf_rules "$python" 11435 192.0.2.1 ::ffff:192.0.2.2 >"$FIX/pf/rules.com.apple_000.seriatim"
     put pf/references "TOKENS:" "PID      Process Name                 TOKEN" "77       pfctl   4242"
 
     sys_plist_buddy() {
@@ -444,6 +444,6 @@ pass in quick all' '1{h;d;}
     put pf/main 'pass in quick proto tcp from 192.0.2.9 to any port = 11434' 'anchor "com.apple/*" all'
     fails bind firewall
     [[ "$output" != *192.0.2.* ]] || return 1
-    [[ "$output" != *2001:db8* ]] || return 1
+    [[ "$output" != *ffff:* ]] || return 1
     [[ "$output" != *sk-secret* ]] || return 1
 }
