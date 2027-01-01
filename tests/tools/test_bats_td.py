@@ -140,10 +140,10 @@ def test_the_macos_leg_runs_a_pinned_bats_on_the_system_bash() -> None:
         assert "continue-on-error" not in step
     for step in (run, names):
         # /bin first, so that bats' own `env bash` is the system's 3.2.
-        assert 'PATH="/bin:$PATH" /bin/bash' in step["run"]
+        assert 'PATH="/bin:$PATH" /bin/bash' in step["run"]  # quality-ok: a command line #752
     assert "tests/deploy/macos" in run["run"]
     assert "tests/tools/bats_names" in names["run"]
-    assert "--expect ZZ1 ZZ2 ZZ3" in names["run"]
+    assert "--expect ZZ1 ZZ2 ZZ3" in names["run"]  # quality-ok: the step's arguments #752
 
 
 def test_the_macos_leg_uploads_the_report_td_test_ids_reads() -> None:

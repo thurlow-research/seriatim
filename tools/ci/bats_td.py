@@ -44,7 +44,9 @@ def convert(source: Path, target: Path) -> tuple[int, set[str]]:
 
     Raises OSError, ValueError or ET.ParseError.
     """
-    tree = ET.parse(source)
+    # The file is the report bats wrote for this run's own tests. Python's expat (2.4.1 and
+    # later) limits entity expansion, and the job holds a read-only token.
+    tree = ET.parse(source)  # nosec B314 # own bats report, see above
     cases = list(tree.getroot().iter("testcase"))
     if not cases:
         raise ValueError("no test cases")
