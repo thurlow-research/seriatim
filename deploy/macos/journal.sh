@@ -102,8 +102,12 @@ def main(op, *argv):
             now = datetime.datetime.now(datetime.timezone.utc)
             journal["completed"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         elif op == "reopen":
-            # Before the first undo: a journal that is going back is unfinished.
+            # Before the first undo: a journal that is going back is unfinished. With "kept",
+            # the kept entries are pending again, so one that fails is not forgotten.
             journal["status"] = "open"
+            for entry in entries:
+                if argv[1] == "kept" and entry["state"] == "kept":
+                    entry["state"] = "pending"
         elif op == "mark":
             entries[int(argv[1])]["state"] = argv[2]
         elif op == "finish":
@@ -111,10 +115,9 @@ def main(op, *argv):
             journal["status"] = "rolledback"
         elif op == "todo":
             # Newest first, as NUL-ended fields: index, argument count, arguments. Then "end".
-            wanted = ("pending", "kept") if argv[1] == "kept" else ("pending",)
             fields = []
             for index in range(len(entries) - 1, -1, -1):
-                if entries[index]["state"] in wanted:
+                if entries[index]["state"] == "pending":
                     args = entries[index]["args"]
                     fields += [str(index), str(len(args))] + args
             sys.stdout.write("".join(f + "\0" for f in fields + ["end"]))
@@ -148,6 +151,11 @@ seriatim_journal_trusted() {
 # SECONDS (default 0). It is held until seriatim_journal_unlock or the shell ends. Start a
 # process that outlives the shell with 9>&-, or it holds the lock too.
 seriatim_journal_lock() {
+    # Opening the file again would drop the lock for a moment, and another run could take it.
+    if [ -n "$SERIATIM_JOURNAL_LOCKED" ]; then
+        seriatim_journal_held "$2"
+        return
+    fi
     seriatim_journal_trusted "$2" || return 1
     exec 9>>"$2/lock" || return 1
     if ! seriatim_journal_py "$1" lock "${3:-0}"; then
@@ -224,7 +232,8 @@ seriatim_journal_commit() {
 # entry, newest first; with "kept", for the kept ones too (a rollback that removes Seriatim).
 # UNDO returns 0 once the change is undone, 3 to keep it while the node stays deployed, and
 # anything else to leave it pending. A failed entry doesn't stop the others, and a later call
-# does only what is left. UNDO runs with set -e off, so it must check each command itself. It
+# does only what is left. UNDO runs in a subshell, so it can't set the caller's variables, and
+# with set -e off, so it must check each command itself. It
 # must accept a change that never happened, or that it has already undone. Returns 0 when
 # nothing is pending, and then the journal is rolledback.
 seriatim_journal_undo() {
@@ -233,7 +242,7 @@ seriatim_journal_undo() {
     local args
     seriatim_journal_held "$(dirname "$file")" || return 1
     seriatim_journal_trusted "$file" || return 1
-    seriatim_journal_py "$python" reopen "$file" || return 1
+    seriatim_journal_py "$python" reopen "$file" "$kept" || return 1
     while IFS= read -r -d '' index <&8; do
         if [ "$index" = end ]; then
             ended=1
@@ -246,8 +255,12 @@ seriatim_journal_undo() {
             args+=("$arg")
         done
         status=0
-        # Without the list and the lock, so a process UNDO leaves running holds neither.
-        "$undo" "${args[@]}" 8<&- 9>&- || status=$?
+        # In a subshell, so UNDO can't change this loop's variables, and without the list and the
+        # lock, so a process it leaves running holds neither.
+        (
+            exec 8<&- 9>&-
+            "$undo" "${args[@]}"
+        ) || status=$?
         case "$status" in
             0) state=undone ;;
             3) state=kept ;;
@@ -260,7 +273,7 @@ seriatim_journal_undo() {
             left=1
             printf 'not undone: entry %s (%s)\n' "$index" "${args[0]}" >&2
         fi
-    done 8< <(seriatim_journal_py "$python" todo "$file" "$kept")
+    done 8< <(seriatim_journal_py "$python" todo "$file")
     if [ -z "$ended" ]; then
         printf "a journal can't be read: %s\n" "$file" >&2
         return 1

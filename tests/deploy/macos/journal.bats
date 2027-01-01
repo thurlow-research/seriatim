@@ -17,6 +17,12 @@ setup() {
     sys_acl() { echo "drwx------  2 root  wheel  64 $1"; }
 }
 
+# Takes the lock as another process would: run is a subshell, which opens the file itself.
+other() {
+    SERIATIM_JOURNAL_LOCKED=""
+    seriatim_journal_lock "$python" "$dir"
+}
+
 # A journal with the entries "a", "b b" and "c", under the lock.
 three() {
     seriatim_journal_lock "$python" "$dir"
@@ -70,12 +76,11 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
 
 @test "[MJ1] two writers can't run at once" {
     seriatim_journal_lock "$python" "$dir"
-    # run is a subshell, which opens the lock file itself, as another process would.
-    run seriatim_journal_lock "$python" "$dir"
+    run other
     [ "$status" -eq 1 ]
     [[ "$output" == *"another run holds the journal lock"* ]] || return 1
     seriatim_journal_unlock
-    run seriatim_journal_lock "$python" "$dir"
+    run other
     [ "$status" -eq 0 ]
 }
 
@@ -92,7 +97,8 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
 
 @test "a process that an undo leaves running does not hold the lock" {
     three
-    leave() { sleep 30 3>&- >/dev/null 2>&1 & echo $! >>"$tmp/pids"; }
+    # A background subshell never execs, so only a closed descriptor keeps the lock from it.
+    leave() { (sleep 30; :) 3>&- >/dev/null 2>&1 & echo $! >>"$tmp/pids"; }
     seriatim_journal_undo "$python" "$file" leave
     seriatim_journal_unlock
     run seriatim_journal_lock "$python" "$dir"
@@ -127,6 +133,38 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     seriatim_journal_undo "$python" "$file" undo kept
     [ "$(kinds)" = "a," ]
     [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "a kept entry that fails in that rollback stays pending for a plain retry" {
+    three
+    KEEP=a
+    seriatim_journal_undo "$python" "$file" undo
+    KEEP="" FAIL=a
+    run seriatim_journal_undo "$python" "$file" undo kept
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open pending undone undone" ]
+    FAIL=""
+    : >"$tmp/calls"
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(kinds)" = "a," ]
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "locking again keeps the lock, and another directory's is refused" {
+    seriatim_journal_lock "$python" "$dir"
+    seriatim_journal_lock "$python" "$dir"
+    run seriatim_journal_lock "$python" "$tmp"
+    [ "$status" -eq 1 ]
+    run other
+    [ "$status" -eq 1 ]
+}
+
+@test "an undo that sets the loop's variables can't mark the wrong entry" {
+    three
+    meddle() { index=0 left=0; [ "$1" != c ]; }
+    run seriatim_journal_undo "$python" "$file" meddle
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open undone undone pending" ]
 }
 
 @test "the state is committed only while no journal is unfinished" {
