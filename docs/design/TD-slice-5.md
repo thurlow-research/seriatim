@@ -342,7 +342,8 @@ install's is kept.
   file ID. A path through a junction or other link is refused before anything changes
   (`-OllamaModels`), and at undo a path that is gone, goes through a link or names another
   directory leaves the entry pending. **Decided:** refuse links rather than follow them,
-  because a link can be repointed; give the real path.
+  because a link can be repointed; give the real path. The file ID is unique only within a volume, so a disk
+  swapped under the same drive letter is not detected.
 - **If the recorded user has no session,** the tray start stays pending: the script names the
   user, whose restored auto-start runs Ollama at their next logon.
 - **A reboot during an unfinished cut-over** leaves the node not serving (no automatic
