@@ -23,13 +23,22 @@ def need(ok):
         sys.exit(1)
 
 
+def check_args(args):
+    # The kind, then its arguments, each one a NUL-ended UTF-8 field can carry back.
+    need(isinstance(args, list) and args and args[0])
+    for a in args:
+        need(isinstance(a, str) and "\0" not in a)
+        a.encode("utf-8")
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
         journal = json.load(f)
     need(journal["status"] in ("open", "complete", "rolledback"))
+    need(isinstance(journal["entries"], list))
     for entry in journal["entries"]:
-        need(entry["state"] in STATES and entry["args"])
-        need(all(isinstance(a, str) for a in entry["args"]))
+        need(entry["state"] in STATES)
+        check_args(entry["args"])
     return journal
 
 
@@ -97,8 +106,8 @@ def main(op, *argv):
         if op in ("add", "commit"):
             need(journal["status"] == "open" and not journal.get("going_back"))
         if op == "add":
-            # An entry with no kind could not be read back.
-            need(argv[1:])
+            # What could not be read back is refused before it is written.
+            check_args(list(argv[1:]))
             entries.append({"args": list(argv[1:]), "state": "pending"})
         elif op == "commit":
             journal["status"] = "complete"
@@ -145,7 +154,8 @@ seriatim_journal_py() {
 # seriatim_journal_trusted PATH: refuse a journal or a directory that anyone but root could have
 # written, because it steers a rollback that runs as root.
 seriatim_journal_trusted() {
-    if [ -L "$1" ] || ! root_only_chain "$1"; then
+    # With a slash at the end, a link is followed and never seen.
+    if [ "${1%/}" != "$1" ] || [ -L "$1" ] || ! root_only_chain "$1"; then
         printf 'the journal can be written by someone other than root: %s\n' "$1" >&2
         return 1
     fi
@@ -223,12 +233,14 @@ seriatim_journal_new() {
 # undoes it. Never pass a key.
 seriatim_journal_add() {
     seriatim_journal_held "$(dirname "$2")" || return 1
+    seriatim_journal_trusted "$2" || return 1
     seriatim_journal_py "$1" add "${@:2}"
 }
 
 # seriatim_journal_commit PYTHON FILE: mark the run complete.
 seriatim_journal_commit() {
     seriatim_journal_held "$(dirname "$2")" || return 1
+    seriatim_journal_trusted "$2" || return 1
     seriatim_journal_py "$1" commit "$2"
 }
 

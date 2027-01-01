@@ -230,6 +230,35 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     [ "$(states "$file")" = "rolledback undone undone undone" ]
 }
 
+@test "an entry that could not be read back is refused, and nothing is written" {
+    three
+    before="$(cat "$file")"
+    run seriatim_journal_add "$python" "$file" ""
+    [ "$status" -eq 1 ]
+    run seriatim_journal_add "$python" "$file" d $'\xff'
+    [ "$status" -eq 1 ]
+    [ "$(cat "$file")" = "$before" ]
+}
+
+@test "a journal that others can write takes no entry and is not committed" {
+    three
+    before="$(cat "$file")"
+    sys_stat() { if [ "$1" = "$file" ]; then echo "501 700"; else echo "0 700"; fi; }
+    run seriatim_journal_add "$python" "$file" d
+    [ "$status" -eq 1 ]
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$file")" = "$before" ]
+}
+
+@test "a link to the directory, spelled with a slash at the end, is refused" {
+    ln -s "$dir" "$tmp/alias"
+    run seriatim_journal_lock "$python" "$tmp/alias/"
+    [ "$status" -eq 1 ]
+    run seriatim_journal_state "$python" "$tmp/alias/"
+    [ "$status" -eq 1 ]
+}
+
 @test "a journal or directory that others can write is refused unread" {
     three
     for unsafe in "501 700" "0 720" "0 702"; do
@@ -252,7 +281,13 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
 @test "a broken journal fails, and nothing is undone" {
     three
     for text in '' '{"status": "open"' '{"status": "done", "entries": []}' \
-        '{"status": "open", "entries": [{"args": [], "state": "pending"}]}'; do
+        '{"status": "open", "entries": [{"args": [], "state": "pending"}]}' \
+        '{"status": "complete", "entries": {}}' \
+        '{"status": "complete", "entries": ""}' \
+        '{"status": "complete", "entries": [{"args": "a", "state": "undone"}]}' \
+        '{"status": "complete", "entries": [{"args": [""], "state": "undone"}]}' \
+        '{"status": "complete", "entries": [{"args": ["a\u0000b"], "state": "undone"}]}' \
+        '{"status": "complete", "entries": [{"args": ["\udc80"], "state": "undone"}]}'; do
         printf '%s' "$text" >"$file"
         run seriatim_journal_state "$python" "$dir"
         [ "$status" -eq 1 ]
