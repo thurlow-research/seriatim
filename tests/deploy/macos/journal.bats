@@ -1,0 +1,204 @@
+#!/usr/bin/env bats
+# deploy/macos/journal.sh. A test that proves a TD ID starts its name with it in brackets.
+# bash 3.2 does not fail a test at a false `[[ ]]` unless it is the last command: end each one
+# with `|| return 1`.
+
+setup() {
+    source "$BATS_TEST_DIRNAME/../../../deploy/macos/lib.sh"
+    source "$BATS_TEST_DIRNAME/../../../deploy/macos/journal.sh"
+    python="$(command -v python3)"
+    # Without links: macOS's temporary directory is reached through one.
+    tmp="$(cd "$BATS_TEST_TMPDIR" && pwd -P)"
+    dir="$tmp/journal"
+    mkdir "$dir"
+    : >"$tmp/calls"
+    # Root owns everything and no one else may write it.
+    sys_stat() { echo "0 700"; }
+    sys_acl() { echo "drwx------  2 root  wheel  64 $1"; }
+}
+
+# A journal with the entries "a", "b b" and "c", under the lock.
+three() {
+    seriatim_journal_lock "$python" "$dir"
+    file="$(seriatim_journal_new "$python" "$dir")"
+    seriatim_journal_add "$python" "$file" a
+    seriatim_journal_add "$python" "$file" "b b" "two words" "" $'two\nlines'
+    seriatim_journal_add "$python" "$file" c
+}
+
+# Records its arguments. The kind named in FAIL fails, and the one in KEEP is kept.
+undo() {
+    printf '<%s>' "$@" >>"$tmp/calls"
+    printf '\n' >>"$tmp/calls"
+    [ "$1" != "${FAIL:-}" ] || return 1
+    [ "$1" != "${KEEP:-}" ] || return 3
+}
+
+kinds() { sed -n 's/^<\([^>]*\)>.*/\1/p' "$tmp/calls" | tr '\n' ,; }
+
+states() {
+    "$python" -c 'import json, sys
+j = json.load(open(sys.argv[1]))
+print(j["status"], *[e["state"] for e in j["entries"]])' "$1"
+}
+
+@test "[MJ1] an entry is on disk before the change, and entries are undone in reverse" {
+    three
+    run "$python" -c 'import json, sys
+print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
+    [ "$output" = "['a', 'b b', 'c']" ]
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(cat "$tmp/calls")" = $'<c>\n<b b><two words><><two\nlines>\n<a>' ]
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "[MJ1] a failed entry stays pending, the others run, and a retry does only that one" {
+    three
+    FAIL="b b"
+    run seriatim_journal_undo "$python" "$file" undo
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not undone: entry 1 (b b)"* ]] || return 1
+    [ "$(kinds)" = "c,b b,a," ]
+    [ "$(states "$file")" = "open undone pending undone" ]
+    [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
+    FAIL=""
+    : >"$tmp/calls"
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(kinds)" = "b b," ]
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "[MJ1] two writers can't run at once" {
+    seriatim_journal_lock "$python" "$dir"
+    # run is a subshell, which opens the lock file itself, as another process would.
+    run seriatim_journal_lock "$python" "$dir"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"another run holds the journal lock"* ]] || return 1
+    seriatim_journal_unlock
+    run seriatim_journal_lock "$python" "$dir"
+    [ "$status" -eq 0 ]
+}
+
+@test "a writer waits for the lock for as long as it is told to" {
+    (
+        seriatim_journal_lock "$python" "$dir"
+        : >"$tmp/locked"
+        sleep 1
+    ) 3>&- &
+    while [ ! -e "$tmp/locked" ]; do sleep 0.1; done
+    seriatim_journal_lock "$python" "$dir" 30
+    wait
+}
+
+@test "a process that an undo leaves running does not hold the lock" {
+    three
+    leave() { sleep 30 3>&- >/dev/null 2>&1 & echo $! >>"$tmp/pids"; }
+    seriatim_journal_undo "$python" "$file" leave
+    seriatim_journal_unlock
+    run seriatim_journal_lock "$python" "$dir"
+    xargs kill <"$tmp/pids"
+    [ "$status" -eq 0 ]
+}
+
+@test "nothing is written or undone without the lock" {
+    three
+    seriatim_journal_unlock
+    run seriatim_journal_new "$python" "$dir"
+    [ "$status" -eq 1 ]
+    run seriatim_journal_add "$python" "$file" d
+    [ "$status" -eq 1 ]
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 1 ]
+    run seriatim_journal_undo "$python" "$file" undo
+    [ "$status" -eq 1 ]
+    [ ! -s "$tmp/calls" ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+}
+
+@test "a kept entry is left until a rollback that removes Seriatim" {
+    three
+    KEEP=a
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(states "$file")" = "rolledback kept undone undone" ]
+    : >"$tmp/calls"
+    seriatim_journal_undo "$python" "$file" undo
+    [ ! -s "$tmp/calls" ]
+    KEEP=""
+    seriatim_journal_undo "$python" "$file" undo kept
+    [ "$(kinds)" = "a," ]
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "the state is committed only while no journal is unfinished" {
+    [ "$(seriatim_journal_state "$python" "$dir")" = none ]
+    three
+    [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
+    seriatim_journal_commit "$python" "$file"
+    [ "$(seriatim_journal_state "$python" "$dir")" = committed ]
+    first="$file"
+    second="$(seriatim_journal_new "$python" "$dir")"
+    [ "$second" = "$dir/2.json" ]
+    [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
+    seriatim_journal_undo "$python" "$second" undo
+    [ "$(seriatim_journal_state "$python" "$dir")" = committed ]
+    # A committed journal that has begun to go back no longer counts.
+    FAIL=c
+    run seriatim_journal_undo "$python" "$first" undo
+    [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
+    FAIL=""
+    seriatim_journal_undo "$python" "$first" undo
+    [ "$(seriatim_journal_state "$python" "$dir")" = none ]
+}
+
+@test "journals are listed oldest first, by number" {
+    seriatim_journal_lock "$python" "$dir"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do seriatim_journal_new "$python" "$dir" >/dev/null; done
+    run seriatim_journal_list "$python" "$dir"
+    [ "${lines[0]}" = "open $dir/1.json" ]
+    [ "${lines[9]}" = "open $dir/10.json" ]
+}
+
+@test "a complete journal takes no entry, and one going back is not committed" {
+    three
+    seriatim_journal_commit "$python" "$file"
+    run seriatim_journal_add "$python" "$file" d
+    [ "$status" -eq 1 ]
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 1 ]
+    FAIL=a
+    run seriatim_journal_undo "$python" "$file" undo
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 1 ]
+}
+
+@test "a journal or directory that others can write is refused unread" {
+    three
+    for unsafe in "501 700" "0 720" "0 702"; do
+        sys_stat() { echo "$unsafe"; }
+        run seriatim_journal_state "$python" "$dir"
+        [ "$status" -eq 1 ]
+        run seriatim_journal_undo "$python" "$file" undo
+        [ "$status" -eq 1 ]
+    done
+    sys_stat() { echo "0 700"; }
+    mv "$file" "$tmp/elsewhere"
+    ln -s "$tmp/elsewhere" "$file"
+    run seriatim_journal_state "$python" "$dir"
+    [ "$status" -eq 1 ]
+    run seriatim_journal_undo "$python" "$file" undo
+    [ "$status" -eq 1 ]
+    [ ! -s "$tmp/calls" ]
+}
+
+@test "a broken journal fails, and nothing is undone" {
+    three
+    for text in '' '{"status": "open"' '{"status": "done", "entries": []}' \
+        '{"status": "open", "entries": [{"args": [], "state": "pending"}]}'; do
+        printf '%s' "$text" >"$file"
+        run seriatim_journal_state "$python" "$dir"
+        [ "$status" -eq 1 ]
+        run seriatim_journal_undo "$python" "$file" undo
+        [ "$status" -eq 1 ]
+    done
+    [ ! -s "$tmp/calls" ]
+}
