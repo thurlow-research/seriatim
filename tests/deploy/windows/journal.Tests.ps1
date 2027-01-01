@@ -1,0 +1,93 @@
+BeforeAll {
+    $script:deploy = Join-Path $PSScriptRoot '..\..\..\deploy\windows'
+    Import-Module (Join-Path $script:deploy 'common.psm1') -Force
+    Import-Module (Join-Path $script:deploy 'journal.psm1') -Force
+
+    function New-Acl($Owner = 'S-1-5-32-544', $Rules = @(), $Reparse = $false) {
+        return [pscustomobject]@{ ReparsePoint = $Reparse; Owner = $Owner; Rules = $Rules }
+    }
+    function New-Rule($Mask, $Sid = 'S-1-5-32-545', $Allow = $true, $InheritOnly = $false) {
+        return [pscustomobject]@{ Sid = $Sid; Mask = $Mask; Allow = $Allow; InheritOnly = $InheritOnly }
+    }
+}
+
+Describe 'Test-SeriatimProtected' {
+    It 'passes <name>' -ForEach @(
+        @{ name = 'a user who can read and run'; mask = 0x1200A9; sid = 'S-1-5-32-545'; only = $false }
+        @{ name = 'an administrator who can write'; mask = 0x1F01FF; sid = 'S-1-5-32-544'; only = $false }
+        @{ name = 'an inherit-only rule'; mask = 0x10000000; sid = 'S-1-3-0'; only = $true }
+    ) {
+        $script:acl = New-Acl -Rules @(New-Rule $mask $sid $true $only)
+        Mock Get-SeriatimAcl -ModuleName journal { $script:acl }
+        Test-SeriatimProtected -Path 'x' | Should -BeNullOrEmpty
+    }
+
+    It 'fails a user right <_>' -ForEach 0x2, 0x4, 0x40, 0x10000, 0x40000, 0x80000, 0x40000000 {
+        $script:acl = New-Acl -Rules @(New-Rule $_)
+        Mock Get-SeriatimAcl -ModuleName journal { $script:acl }
+        Test-SeriatimProtected -Path 'x' | Should -BeLike '*can be written*'
+    }
+
+    It 'fails a user as owner' {
+        Mock Get-SeriatimAcl -ModuleName journal { New-Acl -Owner 'S-1-5-21-1-2-3-1001' }
+        Test-SeriatimProtected -Path 'x' | Should -BeLike '*owner*'
+    }
+}
+
+Describe 'the journal' {
+    BeforeEach {
+        $script:data = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path "$script:data\journal" | Out-Null
+        Mock Get-SeriatimAcl -ModuleName journal { New-Acl }
+    }
+
+    It 'numbers journals and reads them back, oldest first' {
+        1..10 | ForEach-Object { $null = New-SeriatimJournal -DataRoot $script:data }
+        $list = @(Get-SeriatimJournalList -DataRoot $script:data)
+        $list.Count | Should -Be 10
+        Split-Path -Leaf $list[-1].Path | Should -Be '10.json'
+    }
+
+    It '[WI2] writes an entry before the change, and keeps a failed undo pending' {
+        $journal = New-SeriatimJournal -DataRoot $script:data
+        $made = Join-Path $script:data 'made'
+        New-Item -ItemType Directory -Path $made | Out-Null
+        Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $made
+        Add-SeriatimJournalEntry -Journal $journal -Kind task -Target 'a-task'
+        @((Get-SeriatimJournalList -DataRoot $script:data).Entries).Count | Should -Be 2
+        Mock Unregister-SeriatimTask -ModuleName journal { throw 'busy' }
+
+        $pending = @(Undo-SeriatimJournal -Journal $journal -WarningAction SilentlyContinue)
+
+        $pending.Count | Should -Be 1
+        Test-Path -LiteralPath $made | Should -BeFalse
+        $read = Get-SeriatimJournalList -DataRoot $script:data
+        $read.Status | Should -Be 'open'
+        @($read.Entries.state) | Should -Be @('undone', 'pending') -Because 'the path was undone'
+    }
+
+    It 'refuses a data directory with no journal' {
+        { Get-SeriatimJournalList -DataRoot $script:data } | Should -Throw '*no journal*'
+    }
+
+    It 'gives nothing for a data directory that does not exist' {
+        @(Get-SeriatimJournalList -DataRoot (Join-Path $script:data 'absent')).Count | Should -Be 0
+    }
+
+    It 'reads no journal that someone else can write' {
+        $null = New-SeriatimJournal -DataRoot $script:data
+        Mock Get-SeriatimAcl -ModuleName journal {
+            if ($Path -like '*.json') { New-Acl -Rules @(New-Rule 0x2) } else { New-Acl }
+        }
+        { Get-SeriatimJournalList -DataRoot $script:data } | Should -Throw '*can be written*'
+    }
+}
+
+Describe 'Get-SeriatimExporterSetting' {
+    It 'reads the collector and its directory' {
+        $setting = Get-SeriatimExporterSetting -CommandLine (
+            'exporter.exe --collectors.enabled "cpu,textfile" --collector.textfile.directories="C:\m\"')
+        $setting.Enabled | Should -BeTrue
+        $setting.Directories | Should -Be 'C:\m'
+    }
+}

@@ -442,23 +442,13 @@ function Test-Metrics {
     if ($process.Count -ne 1 -or -not $process[0].CommandLine) {
         return "the exporter's command line can't be read"
     }
-    $line = [string]$process[0].CommandLine
+    $setting = Get-SeriatimExporterSetting -CommandLine ([string]$process[0].CommandLine)
     # The textfile collector is not one of the exporter's defaults, so it has to be named.
-    $enabled = '(?:"--collectors\.enabled=(?<v>[^"]*)"|' +
-    '--collectors\.enabled(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
-    $named = [regex]::Matches($line, $enabled)
-    if ($named.Count -eq 0 -or
-        @($named[$named.Count - 1].Groups['v'].Value -split ',' |
-                ForEach-Object { $_.Trim() }) -notcontains 'textfile') {
+    if (-not $setting.Enabled) {
         return "the exporter's command line does not enable the textfile collector"
     }
-    $pattern = '(?:"--collector\.textfile\.director(?:y|ies)=(?<v>[^"]*)"|' +
-    '--collector\.textfile\.director(?:y|ies)(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
-    $found = [regex]::Matches($line, $pattern)
-    if ($found.Count -eq 0) { return 'the exporter names no textfile directory' }
-    $read = $found[$found.Count - 1].Groups['v'].Value -split ',' |
-        ForEach-Object { $_.Trim().TrimEnd('\') }
-    if (@($read) -notcontains $directory.TrimEnd('\')) {
+    if ($setting.Directories.Count -eq 0) { return 'the exporter names no textfile directory' }
+    if ($setting.Directories -notcontains $directory.TrimEnd('\')) {
         'the exporter does not read the metrics directory'
     }
 }

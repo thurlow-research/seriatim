@@ -117,8 +117,10 @@ else.
   because a silent default would leave a moved node with no models, and moving many gigabytes
   makes the install and going back slow and fragile.
 - **Python** must be 3.12 or later, installed for all users and protected as above. If there
-  is none, the installer installs it with `winget --scope machine`, and stops if that fails;
-  one that is writable by others is refused.
+  is none, the installer stops and names the `winget install --scope machine` command; one that
+  is writable by others is refused. **Decided:** the installer doesn't run `winget` itself,
+  because `winget` is a per-user alias that the user can change, and nothing like that is run
+  elevated.
 
 ## 3. The services
 
@@ -168,7 +170,13 @@ install.ps1 -Tag vX.Y.Z[-rc.N] -KeysFile <file> -GatewayAddress <address[,…]>
             [-OllamaDir <dir>] [-OllamaPort <n>]
 ```
 
-`-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client.
+`-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client, as
+a JSON array of `{"id", "scope", "sha256"}`. **Decided:** JSON, because Windows PowerShell 5.1
+reads no TOML. The id `node-scripts` is the installer's own.
+
+`-DeployConfig <file>` gives the node's own settings (`models`, `ollama`, `maintenance`,
+`capacity_probe`), as JSON; without it an installed node keeps what it has. **Decided:** a file,
+because step 1 needs `cpu-only` before any installed config exists.
 The installer also generates one `admin` key for the node's own scripts, puts its hash in
 `node.toml`, and puts the key only in `seriatim-deploy.json`.
 
@@ -505,6 +513,10 @@ rows for the gate, and `docs/CI-CD.md`.
 
 Each is filed as its own issue when this TD merges.
 
+**Decided (S5-4b):** step 7 moves to S5-4c, because its firewall test is WI7, which S5-4c
+accepts. Until S5-4c, `install.ps1` runs steps 1 to 6 and then undoes them and fails, so no
+node is left half installed.
+
 | PR | content | acceptance |
 |---|---|---|
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
@@ -512,7 +524,7 @@ Each is filed as its own issue when this TD merges.
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
 | S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
 | S5-4b | the WinSW templates and start script; then, in a second PR, `install.ps1` phase 1 and the journal | WI2, WI4, WI10 (second PR) |
-| S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
+| S5-4c | `install.ps1` step 7 and phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run
