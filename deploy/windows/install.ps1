@@ -65,6 +65,26 @@ function Get-Field($Object, [string]$Name, $Default = $null) {
     return $Default
 }
 
+# Only the checkout's own tree has had its permissions checked, so Git must take nothing from
+# outside it. A linked worktree, a shared object store and an included file all would.
+function Assert-SelfContainedCheckout([string]$Path) {
+    $git = Join-Path $Path '.git'
+    $refused = "$Path is not a self-contained clone"
+    if (-not (Test-Path -LiteralPath (Join-Path $git 'HEAD') -PathType Leaf)) {
+        throw "${refused}: .git is not a repository directory"
+    }
+    foreach ($name in 'commondir', 'objects\info\alternates') {
+        if (Test-Path -LiteralPath (Join-Path $git $name)) { throw "${refused}: it has .git\$name" }
+    }
+    foreach ($name in 'config', 'config.worktree') {
+        $file = Join-Path $git $name
+        # A section header can share its line with another, so it is looked for anywhere.
+        if ((Test-Path -LiteralPath $file) -and (Get-Content -LiteralPath $file -Raw) -match '\[\s*include') {
+            throw "${refused}: .git\$name includes another file"
+        }
+    }
+}
+
 # Run a program that has to succeed. Its output is not repeated in the error.
 function Invoke-Step([string]$Step, [string]$FilePath, [string[]]$Arguments) {
     $run = Invoke-SeriatimTool -FilePath $FilePath -Arguments $Arguments
@@ -260,6 +280,7 @@ function Test-Probe($Journal, [string]$Scripts) {
 
 if (-not (Test-SeriatimElevated)) { throw 'run this from an elevated session' }
 Assert-SeriatimProtectedTree -Path $Checkout -Top $ProgramFilesRoot
+Assert-SelfContainedCheckout $Checkout
 # The installer writes there, which would change the checkout under it.
 $separator = [IO.Path]::DirectorySeparatorChar
 $here = [IO.Path]::GetFullPath($Checkout).TrimEnd('\') + $separator
@@ -322,9 +343,15 @@ $null = Invoke-Step 'gh has no working login; gh auth status' $gh @('auth', 'sta
 
 # --- step 2: this checkout is the release --------------------------------------------------
 
-$dirty = Invoke-Step 'git status' $git @('-C', $Checkout, 'status', '--porcelain', '--untracked-files=all')
+
+# The repository is named, so Git can't go looking for another one above the checkout. The
+# user's own attributes and ignore files are read even without a global config, and can drop or
+# rewrite what `archive` extracts, or hide a file from `status`.
+$repo = @('-C', $Checkout, "--git-dir=$(Join-Path $Checkout '.git')", "--work-tree=$Checkout",
+    '-c', 'core.attributesFile=NUL', '-c', 'core.excludesFile=NUL', '-c', 'core.fsmonitor=false')
+$dirty = Invoke-Step 'git status' $git ($repo + @('status', '--porcelain', '--untracked-files=all'))
 if ($dirty.Trim()) { throw 'the checkout has changed or untracked files' }
-$head = (Invoke-Step 'git rev-parse' $git @('-C', $Checkout, 'rev-parse', 'HEAD')).Trim()
+$head = (Invoke-Step 'git rev-parse' $git ($repo + @('rev-parse', 'HEAD'))).Trim()
 $commit = Get-TagCommit $gh
 if ($head -cne $commit) { throw "the checkout is not at the commit $Tag names on GitHub" }
 
@@ -379,8 +406,8 @@ try {
     # Everything this run takes from the checkout, from the verified commit's objects and never
     # the working files, which can change under it.
     $archive = Join-Path $download 'scripts.zip'
-    $null = Invoke-Step 'git archive' $git @(
-        '-C', $Checkout, 'archive', '--format=zip', '-o', $archive, $commit, 'deploy/windows')
+    $null = Invoke-Step 'git archive' $git ($repo + @(
+            'archive', '--format=zip', '-o', $archive, $commit, 'deploy/windows'))
     $source = Join-Path $download 'source'
     Expand-Archive -LiteralPath $archive -DestinationPath $source
     $inputs = Join-Path $source 'deploy\windows'

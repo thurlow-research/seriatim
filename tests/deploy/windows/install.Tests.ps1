@@ -32,6 +32,8 @@ BeforeAll {
         $checkout = Join-Path $programs 'src'
         $winsw = Join-Path $top 'winsw-download'
         New-File $winsw 'winsw'
+        New-File (Join-Path $checkout '.git\HEAD') 'ref: refs/heads/main'
+        New-File (Join-Path $checkout '.git\config') '[core]'
         New-File (Join-Path $checkout 'deploy\windows\requirements.txt')
         New-File (Join-Path $checkout 'deploy\windows\winsw.sha256') (
             "$(Get-Sha $winsw)  v2.15.0  https://example.invalid/WinSW-x64.exe")
@@ -344,6 +346,40 @@ Describe 'install.ps1' {
         $global:Fake.Calls.Count | Should -Be 0
     }
 
+    It '[WI4] refuses a checkout with <name>, running nothing' -ForEach @(
+        @{ name = 'shared metadata'; file = 'commondir'; value = '../../elsewhere' }
+        @{ name = 'a shared object store'; file = 'objects\info\alternates'; value = '../../elsewhere' }
+        @{ name = 'an included file'; file = 'config'; value = '[Include] path = ../../elsewhere' }
+        @{ name = 'an include after another section'; file = 'config'; value = '[core][includeIf "gitdir:x"]' }
+        @{ name = 'a worktree config that includes'; file = 'config.worktree'; value = '[include]' }
+    ) {
+        New-File (Join-Path $global:Fake.Checkout ".git\$file") $value
+        { Invoke-Install } | Should -Throw '*not a self-contained clone*'
+        $global:Fake.Calls.Count | Should -Be 0
+    }
+
+    It '[WI4] refuses metadata outside the checkout, before the first Git command' {
+        $git = Join-Path $global:Fake.Checkout '.git'
+        Remove-Item -LiteralPath $git -Recurse -Force
+        # What a linked worktree has: a file that names the directory elsewhere.
+        New-File $git "gitdir: $(Join-Path $global:Fake.Top 'elsewhere')"
+        { Invoke-Install } | Should -Throw '*not a self-contained clone*'
+        $global:Fake.Calls.Count | Should -Be 0
+    }
+
+    It '[WI4] names the repository to every Git command' {
+        { Invoke-Install } | Should -Throw '*phase 2*'
+        $calls = @($global:Fake.Calls -like 'git.exe *')
+        $calls.Count | Should -Be 3
+        $git = Join-Path $global:Fake.Checkout '.git'
+        foreach ($call in $calls) {
+            $call.Contains("--git-dir=$git ") | Should -BeTrue
+            foreach ($setting in 'attributesFile=NUL', 'excludesFile=NUL', 'fsmonitor=false') {
+                $call | Should -BeLike "* -c core.$setting *"
+            }
+        }
+    }
+
     It "[WI4] reads no user's Git configuration" {
         Mock Invoke-SeriatimTool {
             if ($FilePath -like '*git.exe') { $global:Fake.Calls += "config=$env:GIT_CONFIG_GLOBAL" }
@@ -370,7 +406,7 @@ Describe 'install.ps1' {
 
     It '[WI4] refuses a checkout inside the install directory' {
         $inside = Join-Path $global:Fake.Programs 'seriatim\src'
-        New-Item -ItemType Directory -Force -Path $inside | Out-Null
+        New-File (Join-Path $inside '.git\HEAD') 'ref: refs/heads/main'
         $global:Fake.Arguments.Checkout = $inside
         { Invoke-Install } | Should -Throw '*install directory*'
         $global:Fake.Calls.Count | Should -Be 0
