@@ -700,6 +700,29 @@ pass in quick all' '1{h;d;}
     [ "$status" -eq 1 ] || return 1
 }
 
+@test "[MC7] a zipped library CPython would take first means the Python is never run" {
+    local zip
+    # Beside the program, in the installation and above it, with os.py still in its place.
+    for zip in python/3/bin/lib python/3/lib python/lib lib; do
+        again
+        base_python "$FIX/venv/bin/python" >/dev/null || return 1
+        mkdir -p "$FIX/$zip"
+        : >"$FIX/$zip/python312.zip"
+        printf '#!/bin/sh\n: >"%s"\n' "$FIX/ran" >"$FIX/python/3/bin/python3.12"
+        run main
+        [ "$status" -eq 1 ] && [ ! -e "$FIX/ran" ] && [ ! -e "$FIX/as_account" ] || return 1
+    done
+    # None yet, in a directory above that someone else could put one in.
+    again
+    mkdir "$FIX/lib"
+    base_python "$FIX/venv/bin/python" >/dev/null || return 1
+    sys_stat() {
+        if [ "$1" = "$FIX/lib" ]; then echo "501 755"; else echo "0 755"; fi
+    }
+    run base_python "$FIX/venv/bin/python"
+    [ "$status" -eq 1 ] || return 1
+}
+
 @test "[MC7] a node plist reached through a linked directory gives root no program to run" {
     mv "$FIX/launchd" "$FIX/elsewhere"
     ln -s elsewhere "$FIX/launchd"

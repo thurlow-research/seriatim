@@ -406,7 +406,9 @@ Anything a command can't answer is a `FAIL`.
   `/usr/local/seriatim/python` that the venv's launcher links to, with `-I -S`, so no venv,
   site or `.pth` file is read. That Python must have its library beside it
   (`lib/python3.N/os.py` and `lib-dynload`), and no `._pth`, `pyvenv.cfg` or `pybuilddir.txt`
-  in its directory or one level down, so CPython can't take its library from elsewhere. The
+  in its directory or one level down, so CPython can't take its library from elsewhere. CPython
+  also prefers a zipped library, `lib/python3N.zip`, beside the program or in any directory
+  above it, so none may exist, and each such `lib` that exists must be root's alone. The
   script unsets `PYTHONEXECUTABLE` and `__PYVENV_LAUNCHER__`, which isolated mode honours.
   `show-config` needs the venv's packages, so it runs as `_seriatim-node`. A launcher that is
   a copy rather than a link is refused. The libraries the pinned binary itself links to rest

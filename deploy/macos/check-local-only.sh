@@ -154,13 +154,29 @@ find_python() {
     return 1
 }
 
+# no_library_zip PREFIX XY: nowhere CPython would find its library zipped, which it looks for
+# before os.py: lib/pythonXY.zip beside the program and in every directory above it. A "lib"
+# there that anyone but root can write would let one appear after the check.
+no_library_zip() {
+    local dir="$1/bin" lib
+    while :; do
+        lib="${dir%/}/lib"
+        if [ -e "$lib" ] || [ -L "$lib" ]; then
+            [ ! -e "$lib/python$2.zip" ] && [ ! -L "$lib/python$2.zip" ] || return 1
+            lib="$(sys_resolve "$lib")" && root_only_chain "$lib" || return 1
+        fi
+        [ "$dir" != / ] || return 0
+        dir="$(dirname "$dir")"
+    done
+}
+
 # base_python LAUNCHER: the pinned Python the venv's launcher leads to, the one root runs, if
 # its start-up takes nothing from outside it (TD-slice-6 §2). With -I -S it reads no venv, site
 # or .pth file. CPython then finds its library from the program's own place, unless one of the
 # override files says otherwise, or the library is missing and it falls back to a path fixed
 # when it was built.
 base_python() {
-    local program name prefix found
+    local program name prefix found version
     program="$(sys_resolve "$1")" || return 1
     case "$program" in
         "$PROGRAMS"/python/*/bin/python3.[0-9]*) ;;
@@ -172,6 +188,8 @@ base_python() {
     [ -f "$prefix/lib/$name/os.py" ] && [ -d "$prefix/lib/$name/lib-dynload" ] || return 1
     found="$(sys_startup_overrides "$prefix")" || return 1
     [ -z "$found" ] || return 1
+    version="${name#python}"
+    no_library_zip "$prefix" "${version//[!0-9]/}" || return 1
     printf '%s\n' "$program"
 }
 
