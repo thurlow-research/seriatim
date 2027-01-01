@@ -120,7 +120,12 @@ Describe 'install.ps1' {
         Mock Unregister-SeriatimTask { } -ModuleName journal
         Mock Unregister-SeriatimTask { }
         Mock Protect-SeriatimPath {
-            if (-not $File) { New-Item -ItemType Directory -Force -Path $Path | Out-Null }
+            New-Item -ItemType Directory -Force -Path $Path | Out-Null
+        }
+        # The real one is tested in common.Tests.ps1; the service accounts don't exist here.
+        Mock New-SeriatimProtectedFile {
+            $global:Fake.Calls += "protected-file $Path"
+            New-Object System.IO.FileStream -ArgumentList $Path, ([IO.FileMode]::CreateNew)
         }
         Mock Add-SeriatimAce { $global:Fake.Calls += "ace $Path $Account" }
         # The service accounts don't exist here, so their rules can't be read.
@@ -177,6 +182,12 @@ Describe 'install.ps1' {
 
     It '[WI2] leaves no config, state or logs of a run that never cut over' {
         { Invoke-Install } | Should -Throw '*phase 2*'
+        # Both files that hold keys were created protected, and the undo removed them.
+        $keyFiles = @($global:Fake.Calls | Where-Object { $_ -like 'protected-file *' })
+        $keyFiles.Count | Should -Be 2
+        foreach ($call in $keyFiles) {
+            Test-Path -LiteralPath $call.Substring('protected-file '.Length) | Should -BeFalse
+        }
         foreach ($name in 'node.toml', 'run', 'state', 'logs') {
             Test-Path -LiteralPath (Join-Path $global:Fake.Data $name) | Should -BeFalse -Because $name
         }

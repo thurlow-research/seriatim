@@ -519,15 +519,8 @@ function New-SeriatimAccessRule {
         (ConvertTo-SeriatimIdentity $Account), $Rights, $inherit, 'None', 'Allow')
 }
 
-function Protect-SeriatimPath {
-    # Give a file or directory exactly these rules, with inheritance off and Administrators as
-    # owner. A directory that doesn't exist is created with them in one call. -Grant is a table
-    # of account to rights.
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][hashtable]$Grant,
-        [switch]$File
-    )
+# Exactly these rules, with inheritance off and Administrators as owner.
+function New-SeriatimSecurity([hashtable]$Grant, [bool]$File) {
     $security = if ($File) {
         New-Object System.Security.AccessControl.FileSecurity
     } else {
@@ -538,14 +531,34 @@ function Protect-SeriatimPath {
     foreach ($account in $Grant.Keys) {
         $security.AddAccessRule((New-SeriatimAccessRule $account $Grant[$account] (-not $File)))
     }
+    return $security
+}
+
+function New-SeriatimProtectedFile {
+    # A new file that has these rules from the moment it exists, returned open for writing.
+    # Rules set afterwards would not close a handle that was opened before them.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Grant
+    )
+    New-Object System.IO.FileStream -ArgumentList @(
+        $Path, [IO.FileMode]::CreateNew, [System.Security.AccessControl.FileSystemRights]::Write,
+        [IO.FileShare]::None, 4096, [IO.FileOptions]::None, (New-SeriatimSecurity $Grant $true))
+}
+
+function Protect-SeriatimPath {
+    # Give a directory exactly these rules, with inheritance off and Administrators as
+    # owner. One that doesn't exist is created with them in one call. -Grant is a table
+    # of account to rights.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Grant
+    )
+    $security = New-SeriatimSecurity $Grant $false
     # Setting the rules of a junction would change its target's.
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "$Path is a reparse point"
-    }
-    if ($File) {
-        [IO.File]::SetAccessControl($Path, $security)
-        return
     }
     # A no-op on a directory that exists, so the ACL is also set afterwards.
     $null = [IO.Directory]::CreateDirectory($Path, $security)
@@ -754,6 +767,7 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
     Write-SeriatimLoadedRecord, Get-SeriatimServiceXml,
     Get-SeriatimAcl, Get-SeriatimChild, Protect-SeriatimPath, Add-SeriatimAce,
+    New-SeriatimProtectedFile,
     Remove-SeriatimAce, Get-SeriatimAce, Get-SeriatimSddl, Set-SeriatimSddl,
     Get-SeriatimDirectoryId, Test-SeriatimFullPath,
     Enter-SeriatimInstallLock, Invoke-SeriatimTool, Save-SeriatimDownload, Test-SeriatimElevated,

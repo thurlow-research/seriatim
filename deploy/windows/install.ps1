@@ -248,11 +248,16 @@ function New-JournalledDirectory($Journal, [string]$Path, [hashtable]$Grant) {
 }
 
 function Write-ProtectedFile([string]$Path, [string[]]$Lines, [hashtable]$Grant) {
-    # The access rules are set on the empty file, before a key is written to it.
-    Set-Content -LiteralPath $Path -Value @() -Encoding ASCII
-    Protect-SeriatimPath -Path $Path -Grant $Grant -File
-    # No BOM: the TOML and JSON readers refuse one.
-    [IO.File]::WriteAllLines($Path, $Lines, (New-Object System.Text.UTF8Encoding $false))
+    # The file is created with its access rules, so nobody else can ever hold a handle to it.
+    $stream = New-SeriatimProtectedFile -Path $Path -Grant $Grant
+    try {
+        # No BOM: the TOML and JSON readers refuse one.
+        $writer = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding $false))
+        foreach ($line in $Lines) { $writer.WriteLine($line) }
+        $writer.Flush()
+    } finally {
+        $stream.Dispose()
+    }
 }
 
 function Test-Probe($Journal, [string]$Scripts) {

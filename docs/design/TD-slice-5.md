@@ -86,8 +86,9 @@ else.
   reparse point), owned by Administrators or SYSTEM, with no one else allowed to write, delete
   or change permissions. Anything else, or a root with no journal of ours, is refused with
   nothing changed, because a planted journal would steer an elevated `-Rollback`.
-- **`seriatim-deploy.json` holds a plaintext key,** so inheritance is off on it and its ACL is
-  set before the key is written: Administrators and SYSTEM only.
+- **`seriatim-deploy.json` holds a plaintext key,** so inheritance is off on it and the file is
+  created with its ACL (never restricted afterwards, which would leave an earlier handle open):
+  Administrators and SYSTEM only. `node.toml` is created the same way.
 - **Nothing that anyone but an administrator can write is ever run by SYSTEM or an
   administrator.** The weekly task runs as SYSTEM, so its scripts, its Python and its config
   are writable by Administrators only.
