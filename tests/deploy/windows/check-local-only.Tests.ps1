@@ -98,7 +98,8 @@ BeforeAll {
             '<env name="{0}" value="{1}"/>' -f $name, $Environment[$name]
         }
         Set-Content -LiteralPath (Join-Path $script:Fake.Root "winsw\$Service.xml") -Encoding UTF8 `
-            -Value "<service><executable>$Executable</executable>$env</service>"
+            -Value ("<service><executable>powershell.exe</executable>" +
+                "<env name=`"SERIATIM_PROGRAM`" value=`"$Executable`"/>$env</service>")
         # What the service's prestart step records as it starts.
         $files = @(Join-Path $script:Fake.Root "winsw\$Service.xml")
         if ($Environment.ContainsKey('SERIATIM_NODE_CONFIG')) {
