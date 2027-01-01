@@ -71,16 +71,18 @@ Describe 'Get-SeriatimServiceXml' {
         }
     }
 
-    It 'fills <_> with escaped values and adds the optional variables' -ForEach @(
-        'seriatim-ollama', 'seriatim-node') {
-        $xml = [xml](Get-SeriatimServiceXml -Template (Join-Path $script:deploy "$_.xml") `
+    It 'fills <Name> with escaped values and adds the optional variables' -ForEach @(
+        @{ Name = 'seriatim-ollama'; StartMode = 'Manual' }
+        # Disabled until the firewall item has passed: Windows can't start a disabled service.
+        @{ Name = 'seriatim-node'; StartMode = 'Disabled' }) {
+        $xml = [xml](Get-SeriatimServiceXml -Template (Join-Path $script:deploy "$Name.xml") `
                 -Values $script:values -Environment @{ CUDA_VISIBLE_DEVICES = '0' })
-        $xml.SelectSingleNode('/service/id').InnerText | Should -Be $_
+        $xml.SelectSingleNode('/service/id').InnerText | Should -Be $Name
         $program = $xml.SelectSingleNode("/service/env[@name='SERIATIM_PROGRAM']")
         $program.GetAttribute('value') | Should -Be $script:values.PROGRAM
         $xml.SelectSingleNode("/service/env[@name='CUDA_VISIBLE_DEVICES']").value |
             Should -Be '0'
-        $xml.SelectSingleNode('/service/startmode').InnerText | Should -Be 'Manual'
+        $xml.SelectSingleNode('/service/startmode').InnerText | Should -Be $StartMode
         $xml.OuterXml | Should -Not -Match '\{\{'
     }
 
