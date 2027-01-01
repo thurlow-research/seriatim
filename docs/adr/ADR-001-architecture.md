@@ -669,6 +669,7 @@ Every error Seriatim produces has this form (Ollama's own errors pass through as
 | `NODE_REQUIRED`, `UNKNOWN_TASK` | 400 | no | yes | gateway |
 | `AUTH_MISSING`, `AUTH_INVALID` | 401 | no | yes | both |
 | `FORBIDDEN_SCOPE` | 403 | no | yes | both |
+| `PEER_NOT_ALLOWED` (the source check, SPEC REQ-15a) | 403 | no | yes | sidecar |
 | `NOT_FOUND` (a reserved `/seriatim/*` path, or an unknown node id in `X-Seriatim-Node` or `/seriatim/admin/nodes/{id}/*`) | 404 | no | yes | both |
 | `MODEL_NOT_FOUND` | 404 | no | yes | gateway |
 | `METHOD_NOT_ALLOWED` | 405 | no | yes | both |
@@ -960,6 +961,7 @@ components:
     AUTH_MISSING:              { status: 401, retryable: false, replay_safe: true }
     AUTH_INVALID:              { status: 401, retryable: false, replay_safe: true }
     FORBIDDEN_SCOPE:           { status: 403, retryable: false, replay_safe: true }
+    PEER_NOT_ALLOWED:          { status: 403, retryable: false, replay_safe: true }
     NOT_FOUND:                 { status: 404, retryable: false, replay_safe: true }
     MODEL_NOT_FOUND:           { status: 404, retryable: false, replay_safe: true }
     METHOD_NOT_ALLOWED:        { status: 405, retryable: false, replay_safe: true }
@@ -1008,7 +1010,7 @@ components:
       type: string
       enum: [GPU_BUSY, BAD_PATH, AUTH_AMBIGUOUS, BAD_REQUEST_BODY, NUM_CTX_AMBIGUOUS,
              NUM_CTX_UNSUPPORTED_ROUTE, NODE_REQUIRED, UNKNOWN_TASK, AUTH_MISSING, AUTH_INVALID,
-             FORBIDDEN_SCOPE, NOT_FOUND, MODEL_NOT_FOUND, METHOD_NOT_ALLOWED,
+             FORBIDDEN_SCOPE, PEER_NOT_ALLOWED, NOT_FOUND, MODEL_NOT_FOUND, METHOD_NOT_ALLOWED,
              REQUEST_BODY_TIMEOUT, UPLOAD_INTERRUPTED, BODY_TOO_LARGE, NUM_CTX_EXCEEDS_LIMIT, MODEL_SIZE_UNKNOWN,
              MODEL_NOT_ELIGIBLE, INTERNAL, UPSTREAM_UNAVAILABLE, UPSTREAM_PROTOCOL_ERROR, NODE_STARTING,
              EXPOSURE_UNVERIFIED, OLLAMA_EXPOSED, NODE_SATURATED, DISCOVERY_INCOMPLETE,

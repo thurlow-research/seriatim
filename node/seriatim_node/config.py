@@ -21,6 +21,8 @@ TD-slice-4b's S4b-4 adds the capacity settings (§2.6, §6), read here and not b
 probe and its timeout, the Ollama service's name, the sidecar's copies of the service's
 `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER` and context settings, and the probe fixture,
 in test mode only (Q1).
+
+TD-slice-6's S6-8 adds `allowed_peers`, the sidecar's own source check (REQ-15a).
 """
 # CI: a push to main that changes this file mutates all of it (SPEC REQ-61; TD-slice-1 Appendix B).
 
@@ -33,11 +35,16 @@ import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError, field_validator
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from . import auth, probe_raw, state
 from .auth import KeyEntry, Keyring
@@ -151,6 +158,10 @@ class Settings(BaseSettings):
     unload_recheck_s: float = Field(30, ge=5, le=3600)
     # TD-slice-4d §4: the textfile collector's directory; unset, no metrics file is written.
     metrics_textfile_dir: Path | None = None
+    # TD-slice-6 §4.3 (REQ-15a): the only non-loopback peers served; unset, every peer is. In
+    # the environment, comma-separated. An IPv4-mapped entry is kept as its IPv4 address.
+    # NoDecode: pydantic-settings would otherwise read the variable as JSON.
+    allowed_peers: Annotated[tuple[str, ...], NoDecode] | None = None
 
     model_config = SettingsConfigDict(
         env_prefix=PREFIX, extra="forbid", validate_default=True, allow_inf_nan=False
@@ -162,6 +173,27 @@ class Settings(BaseSettings):
         if value is not None and not value.is_absolute():
             raise ValueError(f"{str(value)!r} is not an absolute path")
         return value
+
+    @field_validator("allowed_peers", mode="before")
+    @classmethod
+    def _split(cls, value: object) -> object:
+        return value.split(",") if isinstance(value, str) else value
+
+    @field_validator("allowed_peers")
+    @classmethod
+    def _addresses(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        # Messages give an entry's position, never its text: it could be a misplaced secret.
+        if value is None:
+            return None
+        if not value:  # fail closed: an empty list must not read as "unset"
+            raise ValueError("the list is empty; leave the setting unset to serve every peer")
+        peers = []
+        for number, entry in enumerate(value, 1):
+            peer = peer_address(entry.strip())
+            if peer is None:
+                raise ValueError(f"entry {number} is not a single IP address without a zone")
+            peers.append(str(peer))
+        return tuple(peers)
 
     def limits(self) -> Limits | None:
         """The `num_ctx` limits, or None when none are configured, so nothing is checked
@@ -186,6 +218,20 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         # Only what load_settings passes in: never os.environ or a .env file behind its back.
         return (init_settings,)
+
+
+def peer_address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """`text` as the address REQ-15a judges: an IPv4-mapped one by its IPv4 address. None
+    for anything else, a zone included."""
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if "%" in text:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
 
 
 FIELDS = frozenset(Settings.model_fields)
