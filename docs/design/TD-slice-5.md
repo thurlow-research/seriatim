@@ -41,9 +41,11 @@ installing or changing `windows_exporter` (REQ-67); any change on the gateway.
 
 **Details fixed by the code (S5-4a).** **Decided:** the pin is WinSW's self-contained x64
 build, because it needs no .NET runtime on the node; `winsw.sha256` is one line, the SHA-256,
-the version and the URL. **Decided:** each service log rolls at 10 MiB and keeps 8 files. The
-templates' values to fill are written `@NAME@`. `task-probe.ps1` takes the marker's path as
-`-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
+the version and the URL. WinSW v2.15.0 has no prestart hook (its configuration reference and
+release notes name none), so §6's step can't be a hook. **Decided:** S5-4b's templates run each
+service through a start script, which records the files, fails the start if it can't, and then
+runs the program, because the only releases with a hook are 3.0 alphas. `task-probe.ps1` takes
+the marker's path as `-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
 `uv export --frozen --package seriatim-node --no-dev --no-emit-workspace --no-header
 --format requirements-txt --output-file deploy/windows/requirements.txt`.
 
@@ -360,7 +362,7 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 **Details fixed by the code (S5-3).**
 
 - The check reads `gateway_addresses` (single addresses) and `admin_key` from
-  `scripts\seriatim-deploy.json`, which S5-4 writes. The service XML is read from
+  `scripts\seriatim-deploy.json`, which S5-4b writes. The service XML is read from
   `winsw\seriatim-ollama.xml` and `winsw\seriatim-node.xml` beside `scripts`.
 - The installer's rule is the one named `seriatim-node-gateway` (`common.psm1` holds the name).
 - **Decided:** a failed line names no rule, path or interface, only a count, because the output
@@ -375,13 +377,13 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   can keep the source's old times. **Decided:** each service also records what it starts with.
   Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
   those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
-  the service's account can write; S5-4 adds the step to the XML templates, and makes a failed
-  step stop the start. A missing record, one older than the service's process, or a file whose
+  the service's account can write; S5-4b runs the step from a start script that the XML templates
+  launch, and a failed step stops the start (§1). A missing record, one older than the service's process, or a file whose
   content isn't in it, fails the item. A file changed between WinSW reading its XML and the
   step running isn't seen.
   A service gets the machine's variables as `services.exe` read them when it started, so
   **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
-  An installer (S5-4) that writes one restarts Windows before this check.
+  An installer (S5-4b) that writes one restarts Windows before this check.
 - **Decided:** the running exporter's command line, not the service's saved one, must name
   `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
 - A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
@@ -501,8 +503,8 @@ Each is filed as its own issue when this TD merges.
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1`, REQ-63, §7.9 and `docs/CI-CD.md` | PT1, and a deliberately failing Pester test turns `test` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
-| S5-4a | `task-probe.ps1`, the WinSW templates and pin, `requirements.txt` | WI9 |
-| S5-4b | `install.ps1` phase 1 and the journal | WI2, WI4, WI10 |
+| S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
+| S5-4b | `install.ps1` phase 1, the journal, the WinSW templates and start script | WI2, WI4, WI10 |
 | S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
