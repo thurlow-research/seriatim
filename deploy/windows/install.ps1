@@ -334,7 +334,8 @@ function Get-DirectConnectionCount([string[]]$Gateways) {
 }
 
 # Why the firewall item (§6) could not pass after step 10, judged against the listeners the
-# install will create. A local rule that admits nothing else is disabled there, so it is no bar.
+# install will create, the venv's Python first. A local rule that admits nothing else is disabled
+# there, so it is no bar. A rule for the base Python also admits every other script it runs.
 function Get-FirewallBar([string[]]$Gateways, [int]$OllamaPort, [string[]]$Programs) {
     $profiles = @(Get-SeriatimFirewallProfile)
     if ($profiles.Count -ne 3) { 'the three firewall profiles were not read' }
@@ -354,7 +355,7 @@ function Get-FirewallBar([string[]]$Gateways, [int]$OllamaPort, [string[]]$Progr
         }
         $program = [Environment]::ExpandEnvironmentVariables($rule.Program)
         $alone = @($rule.LocalPort | Where-Object { $ports -notcontains [string]$_ }).Count -eq 0 -or
-            ($program -split '\\')[-1] -eq 'ollama.exe' -or $Programs -contains $program -or
+            ($program -split '\\')[-1] -eq 'ollama.exe' -or $program -eq $Programs[0] -or
             @($OllamaService, $NodeService) -contains $rule.Service
         if (-not $alone) {
             "the rule '$($rule.Name)' reaches the port of Ollama or the sidecar and admits more"

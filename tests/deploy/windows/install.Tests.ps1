@@ -541,6 +541,9 @@ Describe 'install.ps1' {
             change = { $global:Fake.Rules = @(New-Rule @{ Source = 'GroupPolicy' }) } }
         @{ name = 'a rule that admits more'; message = '*admits more*'
             change = { $global:Fake.Rules = @(New-Rule @{ LocalPort = @('11000-12000') }) } }
+        @{ name = 'a rule for the base Python'; message = '*admits more*'
+            change = { $global:Fake.Rules = @(New-Rule @{ LocalPort = @('Any')
+                        Program = Join-Path $global:Fake.Programs 'Python312\python.exe' }) } }
     ) {
         . $change
         { Invoke-Install } | Should -Throw $message
