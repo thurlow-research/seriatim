@@ -50,7 +50,9 @@ response() {
 setup() {
     FIX="$BATS_TEST_TMPDIR/node"
     mkdir -p "$FIX/pf" "$FIX/jobs" "$FIX/disabled"
-    python="$(command -v python3)"
+    # Looked up once: sourcing the script narrows PATH, where macOS's own python3 has no
+    # tomllib, and `again` runs setup a second time.
+    python="${python:-$(command -v python3)}"
     metrics="$FIX/metrics dir"
     source "$BATS_TEST_DIRNAME/../../../deploy/macos/check-local-only.sh"
     CONFIG="$FIX/seriatim-deploy.json"
