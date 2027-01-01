@@ -203,8 +203,9 @@ block return in quick proto tcp to any port 11434
 block return in quick on ! lo0 proto tcp to any port <ollama port>
 ```
 
-The second line is repeated for each gateway address. Every rule is inbound, so the node's own
-connections to other machines aren't touched.
+The second line is repeated for each gateway address; an IPv4-mapped one is written as its IPv4
+address, as the sidecar reads it (§4.3). Every rule is inbound, so the node's own connections to
+other machines aren't touched.
 
 The node's exposure check reaches its own addresses over `lo0`, so the last rule doesn't hide an
 exposed Ollama from it. The installer also adds the application-firewall entry REQ-58 names
@@ -225,7 +226,8 @@ one function, from the same root-only copy (§2). It holds only if all of these 
    could match inbound TCP to either port. A rule could match unless it is `out` only, names
    another protocol, or names destination ports without either. A `pass` in an anchor that is
    itself called `quick` counts as `quick`. No translation rule (`pfctl -s nat`, anchors
-   included) has an `rdr pass` that could reach either port, since it skips the filter rules.
+   included) has an `rdr pass` that could reach either port, or a `binat pass` for TCP (it names
+   no port), since both skip the filter rules. Ports are read from the destination clause only.
    Nor may anything evaluated before our anchor have a `quick` `block` that could match inbound
    TCP to the sidecar's port, by the same test: it would shut the gateway out;
 5. our anchor holds exactly the expected rules.
@@ -379,12 +381,72 @@ The item ids and line format are TD-slice-5 §6's. What each means here:
 **The running sidecar's allowed peers** are judged from what it started with, not only from the
 file on disk, since a variable wins over the file and settings are read once. All of these:
 `node.toml`'s `allowed_peers` is the gateway addresses; neither the node plist nor the running
-process's environment (`ps eww`) sets `SERIATIM_NODE_ALLOWED_PEERS`; that environment's
+process's environment sets `SERIATIM_NODE_ALLOWED_PEERS`; that environment's
 `SERIATIM_NODE_CONFIG` names that `node.toml`; and the process started strictly later than both
 the modification time and the change time (`ctime`) of `node.toml` and of its plist, so a file
 moved or copied into place with an old time still counts as a change.
 
 Anything a command can't answer is a `FAIL`.
+
+**Details fixed by the code (S6-2).**
+
+- The check reads `gateway_addresses` and `admin_key` from
+  `/usr/local/etc/seriatim/seriatim-deploy.json`.
+- **Decided:** the sidecar's Python is the venv's, named by the node plist's program arguments just before
+  `-m seriatim_node`, read with `/usr/libexec/PlistBuddy`. So it never picks between installed
+  versions. It is run only if it is under `/usr/local/seriatim`, and it, every parent and what a
+  link leads to meet §2's rule for what root may run. Only the program may be a link.
+- **Decided:** the launcher is not enough, because isolated mode still runs the installation's
+  own start-up files. So before it runs any Python, everything under
+  `/usr/local/seriatim/venv` and `/usr/local/seriatim/python` must be owned by root, with no
+  write bit for group or other and no ACL that lets anyone else write, and every link there must
+  lead to a path under one of the two. The node plist, which names that Python and its
+  environment, and every directory above it must be root's alone too, none of them a link.
+- **Decided:** root never runs the venv's Python. It runs the pinned Python under
+  `/usr/local/seriatim/python` that the venv's launcher links to, with `-I -S`, so no venv,
+  site or `.pth` file is read. That Python must have its library beside it
+  (`lib/python3.N/os.py` and `lib-dynload`), and no `._pth`, `pyvenv.cfg` or `pybuilddir.txt`
+  in its directory or one level down, so CPython can't take its library from elsewhere. CPython
+  also prefers a zipped library, `lib/python3N.zip`, beside the program or in any directory
+  above it, so none may exist, and each such `lib` that exists must be root's alone. The
+  script unsets `PYTHONEXECUTABLE` and `__PYVENV_LAUNCHER__`, which isolated mode honours.
+  `show-config` needs the venv's packages, so it runs as `_seriatim-node`. A launcher that is
+  a copy rather than a link is refused. The libraries the pinned binary itself links to rest
+  on its pinned checksum.
+- `policy_holds PYTHON OLLAMA_PORT GATEWAY...` prints why it fails, with no address.
+  **Decided:** it compares the anchor's rules with what `pfctl -n -v -f -` prints for the
+  expected ones, so the comparison doesn't depend on how `pfctl` writes a rule. The main
+  ruleset and anchor lines it skips as not filtering are `scrub`, `scrub-anchor` and
+  `dummynet-anchor`; any other line but `pass`, `block` or `anchor` can't be parsed.
+- A serving sidecar is a process whose command ends in `-m seriatim_node` or `seriatim-node`;
+  `logpipe.py`, which carries its child's command line, is not one.
+- The job started after a file changed when its `ps` start time, read in UTC and to the second,
+  is later than both the file's modification and change times.
+- A running process's environment is read from the kernel's record of it (`sysctl
+  KERN_PROCARGS2`), **not** from `ps eww`, which joins the arguments and the entries into one
+  line. A record with no environment fails the item.
+- `lsof`'s listener list is used only if it finished: exit 0, or 1 with no records.
+- `pf`'s reference is held when the token column of `pfctl -s References` has our token. A row
+  the check can't read fails the item.
+- The users scanned are every account in the account database, wherever its home is, plus each
+  directory in `/Users`.
+- **Decided:** `exposure` opens its own connection, finds with `lsof` that the process at the
+  far end is in the sidecar job's tree, and only then writes the admin key to it, as on Windows.
+  The key is on no command line.
+- launchd keeps the definition it loaded at `bootstrap`, so `environment` and `copies` also
+  require the running job's environment to be its plist's: every value of the plist,
+  and no `SERIATIM_NODE_*`, `OLLAMA_*` or `CUDA_*` variable that the plist lacks. `service`
+  requires the same of the sidecar, and that it started after its settings files changed.
+- `autostart` reads the loaded jobs too, with `launchctl print`, in the system domain and each
+  user's `gui` and `user` domains. Only `system/org.seriatim.ollama` is ours. A user domain that
+  `launchctl` says doesn't exist (exit 112, 113 or 125) is skipped, as is a job gone since it
+  was listed (113); any other failed read fails the item. So does a domain listing with no whole
+  `services` block, and a job that shows no program or arguments. These codes and this output
+  are confirmed on a real Mac only in the manual run (§11).
+- `metrics` reads the exporter from the process whose executable is `node_exporter`, and needs
+  its textfile collector on: not turned off, and turned on again if all defaults are off.
+- An anchor that a rule calls and that can't be found means the policy doesn't hold.
+- The script sets `PATH` to the system's directories.
 
 ## 8. Model update and weekly maintenance
 
