@@ -405,6 +405,12 @@ Anything a command can't answer is a `FAIL`.
 - **Decided:** `exposure` opens its own connection, finds with `lsof` that the process at the
   far end is in the sidecar job's tree, and only then writes the admin key to it, as on Windows.
   The key is on no command line.
+- launchd keeps the definition it loaded at `bootstrap`, so `environment` and `copies` also
+  require the running job's environment (`ps eww`) to be its plist's.
+- `autostart` reads the loaded jobs too, with `launchctl print`, in the system domain and each
+  user's `gui` and `user` domains.
+- An anchor that a rule calls and that can't be found means the policy doesn't hold.
+- The script sets `PATH` to the system's directories.
 
 ## 8. Model update and weekly maintenance
 

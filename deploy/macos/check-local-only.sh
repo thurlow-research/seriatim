@@ -6,6 +6,10 @@
 # name, a path or a key, so the output can be pasted. Run it with sudo. /bin/bash 3.2.
 # shellcheck shell=bash
 
+# Root runs only the system's tools, never one a user can put first on the caller's PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
 # shellcheck source=deploy/macos/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -156,6 +160,36 @@ sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
 ' "$started" "$2"
 }
 
+# runs_with PID PLIST: whether the process's environment is the plist's. launchd keeps the
+# definition it loaded, so a job restarted after an edit can still run the old values.
+runs_with() {
+    local environment
+    environment="$(sys_ps eww -o command= -p "$1")" || return 2
+    printf '%s' "$environment" | "$PY" -I -c '
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as f:
+    want = plistlib.load(f).get("EnvironmentVariables", {})
+have = " " + sys.stdin.read().strip() + " "
+for name in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_FLASH_ATTENTION",
+             "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
+    if name not in want and " %s=" % name in have:
+        sys.exit(1)
+sys.exit(0 if all(" %s=%s " % item in have for item in want.items()) else 1)
+' "$2"
+}
+
+# same_environment PID WHAT PLIST: a problem if the process runs other values than the plist's.
+same_environment() {
+    local status=0
+    runs_with "$1" "$3" || status=$?
+    case "$status" in
+        0) ;;
+        1) problem "the $2 does not run with its plist's environment" ;;
+        *) return 1 ;;
+    esac
+}
+
 # loaded PID WHAT FILE...: a problem if the process started before one of the files changed.
 loaded() {
     local pid="$1" what="$2" file status
@@ -264,6 +298,50 @@ disabled() {
         END { exit !found }'
 }
 
+# The labels of a launchd domain's loaded jobs.
+domain_jobs() {
+    local text
+    text="$(sys_launchctl print "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$text" | awk '
+        /^[ \t]*services = [{]/ { inside = 1; next }
+        inside && /^[ \t]*[}]/ { exit }
+        inside && NF >= 3 { print $3 }'
+}
+
+# Whether a loaded job's program or arguments name ollama.
+runs_ollama() {
+    sys_launchctl print "$1" 2>/dev/null | awk '
+        /^[ \t]*program = / && tolower($0) ~ /ollama/ { found = 1 }
+        /^[ \t]*arguments = [{]/ { inside = 1; next }
+        inside && /^[ \t]*[}]/ { inside = 0 }
+        inside && tolower($0) ~ /ollama/ { found = 1 }
+        END { exit !found }'
+}
+
+# The number of loaded jobs but ours that run ollama, in the system domain and in the domains
+# of each user who has them. A user who is logged out has none; their plists are read on disk.
+loaded_ollama_jobs() {
+    local domains="system" home uid domain label labels count=0
+    for home in "$USERS_DIR"/*; do
+        [ -d "$home" ] || continue
+        uid="$(sys_owner "$home")" || return 1
+        [ "$uid" = 0 ] || domains="$domains gui/$uid user/$uid"
+    done
+    for domain in $domains; do
+        if ! labels="$(domain_jobs "$domain")"; then
+            [ "$domain" = system ] && return 1
+            continue
+        fi
+        while IFS= read -r label; do
+            [ -n "$label" ] && [ "$label" != "$OLLAMA_JOB" ] || continue
+            if runs_ollama "$domain/$label" && ! disabled "$domain" "$label"; then
+                count=$((count + 1))
+            fi
+        done <<<"$labels"
+    done
+    printf '%s\n' "$count"
+}
+
 check_autostart() {
     local app plist label home uid job tree_pids="" pid ppid command apps=0 jobs=0 running=0
     [ -n "$PROCESSES" ] || return 1
@@ -304,6 +382,8 @@ check_autostart() {
         esac
     done
     if [ "$jobs" != 0 ]; then problem "$jobs other job(s) would start Ollama"; fi
+    jobs="$(loaded_ollama_jobs)" || return 1
+    if [ "$jobs" != 0 ]; then problem "$jobs other loaded job(s) run Ollama"; fi
 }
 
 check_environment() {
@@ -325,6 +405,7 @@ sys.exit(0 if ipaddress.ip_address(url.hostname).is_loopback and url.port == int
         problem "the Ollama job is not running"
         return 0
     }
+    same_environment "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" || return 1
     loaded "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist"
 }
 
@@ -352,6 +433,8 @@ check_copies() {
     pid="$(sidecar_pid)" || return 1
     job="$(job_pid "$OLLAMA_JOB")" || return 1
     loaded "$pid" "sidecar" "$NODE_TOML" "$NODE_PLIST" || return 1
+    same_environment "$pid" "sidecar" "$NODE_PLIST" || return 1
+    same_environment "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" || return 1
     loaded "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" || return 1
     for pair in OLLAMA_CONTEXT_LENGTH:ollama_context_length \
         OLLAMA_KV_CACHE_TYPE:ollama_kv_cache_type \
@@ -482,7 +565,8 @@ check_exposure() {
     sys_connect "$SERIATIM_SIDECAR_PORT" 2>/dev/null || return 1
     for attempt in 1 2 3 4 5; do
         client="$(sys_lsof -nP -a -p "$$" "-iTCP:$SERIATIM_SIDECAR_PORT" -Fn 2>/dev/null |
-            sed -n "s/^n127\.0\.0\.1:\([0-9]*\)->127\.0\.0\.1:$SERIATIM_SIDECAR_PORT\$/\1/p")"
+            sed -n "s/^n127\.0\.0\.1:\([0-9]*\)->127\.0\.0\.1:$SERIATIM_SIDECAR_PORT\$/\1/p" |
+            sort -u)"
         peers="$(sys_lsof -nP "-iTCP:$SERIATIM_SIDECAR_PORT" -sTCP:ESTABLISHED -Fpn 2>/dev/null |
             awk -v name="n127.0.0.1:$SERIATIM_SIDECAR_PORT->127.0.0.1:$client" '
                 /^p/ { pid = substr($0, 2) }
@@ -494,7 +578,7 @@ check_exposure() {
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command=)"
     tree_pids="$(tree "$job")"
     for pid in ${peers:-none}; do
-        if [ -z "$client" ] || ! in_list "$pid" "$tree_pids"; then
+        if [ "$(printf '%s\n' "$client" | grep -c .)" != 1 ] || ! in_list "$pid" "$tree_pids"; then
             exec 3<&- 4>&-
             problem "the connection to $SERIATIM_SIDECAR_PORT is not the sidecar's"
             return 0

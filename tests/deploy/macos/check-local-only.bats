@@ -84,9 +84,12 @@ setup() {
         "300 1 /opt/node_exporter --collector.textfile.directory=$metrics"
     put lstart "Fri Jan  1 00:00:00 2100"
     put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML HOME=/x"
+    ollama_env="OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=8192"
+    put env.100 "/v/python /s/logpipe.py $ollama_env OLLAMA_FLASH_ATTENTION=1"
     put listen.11434 p201 f3 "n*:11434"
     put listen.11435 p101 f3 "n127.0.0.1:11435"
-    put client p999 f3 "n127.0.0.1:50000->127.0.0.1:11434"
+    put client p999 f3 "n127.0.0.1:50000->127.0.0.1:11434" \
+        f4 "n127.0.0.1:50000->127.0.0.1:11434"
     put established p201 f5 "n127.0.0.1:11434->127.0.0.1:50000"
     response local_only
 
@@ -106,8 +109,22 @@ print(plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"][int(sys.argv[2]
     sys_launchctl() {
         case "$1" in
             print)
-                [ -f "$FIX/jobs/${2#system/}" ] || return 113
-                printf '\tpid = %s\n' "$(cat "$FIX/jobs/${2#system/}")"
+                local name="${2##*/}"
+                case "$2" in
+                    system | gui/[0-9]* | user/[0-9]*)
+                        if [ "$2" = system ] || [ "$2" = "${2%/*}/501" ]; then
+                            printf '\tservices = {\n'
+                            cat "$FIX/services.${2//\//_}" 2>/dev/null
+                            printf '\t}\n'
+                            return 0
+                        fi
+                        ;;
+                esac
+                if [ -f "$FIX/jobs/$name" ]; then
+                    printf '\tpid = %s\n' "$(cat "$FIX/jobs/$name")"
+                else
+                    cat "$FIX/print.$name" 2>/dev/null || return 113
+                fi
                 ;;
             print-disabled) cat "$FIX/disabled/${2//\//_}" 2>/dev/null ;;
             *) return 1 ;;
@@ -141,7 +158,7 @@ print(plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"][int(sys.argv[2]
         case "$*" in
             -axww*) cat "$FIX/ps" ;;
             *lstart=*) cat "$FIX/lstart" ;;
-            eww*) cat "$FIX/env" ;;
+            eww*) cat "$FIX/env.${!#}" 2>/dev/null || cat "$FIX/env" ;;
             *) return 1 ;;
         esac
     }
@@ -248,12 +265,33 @@ again() {
     passes
 }
 
+@test "[MC3] a loaded job that runs ollama, with no plist on disk, fails autostart" {
+    put services.system "       0      0 local.hidden"
+    put print.local.hidden "	program = /opt/bin/ollama"
+    fails autostart
+    put disabled/system '"local.hidden" => disabled'
+    passes
+    again
+    mkdir -p "$USERS_DIR/a"
+    put services.gui_501 "     812      - application.helper"
+    put print.application.helper "	arguments = {" "		/x/Ollama" "	}"
+    fails autostart
+}
+
+@test "[MC4] a job that runs other values than its plist's fails" {
+    put env.100 "/v/python OLLAMA_HOST=127.0.0.1:11435 OLLAMA_NUM_PARALLEL=4"
+    fails environment copies
+    again
+    node_plist '"SERIATIM_NODE_OLLAMA_URL": "http://127.0.0.1:11435"'
+    fails copies
+}
+
 @test "[MC4] a wrong or missing environment value, and a stale job, fail" {
     ollama_plist 0.0.0.0:11435
-    fails environment
+    fails environment copies
     again
     ollama_plist 127.0.0.1:11435 2
-    fails environment
+    fails environment copies
     again
     put lstart "Thu Jan  1 00:00:00 1998"
     fails environment copies firewall
@@ -301,7 +339,8 @@ pass in quick all' '1{h;d;}
     local line
     for line in 'pass in quick all' 'pass quick proto tcp from any to any port = 11435' \
         'pass in quick proto tcp from any to any port 11000:12000' \
-        'block drop in quick proto tcp from any to any port = 11434' 'antispoof for en0'; do
+        'block drop in quick proto tcp from any to any port = 11434' 'antispoof for en0' \
+        'pass in quick from any to any label "allow proto udp"'; do
         again
         put pf/main "$line" 'anchor "com.apple/*" all'
         fails firewall
@@ -323,6 +362,15 @@ pass in quick all' '1{h;d;}
     put pf/main 'anchor "x" quick all' 'anchor "com.apple/*" all'
     put pf/anchors "  x" "  com.apple/000.seriatim"
     put pf/rules.x 'pass in all'
+    fails firewall
+    again
+    put pf/main 'anchor "gone" quick all' 'anchor "com.apple/*" all'
+    fails firewall
+    again
+    put pf/main 'anchor "x" all' 'anchor "com.apple/*" all'
+    put pf/anchors "  x" "  y" "  com.apple/000.seriatim"
+    put pf/rules.x 'anchor "../y" quick all'
+    put pf/rules.y 'pass in all'
     fails firewall
     local line
     for line in 'rdr pass inet proto tcp from any to any port = 11434 -> 127.0.0.1 port 1' \
@@ -349,7 +397,7 @@ pass in quick all' '1{h;d;}
     fails firewall
     again
     node_plist '"SERIATIM_NODE_ALLOWED_PEERS": "192.0.2.9"'
-    fails firewall
+    fails copies firewall
     again
     put env "/v/python -m seriatim_node SERIATIM_NODE_CONFIG=$NODE_TOML SERIATIM_NODE_ALLOWED_PEERS=x"
     fails firewall

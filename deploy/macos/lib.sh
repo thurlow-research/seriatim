@@ -135,7 +135,7 @@ policy_holds() {
         return 1
     }
     printf '%s\n' "$dump" | "$1" -I -c '
-import re, socket, sys
+import posixpath, re, socket, sys
 
 ANCHOR, SIDECAR, OLLAMA = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 PORTS = {SIDECAR, OLLAMA}
@@ -228,8 +228,13 @@ def children(path):
     )
 
 
+def words(line):
+    """The words of a rule; what a label or a tag quotes is not rule syntax."""
+    return re.sub(r"\"[^\"]*\"", "_", line).split()
+
+
 def check_line(line, parent, in_quick, depth):
-    tokens = line.split()
+    tokens = words(line)
     if tokens[0] in ("scrub", "scrub-anchor", "dummynet-anchor"):
         return
     if tokens[0] == "anchor":
@@ -250,11 +255,14 @@ def check_line(line, parent, in_quick, depth):
 def walk_anchor(parent, name, quick, depth):
     if depth > 16:
         raise Broken("pf anchors nest too deeply")
-    path = (parent + "/" + name) if parent and not name.startswith("/") else name.lstrip("/")
+    joined = (parent + "/" + name) if parent and not name.startswith("/") else name
+    path = posixpath.normpath(joined).lstrip("/")
     if path == "*" or path.endswith("/*"):
         paths = children(path[:-1].rstrip("/"))
-    else:
+    elif ("rules", path) in parts:
         paths = [path]
+    else:
+        raise Broken("a pf anchor could not be found")
     for child in paths:
         if child == ANCHOR:
             continue
@@ -287,7 +295,7 @@ def check():
         if kind != "nat":
             continue
         for line in lines:
-            tokens = line.split()
+            tokens = words(line)
             if tokens[0] in ("nat", "binat", "no", "nat-anchor", "rdr-anchor", "binat-anchor"):
                 continue
             if tokens[0] != "rdr":
