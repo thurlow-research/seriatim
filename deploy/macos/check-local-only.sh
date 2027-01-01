@@ -9,8 +9,8 @@
 # Root runs only the system's tools, never one a user can put first on the caller's PATH.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-# macOS's Python takes its own path from this one, even in isolated mode.
-unset __PYVENV_LAUNCHER__
+# CPython takes its own path from either of these, even in isolated mode.
+unset __PYVENV_LAUNCHER__ PYTHONEXECUTABLE
 
 # shellcheck source=deploy/macos/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

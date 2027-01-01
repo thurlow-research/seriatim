@@ -392,7 +392,7 @@ Anything a command can't answer is a `FAIL`.
 
 - The check reads `gateway_addresses` and `admin_key` from
   `/usr/local/etc/seriatim/seriatim-deploy.json`.
-- **Decided:** its Python is the venv's, named by the node plist's program arguments just before
+- **Decided:** the sidecar's Python is the venv's, named by the node plist's program arguments just before
   `-m seriatim_node`, read with `/usr/libexec/PlistBuddy`. So it never picks between installed
   versions. It is run only if it is under `/usr/local/seriatim`, and it, every parent and what a
   link leads to meet §2's rule for what root may run. Only the program may be a link.
@@ -406,7 +406,8 @@ Anything a command can't answer is a `FAIL`.
   `/usr/local/seriatim/python` that the venv's launcher links to, with `-I -S`, so no venv,
   site or `.pth` file is read. That Python must have its library beside it
   (`lib/python3.N/os.py` and `lib-dynload`), and no `._pth`, `pyvenv.cfg` or `pybuilddir.txt`
-  in its directory or one level down, so CPython can't take its library from elsewhere.
+  in its directory or one level down, so CPython can't take its library from elsewhere. The
+  script unsets `PYTHONEXECUTABLE` and `__PYVENV_LAUNCHER__`, which isolated mode honours.
   `show-config` needs the venv's packages, so it runs as `_seriatim-node`. A launcher that is
   a copy rather than a link is refused. The libraries the pinned binary itself links to rest
   on its pinned checksum.

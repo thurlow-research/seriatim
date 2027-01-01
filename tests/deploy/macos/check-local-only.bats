@@ -667,6 +667,12 @@ pass in quick all' '1{h;d;}
     [ "$(base_python "$FIX/venv/bin/python")" = "$FIX/python/3/bin/python3.12" ]
 }
 
+@test "[MC7] no variable that moves Python's own path reaches the Python that root runs" {
+    export __PYVENV_LAUNCHER__=/x PYTHONEXECUTABLE=/x
+    source "$BATS_TEST_DIRNAME/../../../deploy/macos/check-local-only.sh"
+    [ -z "${__PYVENV_LAUNCHER__:-}${PYTHONEXECUTABLE:-}" ]
+}
+
 @test "[MC7] a Python that could load its library from elsewhere is never run" {
     local extra
     for extra in bin/python3.12._pth lib/libpython3.12._pth pyvenv.cfg bin/pyvenv.cfg \
