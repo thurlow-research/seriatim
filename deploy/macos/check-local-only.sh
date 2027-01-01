@@ -25,6 +25,8 @@ NODE_JOB="org.seriatim.node"
 OLLAMA_JOB="org.seriatim.ollama"
 GUARD_JOB="org.seriatim.guard"
 PROGRAMS="/usr/local/seriatim"
+# A line of "ls -le" for an access control entry that lets someone write.
+ACL_WRITE='^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'
 
 problem() { PROBLEMS="${PROBLEMS:+$PROBLEMS; }$1"; }
 
@@ -39,8 +41,7 @@ root_only() {
         (((8#${info##* } & 8#022) == 0)) || return 1
     fi
     listing="$(sys_acl "$1")" || return 1
-    if printf '%s\n' "$listing" | grep -Eq \
-        '^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'; then
+    if printf '%s\n' "$listing" | grep -Eq "$ACL_WRITE"; then
         return 1
     fi
 }
@@ -76,13 +77,62 @@ trusted_program() {
     return 1
 }
 
+# Whether a path, with its "." and ".." taken out as text, is in the venvs or the Pythons.
+in_runtime() {
+    printf '%s\n' "$1" | awk -v venv="$PROGRAMS/venv" -v python="$PROGRAMS/python" '
+        {
+            n = split($0, part, "/")
+            depth = 0
+            for (i = 1; i <= n; i++) {
+                if (part[i] == "" || part[i] == ".") continue
+                if (part[i] == "..") { if (depth) depth--; continue }
+                kept[++depth] = part[i]
+            }
+            path = ""
+            for (i = 1; i <= depth; i++) path = path "/" kept[i]
+            exit !(index(path "/", venv "/") == 1 || index(path "/", python "/") == 1)
+        }'
+}
+
+# Whether root alone can write everything Python loads (TD-slice-6 §2): each file and directory
+# under the venvs and the Pythons, and no link there leads anywhere else. Isolated mode still
+# runs the installation's own start-up files, so the launcher alone is not enough.
+trusted_runtime() {
+    local tree found listing link target
+    for tree in "$PROGRAMS/venv" "$PROGRAMS/python"; do
+        [ ! -L "$tree" ] && [ -d "$tree" ] || return 1
+        # The tree's own access control list, which the listing of its content leaves out.
+        root_only "$tree" || return 1
+        found="$(sys_unsafe_entries "$tree")" || return 1
+        [ -z "$found" ] || return 1
+        listing="$(sys_acl_tree "$tree")" || return 1
+        if printf '%s\n' "$listing" | grep -Eq "$ACL_WRITE"; then return 1; fi
+        found="$(sys_links "$tree")" || return 1
+        while IFS= read -r link; do
+            [ -n "$link" ] || continue
+            target="$(sys_readlink "$link")" || return 1
+            case "$target" in
+                /*) ;;
+                *) target="$(dirname "$link")/$target" ;;
+            esac
+            # What the link says, and where it ends up.
+            in_runtime "$target" || return 1
+            target="$(sys_resolve "$link")" || return 1
+            in_runtime "$target" || return 1
+        done <<<"$found"
+    done
+}
+
 # The node plist's program arguments name the venv's Python just before "-m seriatim_node".
 # That Python reads every other file.
 find_python() {
     local i=0 arg previous="" before=""
+    # Its environment reaches the Python that root runs.
+    [ ! -L "$NODE_PLIST" ] && root_only "$NODE_PLIST" && root_only "$(dirname "$NODE_PLIST")" ||
+        return 1
     while arg="$(sys_plist_buddy -c "Print :ProgramArguments:$i" "$NODE_PLIST" 2>/dev/null)"; do
         if [ "$previous" = "-m" ] && [ "$arg" = "seriatim_node" ]; then
-            trusted_program "$before" || return 1
+            trusted_program "$before" && trusted_runtime || return 1
             printf '%s\n' "$before"
             return 0
         fi

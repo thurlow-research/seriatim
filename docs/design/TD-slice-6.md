@@ -396,6 +396,12 @@ Anything a command can't answer is a `FAIL`.
   `-m seriatim_node`, read with `/usr/libexec/PlistBuddy`. So it never picks between installed
   versions. It is run only if it is under `/usr/local/seriatim`, and it, every parent and what a
   link leads to meet §2's rule for what root may run. Only the program may be a link.
+- **Decided:** the launcher is not enough, because isolated mode still runs the installation's
+  own start-up files. So before it runs any Python, everything under
+  `/usr/local/seriatim/venv` and `/usr/local/seriatim/python` must be owned by root, with no
+  write bit for group or other and no ACL that lets anyone else write, and every link there must
+  lead to a path under one of the two. The node plist, whose environment that Python gets, and
+  its directory must be root's alone too.
 - `policy_holds PYTHON OLLAMA_PORT GATEWAY...` prints why it fails, with no address.
   **Decided:** it compares the anchor's rules with what `pfctl -n -v -f -` prints for the
   expected ones, so the comparison doesn't depend on how `pfctl` writes a rule. The main

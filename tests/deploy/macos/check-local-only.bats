@@ -37,7 +37,7 @@ ollama_plist() {
 
 node_plist() {
     plist "$NODE_PLIST" '{"Label": "org.seriatim.node",
-        "ProgramArguments": ["'"$FIX"'/python", "/s/logpipe.py", "/l", "'"$FIX"'/python", "-m", "seriatim_node"],
+        "ProgramArguments": ["'"$FIX"'/venv/bin/python", "/s/logpipe.py", "/l", "'"$FIX"'/venv/bin/python", "-m", "seriatim_node"],
         "EnvironmentVariables": {"SERIATIM_NODE_CONFIG": "'"$NODE_TOML"'"'"${1:+, $1}"'}}'
 }
 
@@ -68,9 +68,10 @@ setup() {
     PROGRAMS="$FIX"
     printf '0\t%s\n' "$FIX/root" >"$FIX/accounts"
 
+    mkdir -p "$FIX/venv/bin" "$FIX/python/3/bin"
     printf '#!/bin/sh\nif [ "$3" = seriatim_node ]; then exec cat "%s"; fi\nexec "%s" "$@"\n' \
-        "$FIX/settings.json" "$python" >"$FIX/python"
-    chmod +x "$FIX/python"
+        "$FIX/settings.json" "$python" >"$FIX/venv/bin/python"
+    chmod +x "$FIX/venv/bin/python"
     settings '{}'
     ollama_plist
     node_plist
@@ -197,6 +198,10 @@ sys.stdout.buffer.write(head + entries + b"\0ptr_munge=\0")' "$file"
         exec 4>"$FIX/request"
     }
     sys_owner() { echo 501; }
+    # The test's files are not root's, and GNU ls has no -e.
+    real_unsafe_entries="$(declare -f sys_unsafe_entries)"
+    sys_unsafe_entries() { :; }
+    sys_acl_tree() { :; }
 }
 
 # fails ID...: the check fails, and those items are the ones that fail.
@@ -579,24 +584,71 @@ pass in quick all' '1{h;d;}
 }
 
 @test "[MC7] only a program root alone can write is run" {
-    trusted_program "$FIX/python"
-    ln -s "$FIX/python" "$FIX/inside"
+    trusted_program "$FIX/venv/bin/python"
+    ln -s "$FIX/venv/bin/python" "$FIX/inside"
     trusted_program "$FIX/inside"
     ln -s /bin/sh "$FIX/outside"
     run trusted_program "$FIX/outside"
     [ "$status" -eq 1 ] || return 1
     ln -s "$FIX" "$FIX/linked"
-    run trusted_program "$FIX/linked/python"
+    run trusted_program "$FIX/linked/venv/bin/python"
     [ "$status" -eq 1 ] || return 1
     local info
     for info in "501 755" "0 775" "0 757"; do
         sys_stat() { echo "$info"; }
-        run trusted_program "$FIX/python"
+        run trusted_program "$FIX/venv/bin/python"
         [ "$status" -eq 1 ] || return 1
     done
     sys_stat() { echo "0 755"; }
     sys_acl() { printf '%s\n' '-rwxr-xr-x+ 1 root wheel 1 x' ' 0: user:dev allow write'; }
-    run trusted_program "$FIX/python"
+    run trusted_program "$FIX/venv/bin/python"
+    [ "$status" -eq 1 ] || return 1
+}
+
+@test "[MC7] a runtime root alone can't write, or that leads elsewhere, is not trusted" {
+    : >"$FIX/python/3/bin/python3"
+    ln -s ../../python/3/bin/python3 "$FIX/venv/bin/python3"
+    trusted_runtime
+    local target
+    for target in /bin/sh ../../../elsewhere "$FIX/venv/../launchd"; do
+        ln -s "$target" "$FIX/venv/bin/other"
+        run trusted_runtime
+        [ "$status" -eq 1 ] || return 1
+        rm "$FIX/venv/bin/other"
+    done
+    sys_acl_tree() { echo ' 0: user:dev allow write'; }
+    run trusted_runtime
+    [ "$status" -eq 1 ] || return 1
+    sys_acl_tree() { return 1; }
+    run trusted_runtime
+    [ "$status" -eq 1 ] || return 1
+    sys_acl_tree() { :; }
+    # The top directory's own entry, which the recursive listing does not show.
+    sys_acl() { [ "$1" != "$FIX/python" ] || echo ' 0: user:dev allow delete_child'; }
+    run trusted_runtime
+    [ "$status" -eq 1 ] || return 1
+    sys_acl() { :; }
+    # The real search: these files are the test user's, not root's.
+    eval "$real_unsafe_entries"
+    run trusted_runtime
+    [ "$status" -eq 1 ] || return 1
+}
+
+@test "[MC7] a protected launcher with an untrusted runtime is never run" {
+    printf '#!/bin/sh\n: >"%s"\n' "$FIX/ran" >"$FIX/venv/bin/python"
+    sys_unsafe_entries() { echo "$1/lib/site-packages/x.pth"; }
+    run main
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"FAIL firewall could not be read"* ]] || return 1
+    [ ! -e "$FIX/ran" ] && [ ! -e "$FIX/request" ]
+}
+
+@test "[MC7] a node plist a user can write gives root no program to run" {
+    find_python
+    sys_stat() {
+        if [ "$1" = "$NODE_PLIST" ]; then echo "501 644"; else echo "0 755"; fi
+    }
+    run find_python
     [ "$status" -eq 1 ] || return 1
 }
 

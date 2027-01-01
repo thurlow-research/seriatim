@@ -71,6 +71,15 @@ sys_stat() { /usr/bin/stat -f '%u %Lp' "$1"; }
 sys_readlink() { /usr/bin/readlink "$1"; }
 # A file's listing with its access control list.
 sys_acl() { /bin/ls -lde "$1"; }
+# The same for everything under a directory, hidden files included; links aren't followed.
+sys_acl_tree() { /bin/ls -lAeR "$1"; }
+# Under a directory, itself included: what root doesn't own, or its group or others may write.
+sys_unsafe_entries() {
+    /usr/bin/find "$1" \( ! -user 0 -o ! -type l \( -perm -020 -o -perm -002 \) \) -print
+}
+sys_links() { /usr/bin/find "$1" -type l -print; }
+# Where a link ends up.
+sys_resolve() { /usr/bin/readlink -f "$1"; }
 
 # sys_accounts PYTHON: "<user id> <tab> <home>" for every account in the account database.
 sys_accounts() {
