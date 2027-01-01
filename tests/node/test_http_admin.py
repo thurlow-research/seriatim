@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import json
 import os
 import sys
@@ -389,10 +390,8 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     assert line["wait_ms"] is None  # no gate was asked (TD-slice-1 §2.3; #237 F20)
     # AS18: gated admin routes and unknown endpoints are refused the same way.
     for i, path in enumerate(("/api/create", "/api/new-feature")):
-        resp = refused(
-            lambda path=path, i=i: call(car, "POST", path, f"as18-{i}", keys.admin, b"{}"),
-            f"as18-{i}",
-        )
+        send = functools.partial(call, car, "POST", path, f"as18-{i}", keys.admin, b"{}")
+        resp = refused(send, f"as18-{i}")
         assert resp.status_code == 503 and resp.json()["error_code"] == "NODE_OFFLINE", path
     # Nothing reached Ollama but the unloader's own `/api/ps` reads (TD-slice-4c §2.3).
     assert [r for r in fake_ollama.requests if (r.method, r.raw_path) != ("GET", b"/api/ps")] == []
@@ -402,10 +401,11 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
     resp = call(car, "POST", "/api/chat", "as1-after", keys.infer, CHAT)
     assert resp.status_code == 200
     assert resp.headers.get_list("x-seriatim-gate") == ["acquired"]
+    log.line("as1-after")  # written after the reply: wait, so it lands inside this test's capture
 
 
 @pytest.mark.td("AS1")
-def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sidecar, keys):
+def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sidecar, keys, log):
     """AS1's admitted half (#237 F4): a request admitted before `offline` is published keeps
     its slot and finishes with 200; a later one gets `NODE_OFFLINE`, not busy."""
     hold = Hold()
@@ -427,6 +427,7 @@ def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sideca
     assert first.headers.get_list("x-seriatim-gate") == ["acquired"]
     wait_for(lambda: all_free(gate))
     assert hold.entered == 1
+    log.line("as1-held")  # written after the reply, as above
 
 
 @pytest.mark.td("AS2")
