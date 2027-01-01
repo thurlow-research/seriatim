@@ -2592,7 +2592,9 @@ repository, is idempotent, logs with timestamps, and exits non-zero on any failu
     the service's `--collector.textfile.directories`, sets
     `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants the sidecar's service account modify
     rights on that directory (REQ-67). It never changes the exporter;
-  - installs Python 3.12+ and a release, verified as REQ-68a requires, into a venv under `%ProgramFiles%\seriatim`;
+  - requires Python 3.12+ installed for all users (it stops and names the `winget` command if
+    there is none), and installs a release, verified as REQ-68a requires, into a venv under
+    `%ProgramFiles%\seriatim`;
   - puts the config in `%ProgramData%\seriatim\`, with an ACL for the service account and
     Administrators;
   - registers two services with WinSW: `seriatim-ollama` (`ollama serve`, with `OLLAMA_HOST`,
