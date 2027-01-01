@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
 # deploy/macos/lib.sh. A test that proves a TD ID starts its name with it in brackets.
+# bash 3.2 does not fail a test at a false `[[ ]]` unless it is the last command: end each one
+# with `|| return 1`.
 
 setup() {
     source "$BATS_TEST_DIRNAME/../../../deploy/macos/lib.sh"
@@ -56,7 +58,7 @@ setup() {
         printf '%s' "$text" >"$config"
         run seriatim_deploy_config "$python" "$config" admin_key
         [ "$status" -eq 1 ]
-        [[ "$output" != *sk-secret* ]]
-        [[ "$output" == *"$config"* ]]
+        [[ "$output" != *sk-secret* ]] || return 1
+        [[ "$output" == *"$config"* ]] || return 1
     done
 }
