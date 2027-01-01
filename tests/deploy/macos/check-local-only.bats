@@ -68,10 +68,19 @@ setup() {
     PROGRAMS="$FIX"
     printf '0\t%s\n' "$FIX/root" >"$FIX/accounts"
 
-    mkdir -p "$FIX/venv/bin" "$FIX/python/3/bin"
+    # As installed: the venv's launcher is a link to the pinned Python, which has its library.
+    mkdir -p "$FIX/venv/bin" "$FIX/python/3/bin" "$FIX/python/3/lib/python3.12/lib-dynload"
+    : >"$FIX/python/3/lib/python3.12/os.py"
     printf '#!/bin/sh\nif [ "$3" = seriatim_node ]; then exec cat "%s"; fi\nexec "%s" "$@"\n' \
-        "$FIX/settings.json" "$python" >"$FIX/venv/bin/python"
-    chmod +x "$FIX/venv/bin/python"
+        "$FIX/settings.json" "$python" >"$FIX/python/3/bin/python3.12"
+    chmod +x "$FIX/python/3/bin/python3.12"
+    ln -s "$FIX/python/3/bin/python3.12" "$FIX/venv/bin/python"
+    NODE_ACCOUNT="node-account"
+    sys_as_account() {
+        echo "$1 $2" >>"$FIX/as_account"
+        shift
+        "$@"
+    }
     settings '{}'
     ollama_plist
     node_plist
@@ -650,6 +659,50 @@ pass in quick all' '1{h;d;}
     }
     run find_python
     [ "$status" -eq 1 ] || return 1
+}
+
+@test "[MC7] root runs the pinned Python, and the venv's packages load as the node account" {
+    passes
+    [ "$(cat "$FIX/as_account")" = "node-account $FIX/python/3/bin/python3.12" ] || return 1
+    [ "$(base_python "$FIX/venv/bin/python")" = "$FIX/python/3/bin/python3.12" ]
+}
+
+@test "[MC7] a Python that could load its library from elsewhere is never run" {
+    local extra
+    for extra in bin/python3.12._pth lib/libpython3.12._pth pyvenv.cfg bin/pyvenv.cfg \
+        bin/pybuilddir.txt; do
+        again
+        printf '#!/bin/sh\n: >"%s"\n' "$FIX/ran" >"$FIX/python/3/bin/python3.12"
+        : >"$FIX/python/3/$extra"
+        run main
+        [ "$status" -eq 1 ] && [ ! -e "$FIX/ran" ] && [ ! -e "$FIX/as_account" ] || return 1
+    done
+    # With its library gone, CPython would look where it was built.
+    again
+    rm "$FIX/python/3/lib/python3.12/os.py"
+    run base_python "$FIX/venv/bin/python"
+    [ "$status" -eq 1 ] || return 1
+    again
+    rmdir "$FIX/python/3/lib/python3.12/lib-dynload"
+    run base_python "$FIX/venv/bin/python"
+    [ "$status" -eq 1 ] || return 1
+    # A launcher that is a copy, not a link to the pinned Python.
+    again
+    rm "$FIX/venv/bin/python"
+    cp "$FIX/python/3/bin/python3.12" "$FIX/venv/bin/python"
+    run base_python "$FIX/venv/bin/python"
+    [ "$status" -eq 1 ] || return 1
+}
+
+@test "[MC7] a node plist reached through a linked directory gives root no program to run" {
+    mv "$FIX/launchd" "$FIX/elsewhere"
+    ln -s elsewhere "$FIX/launchd"
+    run find_python
+    [ "$status" -eq 1 ] || return 1
+    run main
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"FAIL firewall could not be read"* ]] || return 1
+    [ ! -e "$FIX/as_account" ] && [ ! -e "$FIX/request" ]
 }
 
 @test "[MC7] a node plist naming a program outside the installed ones is not run" {

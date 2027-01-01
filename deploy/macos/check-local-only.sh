@@ -9,6 +9,8 @@
 # Root runs only the system's tools, never one a user can put first on the caller's PATH.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+# macOS's Python takes its own path from this one, even in isolated mode.
+unset __PYVENV_LAUNCHER__
 
 # shellcheck source=deploy/macos/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -25,6 +27,7 @@ NODE_JOB="org.seriatim.node"
 OLLAMA_JOB="org.seriatim.ollama"
 GUARD_JOB="org.seriatim.guard"
 PROGRAMS="/usr/local/seriatim"
+NODE_ACCOUNT="_seriatim-node"
 # A line of "ls -le" for an access control entry that lets someone write.
 ACL_WRITE='^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'
 
@@ -123,13 +126,21 @@ trusted_runtime() {
     done
 }
 
+# Whether root alone can write a path and every directory above it, none of them reached
+# through a link (TD-slice-6 §2).
+root_only_chain() {
+    local part="$1"
+    while [ "$part" != / ]; do
+        [ ! -L "$part" ] && root_only "$part" || return 1
+        part="$(dirname "$part")"
+    done
+}
+
 # The node plist's program arguments name the venv's Python just before "-m seriatim_node".
-# That Python reads every other file.
 find_python() {
     local i=0 arg previous="" before=""
-    # Its environment reaches the Python that root runs.
-    [ ! -L "$NODE_PLIST" ] && root_only "$NODE_PLIST" && root_only "$(dirname "$NODE_PLIST")" ||
-        return 1
+    # It names the program, and gives the sidecar's settings.
+    root_only_chain "$NODE_PLIST" || return 1
     while arg="$(sys_plist_buddy -c "Print :ProgramArguments:$i" "$NODE_PLIST" 2>/dev/null)"; do
         if [ "$previous" = "-m" ] && [ "$arg" = "seriatim_node" ]; then
             trusted_program "$before" && trusted_runtime || return 1
@@ -143,9 +154,32 @@ find_python() {
     return 1
 }
 
-# The sidecar's settings as it resolves them itself, with the node plist's environment.
+# base_python LAUNCHER: the pinned Python the venv's launcher leads to, the one root runs, if
+# its start-up takes nothing from outside it (TD-slice-6 §2). With -I -S it reads no venv, site
+# or .pth file. CPython then finds its library from the program's own place, unless one of the
+# override files says otherwise, or the library is missing and it falls back to a path fixed
+# when it was built.
+base_python() {
+    local program name prefix found
+    program="$(sys_resolve "$1")" || return 1
+    case "$program" in
+        "$PROGRAMS"/python/*/bin/python3.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    trusted_program "$program" || return 1
+    name="${program##*/}"
+    prefix="${program%/bin/*}"
+    [ -f "$prefix/lib/$name/os.py" ] && [ -d "$prefix/lib/$name/lib-dynload" ] || return 1
+    found="$(sys_startup_overrides "$prefix")" || return 1
+    [ -z "$found" ] || return 1
+    printf '%s\n' "$program"
+}
+
+# The sidecar's settings as it resolves them itself, with the node plist's environment. This
+# loads the venv's packages, so it runs as the sidecar's account and never as root.
 show_config() {
-    "$PY" -I -c '
+    [ "$PY" != false ] || return 1
+    sys_as_account "$NODE_ACCOUNT" "$PY" -I -S -c '
 import plistlib, subprocess, sys
 
 with open(sys.argv[1], "rb") as f:
@@ -159,13 +193,13 @@ run = subprocess.run(
 if run.returncode != 0:
     sys.exit(1)
 sys.stdout.buffer.write(run.stdout)
-' "$NODE_PLIST" "$PY"
+' "$NODE_PLIST" "$NODE_PYTHON"
 }
 
 # setting KEY: one of the sidecar's settings; empty when unset. Fails if none were read.
 setting() {
     [ -n "$SETTINGS" ] || return 1
-    printf '%s' "$SETTINGS" | "$PY" -I -c '
+    printf '%s' "$SETTINGS" | "$PY" -I -S -c '
 import json, sys
 
 value = json.load(sys.stdin).get(sys.argv[1])
@@ -178,7 +212,7 @@ if value is not None:
 ollama_target() {
     local url
     url="$(setting ollama_url)" || return 1
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import ipaddress, sys, urllib.parse
 
 url = urllib.parse.urlsplit(sys.argv[1])
@@ -187,7 +221,7 @@ print(ipaddress.ip_address(url.hostname), url.port or 80)
 }
 
 plist_env() {
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import plistlib, sys
 
 with open(sys.argv[1], "rb") as f:
@@ -258,7 +292,7 @@ started_after() {
     local started
     # In UTC: a local time is said twice when the clocks go back.
     started="$(TZ=UTC0 LC_ALL=C sys_ps -o lstart= -p "$1")" || return 2
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import calendar, os, sys, time
 
 started = calendar.timegm(time.strptime(" ".join(sys.argv[1].split()), "%a %b %d %H:%M:%S %Y"))
@@ -271,7 +305,7 @@ sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
 # definition it loaded, so a job restarted after an edit can still run the old values, one
 # removed from the plist included. No setting of ours, Ollama's or CUDA's may come from elsewhere.
 runs_with() {
-    process_environment "$1" | "$PY" -I -c '
+    process_environment "$1" | "$PY" -I -S -c '
 import plistlib, sys
 
 with open(sys.argv[1], "rb") as f:
@@ -288,7 +322,7 @@ sys.exit(0 if all(have.get(k) == str(v) for k, v in want.items()) else 1)
 # process_environment PID: its environment's entries, each ended by a NUL. Prints nothing if
 # they can't be read.
 process_environment() {
-    sys_procargs "$PY" "$1" | "$PY" -I -c '
+    sys_procargs "$PY" "$1" | "$PY" -I -S -c '
 import struct, sys
 
 record = sys.stdin.buffer.read()
@@ -401,7 +435,7 @@ check_single() {
 
 # Whether a plist's program or arguments name ollama; prints its label if they do.
 ollama_label() {
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import plistlib, sys
 
 with open(sys.argv[1], "rb") as f:
@@ -558,7 +592,7 @@ check_environment() {
     target="$(ollama_target)" || return 1
     port="${target#* }"
     value="$(plist_env "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" OLLAMA_HOST)" || return 1
-    if ! "$PY" -I -c '
+    if ! "$PY" -I -S -c '
 import ipaddress, sys, urllib.parse
 
 url = urllib.parse.urlsplit("http://" + sys.argv[1])
@@ -680,7 +714,7 @@ check_firewall() {
 
     # The running sidecar's allowed peers, from what it started with.
     peers=0
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import ipaddress, sys, tomllib
 
 with open(sys.argv[1], "rb") as f:
@@ -702,7 +736,7 @@ sys.exit(0 if listed and {address(x) for x in listed} == want else 3)
     environment="$(plist_env "$NODE_PLIST" SERIATIM_NODE_ALLOWED_PEERS)" || return 1
     if [ -n "$environment" ]; then problem "the node plist overrides allowed_peers"; fi
     pid="$(sidecar_pid)" || return 1
-    environment="$(process_environment "$pid" | "$PY" -I -c '
+    environment="$(process_environment "$pid" | "$PY" -I -S -c '
 import os, sys
 
 have = dict(x.split(b"=", 1) for x in sys.stdin.buffer.read().split(b"\0") if b"=" in x)
@@ -797,7 +831,7 @@ check_exposure() {
     printf 'GET /seriatim/status HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' \
         "$SERIATIM_SIDECAR_PORT" "$key" >&4
     answer=0
-    "$PY" -I -c '
+    "$PY" -I -S -c '
 import json, signal, sys
 
 signal.alarm(30)
@@ -835,7 +869,8 @@ item() {
 
 main() {
     FAILED=0
-    PY="$(find_python)" || PY=false
+    NODE_PYTHON="$(find_python)" || NODE_PYTHON=""
+    PY="$(base_python "$NODE_PYTHON" 2>/dev/null)" || PY=false
     SETTINGS="$(show_config 2>/dev/null)" || SETTINGS=""
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || PROCESSES=""
     item bind check_bind "Ollama's port listens on loopback only"

@@ -400,8 +400,16 @@ Anything a command can't answer is a `FAIL`.
   own start-up files. So before it runs any Python, everything under
   `/usr/local/seriatim/venv` and `/usr/local/seriatim/python` must be owned by root, with no
   write bit for group or other and no ACL that lets anyone else write, and every link there must
-  lead to a path under one of the two. The node plist, whose environment that Python gets, and
-  its directory must be root's alone too.
+  lead to a path under one of the two. The node plist, which names that Python and its
+  environment, and every directory above it must be root's alone too, none of them a link.
+- **Decided:** root never runs the venv's Python. It runs the pinned Python under
+  `/usr/local/seriatim/python` that the venv's launcher links to, with `-I -S`, so no venv,
+  site or `.pth` file is read. That Python must have its library beside it
+  (`lib/python3.N/os.py` and `lib-dynload`), and no `._pth`, `pyvenv.cfg` or `pybuilddir.txt`
+  in its directory or one level down, so CPython can't take its library from elsewhere.
+  `show-config` needs the venv's packages, so it runs as `_seriatim-node`. A launcher that is
+  a copy rather than a link is refused. The libraries the pinned binary itself links to rest
+  on its pinned checksum.
 - `policy_holds PYTHON OLLAMA_PORT GATEWAY...` prints why it fails, with no address.
   **Decided:** it compares the anchor's rules with what `pfctl -n -v -f -` prints for the
   expected ones, so the comparison doesn't depend on how `pfctl` writes a rule. The main

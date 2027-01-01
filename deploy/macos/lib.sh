@@ -30,7 +30,7 @@ seriatim_log() {
 # key, so no error repeats its content.
 seriatim_deploy_config() {
     local status=0
-    "$1" -I -c '
+    "$1" -I -S -c '
 import json, sys
 
 try:
@@ -80,10 +80,17 @@ sys_unsafe_entries() {
 sys_links() { /usr/bin/find "$1" -type l -print; }
 # Where a link ends up.
 sys_resolve() { /usr/bin/readlink -f "$1"; }
+# The files beside a Python, or one level down, that change where it loads its library from.
+sys_startup_overrides() {
+    /usr/bin/find "$1" -maxdepth 2 \
+        \( -name '*._pth' -o -name pyvenv.cfg -o -name pybuilddir.txt \) -print
+}
+# sys_as_account ACCOUNT COMMAND...: run a command as a service account, not as root.
+sys_as_account() { /usr/bin/sudo -n -u "$1" "${@:2}"; }
 
 # sys_accounts PYTHON: "<user id> <tab> <home>" for every account in the account database.
 sys_accounts() {
-    "$1" -I -c '
+    "$1" -I -S -c '
 import pwd
 
 for a in pwd.getpwall():
@@ -94,7 +101,7 @@ for a in pwd.getpwall():
 # sys_procargs PYTHON PID: the kernel's record of a process's arguments and environment
 # (sysctl KERN_PROCARGS2), raw. Unlike ps, it keeps where each entry ends.
 sys_procargs() {
-    "$1" -I -c '
+    "$1" -I -S -c '
 import ctypes, sys
 
 libc = ctypes.CDLL(None)
@@ -127,7 +134,7 @@ SERIATIM_SIDECAR_PORT=11434
 # seriatim_pf_rules PYTHON OLLAMA_PORT GATEWAY...: print the anchor's rules (TD-slice-6 §4).
 # A gateway that is not one IP address fails, without printing it.
 seriatim_pf_rules() {
-    "$1" -I -c '
+    "$1" -I -S -c '
 import ipaddress, sys
 
 port, gateways = int(sys.argv[1]), sys.argv[2:]
@@ -185,7 +192,7 @@ policy_holds() {
         echo "pf could not be read"
         return 1
     }
-    printf '%s\n' "$dump" | "$1" -I -c '
+    printf '%s\n' "$dump" | "$1" -I -S -c '
 import posixpath, re, socket, sys
 
 ANCHOR, SIDECAR, OLLAMA = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
