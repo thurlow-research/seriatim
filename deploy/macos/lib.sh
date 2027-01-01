@@ -57,3 +57,272 @@ if len(sys.argv) > 2:
     fi
     return "$status"
 }
+
+# The system calls. bats replaces these; nothing else runs the programs.
+sys_launchctl() { /bin/launchctl "$@"; }
+sys_lsof() { /usr/sbin/lsof "$@"; }
+sys_pfctl() { /sbin/pfctl "$@"; }
+sys_ps() { /bin/ps "$@"; }
+sys_plist_buddy() { /usr/libexec/PlistBuddy "$@"; }
+# The user id that owns a directory.
+sys_owner() { /usr/bin/stat -f %u "$1"; }
+# A connection to a loopback port: fd 3 reads it and fd 4 writes it.
+sys_connect() {
+    exec 3<>"/dev/tcp/127.0.0.1/$1" || return 1
+    exec 4>&3
+}
+
+SERIATIM_PF_ANCHOR="com.apple/000.seriatim"
+SERIATIM_SIDECAR_PORT=11434
+
+# seriatim_pf_rules PYTHON OLLAMA_PORT GATEWAY...: print the anchor's rules (TD-slice-6 §4).
+# A gateway that is not one IP address fails, without printing it.
+seriatim_pf_rules() {
+    "$1" -I -c '
+import ipaddress, sys
+
+port, gateways = int(sys.argv[1]), sys.argv[2:]
+try:
+    addresses = sorted({str(ipaddress.ip_address(g)) for g in gateways})
+except ValueError:
+    sys.exit(1)
+if not addresses or any("%" in a for a in addresses) or not 0 < port < 65536:
+    sys.exit(1)
+print("pass in quick on lo0 proto tcp to any port 11434")
+for a in addresses:
+    print("pass in quick proto tcp from %s to any port 11434" % a)
+print("block return in quick proto tcp to any port 11434")
+print("block return in quick on ! lo0 proto tcp to any port %d" % port)
+' "${@:2}"
+}
+
+# Everything policy_holds reads from pf, each part after a "@@ <kind> <anchor>" line.
+seriatim_pf_dump() {
+    local expected="$1" anchors anchor
+    echo "@@ info -"
+    sys_pfctl -s info || return 1
+    echo "@@ interfaces -"
+    sys_pfctl -s Interfaces -vv || return 1
+    echo "@@ expected -"
+    printf '%s\n' "$expected" | sys_pfctl -a "$SERIATIM_PF_ANCHOR" -n -v -f - || return 1
+    echo "@@ rules -"
+    sys_pfctl -s rules || return 1
+    echo "@@ nat -"
+    sys_pfctl -s nat || return 1
+    anchors="$(sys_pfctl -v -s Anchors)" || return 1
+    while IFS= read -r anchor; do
+        anchor="${anchor#"${anchor%%[![:space:]]*}"}"
+        [ -n "$anchor" ] || continue
+        echo "@@ rules $anchor"
+        sys_pfctl -a "$anchor" -s rules || return 1
+        echo "@@ nat $anchor"
+        sys_pfctl -a "$anchor" -s nat || return 1
+    done <<<"$anchors"
+    echo "@@ end -"
+}
+
+# policy_holds PYTHON OLLAMA_PORT GATEWAY...: whether the effective pf policy is the one
+# TD-slice-6 §4.1 asks for. Returns 0 if it holds. Else it prints why, with no address, and
+# returns 1; a command that fails, or a line it can't parse, means it doesn't hold.
+policy_holds() {
+    local expected dump
+    expected="$(seriatim_pf_rules "$@" 2>/dev/null)" || {
+        echo "the gateway addresses or the port are not usable"
+        return 1
+    }
+    dump="$(seriatim_pf_dump "$expected" 2>/dev/null)" || {
+        echo "pf could not be read"
+        return 1
+    }
+    printf '%s\n' "$dump" | "$1" -I -c '
+import re, socket, sys
+
+ANCHOR, SIDECAR, OLLAMA = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+PORTS = {SIDECAR, OLLAMA}
+
+
+class Broken(Exception):
+    pass
+
+
+parts = {}
+current = None
+for line in sys.stdin.read().splitlines():
+    if line.startswith("@@ "):
+        _, kind, name = line.split(" ", 2)
+        current = parts.setdefault((kind, "" if name == "-" else name), [])
+    elif line.strip() and current is not None:
+        current.append(line.strip())
+
+
+def number(text):
+    if text.isdigit():
+        return int(text)
+    try:
+        return socket.getservbyname(text, "tcp")
+    except OSError:
+        raise Broken("a pf rule could not be parsed")
+
+
+def port_clause(tokens):
+    """The ports a "port ..." clause admits, as a test."""
+    if not tokens:
+        raise Broken("a pf rule could not be parsed")
+    first = tokens[0]
+    if first in ("=", "!=", "<", "<=", ">", ">="):
+        n = number(tokens[1])
+        return {
+            "=": lambda p: p == n,
+            "!=": lambda p: p != n,
+            "<": lambda p: p < n,
+            "<=": lambda p: p <= n,
+            ">": lambda p: p > n,
+            ">=": lambda p: p >= n,
+        }[first]
+    if len(tokens) > 2 and tokens[1] in ("><", "<>"):
+        low, high = number(first), number(tokens[2])
+        if tokens[1] == "><":
+            return lambda p: low < p < high
+        return lambda p: p < low or p > high
+    if ":" in first:
+        low, high = (number(x) for x in first.split(":", 1))
+        return lambda p: low <= p <= high
+    n = number(first)
+    return lambda p: p == n
+
+
+def could_match(tokens, ports):
+    """Whether a pass or block line could match inbound TCP to one of the ports."""
+    if "out" in tokens[1:4]:
+        return False
+    if "proto" in tokens:
+        proto = tokens[tokens.index("proto") + 1]
+        if proto not in ("tcp", "6"):
+            if proto == "{":
+                raise Broken("a pf rule could not be parsed")
+            return False
+    if "all" in tokens:
+        return True
+    if "to" not in tokens:
+        raise Broken("a pf rule could not be parsed")
+    rest = tokens[tokens.index("to") + 1 :]
+    if "port" not in rest:
+        return True
+    test = port_clause(rest[rest.index("port") + 1 :])
+    return any(test(p) for p in ports)
+
+
+def anchor_of(line):
+    found = re.match(r"(anchor|rdr-anchor|nat-anchor)\s+\"([^\"]*)\"(.*)$", line)
+    if not found or "{" in found.group(3):
+        raise Broken("a pf rule could not be parsed")
+    return found.group(2), found.group(3).split()
+
+
+def children(path):
+    prefix = path + "/" if path else ""
+    return sorted(
+        name
+        for kind, name in parts
+        if kind == "rules" and name.startswith(prefix) and "/" not in name[len(prefix) :] and name
+    )
+
+
+def check_line(line, parent, in_quick, depth):
+    tokens = line.split()
+    if tokens[0] in ("scrub", "scrub-anchor", "dummynet-anchor"):
+        return
+    if tokens[0] == "anchor":
+        name, rest = anchor_of(line)
+        walk_anchor(parent, name, in_quick or "quick" in rest, depth + 1)
+        return
+    if tokens[0] not in ("pass", "block"):
+        raise Broken("a pf rule could not be parsed")
+    quick = in_quick or "quick" in tokens
+    if not quick:
+        return
+    if tokens[0] == "pass" and could_match(tokens, PORTS):
+        raise Broken("an earlier quick rule passes one of the ports")
+    if tokens[0] == "block" and could_match(tokens, {SIDECAR}):
+        raise Broken("an earlier quick rule blocks the sidecar port")
+
+
+def walk_anchor(parent, name, quick, depth):
+    if depth > 16:
+        raise Broken("pf anchors nest too deeply")
+    path = (parent + "/" + name) if parent and not name.startswith("/") else name.lstrip("/")
+    if path == "*" or path.endswith("/*"):
+        paths = children(path[:-1].rstrip("/"))
+    else:
+        paths = [path]
+    for child in paths:
+        if child == ANCHOR:
+            continue
+        for line in parts.get(("rules", child), []):
+            check_line(line, child, quick, depth)
+
+
+def check():
+    if ("end", "") not in parts:
+        raise Broken("pf could not be read")
+    if not any(line.startswith("Status: Enabled") for line in parts.get(("info", ""), [])):
+        raise Broken("pf is not enabled")
+    for line in parts.get(("interfaces", ""), []):
+        if "(skip)" in line and line.split()[0] != "lo0":
+            raise Broken("pf skips an interface other than lo0")
+
+    main = parts.get(("rules", ""), [])
+    ours = "anchor \"com.apple/*\" all"
+    if ours not in main:
+        raise Broken("the main ruleset does not include com.apple/* unqualified")
+    for line in main[: main.index(ours)]:
+        check_line(line, "", False, 0)
+    for child in children("com.apple"):
+        if child >= ANCHOR:
+            break
+        for line in parts[("rules", child)]:
+            check_line(line, child, False, 1)
+
+    for (kind, _), lines in parts.items():
+        if kind != "nat":
+            continue
+        for line in lines:
+            tokens = line.split()
+            if tokens[0] in ("nat", "binat", "no", "nat-anchor", "rdr-anchor", "binat-anchor"):
+                continue
+            if tokens[0] != "rdr":
+                raise Broken("a pf translation rule could not be parsed")
+            if tokens[1] != "pass":
+                continue
+            if "->" not in tokens:
+                raise Broken("a pf translation rule could not be parsed")
+            arrow = tokens.index("->")
+            target = tokens[arrow + 1 :]
+            redirected = "port" in target and any(
+                port_clause(target[target.index("port") + 1 :])(p) for p in PORTS
+            )
+            if redirected or could_match(tokens[:arrow], PORTS):
+                raise Broken("an rdr pass rule could reach one of the ports")
+
+    def filters(kind):
+        return [x for x in parts.get((kind, name), []) if x.split()[0] in ("pass", "block")]
+
+    name = ""
+    expected = filters("expected")
+    name = ANCHOR
+    if not expected or filters("rules") != expected or len(parts.get(("rules", ANCHOR), [])) != len(
+        expected
+    ):
+        raise Broken("our anchor does not hold exactly the expected rules")
+
+
+try:
+    check()
+except Broken as e:
+    print(e)
+    sys.exit(1)
+except Exception:
+    print("pf could not be parsed")
+    sys.exit(1)
+' "$SERIATIM_PF_ANCHOR" "$SERIATIM_SIDECAR_PORT" "$2"
+}

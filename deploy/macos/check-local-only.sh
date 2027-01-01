@@ -1,0 +1,564 @@
+#!/bin/bash
+# The local-only check of a macOS node (SPEC REQ-53; TD-slice-6 §7). It changes no setting.
+#
+# It prints one line per item, "PASS|FAIL|N/A <id> <text>", then a timestamped summary, and
+# exits 1 if any item failed. An item it can't read is a FAIL. No line holds an address, a
+# name, a path or a key, so the output can be pasted. Run it with sudo. /bin/bash 3.2.
+# shellcheck shell=bash
+
+# shellcheck source=deploy/macos/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+CONFIG="/usr/local/etc/seriatim/seriatim-deploy.json"
+NODE_TOML="/usr/local/etc/seriatim/node.toml"
+PF_TOKEN="/usr/local/etc/seriatim/pf.token"
+NODE_PLIST="/usr/local/seriatim/launchd/org.seriatim.node.plist"
+LAUNCH_DAEMONS="/Library/LaunchDaemons"
+LAUNCH_AGENTS="/Library/LaunchAgents"
+APPLICATIONS="/Applications"
+USERS_DIR="/Users"
+NODE_JOB="org.seriatim.node"
+OLLAMA_JOB="org.seriatim.ollama"
+GUARD_JOB="org.seriatim.guard"
+
+problem() { PROBLEMS="${PROBLEMS:+$PROBLEMS; }$1"; }
+
+# The node plist's program arguments name the venv's Python just before "-m seriatim_node".
+# That Python reads every other file.
+find_python() {
+    local i=0 arg previous="" before=""
+    while arg="$(sys_plist_buddy -c "Print :ProgramArguments:$i" "$NODE_PLIST" 2>/dev/null)"; do
+        if [ "$previous" = "-m" ] && [ "$arg" = "seriatim_node" ]; then
+            [ -x "$before" ] || return 1
+            printf '%s\n' "$before"
+            return 0
+        fi
+        before="$previous"
+        previous="$arg"
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# The sidecar's settings as it resolves them itself, with the node plist's environment.
+show_config() {
+    "$PY" -I -c '
+import plistlib, subprocess, sys
+
+with open(sys.argv[1], "rb") as f:
+    environment = plistlib.load(f).get("EnvironmentVariables", {})
+run = subprocess.run(
+    [sys.argv[2], "-I", "-m", "seriatim_node", "show-config"],
+    env=environment,
+    capture_output=True,
+    timeout=60,
+)
+if run.returncode != 0:
+    sys.exit(1)
+sys.stdout.buffer.write(run.stdout)
+' "$NODE_PLIST" "$PY"
+}
+
+# setting KEY: one of the sidecar's settings; empty when unset. Fails if none were read.
+setting() {
+    [ -n "$SETTINGS" ] || return 1
+    printf '%s' "$SETTINGS" | "$PY" -I -c '
+import json, sys
+
+value = json.load(sys.stdin).get(sys.argv[1])
+if value is not None:
+    print(json.dumps(value) if not isinstance(value, str) else value)
+' "$1"
+}
+
+# The host and the port of the sidecar's ollama_url, the host as a canonical address.
+ollama_target() {
+    local url
+    url="$(setting ollama_url)" || return 1
+    "$PY" -I -c '
+import ipaddress, sys, urllib.parse
+
+url = urllib.parse.urlsplit(sys.argv[1])
+print(ipaddress.ip_address(url.hostname), url.port or 80)
+' "$url"
+}
+
+plist_env() {
+    "$PY" -I -c '
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as f:
+    value = plistlib.load(f).get("EnvironmentVariables", {}).get(sys.argv[2])
+if value is not None:
+    print(value)
+' "$1" "$2"
+}
+
+job_loaded() { sys_launchctl print "system/$1" >/dev/null 2>&1; }
+
+job_pid() {
+    local text pid
+    text="$(sys_launchctl print "system/$1" 2>/dev/null)" || return 1
+    pid="$(printf '%s\n' "$text" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')"
+    [ -n "$pid" ] || return 1
+    printf '%s\n' "$pid"
+}
+
+# The process and its descendants, one id per line.
+tree() {
+    printf '%s\n' "$PROCESSES" | awk -v root="$1" '
+        { parent[$1] = $2 }
+        END {
+            for (pid in parent) {
+                p = pid
+                for (n = 0; n < 64 && p != ""; n++) {
+                    if (p == root) { print pid; break }
+                    p = parent[p]
+                }
+            }
+        }'
+}
+
+in_list() { printf '%s\n' "$2" | grep -qx -- "$1"; }
+
+# "<pid> <address>" for each listener on a port; nothing when there is none.
+listeners() {
+    sys_lsof -nP "-iTCP:$1" -sTCP:LISTEN -Fpn 2>/dev/null | awk '
+        /^p/ { pid = substr($0, 2) }
+        /^n/ { a = substr($0, 2); sub(/:[0-9]+$/, "", a); gsub(/[][]/, "", a); print pid, a }'
+}
+
+is_loopback() {
+    case "$1" in
+        127.* | ::1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The pids of serving sidecars. logpipe.py carries its child's command line and is not one.
+sidecars() {
+    printf '%s\n' "$PROCESSES" | awk '
+        /logpipe\.py/ { next }
+        /( -m seriatim_node|\/seriatim-node)[ \t]*$/ { print $1 }'
+}
+
+# Whether a process started strictly after a file last changed, by its modification time and
+# its change time, so a file moved or copied into place with an old time still counts.
+started_after() {
+    local started
+    started="$(LC_ALL=C sys_ps -o lstart= -p "$1")" || return 2
+    "$PY" -I -c '
+import os, sys, time
+
+started = time.mktime(time.strptime(" ".join(sys.argv[1].split()), "%a %b %d %H:%M:%S %Y"))
+info = os.stat(sys.argv[2])
+sys.exit(0 if started > max(info.st_mtime, info.st_ctime) else 1)
+' "$started" "$2"
+}
+
+# loaded PID WHAT FILE...: a problem if the process started before one of the files changed.
+loaded() {
+    local pid="$1" what="$2" file status
+    shift 2
+    for file in "$@"; do
+        status=0
+        started_after "$pid" "$file" || status=$?
+        case "$status" in
+            0) ;;
+            1)
+                problem "the $what started before a settings file last changed"
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+check_bind() {
+    local target host port found pid address tree_pids job served=0 foreign=0 open=0
+    target="$(ollama_target)" || return 1
+    host="${target% *}"
+    port="${target#* }"
+    found="$(listeners "$port")"
+    if [ -z "$found" ]; then
+        problem "nothing listens on Ollama's port"
+        return 0
+    fi
+    job="$(job_pid "$OLLAMA_JOB")" || {
+        problem "the Ollama job is not running"
+        return 0
+    }
+    tree_pids="$(tree "$job")"
+    while read -r pid address; do
+        is_loopback "$address" || open=1
+        if [ "$address" = "$host" ]; then
+            served=1
+            in_list "$pid" "$tree_pids" || foreign=1
+        fi
+    done <<<"$found"
+    if [ "$open" = 1 ]; then
+        problem "Ollama's port listens on <other>, not only on loopback"
+    fi
+    if [ "$served" = 0 ]; then
+        problem "Ollama does not listen on the address the sidecar connects to"
+    fi
+    if [ "$foreign" = 1 ]; then
+        problem "a listener on the sidecar's Ollama address does not belong to the Ollama job"
+    fi
+}
+
+check_owner() {
+    local job found pid address tree_pids foreign=0 outside=0
+    job="$(job_pid "$NODE_JOB")" || {
+        problem "the sidecar job is not running"
+        return 0
+    }
+    found="$(listeners "$SERIATIM_SIDECAR_PORT")"
+    if [ -z "$found" ]; then
+        problem "nothing listens on $SERIATIM_SIDECAR_PORT"
+        return 0
+    fi
+    tree_pids="$(tree "$job")"
+    while read -r pid address; do
+        in_list "$pid" "$tree_pids" || foreign=1
+        is_loopback "$address" || outside=1
+    done <<<"$found"
+    if [ "$foreign" = 1 ]; then
+        problem "a listener on $SERIATIM_SIDECAR_PORT does not belong to the sidecar job"
+    fi
+    if [ "$outside" = 0 ]; then
+        problem "$SERIATIM_SIDECAR_PORT listens on loopback only, so no gateway reaches it"
+    fi
+}
+
+check_single() {
+    local count
+    [ -n "$PROCESSES" ] || return 1
+    count="$(sidecars | grep -c .)"
+    if [ "$count" = 0 ]; then
+        problem "no sidecar runs"
+    elif [ "$count" != 1 ]; then
+        problem "more than one sidecar runs"
+    fi
+}
+
+# Whether a plist's program or arguments name ollama; prints its label if they do.
+ollama_label() {
+    "$PY" -I -c '
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as f:
+    job = plistlib.load(f)
+words = [job.get("Program", "")] + list(job.get("ProgramArguments", []))
+if any("ollama" in str(w).lower() for w in words):
+    print(job["Label"])
+' "$1"
+}
+
+# disabled DOMAIN LABEL: launchd reports the job disabled there. A refusal is not disabled.
+disabled() {
+    local text
+    text="$(sys_launchctl print-disabled "$1" 2>/dev/null)" || return 1
+    printf '%s\n' "$text" | awk -v label="\"$2\"" '
+        $1 == label && ($3 == "true" || $3 == "disabled") { found = 1 }
+        END { exit !found }'
+}
+
+check_autostart() {
+    local app plist label home uid job tree_pids="" pid ppid command apps=0 jobs=0 running=0
+    [ -n "$PROCESSES" ] || return 1
+    for app in "$APPLICATIONS"/Ollama.app "$USERS_DIR"/*/Applications/Ollama.app; do
+        if [ -e "$app" ]; then apps=$((apps + 1)); fi
+    done
+    if [ "$apps" != 0 ]; then problem "an Ollama app is installed"; fi
+
+    if job="$(job_pid "$OLLAMA_JOB")"; then tree_pids="$(tree "$job")"; fi
+    while read -r pid ppid command; do
+        case "$command" in
+            *Ollama.app/Contents/MacOS/Ollama*) running=1 ;;
+        esac
+        case "${command%% *}" in
+            ollama | */ollama) in_list "$pid" "$tree_pids" || running=1 ;;
+        esac
+    done <<<"$PROCESSES"
+    if [ "$running" = 1 ]; then problem "an Ollama that is not our job's runs"; fi
+
+    for plist in "$LAUNCH_DAEMONS"/*.plist "$LAUNCH_AGENTS"/*.plist \
+        "$USERS_DIR"/*/Library/LaunchAgents/*.plist; do
+        [ -e "$plist" ] || continue
+        [ "$plist" = "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" ] && continue
+        label="$(ollama_label "$plist")" || return 1
+        [ -n "$label" ] || continue
+        case "$plist" in
+            "$LAUNCH_DAEMONS"/*)
+                disabled system "$label" || jobs=$((jobs + 1))
+                ;;
+            "$LAUNCH_AGENTS"/*) jobs=$((jobs + 1)) ;;
+            *)
+                home="${plist%/Library/LaunchAgents/*}"
+                uid="$(sys_owner "$home")" || return 1
+                if ! disabled "gui/$uid" "$label" || ! disabled "user/$uid" "$label"; then
+                    jobs=$((jobs + 1))
+                fi
+                ;;
+        esac
+    done
+    if [ "$jobs" != 0 ]; then problem "$jobs other job(s) would start Ollama"; fi
+}
+
+check_environment() {
+    local target port value job
+    target="$(ollama_target)" || return 1
+    port="${target#* }"
+    value="$(plist_env "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" OLLAMA_HOST)" || return 1
+    if ! "$PY" -I -c '
+import ipaddress, sys, urllib.parse
+
+url = urllib.parse.urlsplit("http://" + sys.argv[1])
+sys.exit(0 if ipaddress.ip_address(url.hostname).is_loopback and url.port == int(sys.argv[2]) else 1)
+' "$value" "$port" 2>/dev/null; then
+        problem "OLLAMA_HOST is not loopback at the sidecar's Ollama port"
+    fi
+    value="$(plist_env "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" OLLAMA_NUM_PARALLEL)" || return 1
+    if [ "$value" != 1 ]; then problem "OLLAMA_NUM_PARALLEL is not 1"; fi
+    job="$(job_pid "$OLLAMA_JOB")" || {
+        problem "the Ollama job is not running"
+        return 0
+    }
+    loaded "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist"
+}
+
+# One form for a setting from either side.
+normal() {
+    case "$1:$2" in
+        OLLAMA_FLASH_ATTENTION:1) echo true ;;
+        OLLAMA_FLASH_ATTENTION:0) echo false ;;
+        *) printf '%s\n' "$2" ;;
+    esac
+}
+
+# The one serving sidecar, which the sidecar job must have started.
+sidecar_pid() {
+    local job pid
+    job="$(job_pid "$NODE_JOB")" || return 1
+    pid="$(sidecars)"
+    [ "$(printf '%s\n' "$pid" | grep -c .)" = 1 ] || return 1
+    in_list "$pid" "$(tree "$job")" || return 1
+    printf '%s\n' "$pid"
+}
+
+check_copies() {
+    local pid job pair name key ours theirs
+    pid="$(sidecar_pid)" || return 1
+    job="$(job_pid "$OLLAMA_JOB")" || return 1
+    loaded "$pid" "sidecar" "$NODE_TOML" "$NODE_PLIST" || return 1
+    loaded "$job" "Ollama job" "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" || return 1
+    for pair in OLLAMA_CONTEXT_LENGTH:ollama_context_length \
+        OLLAMA_KV_CACHE_TYPE:ollama_kv_cache_type \
+        OLLAMA_FLASH_ATTENTION:ollama_flash_attention \
+        CUDA_VISIBLE_DEVICES:cuda_visible_devices \
+        CUDA_DEVICE_ORDER:cuda_device_order; do
+        name="${pair%:*}"
+        key="${pair#*:}"
+        theirs="$(plist_env "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" "$name")" || return 1
+        ours="$(setting "$key")" || return 1
+        if [ "$(normal "$name" "$theirs")" != "$(normal "$name" "$ours")" ]; then
+            problem "$name differs between Ollama and the sidecar"
+        fi
+    done
+}
+
+check_order() { NOT_APPLICABLE="macOS has no GPU order to fix"; }
+
+check_service() {
+    local name
+    name="$(setting ollama_service)" || return 1
+    if [ "$name" != "$OLLAMA_JOB" ]; then
+        problem "SERIATIM_NODE_OLLAMA_SERVICE does not name $OLLAMA_JOB"
+    fi
+    if ! job_loaded "$OLLAMA_JOB"; then problem "the $OLLAMA_JOB job is not loaded"; fi
+}
+
+check_firewall() {
+    local gateways gateway target reason token references pid environment peers
+    local -a addresses=()
+    gateways="$(seriatim_deploy_config "$PY" "$CONFIG" gateway_addresses 2>/dev/null)" || return 1
+    while IFS= read -r gateway; do
+        if [ -n "$gateway" ]; then addresses[${#addresses[@]}]="$gateway"; fi
+    done <<<"$gateways"
+    if [ "${#addresses[@]}" = 0 ]; then
+        problem "the deploy config names no gateway"
+        return 0
+    fi
+    target="$(ollama_target)" || return 1
+    if ! reason="$(policy_holds "$PY" "${target#* }" "${addresses[@]}")"; then
+        problem "$reason"
+    fi
+
+    token="$(cat "$PF_TOKEN" 2>/dev/null)"
+    references="$(sys_pfctl -s References 2>/dev/null)" || return 1
+    if [ -z "$token" ] || ! printf '%s\n' "$references" | grep -qw -- "$token"; then
+        problem "our pf reference is not listed"
+    fi
+    if ! job_loaded "$GUARD_JOB"; then problem "the guard is not loaded"; fi
+
+    # The running sidecar's allowed peers, from what it started with.
+    peers=0
+    "$PY" -I -c '
+import ipaddress, sys, tomllib
+
+with open(sys.argv[1], "rb") as f:
+    listed = tomllib.load(f).get("allowed_peers")
+if isinstance(listed, str):
+    listed = [x.strip() for x in listed.split(",") if x.strip()]
+want = {ipaddress.ip_address(x) for x in sys.argv[2:]}
+sys.exit(0 if listed and {ipaddress.ip_address(x) for x in listed} == want else 3)
+' "$NODE_TOML" "${addresses[@]}" 2>/dev/null || peers=$?
+    case "$peers" in
+        0) ;;
+        3) problem "node.toml's allowed_peers is not the gateway addresses" ;;
+        *) return 1 ;;
+    esac
+    environment="$(plist_env "$NODE_PLIST" SERIATIM_NODE_ALLOWED_PEERS)" || return 1
+    if [ -n "$environment" ]; then problem "the node plist overrides allowed_peers"; fi
+    pid="$(sidecar_pid)" || return 1
+    environment=" $(sys_ps eww -o command= -p "$pid") " || return 1
+    case "$environment" in
+        *" SERIATIM_NODE_ALLOWED_PEERS="*) problem "the running sidecar overrides allowed_peers" ;;
+    esac
+    case "$environment" in
+        *" SERIATIM_NODE_CONFIG=$NODE_TOML "*) ;;
+        *) problem "the running sidecar does not read node.toml" ;;
+    esac
+    loaded "$pid" "sidecar" "$NODE_TOML" "$NODE_PLIST"
+}
+
+check_metrics() {
+    local directory found="" pid ppid command
+    directory="$(setting metrics_textfile_dir)" || return 1
+    if [ -z "$directory" ]; then
+        NOT_APPLICABLE="no metrics directory is set"
+        return 0
+    fi
+    [ -n "$PROCESSES" ] || return 1
+    while read -r pid ppid command; do
+        case "$command" in
+            node_exporter | node_exporter\ * | */node_exporter | */node_exporter\ *)
+                found=" $command "
+                ;;
+        esac
+    done <<<"$PROCESSES"
+    if [ -z "$found" ]; then
+        problem "the exporter is not running"
+        return 0
+    fi
+    case "$found" in
+        *" --no-collector.textfile "*)
+            problem "the exporter's textfile collector is off"
+            ;;
+    esac
+    case "$found" in
+        *" --collector.textfile.directory=$directory "*) ;;
+        *" --collector.textfile.directory $directory "*) ;;
+        *" --collector.textfile.directory=$directory/ "*) ;;
+        *) problem "the exporter does not read the metrics directory" ;;
+    esac
+}
+
+# The key goes only down a connection whose far end is in the sidecar job's process tree.
+check_exposure() {
+    local key job client="" peers="" tree_pids pid attempt answer
+    key="$(seriatim_deploy_config "$PY" "$CONFIG" admin_key 2>/dev/null)" || return 1
+    case "$key" in
+        "" | *[![:graph:]]*) return 1 ;;
+    esac
+    PROBLEMS=""
+    check_owner || return 1
+    if [ -n "$PROBLEMS" ]; then
+        PROBLEMS="$SERIATIM_SIDECAR_PORT is not confirmed as the sidecar's, so it was not asked"
+        return 0
+    fi
+    job="$(job_pid "$NODE_JOB")" || return 1
+    sys_connect "$SERIATIM_SIDECAR_PORT" 2>/dev/null || return 1
+    for attempt in 1 2 3 4 5; do
+        client="$(sys_lsof -nP -a -p "$$" "-iTCP:$SERIATIM_SIDECAR_PORT" -Fn 2>/dev/null |
+            sed -n "s/^n127\.0\.0\.1:\([0-9]*\)->127\.0\.0\.1:$SERIATIM_SIDECAR_PORT\$/\1/p")"
+        peers="$(sys_lsof -nP "-iTCP:$SERIATIM_SIDECAR_PORT" -sTCP:ESTABLISHED -Fpn 2>/dev/null |
+            awk -v name="n127.0.0.1:$SERIATIM_SIDECAR_PORT->127.0.0.1:$client" '
+                /^p/ { pid = substr($0, 2) }
+                $0 == name { print pid }')"
+        [ -n "$client" ] && [ -n "$peers" ] && break
+        [ "$attempt" = 5 ] || sleep 1
+    done
+    # Read the process table again: the connection can be a process started since.
+    PROCESSES="$(sys_ps -axww -o pid=,ppid=,command=)"
+    tree_pids="$(tree "$job")"
+    for pid in ${peers:-none}; do
+        if [ -z "$client" ] || ! in_list "$pid" "$tree_pids"; then
+            exec 3<&- 4>&-
+            problem "the connection to $SERIATIM_SIDECAR_PORT is not the sidecar's"
+            return 0
+        fi
+    done
+    printf 'GET /seriatim/status HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' \
+        "$SERIATIM_SIDECAR_PORT" "$key" >&4
+    answer=0
+    "$PY" -I -c '
+import json, signal, sys
+
+signal.alarm(30)
+head, _, body = sys.stdin.buffer.read().partition(b"\r\n\r\n")
+if head.split(b" ")[1:2] != [b"200"]:
+    sys.exit(1)
+sys.exit(0 if json.loads(body)["ollama"]["exposure"] == "local_only" else 3)
+' <&3 2>/dev/null || answer=$?
+    exec 3<&- 4>&-
+    case "$answer" in
+        0) ;;
+        3) problem "the sidecar does not report local_only" ;;
+        *) problem "the sidecar did not answer the status request" ;;
+    esac
+}
+
+# item ID FUNCTION TEXT: run one check and print its line.
+item() {
+    local id="$1" check="$2" good="$3"
+    PROBLEMS=""
+    NOT_APPLICABLE=""
+    # Not in a subshell: check_exposure looks its own connection up by this shell's id.
+    if ! "$check" 2>/dev/null; then
+        problem "could not be read"
+    fi
+    if [ -n "$PROBLEMS" ]; then
+        FAILED=$((FAILED + 1))
+        printf 'FAIL %s %s\n' "$id" "$PROBLEMS"
+    elif [ -n "$NOT_APPLICABLE" ]; then
+        printf 'N/A %s %s\n' "$id" "$NOT_APPLICABLE"
+    else
+        printf 'PASS %s %s\n' "$id" "$good"
+    fi
+}
+
+main() {
+    FAILED=0
+    PY="$(find_python)" || PY=false
+    SETTINGS="$(show_config 2>/dev/null)" || SETTINGS=""
+    PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || PROCESSES=""
+    item bind check_bind "Ollama's port listens on loopback only"
+    item owner check_owner "the sidecar job owns $SERIATIM_SIDECAR_PORT"
+    item single check_single "exactly one sidecar runs"
+    item autostart check_autostart "nothing else starts Ollama"
+    item environment check_environment "the Ollama job's settings are in force"
+    item copies check_copies "the sidecar's copies match Ollama's settings"
+    item order check_order ""
+    item service check_service "the sidecar names the Ollama job"
+    item firewall check_firewall "only the gateway reaches $SERIATIM_SIDECAR_PORT"
+    item metrics check_metrics "the exporter reads the metrics directory"
+    item exposure check_exposure "the sidecar reports local_only"
+    seriatim_log INFO "local-only check: $FAILED item(s) failed"
+    [ "$FAILED" = 0 ]
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main
+fi

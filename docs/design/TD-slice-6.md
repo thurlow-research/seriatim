@@ -386,6 +386,26 @@ moved or copied into place with an old time still counts as a change.
 
 Anything a command can't answer is a `FAIL`.
 
+**Details fixed by the code (S6-2).**
+
+- The check reads `gateway_addresses` and `admin_key` from
+  `/usr/local/etc/seriatim/seriatim-deploy.json`.
+- **Decided:** its Python is the venv's, named by the node plist's program arguments just before
+  `-m seriatim_node`, read with `/usr/libexec/PlistBuddy`. So it never picks between installed
+  versions.
+- `policy_holds PYTHON OLLAMA_PORT GATEWAY...` prints why it fails, with no address.
+  **Decided:** it compares the anchor's rules with what `pfctl -n -v -f -` prints for the
+  expected ones, so the comparison doesn't depend on how `pfctl` writes a rule. The main
+  ruleset and anchor lines it skips as not filtering are `scrub`, `scrub-anchor` and
+  `dummynet-anchor`; any other line but `pass`, `block` or `anchor` can't be parsed.
+- A serving sidecar is a process whose command ends in `-m seriatim_node` or `seriatim-node`;
+  `logpipe.py`, which carries its child's command line, is not one.
+- The job started after a file changed when its `ps` start time, to the second, is later than
+  both the file's modification and change times.
+- **Decided:** `exposure` opens its own connection, finds with `lsof` that the process at the
+  far end is in the sidecar job's tree, and only then writes the admin key to it, as on Windows.
+  The key is on no command line.
+
 ## 8. Model update and weekly maintenance
 
 As TD-slice-5 §7. `maintenance.sh` also verifies that the guard and node jobs are loaded, which
