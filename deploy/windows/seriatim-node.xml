@@ -9,8 +9,9 @@
   <env name="SERIATIM_PROGRAM" value="{{PROGRAM}}"/>
   <env name="SERIATIM_NODE_CONFIG" value="{{DATA}}\node.toml"/>
   <depend>seriatim-ollama</depend>
-  <!-- Manual until the install's final check passes (§4 step 12). -->
-  <startmode>Manual</startmode>
+  <!-- Disabled from registration, so nothing can start it before the firewall item has passed
+       (TD-slice-5 §3). The installer then sets the start mode (§4 steps 11 and 12). -->
+  <startmode>Disabled</startmode>
   <stoptimeout>60 sec</stoptimeout>
   <onfailure action="restart" delay="10 sec"/>
   <logpath>{{DATA}}\logs\seriatim-node</logpath>

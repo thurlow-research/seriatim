@@ -181,7 +181,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # macOS runs the deploy scripts' bats tests after pytest: about 15 and 5 minutes.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

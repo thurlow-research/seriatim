@@ -475,6 +475,289 @@ function Get-SeriatimServiceXml {
     return $xml.OuterXml
 }
 
+function Get-SeriatimAcl {
+    # Who owns a path, whether it is a reparse point, and its access rules, by SID.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    [pscustomobject]@{
+        ReparsePoint = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        Owner        = $acl.GetOwner($sid).Value
+        Rules        = @($acl.GetAccessRules($true, $true, $sid) | ForEach-Object {
+                [pscustomobject]@{
+                    Sid         = $_.IdentityReference.Value
+                    Mask        = [int]$_.FileSystemRights
+                    Allow       = $_.AccessControlType -eq 'Allow'
+                    InheritOnly = [bool]($_.PropagationFlags -band
+                        [System.Security.AccessControl.PropagationFlags]::InheritOnly)
+                }
+            })
+    }
+}
+
+function Get-SeriatimChild {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop | ForEach-Object { $_.FullName }
+    }
+}
+
+function ConvertTo-SeriatimIdentity {
+    # An account name, or a SID as text.
+    param([Parameter(Mandatory = $true)][string]$Account)
+    if ($Account -match '^S-1-') {
+        return New-Object System.Security.Principal.SecurityIdentifier $Account
+    }
+    return New-Object System.Security.Principal.NTAccount $Account
+}
+
+function New-SeriatimAccessRule {
+    param([string]$Account, [string]$Rights, [bool]$Container)
+    $inherit = if ($Container) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    New-Object System.Security.AccessControl.FileSystemAccessRule(
+        (ConvertTo-SeriatimIdentity $Account), $Rights, $inherit, 'None', 'Allow')
+}
+
+# Exactly these rules, with inheritance off and Administrators as owner.
+function New-SeriatimSecurity([hashtable]$Grant, [bool]$File) {
+    $security = if ($File) {
+        New-Object System.Security.AccessControl.FileSecurity
+    } else {
+        New-Object System.Security.AccessControl.DirectorySecurity
+    }
+    $security.SetAccessRuleProtection($true, $false)
+    $security.SetOwner((ConvertTo-SeriatimIdentity 'S-1-5-32-544'))
+    foreach ($account in $Grant.Keys) {
+        $security.AddAccessRule((New-SeriatimAccessRule $account $Grant[$account] (-not $File)))
+    }
+    return $security
+}
+
+function New-SeriatimProtectedFile {
+    # A new file that has these rules from the moment it exists, returned open for writing.
+    # Rules set afterwards would not close a handle that was opened before them.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Grant
+    )
+    New-Object System.IO.FileStream -ArgumentList @(
+        $Path, [IO.FileMode]::CreateNew, [System.Security.AccessControl.FileSystemRights]::Write,
+        [IO.FileShare]::None, 4096, [IO.FileOptions]::None, (New-SeriatimSecurity $Grant $true))
+}
+
+function Protect-SeriatimPath {
+    # Give a directory exactly these rules, with inheritance off and Administrators as
+    # owner. One that doesn't exist is created with them in one call. -Grant is a table
+    # of account to rights.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Grant
+    )
+    $security = New-SeriatimSecurity $Grant $false
+    # Setting the rules of a junction would change its target's.
+    if ((Test-Path -LiteralPath $Path) -and
+        ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$Path is a reparse point"
+    }
+    # A no-op on a directory that exists, so the ACL is also set afterwards.
+    $null = [IO.Directory]::CreateDirectory($Path, $security)
+    [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Add-SeriatimAce {
+    # One inherited allow rule on a directory, beside what it has.
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Account,
+        [Parameter(Mandatory = $true)][string]$Rights)
+    $security = [IO.Directory]::GetAccessControl($Path)
+    $security.AddAccessRule((New-SeriatimAccessRule $Account $Rights $true))
+    [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Get-SeriatimDirectoryId {
+    # Which directory a full path names now: its file ID. Nothing when the path goes through a
+    # link, which could later lead somewhere else, or when the ID can't be read.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = New-Object System.IO.DirectoryInfo ([IO.Path]::GetFullPath($Path))
+    for (; $item; $item = $item.Parent) {
+        if (-not $item.Exists -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    }
+    $run = Invoke-SeriatimTool -FilePath (Join-Path $env:SystemRoot 'System32\fsutil.exe') `
+        -Arguments 'file', 'queryfileid', $Path
+    if ($run.ExitCode -eq 0 -and ($run.Output -join ' ') -match '0x[0-9A-Fa-f]+') { return $Matches[0] }
+}
+
+function Get-SeriatimAce {
+    # One account's explicit rules on a directory, each as "type|rights|inheritance|propagation".
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Account)
+    $type = [System.Security.Principal.SecurityIdentifier]
+    $sid = (ConvertTo-SeriatimIdentity $Account).Translate($type).Value
+    $security = [IO.Directory]::GetAccessControl($Path)
+    @($security.GetAccessRules($true, $false, $type)) |
+        Where-Object { $_.IdentityReference.Value -eq $sid } | ForEach-Object {
+            '{0}|{1}|{2}|{3}' -f [int]$_.AccessControlType, [int]$_.FileSystemRights,
+            [int]$_.InheritanceFlags, [int]$_.PropagationFlags
+        }
+}
+
+function Remove-SeriatimAce {
+    # Put one account's explicit rules back to -Previous (from Get-SeriatimAce); none by default.
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Account,
+        [string[]]$Previous = @())
+    $identity = ConvertTo-SeriatimIdentity $Account
+    $security = [IO.Directory]::GetAccessControl($Path)
+    $security.PurgeAccessRules($identity)
+    foreach ($rule in @($Previous | Where-Object { $_ })) {
+        $type, $rights, $inherit, $propagate = [int[]]($rule -split '\|')
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    $identity, [System.Security.AccessControl.FileSystemRights]$rights,
+                    [System.Security.AccessControl.InheritanceFlags]$inherit,
+                    [System.Security.AccessControl.PropagationFlags]$propagate,
+                    [System.Security.AccessControl.AccessControlType]$type)))
+    }
+    [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Get-SeriatimSddl {
+    # A directory's access rules, and whether it inherits, as SDDL.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return [IO.Directory]::GetAccessControl($Path).GetSecurityDescriptorSddlForm('Access')
+}
+
+function Set-SeriatimSddl {
+    param([Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Sddl)
+    $security = [IO.Directory]::GetAccessControl($Path)
+    $security.SetSecurityDescriptorSddlForm($Sddl, 'Access')
+    [IO.Directory]::SetAccessControl($Path, $security)
+}
+
+function Enter-SeriatimInstallLock {
+    # One installer at a time: a file held open with no sharing, deleted when it is closed or
+    # the process ends. The caller closes what this returns.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        # Typed values: as strings they match more than one constructor.
+        return New-Object System.IO.FileStream($Path, [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+    } catch {
+        throw "another run of the installer holds $Path, or it can't be written: $($_.Exception.Message)"
+    }
+}
+
+function Invoke-SeriatimTool {
+    # Run a program by absolute path; return its exit code and its output lines.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    # Under 'Stop', 5.1 turns a redirected native error into a terminating one.
+    $ErrorActionPreference = 'Continue'
+    # A program that can't start sets no exit code, which would leave the last one standing.
+    $global:LASTEXITCODE = $null
+    try {
+        $output = @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    } catch {
+        throw "$FilePath could not be started"
+    }
+    if ($null -eq $global:LASTEXITCODE) { throw "$FilePath could not be started" }
+    return [pscustomobject]@{ ExitCode = $global:LASTEXITCODE; Output = $output }
+}
+
+function Save-SeriatimDownload {
+    param([Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$Path)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+}
+
+function Test-SeriatimElevated {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object System.Security.Principal.WindowsPrincipal $identity).IsInRole(
+        [System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-SeriatimPolicyScope {
+    # The execution policies that Group Policy sets, which a command line can't override.
+    foreach ($scope in 'MachinePolicy', 'UserPolicy') {
+        [string](Get-ExecutionPolicy -Scope $scope)
+    }
+}
+
+function Register-SeriatimTask {
+    # A one-shot task that runs as SYSTEM.
+    param([Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Arguments)
+    $action = New-ScheduledTaskAction -Execute $FilePath -Argument $Arguments
+    $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -RunLevel Highest
+    $null = Register-ScheduledTask -TaskName $Name -Action $action -Principal $principal -ErrorAction Stop
+}
+
+function Start-SeriatimTask {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+}
+
+function Unregister-SeriatimTask {
+    # A task that isn't there is not an error.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    if (@(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq $Name }).Count -gt 0) {
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop
+    }
+}
+
+function New-SeriatimKey {
+    # 32 random bytes as URL-safe text, and the SHA-256 of that text.
+    $bytes = New-Object byte[] 32
+    $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $random.GetBytes($bytes)
+        $key = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $hash = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($key))
+        return [pscustomobject]@{ Key = $key; Sha256 = ([BitConverter]::ToString($hash) -replace '-').ToLowerInvariant() }
+    } finally {
+        $random.Dispose()
+        $sha.Dispose()
+    }
+}
+
+function Test-SeriatimFullPath {
+    # Whether a path names one place whatever the current drive and directory are.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path)
+    return $Path -match '^([A-Za-z]:[\\/]|\\\\)'
+}
+
+function Get-SeriatimExporterSetting {
+    # What windows_exporter's command line says about its textfile collector.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$CommandLine)
+    $enabled = '(?:"--collectors\.enabled=(?<v>[^"]*)"|' +
+    '--collectors\.enabled(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
+    $named = [regex]::Matches($CommandLine, $enabled)
+    $collects = $named.Count -gt 0 -and
+        @($named[$named.Count - 1].Groups['v'].Value -split ',' |
+                ForEach-Object { $_.Trim() }) -contains 'textfile'
+    $pattern = '(?:"--collector\.textfile\.director(?:y|ies)=(?<v>[^"]*)"|' +
+    '--collector\.textfile\.director(?:y|ies)(?:=|\s+)(?:"(?<v>[^"]*)"|(?<v>[^\s"]+)))'
+    $found = [regex]::Matches($CommandLine, $pattern)
+    $directories = @()
+    if ($found.Count -gt 0) {
+        $directories = @($found[$found.Count - 1].Groups['v'].Value -split ',' |
+                ForEach-Object {
+                    $cut = $_.Trim()
+                    # A drive's root keeps its separator: "D:" alone, which stays as it is,
+                    # means the current directory on D:.
+                    if ($cut -match '^[A-Za-z]:\\+$') { $cut.Substring(0, 3) } else { $cut.TrimEnd('\') }
+                })
+    }
+    return [pscustomobject]@{ Enabled = $collects; Directories = $directories }
+}
+
 Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimGatewayRuleName, Get-SeriatimListener, Get-SeriatimService,
     Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
@@ -482,4 +765,11 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
     Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
-    Write-SeriatimLoadedRecord, Get-SeriatimServiceXml
+    Write-SeriatimLoadedRecord, Get-SeriatimServiceXml,
+    Get-SeriatimAcl, Get-SeriatimChild, Protect-SeriatimPath, Add-SeriatimAce,
+    New-SeriatimProtectedFile,
+    Remove-SeriatimAce, Get-SeriatimAce, Get-SeriatimSddl, Set-SeriatimSddl,
+    Get-SeriatimDirectoryId, Test-SeriatimFullPath,
+    Enter-SeriatimInstallLock, Invoke-SeriatimTool, Save-SeriatimDownload, Test-SeriatimElevated,
+    Get-SeriatimPolicyScope, Register-SeriatimTask, Start-SeriatimTask,
+    Unregister-SeriatimTask, New-SeriatimKey, Get-SeriatimExporterSetting
