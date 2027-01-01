@@ -209,6 +209,27 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     [ "$status" -eq 1 ]
 }
 
+@test "a rollback that undid nothing still stops a commit and a new entry" {
+    three
+    run seriatim_journal_undo "$python" "$file" false
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 1 ]
+    run seriatim_journal_add "$python" "$file" d
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+}
+
+@test "an entry without a kind is refused, and the journal can still be read" {
+    three
+    run seriatim_journal_add "$python" "$file"
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
 @test "a journal or directory that others can write is refused unread" {
     three
     for unsafe in "501 700" "0 720" "0 702"; do

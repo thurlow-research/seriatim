@@ -92,12 +92,15 @@ def main(op, *argv):
         path = argv[0]
         journal = load(path)
         entries = journal["entries"]
+        # A journal that has begun to go back takes no entry and is never committed, even if
+        # every entry is still pending.
+        if op in ("add", "commit"):
+            need(journal["status"] == "open" and not journal.get("going_back"))
         if op == "add":
-            need(journal["status"] == "open")
+            # An entry with no kind could not be read back.
+            need(argv[1:])
             entries.append({"args": list(argv[1:]), "state": "pending"})
         elif op == "commit":
-            # A journal that has begun to go back is never committed.
-            need(journal["status"] == "open" and all(e["state"] == "pending" for e in entries))
             journal["status"] = "complete"
             now = datetime.datetime.now(datetime.timezone.utc)
             journal["completed"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -105,6 +108,7 @@ def main(op, *argv):
             # Before the first undo: a journal that is going back is unfinished. With "kept",
             # the kept entries are pending again, so one that fails is not forgotten.
             journal["status"] = "open"
+            journal["going_back"] = True
             for entry in entries:
                 if argv[1] == "kept" and entry["state"] == "kept":
                     entry["state"] = "pending"

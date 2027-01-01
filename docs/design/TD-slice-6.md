@@ -308,8 +308,9 @@ committed install it enables and loads the maintenance job if it isn't loaded.
   file descriptor, so a run that dies or a reboot releases it. macOS has no `flock` command, so
   the installed Python takes it.
 - **Decided:** a rollback marks the journal unfinished before its first undo, so one that has
-  begun to go back is never read as committed. The install is committed only while no journal
-  is unfinished and one is complete.
+  begun to go back is never read as committed. It records that it is going back, and from then
+  on takes no new entry and cannot be committed. The install is committed only while no
+  journal is unfinished and one is complete.
 
 **The policy outlives the sidecar.** The anchor flush, the release of our reference and the
 guard's removal happen only once the sidecar's processes are confirmed gone. If they aren't,
