@@ -39,6 +39,16 @@ installing or changing `windows_exporter` (REQ-67); any change on the gateway.
 | `deploy/windows/README.md` | the operator's steps |
 | `tests/deploy/windows/*.Tests.ps1` | Pester |
 
+**Details fixed by the code (S5-4a).** **Decided:** the pin is WinSW's self-contained x64
+build, because it needs no .NET runtime on the node; `winsw.sha256` is one line, the SHA-256,
+the version and the URL. WinSW v2.15.0 has no prestart hook (its configuration reference and
+release notes name none), so §6's step can't be a hook. **Decided:** S5-4b's templates run each
+service through a start script, which records the files, fails the start if it can't, and then
+runs the program, because the only releases with a hook are 3.0 alphas. `task-probe.ps1` takes
+the marker's path as `-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
+`uv export --frozen --package seriatim-node --no-dev --no-emit-workspace --no-header
+--format requirements-txt --output-file deploy/windows/requirements.txt`.
+
 **Decided:** the scripts run on Windows PowerShell 5.1, because every Windows node has it and
 nothing has to be installed to run them.
 
@@ -169,8 +179,11 @@ journalled (§5), and the node serves as before.
    so the scripts match the release.
 3. Download the wheel and checksum list, and verify them as REQ-68a requires. Any failure
    stops the install.
-4. Create the venv. Install `requirements.txt` with `--require-hashes`, then the wheel with
-   `--no-deps`.
+4. Create the venv. Install `requirements.txt` with `--require-hashes --only-binary :all:`,
+   then the wheel with `--no-deps`. **Decided:** wheels only, because the installer runs
+   elevated, and building a source archive runs its build code and fetches a build backend
+   that the hash list doesn't cover. A dependency with no wheel for the node's Python stops
+   the install here.
 5. Download WinSW and compare it with `winsw.sha256`. Write the scripts to `staged` from the
    Git objects of the commit step 2 verified (`git archive <commit>`), never by copying the
    working files, and prove the unattended call from that copy: register a
@@ -231,7 +244,8 @@ journal is unfinished.
 writes a file that inherits the directory's ACL, which gives the node service modify rights, so
 the service can replace it. §11 proves that with an `offline` and `online` through the sidecar.
 
-**Metrics.** If the `windows_exporter` service has `--collector.textfile.directories`, the
+**Metrics.** If the `windows_exporter` service is running, names `textfile` in
+`--collectors.enabled` and has `--collector.textfile.directories` (§6's condition), the
 installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
 says so. It never changes the exporter.
@@ -313,16 +327,16 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 
 | item | passes when |
 |---|---|
-| bind | Ollama's port has a listener, and every one is on a loopback address |
+| bind | Ollama's port has a listener, every one is on a loopback address, one is on the address in the sidecar's `ollama_url`, and every one on that address belongs to the `seriatim-ollama` service's process tree |
 | owner | every listener on 11434 belongs to the `seriatim-node` service's process tree, and one is not on loopback |
 | single | exactly one sidecar runs. The venv's `python.exe` starts a second process on Windows, so a parent and its child count as one |
 | autostart | no profile has a tray auto-start entry, and no `ollama app.exe` runs |
 | environment | the service sets `OLLAMA_HOST` (loopback) and `OLLAMA_NUM_PARALLEL=1`, and started after its XML last changed |
-| copies | each of the five settings in §3 is unset on both sides or equal |
+| copies | each of the five settings in §3 is unset on both sides or equal, and what was compared is what the running services loaded |
 | order | numeric `CUDA_VISIBLE_DEVICES` comes with `CUDA_DEVICE_ORDER=PCI_BUS_ID` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service |
 | firewall | every profile is on, blocks inbound by default and excludes no interface but loopback; the interface that routes to each gateway address is on Private; no allow rule reaches Ollama's port; the only one that reaches 11434 is the installer's, unaltered |
-| metrics | a set metrics directory is one the exporter reads; `N/A` when unset |
+| metrics | a set metrics directory is one a running exporter reads with its textfile collector enabled; `N/A` when unset |
 | exposure | `/seriatim/status` reports exposure `local_only` (#195) |
 
 - **Effective environment.** A service gets the machine's variables as well as its XML's. The
@@ -347,6 +361,45 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
   config's gateway addresses, and no program or service restriction.
 - **The metrics item** is the native form of REQ-53's mount check. A native Windows node has
   no container; a containerised one is not a supported install.
+
+**Details fixed by the code (S5-3).**
+
+- The check reads `gateway_addresses` (single addresses) and `admin_key` from
+  `scripts\seriatim-deploy.json`, which S5-4b writes. The service XML is read from
+  `winsw\seriatim-ollama.xml` and `winsw\seriatim-node.xml` beside `scripts`.
+- The installer's rule is the one named `seriatim-node-gateway` (`common.psm1` holds the name).
+- **Decided:** a failed line names no rule, path or interface, only a count, because the output
+  is meant to be pasted.
+- A serving sidecar is a `python.exe` or `seriatim-node.exe` whose command line ends at
+  `-m seriatim_node` or the console script. A parent and child count as one only when the
+  parent is no newer and only launched the child: the console script starting the venv's
+  Python, or the venv's Python starting the base one with the same arguments.
+- **Loaded settings.** Each service must have started after its XML, and the sidecar also
+  after its `SERIATIM_NODE_CONFIG` file, last changed (the later of the modification time and
+  the NTFS change time). Times alone can't show this: copying a file over another on Windows
+  can keep the source's old times. **Decided:** each service also records what it starts with.
+  Its prestart step calls `Write-SeriatimLoadedRecord` (`common.psm1`), which writes each of
+  those files' SHA-256 and full path to `%ProgramData%\seriatim\logs\<service>\loaded`, which
+  the service's account can write; S5-4b runs the step from a start script that the XML templates
+  launch, and a failed step stops the start (§1). A missing record, one older than the service's process, or a file whose
+  content isn't in it, fails the item. A file changed between WinSW reading its XML and the
+  step running isn't seen.
+  A service gets the machine's variables as `services.exe` read them when it started, so
+  **Decided:** any later write to them, also to `PATH`, fails `copies` until Windows restarts.
+  An installer (S5-4b) that writes one restarts Windows before this check.
+- **Decided:** the running exporter's command line, not the service's saved one, must name
+  `textfile` in `--collectors.enabled`, which is not a default collector. A collector enabled only in a `--config.file` fails.
+- A profile's Startup folder is the one its `User Shell Folders` key names. One that can't be
+  resolved from the profile's own directory, or a redirected one that can't be read, fails
+  `autostart`.
+- A gateway address is a single address with no prefix. The installer's rule may write one
+  with its own family's host length, and has no dynamic keyword address.
+- The lines are followed by one timestamped summary line.
+- `exposure` asks the sidecar only when the `owner` item's test passes. It then opens the
+  connection, checks that the process at the far end is in the sidecar service's tree, and only
+  then writes the admin key to that connection. It reads `ollama.exposure` from the status document.
+- To read the `Run` key of a user who is logged off, the check loads that hive and unloads it,
+  retrying for a few seconds. It changes no setting.
 
 ## 7. Model update and weekly maintenance
 
@@ -420,19 +473,19 @@ rows for the gate, and `docs/CI-CD.md`.
 | SC1 | `show-config` prints the resolved settings, environment over file, and no key or hash; `pull` and `show-config` dispatch from both `seriatim-node` and `python -m seriatim_node` |
 | PT1 | a missing, empty or malformed Pester report fails `td-test-ids`, and a failing or skipped Pester test discharges no ID |
 | WC1 | every item passes on a stubbed good node, exit 0 |
-| WC2 | bind: a non-loopback or missing listener fails |
+| WC2 | bind: a non-loopback or missing listener, or one outside the Ollama service's process tree, fails; the service's child passes |
 | WC3 | owner and single: a foreign or loopback-only listener, or a second sidecar, fails; the venv's parent and child pass |
 | WC4 | autostart: each kind of entry and a running tray app fail |
 | WC5 | environment: each missing or wrong value, a machine variable that the XML doesn't override, and a stale service fail |
-| WC6 | copies and order: unequal, one-sided and index-without-order cases fail |
-| WC7 | service and metrics: a wrong service name or directory fails; unset metrics is `N/A` |
+| WC6 | copies and order: unequal, one-sided and index-without-order cases fail, as does a settings file changed after its service started, also one that keeps an older modification time, or one its service did not record as it started |
+| WC7 | service and metrics: a wrong service name or directory, a stopped exporter, a textfile collector not enabled, and running arguments that are unreadable or lack what the saved ones have fail; unset metrics is `N/A` |
 | WC8 | firewall: a port rule, an any-port rule, an `ollama.exe` rule, a `python.exe` rule, a port range, a rule scoped to our service, a policy rule, a profile that is off or allows by default, an excluded secondary adapter or an exclusion list that can't be read, a gateway interface that isn't Private, and an altered installer rule each fail; a rule for an unrelated program or service doesn't |
 | WC9 | exposure: anything but `local_only`, and no answer, fail |
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
 | WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
-| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
+| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |
@@ -453,7 +506,9 @@ Each is filed as its own issue when this TD merges.
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1`, REQ-63, §7.9 and `docs/CI-CD.md` | PT1, and a deliberately failing Pester test turns `test` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
-| S5-4 | `install.ps1`, `task-probe.ps1`, templates, pins, going back | WI1–WI11 |
+| S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
+| S5-4b | `install.ps1` phase 1, the journal, the WinSW templates and start script | WI2, WI4, WI10 |
+| S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run
