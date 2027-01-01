@@ -405,12 +405,13 @@ def test_offline_refuses_new_gated_work_before_its_body_and_online_restores(
 
 
 @pytest.mark.td("AS1")
-def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sidecar, keys, log):
+def test_a_request_admitted_before_offline_finishes_with_200(fake_ollama, sidecar, keys, capsys):
     """AS1's admitted half (#237 F4): a request admitted before `offline` is published keeps
     its slot and finishes with 200; a later one gets `NODE_OFFLINE`, not busy."""
     hold = Hold()
     fake_ollama.script("POST", "/api/chat", hold)
     car, gate = started(sidecar, fake_ollama, keys)
+    log = Log(capsys)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     held = pool.submit(call, car, "POST", "/api/chat", "as1-held", keys.infer, CHAT)
     pool.shutdown(wait=False)
