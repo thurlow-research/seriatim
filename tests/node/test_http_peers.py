@@ -12,8 +12,11 @@ from ipaddress import IPv6Address
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import uvicorn
 from harness import ThreadServer, key_tables, log_lines, make_settings, reserve_socket
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from seriatim_node import app
 from seriatim_node.app import create_app
@@ -34,24 +37,24 @@ def settings(peers: Sequence[str] | None = LISTED) -> Settings:
 
 
 async def ask(
-    sidecar: Any,
+    sidecar: ASGIApp,
     peer: str | None,
     headers: Sequence[tuple[bytes, bytes]] = (),
     path: bytes = b"/api/chat",
-) -> tuple[list[dict], int]:
+) -> tuple[list[Message], int]:
     """The messages the app sent for one request from `peer`, and how often it read the body."""
-    sent: list[dict] = []
+    sent: list[Message] = []
     reads = 0
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         nonlocal reads
         reads += 1
         return {"type": "http.request", "body": b"{}", "more_body": False}
 
-    async def send(message: dict) -> None:
+    async def send(message: Message) -> None:
         sent.append(message)
 
-    scope = {
+    scope: Scope = {
         "type": "http",
         "http_version": "1.1",
         "method": "POST",
@@ -65,8 +68,8 @@ async def ask(
     return sent, reads
 
 
-def code_of(sent: list[dict]) -> str:
-    return json.loads(sent[1]["body"])["error_code"]
+def code_of(sent: list[Message]) -> str:
+    return str(json.loads(sent[1]["body"])["error_code"])
 
 
 @pytest.mark.td("NP1")
@@ -81,7 +84,9 @@ def code_of(sent: list[dict]) -> str:
     ids=["plain", "forwarded"],
 )
 @pytest.mark.anyio
-async def test_an_unlisted_peer_is_refused_before_auth_and_body(peer, headers, capsys):
+async def test_an_unlisted_peer_is_refused_before_auth_and_body(
+    peer: str | None, headers: tuple[tuple[bytes, bytes], ...], capsys: pytest.CaptureFixture[str]
+) -> None:
     sent, reads = await ask(create_app(settings()), peer, headers)
     assert sent[0]["status"] == 403 and code_of(sent) == "PEER_NOT_ALLOWED"  # not a 401
     assert reads == 0
@@ -112,7 +117,9 @@ async def test_an_unlisted_peer_is_refused_before_auth_and_body(peer, headers, c
     ],
 )
 @pytest.mark.anyio
-async def test_loopback_and_listed_peers_reach_authentication(peer, capsys):
+async def test_loopback_and_listed_peers_reach_authentication(
+    peer: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     sent, _ = await ask(create_app(settings()), peer)
     assert sent[0]["status"] == 401 and code_of(sent) == "AUTH_MISSING"
     assert "peer_refused" not in capsys.readouterr().out
@@ -120,7 +127,7 @@ async def test_loopback_and_listed_peers_reach_authentication(peer, capsys):
 
 @pytest.mark.td("NP1")
 @pytest.mark.anyio
-async def test_unset_changes_nothing(capsys):
+async def test_unset_changes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     sent, _ = await ask(create_app(settings(None)), "192.0.2.9")
     assert code_of(sent) == "AUTH_MISSING"
     assert [line["event"] for line in log_lines(capsys.readouterr().out)] == ["request"]
@@ -128,16 +135,14 @@ async def test_unset_changes_nothing(capsys):
 
 @pytest.mark.td("NP1")
 @pytest.mark.parametrize(("peer", "expected"), [("192.0.2.1", 401), ("192.0.2.9", 403)])
-def test_the_peer_is_judged_over_a_real_socket(peer, expected):
+def test_the_peer_is_judged_over_a_real_socket(peer: str, expected: int) -> None:
     sidecar = create_app(settings())
 
-    async def renamed(scope, receive, send):
+    async def renamed(scope: Scope, receive: Receive, send: Send) -> None:
         await sidecar({**scope, "client": (peer, 40000)}, receive, send)
 
     server = ThreadServer(renamed, reserve_socket(), lifespan="off").start()
     try:
-        import httpx
-
         response = httpx.post(f"http://127.0.0.1:{server.port}/api/chat", content=b"{}")
     finally:
         server.stop()
@@ -145,7 +150,7 @@ def test_the_peer_is_judged_over_a_real_socket(peer, expected):
 
 
 @pytest.mark.td("NP1")
-def test_the_setting_from_the_file_and_the_environment(tmp_path: Path):
+def test_the_setting_from_the_file_and_the_environment(tmp_path: Path) -> None:
     path = tmp_path / "node.toml"
     path.write_text(
         'allowed_peers = ["192.0.2.1", "::ffff:192.0.2.2"]\n'
@@ -170,7 +175,9 @@ def test_the_setting_from_the_file_and_the_environment(tmp_path: Path):
         "192.0.2.1:80",
     ],
 )
-def test_a_bad_entry_exits_2(value, monkeypatch, capsys):
+def test_a_bad_entry_exits_2(
+    value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setenv(VAR, value)
     monkeypatch.setenv("SERIATIM_NODE_ALLOW_UNAUTHENTICATED", "true")
     assert app.main([]) == 2
@@ -181,7 +188,7 @@ def test_a_bad_entry_exits_2(value, monkeypatch, capsys):
 
 @pytest.mark.td("NP1")
 @pytest.mark.parametrize("toml", ["[]", "[1]", "1"], ids=["empty", "number", "not-a-list"])
-def test_a_bad_list_in_the_file_is_refused(toml, tmp_path: Path):
+def test_a_bad_list_in_the_file_is_refused(toml: str, tmp_path: Path) -> None:
     path = tmp_path / "node.toml"
     path.write_text(f"allowed_peers = {toml}\n", encoding="utf-8")
     with pytest.raises(ConfigError, match=VAR):
@@ -194,10 +201,10 @@ def test_a_bad_list_in_the_file_is_refused(toml, tmp_path: Path):
 
 
 @pytest.mark.td("NP1")
-def test_uvicorn_reads_no_proxy_headers(monkeypatch):
-    calls: list[dict] = []
+def test_uvicorn_reads_no_proxy_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
     monkeypatch.setattr(app, "load_settings", lambda: settings())
     monkeypatch.setattr(app, "acquire_singleton", lambda _: None)
-    monkeypatch.setattr(app.uvicorn, "run", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: calls.append(kw))
     assert app.main([]) == 0
     assert calls[0]["proxy_headers"] is False
