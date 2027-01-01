@@ -18,7 +18,8 @@ Every test scenario a slice's TD lists must be discharged by a test that ran and
   ADR must keep to the Markdown subset REQ-63 gives, or the check fails). For an enforced TD,
   every ID needs a passing test; for one that isn't, the job prints a notice.
 - **Discharge by execution.** IDs are read from every JUnit file given: in CI, the
-  `test-linux` job's (`junit-test-ubuntu`), the `ppe` job's (`junit-ppe`) and the Windows
+  `test-linux` job's (`junit-test-ubuntu`), the `ppe` job's (`junit-ppe`), the macOS `test`
+  leg's bats report (`junit-bats`, IDs added by `bats_td.py`) and the Windows
   `test` leg's Pester report (`junit-pester`), from the same run. Python tests declare IDs with
   `@pytest.mark.td("H14")`, recorded as `td` properties by `tests/conftest.py`; a Pester test
   starts its `It` name with `[WC1]`, recorded the same way by `pester_td.py`. Only a test
