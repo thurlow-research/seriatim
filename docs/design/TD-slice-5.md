@@ -39,6 +39,14 @@ installing or changing `windows_exporter` (REQ-67); any change on the gateway.
 | `deploy/windows/README.md` | the operator's steps |
 | `tests/deploy/windows/*.Tests.ps1` | Pester |
 
+**Details fixed by the code (S5-4a).** **Decided:** the pin is WinSW's self-contained x64
+build, because it needs no .NET runtime on the node; `winsw.sha256` is one line, the SHA-256,
+the version and the URL. **Decided:** each service log rolls at 10 MiB and keeps 8 files. The
+templates' values to fill are written `@NAME@`. `task-probe.ps1` takes the marker's path as
+`-Marker`. A dependency change in `uv.lock` fails WI9 until `requirements.txt` is exported again:
+`uv export --frozen --package seriatim-node --no-dev --no-emit-workspace --no-header
+--format requirements-txt --output-file deploy/windows/requirements.txt`.
+
 **Decided:** the scripts run on Windows PowerShell 5.1, because every Windows node has it and
 nothing has to be installed to run them.
 
@@ -493,7 +501,9 @@ Each is filed as its own issue when this TD merges.
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
 | S5-2 | Pester in CI, `pester_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `common.psm1`, REQ-63, §7.9 and `docs/CI-CD.md` | PT1, and a deliberately failing Pester test turns `test` red |
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
-| S5-4 | `install.ps1`, `task-probe.ps1`, templates, pins, going back | WI1–WI11 |
+| S5-4a | `task-probe.ps1`, the WinSW templates and pin, `requirements.txt` | WI9 |
+| S5-4b | `install.ps1` phase 1 and the journal | WI2, WI4, WI10 |
+| S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run

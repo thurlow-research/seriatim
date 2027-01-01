@@ -1,0 +1,20 @@
+<!--
+  WinSW template for the seriatim-node service (TD-slice-5 §3). install.ps1 replaces each
+  @NAME@ with an XML-escaped value. The account is set after registration, with sc.exe.
+-->
+<service>
+  <id>seriatim-node</id>
+  <name>Seriatim sidecar</name>
+  <description>The one-at-a-time GPU gate in front of the local Ollama.</description>
+  <executable>@PYTHON_EXE@</executable>
+  <arguments>-m seriatim_node</arguments>
+  <env name="SERIATIM_NODE_CONFIG" value="@NODE_CONFIG@"/>
+  <depend>seriatim-ollama</depend>
+  <startmode>Manual</startmode>
+  <onfailure action="restart" delay="10 sec"/>
+  <logpath>@LOG_DIR@</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>

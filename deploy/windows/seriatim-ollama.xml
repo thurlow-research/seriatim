@@ -1,0 +1,25 @@
+<!--
+  WinSW template for the seriatim-ollama service (TD-slice-5 §3). install.ps1 replaces each
+  @NAME@ with an XML-escaped value, and adds the optional Ollama variables only when the deploy
+  config gives them. The account is set after registration, with sc.exe.
+-->
+<service>
+  <id>seriatim-ollama</id>
+  <name>Seriatim Ollama</name>
+  <description>The Ollama that the Seriatim sidecar gates (loopback only).</description>
+  <executable>@OLLAMA_EXE@</executable>
+  <arguments>serve</arguments>
+  <env name="OLLAMA_HOST" value="127.0.0.1:@OLLAMA_PORT@"/>
+  <env name="OLLAMA_NUM_PARALLEL" value="1"/>
+  <env name="OLLAMA_MAX_LOADED_MODELS" value="@OLLAMA_MAX_LOADED_MODELS@"/>
+  <env name="OLLAMA_KEEP_ALIVE" value="@OLLAMA_KEEP_ALIVE@"/>
+  <env name="OLLAMA_MAX_QUEUE" value="@OLLAMA_MAX_QUEUE@"/>
+  <env name="OLLAMA_MODELS" value="@OLLAMA_MODELS@"/>
+  <startmode>Manual</startmode>
+  <onfailure action="restart" delay="10 sec"/>
+  <logpath>@LOG_DIR@</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>
