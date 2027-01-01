@@ -192,6 +192,8 @@ class Settings(BaseSettings):
             peer = peer_address(entry.strip())
             if peer is None:
                 raise ValueError(f"entry {number} is not a single IP address without a zone")
+            if peer in V6_LINK_LOCAL:  # the socket's address has no interface, so any would do
+                raise ValueError(f"entry {number} is an IPv6 link-local address: not supported")
             peers.append(str(peer))
         return tuple(peers)
 

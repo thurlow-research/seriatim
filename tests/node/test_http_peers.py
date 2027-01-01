@@ -187,6 +187,21 @@ def test_a_bad_entry_exits_2(
 
 
 @pytest.mark.td("NP1")
+@pytest.mark.parametrize("host", [1, (1 << 64) - 1], ids=["low", "high"])
+def test_a_link_local_ipv6_entry_exits_2(
+    host: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The socket's address loses its interface, so one entry would admit a peer on any.
+    value = str(IPv6Address((0xFE80 << 112) + host))
+    monkeypatch.setenv(VAR, f"192.0.2.1,{value}")
+    monkeypatch.setenv("SERIATIM_NODE_ALLOW_UNAUTHENTICATED", "true")
+    assert app.main([]) == 2
+    err = capsys.readouterr().err
+    assert VAR in err and "entry 2 is an IPv6 link-local address" in err
+    assert value not in err
+
+
+@pytest.mark.td("NP1")
 @pytest.mark.parametrize("toml", ["[]", "[1]", "1"], ids=["empty", "number", "not-a-list"])
 def test_a_bad_list_in_the_file_is_refused(toml: str, tmp_path: Path) -> None:
     path = tmp_path / "node.toml"

@@ -424,7 +424,9 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
   connection whose socket peer is neither loopback nor one of them, before authentication or
   any body read, with 403 `PEER_NOT_ALLOWED`, logging a `peer_refused` event without the
   address. It MUST NOT take the peer from a proxy header. An IPv4-mapped peer is judged
-  by its IPv4 address. An entry that isn't a single IP address exits 2. Unset, nothing changes.
+  by its IPv4 address. An entry that isn't a single IP address exits 2, and so does an IPv6
+  link-local one: the socket's address names no interface, so the same address on another
+  link would pass. Unset, nothing changes.
   The macOS installer sets it to the gateway's addresses, so that a lapse of the packet filter
   admits no one else.
 
@@ -1445,8 +1447,8 @@ here as tags: `E1a`, `E1b`, and `E2` to `E6`. No candidate passed both *busy →
     path, unset by default: no metrics file is written (REQ-67). A relative path exits 2.
   - **The source check's list** (slice S6-8; TD-slice-6 §4.3): `SERIATIM_NODE_ALLOWED_PEERS`
     (`allowed_peers` in the file), a comma-separated list of IP addresses without a zone,
-    unset by default: every peer is served (REQ-15a). An empty list, or an entry that isn't a
-    single such address, exits 2.
+    unset by default: every peer is served (REQ-15a). An empty list, an entry that isn't a
+    single such address, or an IPv6 link-local one exits 2.
   - Only `.env.example`, with placeholder values, is committed.
 
   *Tests:* C1–C7, C9, C10; TD-slice-2 §8: A3; TD-slice-3 §8: N5; TD-slice-4a §8: X9;
