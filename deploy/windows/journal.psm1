@@ -133,7 +133,8 @@ function New-SeriatimJournal {
 
 function Add-SeriatimJournalEntry {
     # Call this before the change. Kinds: path, service, ace (one account's rules), acl (all of
-    # a directory's rules), task. -Previous is what an ace or acl undo puts back.
+    # a directory's rules), task. -Previous is what an ace or acl undo puts back, and only to the
+    # directory that -Target names now: its file ID is kept with the entry.
     param(
         [Parameter(Mandatory = $true)]$Journal,
         [Parameter(Mandatory = $true)][ValidateSet('path', 'service', 'ace', 'acl', 'task')][string]$Kind,
@@ -141,10 +142,27 @@ function Add-SeriatimJournalEntry {
         [string]$Detail = '',
         [string[]]$Previous = @()
     )
+    $identity = ''
+    if ($Kind -eq 'ace' -or $Kind -eq 'acl') {
+        $identity = [string](Get-SeriatimDirectoryId -Path $Target)
+        if (-not $identity) {
+            throw "$Target is reached through a link, or can't be identified; give its real path"
+        }
+    }
     $Journal.Entries = @($Journal.Entries) + [pscustomobject]@{
-        kind = $Kind; target = $Target; detail = $Detail; previous = @($Previous); state = 'pending'
+        kind = $Kind; target = $Target; detail = $Detail; previous = @($Previous); identity = $identity
+        state = 'pending'
     }
     Save-SeriatimJournal -Journal $Journal
+}
+
+function Assert-SeriatimSameDirectory {
+    # Rules go back only to the directory they were read from. One that has moved, or whose path
+    # now leads elsewhere, may still hold the change, so the entry stays pending.
+    param([Parameter(Mandatory = $true)]$Entry)
+    $now = $null
+    if (Test-Path -LiteralPath $Entry.target) { $now = Get-SeriatimDirectoryId -Path $Entry.target }
+    if ([string]$now -ne $Entry.identity) { throw 'its path no longer names the directory that was changed' }
 }
 
 function Undo-SeriatimEntry {
@@ -164,15 +182,13 @@ function Undo-SeriatimEntry {
             }
         }
         'ace' {
-            if (Test-Path -LiteralPath $Entry.target) {
-                Remove-SeriatimAce -Path $Entry.target -Account $Entry.detail `
-                    -Previous @($Entry.previous | Where-Object { $_ })
-            }
+            Assert-SeriatimSameDirectory -Entry $Entry
+            Remove-SeriatimAce -Path $Entry.target -Account $Entry.detail `
+                -Previous @($Entry.previous | Where-Object { $_ })
         }
         'acl' {
-            if (Test-Path -LiteralPath $Entry.target) {
-                Set-SeriatimSddl -Path $Entry.target -Sddl @($Entry.previous)[0]
-            }
+            Assert-SeriatimSameDirectory -Entry $Entry
+            Set-SeriatimSddl -Path $Entry.target -Sddl @($Entry.previous)[0]
         }
         'task' { Unregister-SeriatimTask -Name $Entry.target }
         default { throw "an unknown journal entry: $($Entry.kind)" }

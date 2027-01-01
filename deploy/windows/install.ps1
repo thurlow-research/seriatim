@@ -294,6 +294,10 @@ if (-not $installed) {
     if ($OllamaModels -and -not (Test-Path -LiteralPath $OllamaModels -PathType Container)) {
         throw "$OllamaModels is not a directory"
     }
+    # Its access rules are changed, and put back, by path.
+    if ($OllamaModels -and -not (Get-SeriatimDirectoryId -Path $OllamaModels)) {
+        throw "$OllamaModels is reached through a link, or can't be identified; give its real path"
+    }
 }
 $gateways = @($GatewayAddress | ForEach-Object { $_ -split ',' } | ForEach-Object {
         [System.Net.IPAddress]::Parse($_.Trim()).ToString()
@@ -453,10 +457,16 @@ try {
         $running = @(Get-SeriatimProcess | Where-Object { $_.ProcessId -eq $exporter[0].ProcessId })
         if ($running.Count -eq 1 -and $running[0].CommandLine) {
             $found = Get-SeriatimExporterSetting -CommandLine $running[0].CommandLine
-            if ($found.Enabled -and $found.Directories.Count -gt 0) { $metrics = $found.Directories[0] }
+            # Access is granted there, so only a full path with no link in it is used.
+            if ($found.Enabled -and $found.Directories.Count -gt 0) {
+                $first = $found.Directories[0]
+                if ((Test-SeriatimFullPath -Path $first) -and
+                    (Test-Path -LiteralPath $first -PathType Container) -and
+                    (Get-SeriatimDirectoryId -Path $first)) { $metrics = $first }
+            }
         }
     }
-    if (-not $metrics) { Write-SeriatimLog -Message 'no textfile collector found; metrics are not set up' }
+    if (-not $metrics) { Write-SeriatimLog -Message 'no usable textfile collector directory found; metrics are not set up' }
 
     # An installed node changes no live file here: everything goes to `staged`.
     $target = $Root
@@ -529,15 +539,18 @@ try {
         New-JournalledDirectory $journal (Join-Path $logs $NodeService) (Get-Grant @{ $node = 'Modify' })
         New-JournalledDirectory $journal (Join-Path $logs $OllamaService) (Get-Grant @{ $llm = 'Modify' })
         # Models are never deleted, so a new store is not journalled; only its access is.
-        if ($NewModelStore) {
-            if (Test-Path -LiteralPath $models) {
-                Add-SeriatimJournalEntry -Journal $journal -Kind acl -Target $models `
-                    -Previous (Get-SeriatimSddl -Path $models)
-            }
-            Protect-SeriatimPath -Path $models -Grant (Get-Grant)
+        # A store that was there is put back whole. A second record of one account's rules, taken
+        # after the replacement, could undo that on a retry.
+        $reused = $NewModelStore -and (Test-Path -LiteralPath $models)
+        if ($reused) {
+            Add-SeriatimJournalEntry -Journal $journal -Kind acl -Target $models `
+                -Previous (Get-SeriatimSddl -Path $models)
         }
-        Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $models -Detail $llm `
-            -Previous @(Get-SeriatimAce -Path $models -Account $llm)
+        if ($NewModelStore) { Protect-SeriatimPath -Path $models -Grant (Get-Grant) }
+        if (-not $reused) {
+            Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $models -Detail $llm `
+                -Previous @(Get-SeriatimAce -Path $models -Account $llm)
+        }
         Add-SeriatimAce -Path $models -Account $llm -Rights 'Modify'
 
         $environment = @{}

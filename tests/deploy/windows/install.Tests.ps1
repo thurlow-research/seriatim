@@ -249,6 +249,30 @@ Describe 'install.ps1' {
         Test-Path -LiteralPath (Join-Path $global:Fake.Programs 'seriatim') | Should -BeFalse
     }
 
+    It '[WI2] keeps one record of the rules of a model store that was there' {
+        New-File "$($global:Fake.Data)\journal\1.json" '{"status": "rolledback", "entries": []}'
+        $models = Join-Path $global:Fake.Data 'models'
+        New-Item -ItemType Directory -Path $models | Out-Null
+        $global:Fake.Arguments.Remove('OllamaModels')
+        $global:Fake.Arguments.NewModelStore = $true
+        Mock Set-SeriatimSddl -ModuleName journal { }
+
+        { Invoke-Install } | Should -Throw '*phase 2*'
+
+        $journal = Get-Content -LiteralPath "$($global:Fake.Data)\journal\2.json" -Raw | ConvertFrom-Json
+        @($journal.entries | Where-Object { $_.target -eq $models } | ForEach-Object { $_.kind }) |
+            Should -Be 'acl'
+        Should -Invoke Set-SeriatimSddl -ModuleName journal -Times 1
+    }
+
+    It '[WI2] refuses a model store reached through a junction, writing no journal' {
+        $link = Join-Path $global:Fake.Top 'link'
+        New-Item -ItemType Junction -Path $link -Target (Join-Path $global:Fake.Top 'models') | Out-Null
+        $global:Fake.Arguments.OllamaModels = $link
+        { Invoke-Install } | Should -Throw '*through a link*'
+        Test-Path -LiteralPath $global:Fake.Data | Should -BeFalse
+    }
+
     It '[WI2] refuses while an unfinished journal exists, changing nothing' {
         New-File "$($global:Fake.Data)\journal\1.json" '{"status": "open", "entries": []}'
         { Invoke-Install } | Should -Throw '*unfinished journal*'

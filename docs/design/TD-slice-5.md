@@ -266,7 +266,9 @@ the service can replace it. §11 proves that with an `offline` and `online` thro
 `--collectors.enabled` and has `--collector.textfile.directories` (§6's condition), the
 installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
-says so. It never changes the exporter.
+says so. That includes a directory that doesn't exist, isn't a full path (`D:` alone is the
+current directory on D:), or is reached through a junction or other link (§5). It never
+changes the exporter.
 
 **Upgrade.** The one upgrade entry point is the same command on an installed node, with a
 newer tag, a newer `-OllamaDir` (REQ-56 step 3), or both, from a clone at that tag. Phase 1
@@ -335,7 +337,12 @@ install's is kept.
   still registered, and a service while an access rule for its account is still to be removed.
 - **Access rules go back to what they were.** Before adding an account's rule, the journal
   records the account's earlier explicit rules, and before replacing a directory's rules, all
-  of them.
+  of them. A model store that was there before `-NewModelStore` gets only the second record.
+- **Rules go back only to the directory they came from.** Each such entry keeps the directory's
+  file ID. A path through a junction or other link is refused before anything changes
+  (`-OllamaModels`), and at undo a path that is gone, goes through a link or names another
+  directory leaves the entry pending. **Decided:** refuse links rather than follow them,
+  because a link can be repointed; give the real path.
 - **If the recorded user has no session,** the tray start stays pending: the script names the
   user, whose restored auto-start runs Ollama at their next logon.
 - **A reboot during an unfinished cut-over** leaves the node not serving (no automatic

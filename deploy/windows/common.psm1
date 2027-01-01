@@ -562,6 +562,19 @@ function Add-SeriatimAce {
     [IO.Directory]::SetAccessControl($Path, $security)
 }
 
+function Get-SeriatimDirectoryId {
+    # Which directory a full path names now: its file ID. Nothing when the path goes through a
+    # link, which could later lead somewhere else, or when the ID can't be read.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $item = New-Object System.IO.DirectoryInfo ([IO.Path]::GetFullPath($Path))
+    for (; $item; $item = $item.Parent) {
+        if (-not $item.Exists -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    }
+    $run = Invoke-SeriatimTool -FilePath (Join-Path $env:SystemRoot 'System32\fsutil.exe') `
+        -Arguments 'file', 'queryfileid', $Path
+    if ($run.ExitCode -eq 0 -and ($run.Output -join ' ') -match '0x[0-9A-Fa-f]+') { return $Matches[0] }
+}
+
 function Get-SeriatimAce {
     # One account's explicit rules on a directory, each as "type|rights|inheritance|propagation".
     param([Parameter(Mandatory = $true)][string]$Path,
@@ -701,6 +714,12 @@ function New-SeriatimKey {
     }
 }
 
+function Test-SeriatimFullPath {
+    # Whether a path names one place whatever the current drive and directory are.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path)
+    return $Path -match '^([A-Za-z]:[\\/]|\\\\)'
+}
+
 function Get-SeriatimExporterSetting {
     # What windows_exporter's command line says about its textfile collector.
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$CommandLine)
@@ -717,9 +736,10 @@ function Get-SeriatimExporterSetting {
     if ($found.Count -gt 0) {
         $directories = @($found[$found.Count - 1].Groups['v'].Value -split ',' |
                 ForEach-Object {
-                    $cut = $_.Trim().TrimEnd('\')
-                    # "D:" alone means the current directory on D:, not its root.
-                    if ($cut -match '^[A-Za-z]:$') { "$cut\" } else { $cut }
+                    $cut = $_.Trim()
+                    # A drive's root keeps its separator: "D:" alone, which stays as it is,
+                    # means the current directory on D:.
+                    if ($cut -match '^[A-Za-z]:\\+$') { $cut.Substring(0, 3) } else { $cut.TrimEnd('\') }
                 })
     }
     return [pscustomobject]@{ Enabled = $collects; Directories = $directories }
@@ -735,6 +755,7 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Write-SeriatimLoadedRecord, Get-SeriatimServiceXml,
     Get-SeriatimAcl, Get-SeriatimChild, Protect-SeriatimPath, Add-SeriatimAce,
     Remove-SeriatimAce, Get-SeriatimAce, Get-SeriatimSddl, Set-SeriatimSddl,
+    Get-SeriatimDirectoryId, Test-SeriatimFullPath,
     Enter-SeriatimInstallLock, Invoke-SeriatimTool, Save-SeriatimDownload, Test-SeriatimElevated,
     Get-SeriatimPolicyScope, Register-SeriatimTask, Start-SeriatimTask,
     Unregister-SeriatimTask, New-SeriatimKey, Get-SeriatimExporterSetting

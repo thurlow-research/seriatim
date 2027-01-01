@@ -136,6 +136,45 @@ Describe 'the system wrappers' {
     }
 }
 
+Describe 'rules go back only to the directory they came from' {
+    BeforeEach {
+        $script:data = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path "$script:data\journal", "$script:data\models", "$script:data\other" |
+            Out-Null
+        $script:models = [IO.Path]::GetFullPath("$script:data\models")
+        Mock Get-SeriatimAcl -ModuleName journal { New-Acl }
+        Mock Remove-SeriatimAce -ModuleName journal { }
+        $script:journal = New-SeriatimJournal -DataRoot $script:data
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind ace -Target $script:models -Detail 'an-account'
+    }
+
+    It '[WI2] leaves the undo pending when <name> took the path' -ForEach @(
+        @{ name = 'a junction to another directory'; junction = $true }
+        @{ name = 'another directory'; junction = $false }
+    ) {
+        Rename-Item -LiteralPath $script:models -NewName 'moved'
+        if ($junction) {
+            New-Item -ItemType Junction -Path $script:models -Target "$script:data\other" | Out-Null
+        } else {
+            New-Item -ItemType Directory -Path $script:models | Out-Null
+        }
+
+        @(Undo-SeriatimJournal -Journal $script:journal -WarningAction SilentlyContinue).Count | Should -Be 1
+        Should -Invoke Remove-SeriatimAce -ModuleName journal -Times 0
+    }
+
+    It '[WI2] undoes on the directory that was changed' {
+        @(Undo-SeriatimJournal -Journal $script:journal).Count | Should -Be 0
+        Should -Invoke Remove-SeriatimAce -ModuleName journal -Times 1
+    }
+
+    It '[WI2] records no rule change on a path that goes through a junction' {
+        New-Item -ItemType Junction -Path "$script:data\link" -Target "$script:data\other" | Out-Null
+        { Add-SeriatimJournalEntry -Journal $script:journal -Kind acl -Target "$script:data\link" } |
+            Should -Throw '*through a link*'
+    }
+}
+
 Describe 'Get-SeriatimExporterSetting' {
     It 'keeps the root of a drive absolute' {
         $setting = Get-SeriatimExporterSetting -CommandLine (
@@ -143,6 +182,12 @@ Describe 'Get-SeriatimExporterSetting' {
         $setting.Directories | Should -Be 'D:\'
     }
 
+    It 'does not turn the current directory of a drive into its root' {
+        $setting = Get-SeriatimExporterSetting -CommandLine (
+            'exporter.exe --collector.textfile.directories=D:')
+        $setting.Directories | Should -Be 'D:'
+        Test-SeriatimFullPath -Path $setting.Directories[0] | Should -BeFalse
+    }
 
     It 'reads the collector and its directory' {
         $setting = Get-SeriatimExporterSetting -CommandLine (
