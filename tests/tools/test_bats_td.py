@@ -148,9 +148,7 @@ def test_the_macos_leg_runs_a_pinned_bats_on_the_system_bash() -> None:
 
 def test_the_macos_leg_uploads_the_report_td_test_ids_reads() -> None:
     jobs = workflow()["jobs"]
-    (upload,) = [
-        s for s in jobs["test"]["steps"] if s.get("with", {}).get("name") == "junit-bats"
-    ]
+    (upload,) = [s for s in jobs["test"]["steps"] if s.get("with", {}).get("name") == "junit-bats"]
     assert "!cancelled()" in upload["if"]
     assert "'macOS'" in upload["if"]
     assert "continue-on-error" not in upload
