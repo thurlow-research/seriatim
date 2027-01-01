@@ -320,29 +320,6 @@ function Test-ServiceName {
     }
 }
 
-# Whether an allow rule admits a listener: its protocol, ports, program and service all do.
-function Test-Reach($Rule, [int]$Port, [string[]]$Programs, [string]$Service) {
-    if (@('TCP', '6', 'Any') -notcontains $Rule.Protocol) { return $false }
-    if ($Rule.Package) { return $false }
-    if (@('Any', '*', $Service) -notcontains $Rule.Service) { return $false }
-    if ($Rule.Program -ne 'Any') {
-        $program = [Environment]::ExpandEnvironmentVariables($Rule.Program)
-        if ((($program -split '\\')[-1]) -ne 'ollama.exe' -and $Programs -notcontains $program) {
-            return $false
-        }
-    }
-    foreach ($item in @($Rule.LocalPort)) {
-        $text = [string]$item
-        if ($text -eq 'Any') { return $true }
-        if ($text -match '^(\d+)(?:-(\d+))?$') {
-            $low = [int]$Matches[1]
-            $high = if ($Matches[2]) { [int]$Matches[2] } else { $low }
-            if ($Port -ge $low -and $Port -le $high) { return $true }
-        }
-    }
-    return $false
-}
-
 # A single address: the host-length suffix of its own family is the only one allowed.
 function ConvertTo-Address([string]$Text) {
     $bare, $suffix = $Text -split '/', 2
@@ -384,23 +361,7 @@ function Test-Firewall {
 
     $profiles = @(Get-SeriatimFirewallProfile)
     if ($profiles.Count -ne 3) { return 'the three firewall profiles were not read' }
-    $loopback = @(Get-SeriatimLoopbackAlias)
-    $excluded = @{}
-    foreach ($item in $profiles) {
-        if ($item.Enabled -ne 'True') { "the $($item.Name) profile is off" }
-        if ($item.DefaultInboundAction -ne 'Block') {
-            "the $($item.Name) profile does not block inbound by default"
-        }
-        if ($null -eq $item.DisabledInterfaceAliases) {
-            "the $($item.Name) profile's excluded interfaces can't be read"
-        }
-        foreach ($alias in @($item.DisabledInterfaceAliases)) {
-            if ($alias -and $alias -ne 'NotConfigured' -and $loopback -notcontains $alias) {
-                $excluded[$alias] = $true
-            }
-        }
-    }
-    if ($excluded.Count -gt 0) { "$($excluded.Count) interface(s) are excluded from the firewall" }
+    Get-SeriatimProfileProblem -Profiles $profiles -Loopback @(Get-SeriatimLoopbackAlias)
 
     foreach ($address in $gateways) {
         if ((Get-SeriatimNetworkCategory -Address $address) -ne 'Private') {
@@ -415,10 +376,10 @@ function Test-Firewall {
 
     $rules = @(Get-SeriatimFirewallRule)
     $ollamaPort = Get-OllamaPort
-    $open = @($rules | Where-Object { Test-Reach $_ $ollamaPort @() $OllamaService })
+    $open = @($rules | Where-Object { Test-SeriatimRuleReach $_ $ollamaPort @() $OllamaService })
     if ($open.Count -gt 0) { "$($open.Count) allow rule(s) reach Ollama's port" }
 
-    $reaching = @($rules | Where-Object { Test-Reach $_ $SidecarPort $programs $NodeService })
+    $reaching = @($rules | Where-Object { Test-SeriatimRuleReach $_ $SidecarPort $programs $NodeService })
     $name = Get-SeriatimGatewayRuleName
     $others = @($reaching | Where-Object { $_.Name -ne $name })
     if ($others.Count -gt 0) { "$($others.Count) other allow rule(s) reach $SidecarPort" }

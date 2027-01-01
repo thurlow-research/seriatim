@@ -550,8 +550,9 @@ rows for the gate, and `docs/CI-CD.md`.
 Each is filed as its own issue when this TD merges.
 
 **Decided (S5-4b):** step 7 moves to S5-4c, because its firewall test is WI7, which S5-4c
-accepts. Until S5-4c, `install.ps1` runs steps 1 to 6 and then undoes them and fails, so no
-node is left half installed.
+accepts. **Decided:** S5-4c is split, and step 7 (with WI7) is its first part. Until phase 2 is
+there, `install.ps1` runs steps 1 to 7 and then undoes them and fails, so no node is left half
+installed.
 
 | PR | content | acceptance |
 |---|---|---|
