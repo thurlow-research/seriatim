@@ -369,3 +369,81 @@ kicked() { called "launchctl kickstart system/org.seriatim.maintenance"; }
     [ "$(maintenance_loaded)" = 0 ]
     [ "$(kicked)" = 0 ]
 }
+
+@test "[MG4] a reference that can't be held stops a running sidecar" {
+    seriatim_pf_rules "$python" 11435 192.0.2.1 >"$FIX/pf/rules.com.apple_000.seriatim"
+    serving
+    references 9999
+    PF_TOKEN="$FIX/none/pf.token"
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
+    [ "$(loaded_node)" = 0 ]
+}
+
+@test "[MG3] a sidecar that outlived its job keeps the policy on an unfinished install" {
+    journal open
+    put ps "200 1 /v/python -m seriatim_node"
+    run guard
+    [ "$status" -ne 0 ]
+    [ -n "$(rules)" ]
+    [ "$(loaded_node)" = 0 ]
+}
+
+@test "[MG1] a lock released just after it was found held changes nothing" {
+    serving
+    seriatim_journal_lock() {
+        SERIATIM_JOURNAL_CONTENDED=1
+        return 1
+    }
+    run guard
+    [ "$status" -eq 0 ]
+    [ ! -s "$FIX/calls" ]
+}
+
+@test "[MG3] a launchctl query that fails is not a stopped sidecar" {
+    serving
+    put ps "1 0 /sbin/launchd"
+    eval "$(declare -f sys_launchctl | sed '1s/sys_launchctl/answering_launchctl/')"
+    sys_launchctl() {
+        [ "$1 $2" != "print system/org.seriatim.node" ] || return 5
+        answering_launchctl "$@"
+    }
+    fault skipped
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
+    [[ "$output" == *"not confirmed gone"* ]] || return 1
+}
+
+@test "[MG3] an Ollama address other than the one the installer writes stops the sidecar" {
+    local host
+    for host in '::1' '[::1]:11435' 'localhost:11435' '127.0.0.1' '127.0.0.1:' \
+        '127.0.0.1:0' '127.0.0.1:65536' 'x:127.0.0.1:11435'; do
+        serving
+        : >"$FIX/calls"
+        "$python" -c 'import plistlib, sys
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({"EnvironmentVariables": {"OLLAMA_HOST": sys.argv[2]}}, f)' \
+            "$LAUNCH_DAEMONS/org.seriatim.ollama.plist" "$host"
+        run guard
+        [ "$status" -ne 0 ] || return 1
+        [ "$(booted_out)" = 1 ] || return 1
+        [ "$(loaded_node)" = 0 ] || return 1
+    done
+}
+
+@test "[MG5] a file that is no journal does not hide overdue maintenance" {
+    journal complete 2020-01-01T00:00:00Z
+    put journal/backup.json '{}'
+    run guard
+    [ "$(kicked)" = 1 ]
+}
+
+@test "[MG5] a summary that can't be read is reported, not taken as not due" {
+    mkdir "$SUMMARY"
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(kicked)" = 0 ]
+    [[ "$output" == *"maintenance is due can't be read"* ]] || return 1
+}

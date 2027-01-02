@@ -101,6 +101,31 @@ def test_a_grandchild_holding_the_pipe_does_not_keep_it_running(tmp_path: Path) 
         os.kill(int(log.read_text()), signal.SIGKILL)
 
 
+@pytest.mark.td("MG2")
+def test_a_long_record_after_other_output_stays_in_one_file(tmp_path: Path) -> None:
+    log = tmp_path / "node.log"
+    code = "for size in (9, 12):\n    print('%06d' % size + 'x' * (size * 1048576), flush=True)\n"
+
+    assert start(log, code).wait(timeout=60) == 0
+
+    kept = [path for path in (log.with_name("node.log.1"), log) if path.exists()]
+    lines = [line for path in kept for line in path.read_bytes().splitlines()]
+    assert sorted(len(line) for line in lines) == [6 + 9 * 1048576, 6 + 12 * 1048576]
+
+
+@pytest.mark.td("MG2")
+def test_what_a_grandchild_writes_after_the_child_has_gone_is_logged(tmp_path: Path) -> None:
+    log = tmp_path / "node.log"
+    code = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c',\n"
+        "    'import time; time.sleep(1); print(\"late\", flush=True)'])\n"
+    )
+
+    assert start(log, code).wait(timeout=30) == 0
+    assert log.read_bytes() == b"late\n"
+
+
 def test_a_command_that_cannot_start_is_logged_and_gives_127(tmp_path: Path) -> None:
     log = tmp_path / "x.log"
     process = subprocess.run(

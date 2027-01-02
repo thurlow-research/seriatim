@@ -14,6 +14,7 @@
 SERIATIM_JOURNAL_DIR="/Library/Application Support/seriatim/journal"
 # The directory this shell holds the lock of.
 SERIATIM_JOURNAL_LOCKED=""
+SERIATIM_JOURNAL_CONTENDED=""
 # What an undo returns to keep a change. Commands don't return it by themselves.
 SERIATIM_JOURNAL_KEEP=86
 
@@ -104,7 +105,8 @@ def lock(seconds):
             fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            need(time.monotonic() < end)
+            if time.monotonic() >= end:
+                sys.exit(3)
             time.sleep(0.2)
 
 
@@ -211,8 +213,10 @@ seriatim_journal_trusted() {
 
 # seriatim_journal_lock PYTHON DIR [SECONDS]: take the one lock on the journals, waiting up to
 # SECONDS (default 0). It is held until seriatim_journal_unlock or the shell ends. Start a
-# process that outlives the shell with 9>&-, or it holds the lock too.
+# process that outlives the shell with 9>&-, or it holds the lock too. A failure because another
+# run holds it sets SERIATIM_JOURNAL_CONTENDED.
 seriatim_journal_lock() {
+    SERIATIM_JOURNAL_CONTENDED=""
     # Opening the file again would drop the lock for a moment, and another run could take it. So
     # only a check that says it is not held (3) opens it again.
     if [ -n "$SERIATIM_JOURNAL_LOCKED" ]; then
@@ -230,9 +234,16 @@ seriatim_journal_lock() {
     SERIATIM_JOURNAL_LOCKED=""
     seriatim_journal_trusted "$2" || return 1
     exec 9>>"$2/lock" || return 1
-    if ! seriatim_journal_py "$1" lock "${3:-0}"; then
+    local taken=0
+    seriatim_journal_py "$1" lock "${3:-0}" || taken=$?
+    if [ "$taken" != 0 ]; then
         exec 9>&-
-        printf 'another run holds the journal lock\n' >&2
+        if [ "$taken" = 3 ]; then
+            SERIATIM_JOURNAL_CONTENDED=1
+            printf 'another run holds the journal lock\n' >&2
+        else
+            printf "the journal lock can't be taken\n" >&2
+        fi
         return 1
     fi
     SERIATIM_JOURNAL_LOCKED="$2"

@@ -34,7 +34,7 @@ class Log:
         self.max_bytes = max_bytes
         self.fd: int | None = None
         self.size = 0
-        self.whole = True  # the last write ended a line
+        self.line = 0  # the bytes written of a line that has not ended
 
     def _open(self) -> None:
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
@@ -64,14 +64,15 @@ class Log:
                 self._open()
             # Between two lines, so a record is in one file; a line that never ends does not
             # stop the rotation for ever.
-            if self.size > self.max_bytes and (self.whole or self.size > 2 * self.max_bytes):
+            if self.size > self.max_bytes and (not self.line or self.line > 2 * self.max_bytes):
                 self._rotate()
             view = memoryview(data)
             while view:
                 written = os.write(self.fd, view)
                 self.size += written
                 view = view[written:]
-            self.whole = data.endswith(b"\n")
+            end = data.rfind(b"\n")
+            self.line = self.line + len(data) if end < 0 else len(data) - end - 1
         except OSError:
             self.close()
 
@@ -95,8 +96,6 @@ def copy(child: subprocess.Popen, log: Log) -> None:
             if cut:
                 log.write(pending[:cut])
                 pending = pending[cut:]
-        elif deadline is not None:
-            break  # the child has gone and the pipe is quiet
         if deadline is not None and time.monotonic() > deadline:
             break
     if pending:

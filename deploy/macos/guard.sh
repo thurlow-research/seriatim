@@ -25,11 +25,18 @@ KICKED="/usr/local/etc/seriatim/maintenance.kicked"
 # ExitTimeOut, after which launchd kills it.
 STOP_WAIT=70
 
-# sidecar_gone PIDS: whether the node job is not loaded, none of PIDS is left and no sidecar
-# runs. A process table that can't be read is not a yes.
+# Whether launchd says it has no such job (113). A query that fails any other way is not a yes.
+job_absent() {
+    local status=0
+    sys_launchctl print "system/$1" >/dev/null 2>&1 || status=$?
+    [ "$status" = 113 ]
+}
+
+# sidecar_gone PIDS: whether the node job is confirmed not loaded, none of PIDS is left and no
+# sidecar runs. A process table that can't be read is not a yes.
 sidecar_gone() {
     local pid running
-    job_loaded "$NODE_JOB" && return 1
+    job_absent "$NODE_JOB" || return 1
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 1
     [ -n "$PROCESSES" ] || return 1
     [ -z "$(sidecars)" ] || return 1
@@ -46,7 +53,7 @@ stop_sidecar() {
         PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)"
         before="$job $(tree "$job")"
     fi
-    if job_loaded "$NODE_JOB"; then
+    if ! job_absent "$NODE_JOB"; then
         seriatim_log WARN "stopping the sidecar"
         # Judged by what is left afterwards, not by what launchctl says.
         sys_launchctl bootout "system/$NODE_JOB" >/dev/null 2>&1 || true
@@ -105,10 +112,11 @@ read_policy_inputs() {
     done <<<"$gateways"
     [ "${#ADDRESSES[@]}" != 0 ] || return 1
     host="$(plist_env "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" OLLAMA_HOST)" || return 1
-    OLLAMA_PORT="${host##*:}"
-    case "$OLLAMA_PORT" in
-        "" | *[!0-9]*) return 1 ;;
-    esac
+    # Only the form the installer writes: Ollama takes its default port for others, so the
+    # rules could guard the wrong one.
+    [[ "$host" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || return 1
+    OLLAMA_PORT="${BASH_REMATCH[1]}"
+    [ "$OLLAMA_PORT" -le 65535 ] || return 1
 }
 
 load_rules() {
@@ -123,6 +131,8 @@ guard_sidecar() {
     if ! hold_reference; then
         seriatim_log ERROR "our pf reference can't be held"
         held=0
+        # Another program releasing its own could then turn pf off under the sidecar.
+        stop_sidecar || stopped=1
     fi
     if ! read_policy_inputs; then
         seriatim_log ERROR "the gateway addresses or Ollama's port can't be read"
@@ -157,12 +167,19 @@ guard_sidecar() {
 }
 
 # Whether the maintenance is over eight days old: by its summary, or with none, by the newest
-# commit in the journal. Not if the guard started it within the last day.
+# commit in the journal. Not if the guard started it within the last day. Returns 0 if it is
+# due, 1 if not, and 2 if that can't be read.
 maintenance_due() {
+    local list state file
+    local complete=()
+    list="$(seriatim_journal_list "$PY" "$SERIATIM_JOURNAL_DIR")" || return 2
+    while read -r state file; do
+        [ "$state" != complete ] || complete[${#complete[@]}]="$file"
+    done <<<"$list"
     "$PY" -I -S -c '
 import calendar, json, os, sys, time
 
-summary, journals, kicked = sys.argv[1:]
+summary, kicked, journals = sys.argv[1], sys.argv[2], sys.argv[3:]
 now = time.time()
 
 
@@ -170,29 +187,32 @@ def age(text):
     return now - calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
 
 
-try:
-    if 0 <= now - os.stat(kicked).st_mtime < 86400:
-        sys.exit(1)
-except FileNotFoundError:
-    pass
-try:
-    with open(summary, encoding="utf-8") as f:
-        seconds = age(json.load(f)["time"])
-except FileNotFoundError:
+def due():
+    try:
+        if 0 <= now - os.stat(kicked).st_mtime < 86400:
+            return False
+    except FileNotFoundError:
+        pass
+    try:
+        with open(summary, encoding="utf-8") as f:
+            try:
+                return age(json.load(f)["time"]) > 8 * 86400
+            except (ValueError, KeyError, TypeError):
+                return True  # a summary that says no time is no record of a run
+    except FileNotFoundError:
+        pass
     committed = []
-    for name in os.listdir(journals):
-        if name.endswith(".json"):
-            with open(os.path.join(journals, name), encoding="utf-8") as f:
-                journal = json.load(f)
-            if journal["status"] == "complete":
-                committed.append(journal["completed"])
-    if not committed:
-        sys.exit(1)
-    seconds = age(max(committed))
-except (ValueError, KeyError, TypeError):
-    sys.exit(0)  # a summary that says no time is no record of a run
-sys.exit(0 if seconds > 8 * 86400 else 1)
-' "$SUMMARY" "$SERIATIM_JOURNAL_DIR" "$KICKED"
+    for path in journals:
+        with open(path, encoding="utf-8") as f:
+            committed.append(json.load(f)["completed"])
+    return bool(committed) and age(max(committed)) > 8 * 86400
+
+
+try:
+    sys.exit(0 if due() else 1)
+except Exception:
+    sys.exit(2)
+' "$SUMMARY" "$KICKED" ${complete[@]+"${complete[@]}"}
 }
 
 # A run interrupted after the commit left maintenance disabled; a node that was off at its
@@ -206,24 +226,19 @@ keep_maintenance() {
             return 1
         }
     fi
-    maintenance_due || return 0
+    local due=0
+    maintenance_due || due=$?
+    case "$due" in
+        0) ;;
+        1) return 0 ;;
+        *)
+            seriatim_log ERROR "whether the maintenance is due can't be read"
+            return 1
+            ;;
+    esac
     : >"$KICKED" || return 1
     seriatim_log INFO "starting the overdue maintenance"
     sys_launchctl kickstart "system/$MAINTENANCE_JOB"
-}
-
-# Whether another process holds the journal's lock, as an installer run does.
-locked_elsewhere() {
-    "$PY" -I -S -c '
-import fcntl, sys
-
-with open(sys.argv[1], "a") as f:
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        sys.exit(0)
-sys.exit(1)
-' "$SERIATIM_JOURNAL_DIR/lock"
 }
 
 guard() {
@@ -239,7 +254,8 @@ guard() {
     fi
     # An installer run holds it, and looks after the sidecar until it ends.
     if ! seriatim_journal_lock "$PY" "$SERIATIM_JOURNAL_DIR"; then
-        locked_elsewhere && return 0
+        # Judged by that try: the run that held it may have ended since.
+        [ -z "$SERIATIM_JOURNAL_CONTENDED" ] || return 0
         seriatim_log ERROR "the journal lock can't be taken"
         stop_sidecar
         return 1
@@ -248,8 +264,8 @@ guard() {
         seriatim_log ERROR "the journal can't be read: the install is not taken as committed"
         state=unreadable
     fi
-    # Not committed and not loaded: nothing to keep, and nothing to change.
-    if [ "$state" = committed ] || job_loaded "$NODE_JOB"; then
+    # Not committed, and no job or sidecar left: nothing to keep, and nothing to change.
+    if [ "$state" = committed ] || ! sidecar_gone ""; then
         guard_sidecar "$state" || status=1
     fi
     if [ "$state" = committed ]; then
