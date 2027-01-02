@@ -128,6 +128,35 @@ sys_connect() {
     exec 4>&3
 }
 
+# A line of "ls -le" for an access control entry that lets someone write.
+ACL_WRITE='^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'
+
+# Whether only root can write this one file or directory: root owns it, neither its group nor
+# others may write it, and no access control entry lets anyone write. A link's own permissions
+# don't matter.
+root_only() {
+    local info listing
+    info="$(sys_stat "$1")" || return 1
+    [ "${info%% *}" = 0 ] || return 1
+    if [ ! -L "$1" ]; then
+        (((8#${info##* } & 8#022) == 0)) || return 1
+    fi
+    listing="$(sys_acl "$1")" || return 1
+    if printf '%s\n' "$listing" | grep -Eq "$ACL_WRITE"; then
+        return 1
+    fi
+}
+
+# Whether root alone can write a path and every directory above it, none of them reached
+# through a link (TD-slice-6 §2).
+root_only_chain() {
+    local part="$1"
+    while [ "$part" != / ]; do
+        [ ! -L "$part" ] && root_only "$part" || return 1
+        part="$(dirname "$part")"
+    done
+}
+
 SERIATIM_PF_ANCHOR="com.apple/000.seriatim"
 SERIATIM_SIDECAR_PORT=11434
 

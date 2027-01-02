@@ -302,6 +302,19 @@ Phase 2 (#195's order):
 A run interrupted between the commit and that last step is finished by the guard: on a
 committed install it enables and loads the maintenance job if it isn't loaded.
 
+**The journal** is `journal.sh`: one `<n>.json` per run, each entry pending, undone or kept.
+
+- **Decided:** its lock is an `flock` on a file in the journal directory, held by the shell's
+  file descriptor, so a run that dies or a reboot releases it. macOS has no `flock` command, so
+  the installed Python takes it.
+- **Decided:** a rollback marks the journal unfinished before its first undo, so one that has
+  begun to go back is never read as committed. It records that it is going back, and from then
+  on takes no new entry and cannot be committed. The install is committed only while no
+  journal is unfinished and one is complete.
+- **Decided:** a journal whose status, entry states and rollback mark no run could have written
+  (a complete one that is going back, a rolled-back one with a pending entry) is refused as
+  unreadable, so it is never read as committed.
+
 **The policy outlives the sidecar.** The anchor flush, the release of our reference and the
 guard's removal happen only once the sidecar's processes are confirmed gone. If they aren't,
 those three stay pending, and the guard is loaded again to keep the policy.
