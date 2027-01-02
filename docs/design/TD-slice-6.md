@@ -487,7 +487,8 @@ it also runs `seriatim-node pull --own-account-peer`: before a byte is written t
 connection, `/usr/sbin/lsof` must show its other end as a socket of the node account, or the
 pull fails. The key then goes to no other account's program. The check is a hook of the HTTP
 client's own transport, so a pull that asks for it and brings its own transport is refused
-before any request.
+before any request. It walks the model list in memory, with no file or pipe to feed the loop,
+so a full disk can't make it skip the pulls and report success.
 
 **Operator notes** for the README: with FileVault on, no daemon runs after a reboot until
 someone unlocks the disk; and the installer changes no sleep setting.

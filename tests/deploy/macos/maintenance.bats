@@ -103,6 +103,23 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
     [ "$status" -ne 0 ]
 }
 
+@test "[MU2] every listed model is pulled when no file can be written" {
+    # bash 3.2 puts a here-string in a temporary file, and skips the loop it feeds when it can't.
+    run /bin/bash -c '
+        source "$1/update-models.sh"
+        CONFIG=$2 hostpy=$3
+        find_python() { echo /venv/bin/python; }
+        base_python() { echo "$hostpy"; }
+        sidecar_owns_port() { :; }
+        sys_as_account() { cat >/dev/null; echo "pulled ${*: -1}"; }
+        run_check() { :; }
+        trap "" XFSZ
+        ulimit -f 0
+        main' bash "$macos" "$FIX/deploy.json" "$hostpy"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf '%s\n' "pulled a:1" "pulled bad:1" "pulled c:1")" ]
+}
+
 @test "the key is not sent unless the sidecar owns the port" {
     FOREIGN=1 run update
     [ "$status" -ne 0 ]

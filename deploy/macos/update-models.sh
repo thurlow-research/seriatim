@@ -103,9 +103,14 @@ pull_models() {
         seriatim_log ERROR "the deploy config gives no admin key: nothing was pulled"
         return 1
     }
-    while IFS= read -r model; do
+    # The list is walked where it is. bash 3.2 feeds a loop from a temporary file, and when it
+    # can't write one it skips the loop, which would look like a finished update.
+    while [ -n "$models" ]; do
+        model=${models%%$'\n'*}
+        models=${models#"$model"}
+        models=${models#$'\n'}
         pull_one "$python" "$key" "$model" || failed=1
-    done <<<"$models"
+    done
     return "$failed"
 }
 
