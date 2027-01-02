@@ -3,6 +3,7 @@
 import plistlib
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -10,9 +11,10 @@ MACOS = Path(__file__).resolve().parents[3] / "deploy" / "macos"
 LOGS = "/Library/Application Support/seriatim/logs"
 
 
-def load(name: str) -> dict:
+def load(name: str) -> dict[str, Any]:
     with open(MACOS / f"org.seriatim.{name}.plist", "rb") as f:
-        return plistlib.load(f)
+        job: dict[str, Any] = plistlib.load(f)
+    return job
 
 
 @pytest.mark.parametrize("name", ["ollama", "node", "guard", "maintenance"])

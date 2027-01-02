@@ -17,7 +17,7 @@ SCRIPT = Path(__file__).resolve().parents[3] / "deploy" / "macos" / "logpipe.py"
 RECORDS = "import sys\nfor i in range(66):\n    print('%06d' % i + 'x' * 1048576, flush=True)\n"
 
 
-def start(log: Path, code: str) -> subprocess.Popen:
+def start(log: Path, code: str) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
         [sys.executable, "-I", str(SCRIPT), str(log), sys.executable, "-c", code],
         stdout=subprocess.PIPE,
@@ -54,7 +54,7 @@ def test_both_streams_are_logged_and_the_child_status_is_returned(tmp_path: Path
     )
 
     assert start(log, code).wait(timeout=30) == 7
-    assert log.read_text() == "out\nerr\nno newline"
+    assert log.read_bytes().split(b"\n") == [b"out", b"err", b"no newline"]
     assert log.stat().st_mode & 0o777 == 0o644
 
 
