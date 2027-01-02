@@ -405,7 +405,9 @@ kicked() { called "launchctl kickstart system/org.seriatim.maintenance"; }
 
 @test "[MG3] a sidecar that outlived its job keeps the policy on an unfinished install" {
     journal open
-    put ps "200 1 /v/python -m seriatim_node"
+    put ps "1 0 /sbin/launchd" "200 1 /v/python -m seriatim_node"
+    # Not from the installed programs, so the guard may not end it.
+    put exe.200 /v/python
     run guard
     [ "$status" -ne 0 ]
     [ -n "$(rules)" ]
