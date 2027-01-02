@@ -267,7 +267,10 @@ stands, but the guard loads no new one until the job runs.
 
 A run stops the sidecar at most once, whatever it finds wrong. Once the job is gone, the guard
 sends `SIGTERM` to each sidecar left that runs from the installed programs, and `SIGKILL` if one
-is still there after 70 s, as launchd would. It repairs the policy either way.
+is still there after 70 s, as launchd would. It sends both as `_seriatim-node`, never as root: a
+command line doesn't prove who owns a process, and the kernel refuses that account's signal to
+any other account's process. A lookalike it may not signal is left alone, the processes count
+as not confirmed gone, and nothing is loaded. The guard repairs the policy either way.
 
 ### 4.3 The sidecar's own source check
 

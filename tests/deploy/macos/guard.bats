@@ -59,11 +59,15 @@ with open(sys.argv[1], "wb") as f:
     sys_lsof() { return 1; }
     # The environment a running process has, one entry a line in the fixture.
     process_environment() { [ ! -f "$FIX/env.$1" ] || tr '\n' '\0' <"$FIX/env.$1"; }
-    # A signal ends the process, unless the fixture says which one it takes.
-    sys_kill() {
-        echo "kill $*" >>"$FIX/calls"
-        [ ! -f "$FIX/ignores$1" ] || return 0
-        put ps "1 0 /sbin/launchd"
+    # A signal ends its process, unless the fixture says the process ignores it. As the kernel
+    # has it, an account reaches only its own processes: owner.PID marks another account's.
+    sys_as_account() {
+        [ "$1 $2" = "_seriatim-node /bin/kill" ] || return 1
+        echo "kill $3 $4" >>"$FIX/calls"
+        [ ! -f "$FIX/owner.$4" ] || return 1
+        [ ! -f "$FIX/ignores$3" ] || return 0
+        awk -v pid="$4" '$1 != pid' "$FIX/ps" >"$FIX/ps.new"
+        mv "$FIX/ps.new" "$FIX/ps"
     }
     sys_ps() { cat "$FIX/ps"; }
     sys_launchctl() {
@@ -458,7 +462,30 @@ with open(sys.argv[1], "wb") as f:
 
 # A sidecar from the installed programs, with no job.
 orphan() {
-    put ps "200 1 $PROGRAMS/venv/bin/python -m seriatim_node"
+    put ps "1 0 /sbin/launchd" "200 1 $PROGRAMS/venv/bin/python -m seriatim_node"
+}
+
+@test "[MG3] only the sidecar account's orphan is ended, not another account's lookalike" {
+    journal open
+    orphan
+    echo "300 1 $PROGRAMS/venv/bin/python -m seriatim_node" >>"$FIX/ps"
+    : >"$FIX/owner.300"
+    fault skipped
+    run guard
+    [ "$status" -ne 0 ] || return 1
+    [ "$(grep -c '^200 ' "$FIX/ps")" = 0 ] || return 1
+    [ "$(grep -c '^300 ' "$FIX/ps")" = 1 ] || return 1
+    [[ "$output" == *"not confirmed gone"* ]]
+}
+
+@test "[MG3] a process the job leaves behind gets TERM, not only KILL" {
+    serving
+    put ps "1 0 /sbin/launchd" "200 1 $PROGRAMS/venv/bin/python -m seriatim_node"
+    : >"$FIX/stuck"
+    fault skipped
+    run guard
+    [ "$(called 'kill -TERM 200')" = 1 ] || return 1
+    [ "$(called 'kill -KILL 200')" = 0 ]
 }
 
 @test "[MG3] a sidecar that won't end delays the repair by one stop only" {

@@ -25,8 +25,6 @@ KICKED="/usr/local/etc/seriatim/maintenance.kicked"
 # ExitTimeOut, after which launchd kills it.
 STOP_WAIT=70
 
-sys_kill() { kill "$@"; }
-
 # Whether launchd says it has no such job (113). A query that fails any other way is not a yes.
 job_absent() {
     local status=0
@@ -50,6 +48,8 @@ sidecar_gone() {
 
 # signal_orphans SIGNAL: send it to each sidecar that runs from the installed programs. Call it
 # only once its job is gone, when launchd no longer stops them and can't start them again.
+# A command line doesn't prove who owns a process, so the signal is sent as the sidecar's
+# account, never as root: the kernel refuses it for any other account's process.
 signal_orphans() {
     local pid program
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 0
@@ -58,28 +58,31 @@ signal_orphans() {
         case "$program" in
             "$PROGRAMS"/*)
                 seriatim_log WARN "sending $1 to a sidecar left without its job"
-                sys_kill "-$1" "$pid" 2>/dev/null || true
+                sys_as_account "$NODE_ACCOUNT" /bin/kill "-$1" "$pid" 2>/dev/null || true
                 ;;
         esac
     done
 }
 
-# Unload the sidecar, end one left without its job, and confirm that its processes are gone.
+# The one way the guard ends the sidecar: unload its job, end what is left once the job is
+# gone, and confirm that its processes are gone, all within one deadline.
 stop_sidecar() {
-    local before="" job waited
+    local before="" job waited termed=0
     if job="$(job_pid "$NODE_JOB")"; then
         PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)"
         before="$job $(tree "$job")"
     fi
-    if job_absent "$NODE_JOB"; then
-        signal_orphans TERM
-    else
+    if ! job_absent "$NODE_JOB"; then
         seriatim_log WARN "stopping the sidecar"
         # Judged by what is left afterwards, not by what launchctl says.
         sys_launchctl bootout "system/$NODE_JOB" >/dev/null 2>&1 || true
     fi
     for ((waited = 0; waited <= STOP_WAIT; waited++)); do
         if sidecar_gone "$before"; then return 0; fi
+        if [ "$termed" = 0 ] && job_absent "$NODE_JOB"; then
+            signal_orphans TERM
+            termed=1
+        fi
         [ "$waited" = "$STOP_WAIT" ] || sleep 1
     done
     # As launchd does at the end of a job's ExitTimeOut.
