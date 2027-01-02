@@ -25,6 +25,8 @@ KICKED="/usr/local/etc/seriatim/maintenance.kicked"
 # ExitTimeOut, after which launchd kills it.
 STOP_WAIT=70
 
+sys_kill() { kill "$@"; }
+
 # Whether launchd says it has no such job (113). A query that fails any other way is not a yes.
 job_absent() {
     local status=0
@@ -46,14 +48,32 @@ sidecar_gone() {
     done
 }
 
-# Unload the sidecar and confirm that its processes are gone.
+# signal_orphans SIGNAL: send it to each sidecar that runs from the installed programs. Call it
+# only once its job is gone, when launchd no longer stops them and can't start them again.
+signal_orphans() {
+    local pid program
+    PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 0
+    for pid in $(sidecars); do
+        program="$(printf '%s\n' "$PROCESSES" | awk -v pid="$pid" '$1 == pid { print $3 }')"
+        case "$program" in
+            "$PROGRAMS"/*)
+                seriatim_log WARN "sending $1 to a sidecar left without its job"
+                sys_kill "-$1" "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+}
+
+# Unload the sidecar, end one left without its job, and confirm that its processes are gone.
 stop_sidecar() {
     local before="" job waited
     if job="$(job_pid "$NODE_JOB")"; then
         PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)"
         before="$job $(tree "$job")"
     fi
-    if ! job_absent "$NODE_JOB"; then
+    if job_absent "$NODE_JOB"; then
+        signal_orphans TERM
+    else
         seriatim_log WARN "stopping the sidecar"
         # Judged by what is left afterwards, not by what launchctl says.
         sys_launchctl bootout "system/$NODE_JOB" >/dev/null 2>&1 || true
@@ -62,6 +82,12 @@ stop_sidecar() {
         if sidecar_gone "$before"; then return 0; fi
         [ "$waited" = "$STOP_WAIT" ] || sleep 1
     done
+    # As launchd does at the end of a job's ExitTimeOut.
+    if job_absent "$NODE_JOB"; then
+        signal_orphans KILL
+        sleep 1
+        if sidecar_gone "$before"; then return 0; fi
+    fi
     seriatim_log ERROR "the sidecar's processes are not confirmed gone"
     return 1
 }
@@ -117,6 +143,20 @@ read_policy_inputs() {
     [[ "$host" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || return 1
     OLLAMA_PORT="${BASH_REMATCH[1]}"
     [ "$OLLAMA_PORT" -le 65535 ] || return 1
+    ollama_runs_at "$host"
+}
+
+# ollama_runs_at HOST: whether the running Ollama job has this OLLAMA_HOST. launchd keeps the
+# definition it loaded, so an edited plist can name a port that nothing serves. True when no
+# Ollama job runs; an environment that can't be read is not a yes.
+ollama_runs_at() {
+    local text pid live
+    job_absent "$OLLAMA_JOB" && return 0
+    text="$(sys_launchctl print "system/$OLLAMA_JOB" 2>/dev/null)" || return 1
+    pid="$(printf '%s\n' "$text" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')"
+    [ -n "$pid" ] || return 0
+    live="$(process_environment "$pid" | tr '\0' '\n' | sed -n 's/^OLLAMA_HOST=//p')"
+    [ "$live" = "$1" ]
 }
 
 load_rules() {
@@ -127,31 +167,33 @@ load_rules() {
 
 # guard_sidecar STATE: steps 2 to 4 of §4.2. Only a committed install loads the sidecar.
 guard_sidecar() {
-    local state="$1" held=1 stopped=0 reason
+    local state="$1" held=1 inputs=1 policy=1 stopped=0 reason
     if ! hold_reference; then
         seriatim_log ERROR "our pf reference can't be held"
         held=0
-        # Another program releasing its own could then turn pf off under the sidecar.
-        stop_sidecar || stopped=1
     fi
     if ! read_policy_inputs; then
-        seriatim_log ERROR "the gateway addresses or Ollama's port can't be read"
-        stop_sidecar
-        return 1
-    fi
-    if ! reason="$(policy_holds "$PY" "$OLLAMA_PORT" "${ADDRESSES[@]}")"; then
+        seriatim_log ERROR "the gateway addresses or Ollama's port can't be read, or differ from the running job's"
+        inputs=0
+    elif ! reason="$(policy_holds "$PY" "$OLLAMA_PORT" "${ADDRESSES[@]}")"; then
         seriatim_log ERROR "the pf policy does not hold: $reason"
-        # Before any repair, so no listener or open connection outlives the policy. The
-        # rules are loaded even if a process is left: they only restrict.
+        policy=0
+    fi
+    # One stop for every fault, so a process that won't end delays the repair only once.
+    # Without our reference, another program releasing its own could turn pf off.
+    if [ "$held$inputs$policy" != 111 ]; then
         stop_sidecar || stopped=1
+    fi
+    # Stopped first, so no listener or open connection outlives the policy. The rules are
+    # loaded even if a process is left: they only restrict.
+    if [ "$policy" = 0 ]; then
         load_rules || seriatim_log ERROR "the pf rules can't be loaded"
         if ! reason="$(policy_holds "$PY" "$OLLAMA_PORT" "${ADDRESSES[@]}")"; then
             seriatim_log ERROR "the pf policy still does not hold, the sidecar stays off: $reason"
             return 1
         fi
-        [ "$stopped" = 0 ] || return 1
     fi
-    [ "$held" = 1 ] || return 1
+    [ "$held$inputs$stopped" = 110 ] || return 1
     [ "$state" = committed ] || return 0
     job_loaded "$NODE_JOB" && return 0
     # One that outlived its job still has its port and its connections.

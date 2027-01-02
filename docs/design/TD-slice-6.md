@@ -259,7 +259,14 @@ earlier rule) leaves the sidecar off.
 A sidecar process that outlived its job counts as a loaded job for steps 1 to 3. A job is gone only
 when `launchctl` says it has no such service, not when the query fails. The guard reads Ollama's
 port only from `127.0.0.1:<port>`, the form the installer writes, and stops the sidecar for
-any other.
+any other. While the Ollama job runs, its process must have the same `OLLAMA_HOST`: launchd keeps
+the definition it loaded, so an edited plist can name a port nothing serves. If they differ, or
+the process's environment can't be read, the guard stops the sidecar and leaves the anchor as it
+is.
+
+A run stops the sidecar at most once, whatever it finds wrong. Once the job is gone, the guard
+sends `SIGTERM` to each sidecar left that runs from the installed programs, and `SIGKILL` if one
+is still there after 70 s, as launchd would. It repairs the policy either way.
 
 ### 4.3 The sidecar's own source check
 

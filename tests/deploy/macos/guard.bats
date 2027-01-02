@@ -57,6 +57,14 @@ with open(sys.argv[1], "wb") as f:
     seriatim_journal_trusted() { [ -e "$1" ]; }
     sys_plist_buddy() { return 1; }
     sys_lsof() { return 1; }
+    # The environment a running process has, one entry a line in the fixture.
+    process_environment() { [ ! -f "$FIX/env.$1" ] || tr '\n' '\0' <"$FIX/env.$1"; }
+    # A signal ends the process, unless the fixture says which one it takes.
+    sys_kill() {
+        echo "kill $*" >>"$FIX/calls"
+        [ ! -f "$FIX/ignores$1" ] || return 0
+        put ps "1 0 /sbin/launchd"
+    }
     sys_ps() { cat "$FIX/ps"; }
     sys_launchctl() {
         local name
@@ -446,4 +454,80 @@ with open(sys.argv[1], "wb") as f:
     [ "$status" -ne 0 ]
     [ "$(kicked)" = 0 ]
     [[ "$output" == *"maintenance is due can't be read"* ]] || return 1
+}
+
+# A sidecar from the installed programs, with no job.
+orphan() {
+    put ps "200 1 $PROGRAMS/venv/bin/python -m seriatim_node"
+}
+
+@test "[MG3] a sidecar that won't end delays the repair by one stop only" {
+    serving
+    : >"$FIX/stuck"
+    references 9999
+    PF_TOKEN="$FIX/none/pf.token"
+    sleep() { echo "sleep" >>"$FIX/calls"; }
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
+    [ "$(called 'pfctl load')" = 1 ]
+    # STOP_WAIT, and the one after the last signal.
+    [ "$(called 'sleep')" = 2 ]
+}
+
+@test "[MG3] a sidecar left without its job is ended when the policy fails" {
+    journal open
+    orphan
+    fault skipped
+    run guard
+    [ "$(called 'kill -TERM 200')" = 1 ]
+    [ "$(called 'kill -KILL 200')" = 0 ]
+    [[ "$output" != *"not confirmed gone"* ]] || return 1
+}
+
+@test "[MG3] an orphan that ignores TERM is killed at the deadline, and the rules loaded" {
+    journal open
+    orphan
+    : >"$FIX/ignores-TERM"
+    run guard
+    [ "$(called 'kill -KILL 200')" = 1 ]
+    [ "$(at 'kill -KILL 200')" -lt "$(at 'pfctl load')" ]
+    [[ "$output" != *"not confirmed gone"* ]] || return 1
+}
+
+@test "[MG3] an orphan that survives both signals doesn't stop the repair" {
+    journal open
+    orphan
+    : >"$FIX/ignores-TERM"
+    : >"$FIX/ignores-KILL"
+    run guard
+    [ "$status" -ne 0 ]
+    [ -n "$(rules)" ]
+    [[ "$output" == *"not confirmed gone"* ]] || return 1
+}
+
+@test "[MG3] a plist that names another port than the running Ollama stops the sidecar" {
+    serving
+    put jobs/org.seriatim.ollama 300
+    put env.300 "OLLAMA_HOST=127.0.0.1:11400"
+    seriatim_pf_rules "$python" 11400 192.0.2.1 >"$FIX/pf/rules.com.apple_000.seriatim"
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
+    [ "$(loaded_node)" = 0 ]
+    [ "$(called 'pfctl load')" = 0 ]
+    # An environment that can't be read is no agreement either.
+    rm "$FIX/env.300"
+    serving
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(loaded_node)" = 0 ]
+}
+
+@test "[MG1] a running Ollama that has the plist's port lets the sidecar load" {
+    put jobs/org.seriatim.ollama 300
+    put env.300 "PATH=/usr/bin" "OLLAMA_HOST=127.0.0.1:11435"
+    run guard
+    [ "$status" -eq 0 ]
+    [ "$(loaded_node)" = 1 ]
 }
