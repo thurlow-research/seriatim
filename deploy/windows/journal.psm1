@@ -290,26 +290,34 @@ function Undo-SeriatimJournal {
     .SYNOPSIS
     Undo a journal's pending entries, newest first. A step that fails doesn't stop the others,
     except those it still needs, and stays pending. Firewall rules are undone last, and only
-    once the sidecar is confirmed unable to run. Returns the entries still pending.
+    once the sidecar is confirmed unable to run; until then its service and the journalled
+    files stay too. Returns the entries still pending.
     #>
     param(
         [Parameter(Mandatory = $true)]$Journal,
-        # How long the sidecar has to stop.
-        [int]$StopSeconds = 60
+        # How long the sidecar has to stop: longer than the 60 s WinSW gives it (stoptimeout).
+        [int]$StopSeconds = 90
     )
     $entries = @($Journal.Entries)
     $newest = @(for ($index = $entries.Count - 1; $index -ge 0; $index--) { $entries[$index] })
     $rules = @($newest | Where-Object { $_.state -eq 'pending' -and $_.kind -like 'rule-*' })
     $held = $false
+    $others = @($newest | Where-Object { $_.kind -notlike 'rule-*' })
     if ($rules.Count -gt 0) {
         try {
             Suspend-SeriatimSidecar
+            # `sc stop` returns while the service is still stopping.
+            Assert-SeriatimSidecarDown -Seconds $StopSeconds
             $held = $true
         } catch {
             Write-Warning "the firewall is left as it is: $($_.Exception.Message)"
+            # Nor are the service and the files taken from a sidecar that may still run.
+            $others = @($others | Where-Object {
+                    $_.kind -ne 'path' -and
+                    -not ($_.kind -eq 'service' -and $_.target -eq $script:NodeService) })
         }
     }
-    foreach ($entry in @($newest | Where-Object { $_.kind -notlike 'rule-*' })) {
+    foreach ($entry in $others) {
         Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries
     }
     if ($held) {

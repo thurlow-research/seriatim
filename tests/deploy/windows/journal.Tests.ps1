@@ -181,10 +181,14 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
         New-Item -ItemType Directory -Path "$script:data\journal" | Out-Null
         $global:Node = @{
             Calls = @(); Registered = $true; State = 'Running'; StartMode = 'Manual'
-            Stops = $true; Removes = $true; ConfigCode = 0; Process = ''
+            Stops = $true; Removes = $true; ConfigCode = 0; Process = ''; Pending = 0
         }
         Mock Get-SeriatimAcl -ModuleName journal { New-Acl }
         Mock Get-SeriatimService -ModuleName journal {
+            if ($Name -eq 'seriatim-node' -and $global:Node.State -eq 'Stop Pending') {
+                if ($global:Node.Pending -gt 0) { $global:Node.Pending-- }
+                else { $global:Node.State = 'Stopped'; $global:Node.Calls += 'stopped' }
+            }
             if ($Name -eq 'seriatim-node' -and $global:Node.Registered) {
                 [pscustomobject]@{
                     Name = $Name; ProcessId = 0
@@ -204,7 +208,9 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
                 $code = $global:Node.ConfigCode
                 if ($code -eq 0) { $global:Node.StartMode = 'Disabled' }
             } elseif ($Arguments[0] -eq 'stop') {
-                if ($global:Node.Stops) { $global:Node.State = 'Stopped' }
+                if ($global:Node.Stops) {
+                    $global:Node.State = if ($global:Node.Pending) { 'Stop Pending' } else { 'Stopped' }
+                }
             } elseif ($global:Node.Removes) {
                 $global:Node.Registered = $false
             } else { $code = 1 }
@@ -233,6 +239,34 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
         @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0).Count | Should -Be 0
 
         $global:Node.Calls[-2..-1] | Should -Be @('uninstall', 'enable old')
+    }
+
+    It '[WI3] removes nothing until a stopping sidecar has stopped' {
+        $global:Node.Pending = 2
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+            -Detail 'seriatim-node.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-disabled -Target 'old'
+
+        @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 30).Count | Should -Be 0
+
+        $global:Node.Calls[-3..-1] | Should -Be @('stopped', 'uninstall', 'enable old')
+    }
+
+    It '[WI3] keeps the service and its files under a sidecar that does not stop' {
+        $global:Node.Stops = $false
+        $made = Join-Path $script:data 'made'
+        New-Item -ItemType Directory -Path $made | Out-Null
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind path -Target $made
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+            -Detail 'seriatim-node.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-added -Target 'new'
+
+        $pending = @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0 `
+                -WarningAction SilentlyContinue)
+
+        $pending.Count | Should -Be 3
+        Test-Path -LiteralPath $made | Should -BeTrue
+        $global:Node.Calls | Should -Not -Contain 'uninstall'
     }
 
     It '[WI3] leaves the rules pending when <name>' -ForEach @(
