@@ -44,7 +44,8 @@ def test_each_root_job_checks_the_scripts_in_its_plist_before_reading_one(name: 
     ]
     # launchd checks who owns the plist, so the one startup step is the same text in both.
     assert program == load("guard")["ProgramArguments"][2]
-    assert 'exec /bin/bash "$p/scripts/root-job.sh" "$@"' in program
+    # The plist is the artifact here: only exec hands launchd's TERM to the entry.
+    assert 'exec /bin/bash "$p/scripts/root-job.sh" "$@"' in program  # quality-ok: exec #755
     assert "source " not in program
 
 
