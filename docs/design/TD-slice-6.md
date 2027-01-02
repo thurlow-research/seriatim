@@ -35,6 +35,7 @@ changing `node_exporter` (REQ-67); any change on the gateway.
 | `deploy/macos/install.sh` | install, upgrade and `--rollback` |
 | `deploy/macos/guard.sh` | keeps the packet-filter rule in place, and gates the sidecar on it (§4) |
 | `deploy/macos/logpipe.py` | runs a service and writes and rotates its log (§3) |
+| `deploy/macos/root-job.sh` | the entry of the two root jobs: checks the Python before running it (§3) |
 | `deploy/macos/org.seriatim.{ollama,node,guard,maintenance}.plist` | launchd templates |
 | `deploy/macos/pins.sha256` | version, URL and SHA-256 of the pinned Python and `gh` |
 | `deploy/macos/requirements.txt` | the sidecar's dependencies with hashes, from `uv.lock` |
@@ -188,6 +189,11 @@ one file; a line longer than twice the limit doesn't stop rotation. It forwards 
 behaves as without it. **Decided,** because the writer is then the rotator, and nothing runs
 as root in a directory a service account owns. The sidecar's listener is a child of the node
 job's process, which the owner item accepts.
+
+The guard's and maintenance's plists run as root, so they start `root-job.sh` with the system's
+`/bin/bash`, not the installed Python. It runs `logpipe.py`, with `-I -S`, only after the Python
+and `logpipe.py` pass §2's rule. If they don't, it runs the job's script without them, appending
+to the log only where root alone can write, so the guard still stops the sidecar.
 
 ## 4. The firewall and the guard
 
@@ -568,7 +574,7 @@ names.
 | S6-1 | bats in CI, `bats_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `lib.sh`, REQ-63, §7.9, `docs/CI-CD.md` | BT1, and a deliberately failing bats test turns `test` red | 10, 40 KB |
 | S6-2 | `check-local-only.sh`, `policy_holds` in `lib.sh` | MC1–MC7 | 4, 60 KB |
 | S6-3 | `journal.sh`: entries, lock, undo in reverse, pending entries | MJ1 | 3, 30 KB |
-| S6-4 | `guard.sh`, `logpipe.py`, the `pf` rules, the plists, the pins | MG1–MG5 | 11, 60 KB |
+| S6-4 | `guard.sh`, `root-job.sh`, `logpipe.py`, the `pf` rules, the plists, the pins | MG1–MG5 | 14, 80 KB |
 | S6-8 | the sidecar's source check (REQ-15a), `PEER_NOT_ALLOWED` in ADR-001 and the contract; before S6-6 | NP1 | 8, 35 KB |
 | S6-5 | `install.sh` phase 1, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI2, MI4, MI9 | 5, 70 KB |
 | S6-6 | `install.sh` phase 2, upgrade and `--rollback` | MI1, MI3, MI5–MI8, MI10 | 4, 120 KB |

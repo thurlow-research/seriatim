@@ -1,17 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The weekly maintenance (TD-slice-6 §8): root, Sunday 03:00. The installer fills @PYTHON@. -->
+<!-- The weekly maintenance (TD-slice-6 §8): root, Sunday 03:00. root-job.sh checks the installed
+     Python before running it (§3). -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
     <string>org.seriatim.maintenance</string>
     <key>ProgramArguments</key>
     <array>
-        <string>@PYTHON@</string>
-        <string>-I</string>
-        <string>/usr/local/seriatim/scripts/logpipe.py</string>
-        <string>/Library/Application Support/seriatim/logs/maintenance/maintenance.log</string>
         <string>/bin/bash</string>
+        <string>/usr/local/seriatim/scripts/root-job.sh</string>
+        <string>/Library/Application Support/seriatim/logs/maintenance/maintenance.log</string>
         <string>/usr/local/seriatim/scripts/maintenance.sh</string>
     </array>
     <key>StartCalendarInterval</key>

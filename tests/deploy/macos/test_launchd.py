@@ -17,8 +17,8 @@ def load(name: str) -> dict[str, Any]:
     return job
 
 
-@pytest.mark.parametrize("name", ["ollama", "node", "guard", "maintenance"])
-def test_each_job_runs_through_logpipe_into_its_own_log_directory(name: str) -> None:
+@pytest.mark.parametrize("name", ["ollama", "node"])
+def test_each_service_runs_through_logpipe_into_its_own_log_directory(name: str) -> None:
     job = load(name)
 
     assert job["Label"] == f"org.seriatim.{name}"
@@ -27,6 +27,19 @@ def test_each_job_runs_through_logpipe_into_its_own_log_directory(name: str) -> 
         "-I",
         "/usr/local/seriatim/scripts/logpipe.py",
         f"{LOGS}/{name}/{name}.log",
+    ]
+
+
+@pytest.mark.parametrize("name", ["guard", "maintenance"])
+def test_each_root_job_starts_with_the_system_bash_which_checks_the_python(name: str) -> None:
+    job = load(name)
+
+    assert job["Label"] == f"org.seriatim.{name}"
+    assert job["ProgramArguments"] == [
+        "/bin/bash",
+        "/usr/local/seriatim/scripts/root-job.sh",
+        f"{LOGS}/{name}/{name}.log",
+        f"/usr/local/seriatim/scripts/{name}.sh",
     ]
 
 
