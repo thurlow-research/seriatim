@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The weekly maintenance (TD-slice-6 §8): root, Sunday 03:00. The installer fills @PYTHON@. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.seriatim.maintenance</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON@</string>
+        <string>-I</string>
+        <string>/usr/local/seriatim/scripts/logpipe.py</string>
+        <string>/Library/Application Support/seriatim/logs/maintenance/maintenance.log</string>
+        <string>/bin/bash</string>
+        <string>/usr/local/seriatim/scripts/maintenance.sh</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+</dict>
+</plist>

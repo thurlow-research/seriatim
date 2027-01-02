@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Ollama (TD-slice-6 §3; the values of TD-slice-5 §3). The installer fills each @NAME@. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.seriatim.ollama</string>
+    <key>UserName</key>
+    <string>_seriatim-ollama</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON@</string>
+        <string>-I</string>
+        <string>/usr/local/seriatim/scripts/logpipe.py</string>
+        <string>/Library/Application Support/seriatim/logs/ollama/ollama.log</string>
+        <string>@OLLAMA@</string>
+        <string>serve</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Library/Application Support/seriatim/ollama-home</string>
+        <key>OLLAMA_HOST</key>
+        <string>127.0.0.1:@OLLAMA_PORT@</string>
+        <key>OLLAMA_NUM_PARALLEL</key>
+        <string>1</string>
+        <key>OLLAMA_MAX_LOADED_MODELS</key>
+        <string>@MAX_LOADED_MODELS@</string>
+        <key>OLLAMA_KEEP_ALIVE</key>
+        <string>@KEEP_ALIVE@</string>
+        <key>OLLAMA_MAX_QUEUE</key>
+        <string>@MAX_QUEUE@</string>
+        <key>OLLAMA_MODELS</key>
+        <string>@OLLAMA_MODELS@</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>

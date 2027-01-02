@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The guard (TD-slice-6 §4.2): root, at boot and every 60 s. The installer fills @PYTHON@. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.seriatim.guard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON@</string>
+        <string>-I</string>
+        <string>/usr/local/seriatim/scripts/logpipe.py</string>
+        <string>/Library/Application Support/seriatim/logs/guard/guard.log</string>
+        <string>/bin/bash</string>
+        <string>/usr/local/seriatim/scripts/guard.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>60</integer>
+</dict>
+</plist>

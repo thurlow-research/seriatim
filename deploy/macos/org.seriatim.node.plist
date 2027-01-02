@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The sidecar (TD-slice-6 §3). The installer fills each @NAME@. Installed outside
+     LaunchDaemons, so launchd never starts it by itself: the guard does. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.seriatim.node</string>
+    <key>UserName</key>
+    <string>_seriatim-node</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PYTHON@</string>
+        <string>-I</string>
+        <string>/usr/local/seriatim/scripts/logpipe.py</string>
+        <string>/Library/Application Support/seriatim/logs/node/node.log</string>
+        <string>@VENV_PYTHON@</string>
+        <string>-m</string>
+        <string>seriatim_node</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>SERIATIM_NODE_CONFIG</key>
+        <string>/usr/local/etc/seriatim/node.toml</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
