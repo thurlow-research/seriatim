@@ -567,17 +567,8 @@ def test_a_missing_temporary_directory_is_refused(rig: Rig, checkout: Checkout, 
     assert not Path(missing).exists()
 
 
-@pytest.mark.td("CP9")
-@pytest.mark.skipif(
-    not WINDOWS and os.geteuid() == 0, reason="root removes a file whatever its directory's mode"
-)
-def test_a_temporary_directory_that_cannot_be_removed_is_named_and_fails(
-    rig: Rig, checkout: Checkout
-) -> None:
-    # The tool waits, before it writes its file, until the test has put a file the script
-    # can't remove in its directory: in a directory without write permission, or on Windows
-    # held open by this process.
-    ready = rig.root / "ready"
+def _source_that_waits(rig: Rig, checkout: Checkout, ready: Path) -> Path:
+    """A source tree whose capture tool waits for `ready` before it writes its file."""
     source = checkout.source(rig.root / "source")
     capture = source / "node" / "seriatim_node" / "capture.py"
     text = capture.read_text(encoding="utf-8")
@@ -590,6 +581,21 @@ def test_a_temporary_directory_that_cannot_be_removed_is_named_and_fails(
         '        __import__("time").sleep(0.01)\n'
     )
     capture.write_text(text.replace(written, wait + written), "utf-8")
+    return source
+
+
+@pytest.mark.td("CP9")
+@pytest.mark.skipif(
+    not WINDOWS and os.geteuid() == 0, reason="root removes a file whatever its directory's mode"
+)
+def test_a_temporary_directory_that_cannot_be_removed_is_named_and_fails(
+    rig: Rig, checkout: Checkout
+) -> None:
+    # The tool waits, before it writes its file, until the test has put a file the script
+    # can't remove in its directory: in a directory without write permission, or on Windows
+    # held open by this process.
+    ready = rig.root / "ready"
+    source = _source_that_waits(rig, checkout, ready)
     argv = _argv(
         [checkout.head], source=source, uv_archive=checkout.uv_archive, uv_sha256=checkout.uv_sha256
     )
@@ -635,6 +641,44 @@ def test_a_temporary_directory_that_cannot_be_removed_is_named_and_fails(
             if (d / "locked").exists():
                 (d / "locked").chmod(0o755)
             shutil.rmtree(d)
+
+
+@pytest.mark.td("CP9")
+def test_a_file_held_only_briefly_does_not_fail_the_cleanup(rig: Rig, checkout: Checkout) -> None:
+    # As Windows holds uv.exe for a moment after it ends: this process holds a file in the
+    # script's directory until 2 seconds after the tool has written its recording. Only
+    # Windows refuses to remove an open file, so only there does this reach the retry.
+    ready = rig.root / "ready"
+    source = _source_that_waits(rig, checkout, ready)
+    argv = _argv(
+        [checkout.head], source=source, uv_archive=checkout.uv_archive, uv_sha256=checkout.uv_sha256
+    )
+    with (
+        SH.open("rb") as script,
+        subprocess.Popen(
+            argv,
+            cwd=rig.work,
+            env=rig.env,
+            stdin=subprocess.DEVNULL if WINDOWS else script,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc,
+    ):
+        deadline = time.monotonic() + TIMEOUT_S
+        while not rig.script_temp_left() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        (tmp,) = rig.script_temp_left()
+        with (tmp / "held").open("w", encoding="utf-8"):
+            ready.touch()
+            while not list(rig.work.glob("capacity-*.json")) and proc.poll() is None:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            time.sleep(2)
+        stdout_b, stderr_b = proc.communicate(timeout=TIMEOUT_S)
+    stdout = stdout_b.decode("utf-8", "replace")
+    assert proc.returncode == 0, stdout + stderr_b.decode("utf-8", "replace")
+    assert rig.script_temp_left() == []
+    assert "Recorded:" in stdout
 
 
 @pytest.mark.td("CP9")
