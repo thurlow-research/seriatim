@@ -72,10 +72,14 @@ function Get-SeriatimListener {
 
 function Get-SeriatimService {
     # A service, or nothing when there is none of that name. ProcessId is 0 when stopped.
+    # StartMode is Auto, Manual or Disabled; State is Stopped, Running or a pending state.
     param([Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Name)
     Get-CimInstance -ClassName Win32_Service -Filter "Name = '$Name'" -ErrorAction Stop |
         ForEach-Object {
-            [pscustomobject]@{ Name = $_.Name; ProcessId = [int]$_.ProcessId }
+            [pscustomobject]@{
+                Name = $_.Name; ProcessId = [int]$_.ProcessId
+                State = [string]$_.State; StartMode = [string]$_.StartMode
+            }
         }
 }
 
@@ -391,6 +395,27 @@ function Get-SeriatimFirewallRule {
             RemoteAddress = @($address[$id].RemoteAddress)
             RemoteKeyword = @(Get-SeriatimRemoteKeyword $_)
         }
+    }
+}
+
+# The local store's rule of exactly that name, if it is there. -Name takes wildcards.
+function Test-SeriatimLocalRule([string]$Name) {
+    return @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop |
+            Where-Object { $_.Name -eq $Name }).Count -gt 0
+}
+
+function Enable-SeriatimFirewallRule {
+    # A rule that is no longer there is left alone.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    if (Test-SeriatimLocalRule $Name) {
+        Enable-NetFirewallRule -Name ([WildcardPattern]::Escape($Name)) -ErrorAction Stop
+    }
+}
+
+function Remove-SeriatimFirewallRule {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    if (Test-SeriatimLocalRule $Name) {
+        Remove-NetFirewallRule -Name ([WildcardPattern]::Escape($Name)) -ErrorAction Stop
     }
 }
 
@@ -834,7 +859,8 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimProcess, Get-SeriatimUserProfile, Get-SeriatimRunEntry,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
-    Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
+    Get-SeriatimFirewallRule, Enable-SeriatimFirewallRule, Remove-SeriatimFirewallRule,
+    Get-SeriatimPeer, Get-SeriatimStatus,
     Test-SeriatimRuleReach, Get-SeriatimProfileProblem, Get-SeriatimHostAddress,
     Get-SeriatimRemoteAddress,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,

@@ -5,6 +5,9 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'common.psm1')
 
+$script:NodeService = 'seriatim-node'
+$script:OllamaService = 'seriatim-ollama'
+
 # Who may own or change what an elevated script reads: Administrators, SYSTEM, TrustedInstaller.
 $script:Trusted = @(
     'S-1-5-32-544', 'S-1-5-18',
@@ -133,11 +136,13 @@ function New-SeriatimJournal {
 
 function Add-SeriatimJournalEntry {
     # Call this before the change. Kinds: path, service, ace (one account's rules), acl (all of
-    # a directory's rules), task. -Previous is what an ace or acl undo puts back, and only to the
+    # a directory's rules), task, rule-disabled and rule-added (a firewall rule, by name).
+    # -Previous is what an ace or acl undo puts back, and only to the
     # directory that -Target names now: its file ID is kept with the entry.
     param(
         [Parameter(Mandatory = $true)]$Journal,
-        [Parameter(Mandatory = $true)][ValidateSet('path', 'service', 'ace', 'acl', 'task')][string]$Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('path', 'service', 'ace', 'acl', 'task', 'rule-disabled', 'rule-added')]
+        [string]$Kind,
         [Parameter(Mandatory = $true)][string]$Target,
         [string]$Detail = '',
         [string[]]$Previous = @()
@@ -191,6 +196,8 @@ function Undo-SeriatimEntry {
             Set-SeriatimSddl -Path $Entry.target -Sddl @($Entry.previous)[0]
         }
         'task' { Unregister-SeriatimTask -Name $Entry.target }
+        'rule-disabled' { Enable-SeriatimFirewallRule -Name $Entry.target }
+        'rule-added' { Remove-SeriatimFirewallRule -Name $Entry.target }
         default { throw "an unknown journal entry: $($Entry.kind)" }
     }
 }
@@ -212,25 +219,126 @@ function Test-SeriatimStillNeeded {
     return $false
 }
 
+function Invoke-SeriatimUndo {
+    # Undo one pending entry and record it; one that fails stays pending.
+    param(
+        [Parameter(Mandatory = $true)]$Journal,
+        [Parameter(Mandatory = $true)]$Entry,
+        [object[]]$Entries
+    )
+    if ($Entry.state -ne 'pending') { return }
+    if (Test-SeriatimStillNeeded -Entry $Entry -Entries $Entries) { return }
+    try {
+        Undo-SeriatimEntry -Entry $Entry
+        $Entry.state = 'undone'
+        Save-SeriatimJournal -Journal $Journal
+    } catch {
+        $Entry.state = 'pending'
+        Write-Warning "not undone: $($Entry.kind) $($Entry.target): $($_.Exception.Message)"
+    }
+}
+
+function Invoke-SeriatimServiceControl {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $control = Join-Path $env:SystemRoot 'System32\sc.exe'
+    return (Invoke-SeriatimTool -FilePath $control -Arguments $Arguments).ExitCode
+}
+
+function Suspend-SeriatimSidecar {
+    # Before a rule is undone (TD-slice-5 §5): disabled, so that no queued recovery restart can
+    # start the sidecar again, Ollama on manual start, and the sidecar told to stop.
+    if (@(Get-SeriatimService -Name $script:NodeService).Count -gt 0) {
+        if ((Invoke-SeriatimServiceControl 'config', $script:NodeService, 'start=', 'disabled') -ne 0) {
+            throw 'the sidecar could not be disabled'
+        }
+        # A stopped service answers with an error; what counts is what is read back later.
+        $null = Invoke-SeriatimServiceControl 'stop', $script:NodeService
+    }
+    if (@(Get-SeriatimService -Name $script:OllamaService).Count -gt 0) {
+        if ((Invoke-SeriatimServiceControl 'config', $script:OllamaService, 'start=', 'demand') -ne 0) {
+            throw 'Ollama could not be set to manual start'
+        }
+    }
+}
+
+function Test-SeriatimSidecarProcess {
+    # WinSW, the launcher it starts (start-service.ps1) or the Python that runs the module. A
+    # PowerShell or Python whose command line can't be read may be one of them, so it counts.
+    param([Parameter(Mandatory = $true)]$Process)
+    if ($Process.Name -eq "$($script:NodeService).exe") { return $true }
+    if (@('powershell.exe', 'python.exe', 'pythonw.exe') -notcontains $Process.Name) { return $false }
+    $line = [string]$Process.CommandLine
+    return (-not $line -or
+        $line -match '-m\s*"?seriatim_node("|\s|$)' -or
+        $line -match 'start-service\.ps1.*\s-Service\s+"?seriatim-node("|\s|$)')
+}
+
+function Assert-SeriatimSidecarDown {
+    # Read back that the sidecar can't start and that none of its processes is left. A journal
+    # that registered the service removes it, so then it has to be gone.
+    param([switch]$Removed, [int]$Seconds)
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $service = @(Get-SeriatimService -Name $script:NodeService)
+        $left = @(Get-SeriatimProcess | Where-Object { Test-SeriatimSidecarProcess -Process $_ })
+        $problem = ''
+        if ($left.Count -gt 0) { $problem = 'a process that is, or may be, the sidecar is still running' }
+        if ($service.Count -gt 0) {
+            if ($Removed) { $problem = 'the sidecar service is still registered' }
+            elseif ($service[0].State -ne 'Stopped' -or $service[0].StartMode -ne 'Disabled') {
+                $problem = 'the sidecar service is not stopped and disabled'
+            }
+        }
+        if (-not $problem) { return }
+        if ((Get-Date) -ge $until) { throw $problem }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
 function Undo-SeriatimJournal {
     <#
     .SYNOPSIS
     Undo a journal's pending entries, newest first. A step that fails doesn't stop the others,
-    except those it still needs, and stays pending. Returns the entries still pending.
+    except those it still needs, and stays pending. Firewall rules are undone last, and only
+    once the sidecar is confirmed unable to run; until then only the weekly task is undone.
+    Returns the entries still pending.
     #>
-    param([Parameter(Mandatory = $true)]$Journal)
+    param(
+        [Parameter(Mandatory = $true)]$Journal,
+        # How long the sidecar has to stop: longer than the 60 s WinSW gives it (stoptimeout).
+        [int]$StopSeconds = 90
+    )
     $entries = @($Journal.Entries)
-    for ($index = $entries.Count - 1; $index -ge 0; $index--) {
-        $entry = $entries[$index]
-        if ($entry.state -ne 'pending') { continue }
-        if (Test-SeriatimStillNeeded -Entry $entry -Entries $entries) { continue }
+    $newest = @(for ($index = $entries.Count - 1; $index -ge 0; $index--) { $entries[$index] })
+    $rules = @($newest | Where-Object { $_.state -eq 'pending' -and $_.kind -like 'rule-*' })
+    $held = $false
+    $others = @($newest | Where-Object { $_.kind -notlike 'rule-*' })
+    if ($rules.Count -gt 0) {
         try {
-            Undo-SeriatimEntry -Entry $entry
-            $entry.state = 'undone'
-            Save-SeriatimJournal -Journal $Journal
+            Suspend-SeriatimSidecar
+            # `sc stop` returns while the service is still stopping.
+            Assert-SeriatimSidecarDown -Seconds $StopSeconds
+            $held = $true
         } catch {
-            $entry.state = 'pending'
-            Write-Warning "not undone: $($entry.kind) $($entry.target): $($_.Exception.Message)"
+            Write-Warning "the firewall is left as it is: $($_.Exception.Message)"
+            # Nor is anything taken from a sidecar that may still run: its service and files,
+            # its account's rights or its Ollama. The weekly task only starts maintenance.
+            $others = @($others | Where-Object { $_.kind -eq 'task' })
+        }
+    }
+    foreach ($entry in $others) {
+        Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries
+    }
+    if ($held) {
+        $removed = @($entries | Where-Object {
+                $_.kind -eq 'service' -and $_.target -eq $script:NodeService }).Count -gt 0
+        try {
+            Assert-SeriatimSidecarDown -Removed:$removed -Seconds $StopSeconds
+            foreach ($entry in $rules) {
+                Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries
+            }
+        } catch {
+            Write-Warning "the firewall is left as it is: $($_.Exception.Message)"
         }
     }
     $pending = @($entries | Where-Object { $_.state -eq 'pending' })
