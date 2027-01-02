@@ -99,8 +99,11 @@ async def pull_and_verify(
 
     `on_progress` runs on the event loop, so it must not block: no timeout can fire while it does.
     With `own_account_peer`, the key is written only to a connection that `_require_own_peer`
-    accepts.
+    accepts. The check is a hook of httpx's own transport, so it takes no `transport` of the
+    caller's, which need never call it.
     """
+    if own_account_peer and transport is not None:
+        return PullResult(False, "pull", "the peer check works only with the default transport")
     step = "pull"
     extensions = {"trace": _require_own_peer} if own_account_peer else {}
     deadline = time.monotonic() + total_timeout_s

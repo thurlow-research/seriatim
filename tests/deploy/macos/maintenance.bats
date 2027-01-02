@@ -50,7 +50,7 @@ maintain() {
     source "$macos/maintenance.sh"
     LOG_DIR="$FIX/logs/maintenance"
     find_python() { echo /venv/bin/python; }
-    base_python() { echo "$hostpy"; }
+    base_python() { echo "${SUMMARY_PYTHON:-$hostpy}"; }
     root_only_chain() { return "${UNSAFE:-0}"; }
     run_update() {
         echo update >>"$CALLS"
@@ -184,6 +184,53 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
     [ "$status" -ne 0 ]
     [ ! -s "$CALLS" ]
     [ ! -e "$FIX/logs" ]
+}
+
+@test "the summary reaches the disk before it is published, and then its directory does" {
+    # A Python that notes each flush and rename, called as `-I -S -c CODE DIR STATUS`.
+    cat >"$FIX/noting.py" <<'PY'
+import fcntl, os, stat, sys
+
+calls, code = sys.argv[1], sys.argv[2]
+sys.argv = ["-c"] + sys.argv[3:]
+fsync, control, replace = os.fsync, fcntl.fcntl, os.replace
+
+
+def note(what):
+    with open(calls, "a") as f:
+        print(what, file=f)
+
+
+def flushed(fd):
+    note("flush dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "flush file")
+
+
+def noted_fsync(fd):
+    flushed(fd)
+    fsync(fd)
+
+
+def noted_fcntl(fd, op, *args):
+    if op == getattr(fcntl, "F_FULLFSYNC", None):
+        flushed(fd)
+    return control(fd, op, *args)
+
+
+def noted_replace(source, target):
+    note("replace")
+    replace(source, target)
+
+
+os.fsync, fcntl.fcntl, os.replace = noted_fsync, noted_fcntl, noted_replace
+exec(compile(code, "summary", "exec"), {})
+PY
+    printf '#!/bin/sh\ncode=$4\nshift 4\nexec "%s" -I -S "%s" "%s" "$code" "$@"\n' \
+        "$hostpy" "$FIX/noting.py" "$CALLS" >"$FIX/python"
+    chmod +x "$FIX/python"
+    SUMMARY_PYTHON="$FIX/python" run maintain
+    [ "$status" -eq 0 ]
+    [ "$(grep -v '^update$' "$CALLS")" = "$(printf '%s\n' "flush file" replace "flush dir")" ]
+    [ "$(summary ok)" = true ]
 }
 
 @test "another run's staging file is left alone, and none of this run's is left behind" {

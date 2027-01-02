@@ -40,12 +40,21 @@ delete_old_logs() {
     find "$LOG_DIR" -maxdepth 1 -type f -name 'maintenance-*.log' -mtime +30 -exec rm -f {} +
 }
 
-# write_summary PYTHON OUTPUT: write last-maintenance.json from the update's output lines,
-# replacing it in one step. Each run stages in a file of its own, so two runs at once publish
-# whole summaries, and the one that finishes last stays.
+# write_summary PYTHON STATUS OUTPUT: write last-maintenance.json from the update's output
+# lines, replacing it in one step. Each run stages in a file of its own, so two runs at once
+# publish whole summaries, and the one that finishes last stays. As journal.sh does, it flushes
+# the staged file before the rename and the directory after it, so a power loss keeps it.
 write_summary() {
     "$1" -I -S -c '
-import datetime, json, os, re, sys, tempfile
+import datetime, fcntl, json, os, re, sys, tempfile
+
+def flush(fd):
+    # On macOS fsync leaves the data in the drive cache.
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is None:
+        os.fsync(fd)
+    else:
+        fcntl.fcntl(fd, full)
 
 models, checks = [], []
 for line in sys.stdin.read().splitlines():
@@ -70,8 +79,15 @@ try:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(summary, f)
         f.write("\n")
-    os.chmod(staged, 0o644)
+        os.fchmod(f.fileno(), 0o644)
+        f.flush()
+        flush(f.fileno())
     os.replace(staged, path)
+    directory = os.open(sys.argv[1], os.O_RDONLY)
+    try:
+        flush(directory)
+    finally:
+        os.close(directory)
 finally:
     if os.path.exists(staged):
         os.remove(staged)

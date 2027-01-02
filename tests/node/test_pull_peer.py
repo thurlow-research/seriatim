@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 
 from seriatim_node import pull
@@ -155,3 +156,26 @@ def test_a_connection_has_no_confirmed_other_end_until_it_is_accepted(
                 after = anyio.run(pull._own_sockets, port)
     assert wanted not in before
     assert wanted in after
+
+
+def test_a_callers_transport_is_refused_before_any_request() -> None:
+    """The check is a hook of httpx's own transport: another one need never call it."""
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=b'{"status":"success"}\n')
+
+    async def run() -> pull.PullResult:
+        return await pull.pull_and_verify(
+            "http://127.0.0.1:1",
+            KEY,
+            "llama3",
+            transport=httpx.MockTransport(answer),
+            own_account_peer=True,
+        )
+
+    assert anyio.run(run) == pull.PullResult(
+        False, "pull", "the peer check works only with the default transport"
+    )
+    assert requests == []
