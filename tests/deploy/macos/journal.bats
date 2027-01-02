@@ -37,7 +37,7 @@ undo() {
     printf '<%s>' "$@" >>"$tmp/calls"
     printf '\n' >>"$tmp/calls"
     [ "$1" != "${FAIL:-}" ] || return 1
-    [ "$1" != "${KEEP:-}" ] || return 3
+    [ "$1" != "${KEEP:-}" ] || return "$SERIATIM_JOURNAL_KEEP"
 }
 
 kinds() { sed -n 's/^<\([^>]*\)>.*/\1/p' "$tmp/calls" | tr '\n' ,; }
@@ -282,12 +282,12 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     three
     for text in '' '{"status": "open"' '{"status": "done", "entries": []}' \
         '{"status": "open", "entries": [{"args": [], "state": "pending"}]}' \
-        '{"status": "complete", "entries": {}}' \
-        '{"status": "complete", "entries": ""}' \
-        '{"status": "complete", "entries": [{"args": "a", "state": "undone"}]}' \
-        '{"status": "complete", "entries": [{"args": [""], "state": "undone"}]}' \
-        '{"status": "complete", "entries": [{"args": ["a\u0000b"], "state": "undone"}]}' \
-        '{"status": "complete", "entries": [{"args": ["\udc80"], "state": "undone"}]}'; do
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": {}}' \
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": ""}' \
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": [{"args": "a", "state": "undone"}]}' \
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": [{"args": [""], "state": "undone"}]}' \
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": [{"args": ["a\u0000b"], "state": "undone"}]}' \
+        '{"status": "complete", "completed": "2027-01-01T00:00:00Z", "entries": [{"args": ["\udc80"], "state": "undone"}]}'; do
         printf '%s' "$text" >"$file"
         run seriatim_journal_state "$python" "$dir"
         [ "$status" -eq 1 ]
@@ -303,10 +303,10 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     second="$(seriatim_journal_new "$python" "$dir")"
     [ "$(seriatim_journal_state "$python" "$dir")" = unfinished ]
     entry() { printf '{"args": ["a"], "state": "%s"}' "$1"; }
-    for text in '"status": "complete", "going_back": true, "entries": []' \
+    for text in '"status": "complete", "completed": "2027-01-01T00:00:00Z", "going_back": true, "entries": []' \
         "\"status\": \"rolledback\", \"going_back\": true, \"entries\": [$(entry pending)]" \
         "\"status\": \"rolledback\", \"entries\": [$(entry undone)]" \
-        "\"status\": \"complete\", \"entries\": [$(entry undone)]" \
+        "\"status\": \"complete\", \"completed\": \"2027-01-01T00:00:00Z\", \"entries\": [$(entry undone)]" \
         "\"status\": \"open\", \"entries\": [$(entry kept)]" \
         '"status": "open", "going_back": false, "entries": []'; do
         printf '{%s}' "$text" >"$second"
@@ -316,4 +316,94 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
         [ "$status" -eq 1 ]
     done
     [ ! -s "$tmp/calls" ]
+}
+
+@test "an undo that fails with 3 leaves its entry pending" {
+    three
+    fails() { ( exit 3 ); }
+    run seriatim_journal_undo "$python" "$file" fails
+    [ "$status" -eq 1 ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+}
+
+@test "a complete journal without a valid completion time is refused" {
+    three
+    for completed in '' ', "completed": null' ', "completed": ""' ', "completed": "today"'; do
+        printf '{"status": "complete", "entries": []%s}' "$completed" >"$file"
+        run seriatim_journal_state "$python" "$dir"
+        [ "$status" -eq 1 ]
+    done
+}
+
+@test "a subshell that closed the lock's descriptor does not hold the lock" {
+    three
+    before="$(cat "$file")"
+    closed() {
+        exec 9>&-
+        seriatim_journal_add "$python" "$file" d
+    }
+    run closed
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the journal lock is not held"* ]] || return 1
+    relock() {
+        exec 9>&-
+        seriatim_journal_lock "$python" "$dir"
+    }
+    run relock
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"another run holds the journal lock"* ]] || return 1
+    [ "$(cat "$file")" = "$before" ]
+    # Once the holder lets go, the subshell takes the lock itself and can say so truthfully.
+    (
+        exec 9>&-
+        while [ ! -e "$tmp/released" ]; do sleep 0.1; done
+        seriatim_journal_lock "$python" "$dir" && ! (other) 2>/dev/null
+    ) 3>&- &
+    child=$!
+    seriatim_journal_unlock
+    : >"$tmp/released"
+    wait "$child"
+}
+
+@test "a descriptor that is another file does not count as the lock" {
+    three
+    exec 9>>"$tmp/other"
+    run seriatim_journal_add "$python" "$file" d
+    [ "$status" -eq 1 ]
+}
+
+@test "a staging file left writable by others does not become the journal" {
+    three
+    : >"$file.new"
+    chmod 0666 "$file.new"
+    seriatim_journal_add "$python" "$file" d
+    run "$python" -c 'import os, sys
+print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$file"
+    [ "$output" = 0o600 ]
+}
+
+@test "the rollback gets its arguments as UTF-8 under a locale that is not" {
+    seriatim_journal_lock "$python" "$dir"
+    file="$(seriatim_journal_new "$python" "$dir")"
+    name=$'caf\xc3\xa9 \xe2\x98\x83'
+    LC_ALL=en_US.ISO8859-1 seriatim_journal_add "$python" "$file" a "$name"
+    LC_ALL=en_US.ISO8859-1 seriatim_journal_undo "$python" "$file" undo
+    [ "$(cat "$tmp/calls")" = "<a><$name>" ]
+}
+
+@test "a commit whose directory flush fails is told apart from one that wrote nothing" {
+    three
+    SERIATIM_JOURNAL_PY='
+import fcntl, os, stat
+fcntl.F_FULLFSYNC = None
+real = os.fsync
+def fsync(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError("no flush")
+    real(fd)
+os.fsync = fsync
+'"$SERIATIM_JOURNAL_PY"
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 4 ]
+    [ "$(states "$file")" = "complete pending pending pending" ]
 }

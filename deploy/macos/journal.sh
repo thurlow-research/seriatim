@@ -4,16 +4,21 @@
 #
 # Every function takes the installed Python first and returns 0 only if it did what it says. One
 # that writes needs the journal's lock, which this shell takes with seriatim_journal_lock.
+# A write returns 4 if the new journal is in place, and a reader sees it, but its directory
+# could not be flushed, so a power loss may bring back the old one. It did not succeed: after
+# a commit that returns 4, go back with seriatim_journal_undo while still holding the lock.
 # shellcheck shell=bash
 
 SERIATIM_JOURNAL_DIR="/Library/Application Support/seriatim/journal"
 # The directory this shell holds the lock of.
 SERIATIM_JOURNAL_LOCKED=""
+# What an undo returns to keep a change. Commands don't return it by themselves.
+SERIATIM_JOURNAL_KEEP=86
 
 # The one reader and writer of a journal file. A write is flushed to the disk, then replaces the
 # file in one step, so an interruption leaves the old journal or the new one.
 SERIATIM_JOURNAL_PY='
-import datetime, fcntl, json, os, re, sys, time
+import datetime, fcntl, json, os, re, sys, tempfile, time
 
 STATES = ("pending", "undone", "kept")
 
@@ -36,6 +41,8 @@ def load(path):
         journal = json.load(f)
     need(journal["status"] in ("open", "complete", "rolledback"))
     need(isinstance(journal["entries"], list))
+    if journal["status"] == "complete":
+        datetime.datetime.strptime(journal["completed"], "%Y-%m-%dT%H:%M:%SZ")
     for entry in journal["entries"]:
         need(entry["state"] in STATES)
         check_args(entry["args"])
@@ -60,18 +67,26 @@ def flush(fd):
 
 
 def save(path, journal):
-    temporary = path + ".new"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(journal, f)
-        f.flush()
-        flush(f.fileno())
-    os.replace(temporary, path)
-    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    # A new file each time, mode 0600: one left behind keeps whatever mode it was given.
+    fd, temporary = tempfile.mkstemp(suffix=".new", dir=os.path.dirname(path))
     try:
-        flush(directory)
-    finally:
-        os.close(directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(journal, f)
+            f.flush()
+            flush(f.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    try:
+        directory = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            flush(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        # Published, so not the same failure as one that left the old journal.
+        sys.exit(4)
 
 
 def numbered(directory):
@@ -91,9 +106,18 @@ def lock(seconds):
             time.sleep(0.2)
 
 
+def held(path):
+    # fd 9 must still be the lock file, and hold the lock: a subshell can have closed it.
+    mine, there = os.fstat(9), os.stat(path)
+    need((mine.st_dev, mine.st_ino) == (there.st_dev, there.st_ino))
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def main(op, *argv):
     if op == "lock":
         lock(argv[0])
+    elif op == "held":
+        held(argv[0])
     elif op == "names":
         for name in numbered(argv[0]):
             print(name)
@@ -156,7 +180,8 @@ except Exception:
 
 # seriatim_journal_py PYTHON OPERATION ARGUMENT...
 seriatim_journal_py() {
-    "$1" -I -S -c "$SERIATIM_JOURNAL_PY" "${@:2}"
+    # UTF-8 whatever the locale, for the arguments as read and as written.
+    "$1" -I -S -X utf8 -c "$SERIATIM_JOURNAL_PY" "${@:2}"
 }
 
 # seriatim_journal_trusted PATH: refuse a journal or a directory that anyone but root could have
@@ -174,10 +199,12 @@ seriatim_journal_trusted() {
 # process that outlives the shell with 9>&-, or it holds the lock too.
 seriatim_journal_lock() {
     # Opening the file again would drop the lock for a moment, and another run could take it.
-    if [ -n "$SERIATIM_JOURNAL_LOCKED" ]; then
-        seriatim_journal_held "$2"
+    if [ -n "$SERIATIM_JOURNAL_LOCKED" ] &&
+        seriatim_journal_py "$1" held "$SERIATIM_JOURNAL_LOCKED/lock"; then
+        seriatim_journal_held "$1" "$2"
         return
     fi
+    SERIATIM_JOURNAL_LOCKED=""
     seriatim_journal_trusted "$2" || return 1
     exec 9>>"$2/lock" || return 1
     if ! seriatim_journal_py "$1" lock "${3:-0}"; then
@@ -193,9 +220,9 @@ seriatim_journal_unlock() {
     SERIATIM_JOURNAL_LOCKED=""
 }
 
-# Whether this shell holds the lock of the directory.
+# seriatim_journal_held PYTHON DIR: whether this shell holds the lock of the directory.
 seriatim_journal_held() {
-    if [ "$1" != "$SERIATIM_JOURNAL_LOCKED" ]; then
+    if [ "$2" != "$SERIATIM_JOURNAL_LOCKED" ] || ! seriatim_journal_py "$1" held "$2/lock"; then
         printf 'the journal lock is not held\n' >&2
         return 1
     fi
@@ -233,29 +260,29 @@ seriatim_journal_state() {
 
 # seriatim_journal_new PYTHON DIR: start the next journal and print its file.
 seriatim_journal_new() {
-    seriatim_journal_held "$2" || return 1
+    seriatim_journal_held "$1" "$2" || return 1
     seriatim_journal_py "$1" new "$2"
 }
 
 # seriatim_journal_add PYTHON FILE KIND [ARGUMENT...]: record, before making a change, what
 # undoes it. Never pass a key.
 seriatim_journal_add() {
-    seriatim_journal_held "$(dirname "$2")" || return 1
+    seriatim_journal_held "$1" "$(dirname "$2")" || return 1
     seriatim_journal_trusted "$2" || return 1
     seriatim_journal_py "$1" add "${@:2}"
 }
 
 # seriatim_journal_commit PYTHON FILE: mark the run complete.
 seriatim_journal_commit() {
-    seriatim_journal_held "$(dirname "$2")" || return 1
+    seriatim_journal_held "$1" "$(dirname "$2")" || return 1
     seriatim_journal_trusted "$2" || return 1
     seriatim_journal_py "$1" commit "$2"
 }
 
 # seriatim_journal_undo PYTHON FILE UNDO [kept]: call "UNDO KIND ARGUMENT..." for each pending
 # entry, newest first; with "kept", for the kept ones too (a rollback that removes Seriatim).
-# UNDO returns 0 once the change is undone, 3 to keep it while the node stays deployed, and
-# anything else to leave it pending. A failed entry doesn't stop the others, and a later call
+# UNDO returns 0 once the change is undone, $SERIATIM_JOURNAL_KEEP to keep it while the node
+# stays deployed, and anything else to leave it pending. A failed entry doesn't stop the others, and a later call
 # does only what is left. UNDO runs in a subshell, so it can't set the caller's variables, and
 # with set -e off, so it must check each command itself. It
 # must accept a change that never happened, or that it has already undone. Returns 0 when
@@ -264,7 +291,7 @@ seriatim_journal_undo() {
     local python="$1" file="$2" undo="$3" kept="${4:-}"
     local index count arg status state i left=0 ended=""
     local args
-    seriatim_journal_held "$(dirname "$file")" || return 1
+    seriatim_journal_held "$python" "$(dirname "$file")" || return 1
     seriatim_journal_trusted "$file" || return 1
     seriatim_journal_py "$python" reopen "$file" "$kept" || return 1
     while IFS= read -r -d '' index <&8; do
@@ -287,7 +314,7 @@ seriatim_journal_undo() {
         ) || status=$?
         case "$status" in
             0) state=undone ;;
-            3) state=kept ;;
+            "$SERIATIM_JOURNAL_KEEP") state=kept ;;
             *) state=pending ;;
         esac
         if [ "$state" != pending ] && ! seriatim_journal_py "$python" mark "$file" "$index" "$state"; then
