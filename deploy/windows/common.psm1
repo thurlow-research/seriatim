@@ -447,9 +447,11 @@ function Get-SeriatimProfileProblem {
             "the $($item.Name) profile does not block inbound by default"
         }
         # The gateway's rule is a local one on Private: a policy that ignores it admits no one.
-        if ($item.Name -eq 'Private' -and
-            ($item.AllowInboundRules -eq 'False' -or $item.AllowLocalFirewallRules -eq 'False')) {
-            'the Private profile ignores local inbound allow rules'
+        # Only a value that says so is taken: an unreadable one is not.
+        $accepts = 'True', 'NotConfigured'
+        if ($item.Name -eq 'Private' -and ($accepts -notcontains $item.AllowInboundRules -or
+                $accepts -notcontains $item.AllowLocalFirewallRules)) {
+            'the Private profile ignores local inbound allow rules, or does not say it applies them'
         }
         if ($null -eq $item.DisabledInterfaceAliases) {
             "the $($item.Name) profile's excluded interfaces can't be read"
@@ -464,8 +466,8 @@ function Get-SeriatimProfileProblem {
 }
 
 function Get-SeriatimHostAddress {
-    # Every address of this host.
-    Get-NetIPAddress -ErrorAction Stop | ForEach-Object { ($_.IPAddress -split '%')[0] }
+    # Every address of this host, a link-local one with its zone.
+    Get-NetIPAddress -ErrorAction Stop | ForEach-Object { [string]$_.IPAddress }
 }
 
 function Get-SeriatimRemoteAddress {

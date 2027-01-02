@@ -76,6 +76,15 @@ Describe 'Get-SeriatimRemoteAddress' {
     }
 }
 
+Describe 'Get-SeriatimHostAddress' {
+    It '[WI7] keeps the zone of a link-local address' {
+        Mock Get-NetIPAddress -ModuleName common {
+            [pscustomobject]@{ IPAddress = 'fe80::7%3' }
+        }
+        Get-SeriatimHostAddress | Should -Be 'fe80::7%3'
+    }
+}
+
 Describe 'Read-SeriatimDeployConfig' {
     It 'reads a JSON object' {
         $path = Join-Path $TestDrive 'good.json'

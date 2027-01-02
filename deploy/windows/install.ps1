@@ -315,20 +315,22 @@ function Test-Probe($Journal, [string]$Scripts) {
     }
 }
 
-# An address as it compares: no zone, and an IPv4-mapped one as IPv4.
-function ConvertTo-PlainAddress([string]$Text) {
-    $address = [System.Net.IPAddress]::Parse(($Text -split '%')[0])
+# An address as it compares: with its zone, and an IPv4-mapped one as IPv4.
+function ConvertTo-ComparedAddress([string]$Text) {
+    $address = [System.Net.IPAddress]::Parse($Text)
     if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
     return $address
 }
 
-# How many open connections to the sidecar's port come from neither this host nor a gateway.
+# How many open connections to the sidecar's port are not known to come from this host or a
+# gateway. A link-local address names a peer only with its zone, so one without is not known.
 function Get-DirectConnectionCount([string[]]$Gateways) {
     $allowed = @(@(Get-SeriatimHostAddress) + $Gateways | ForEach-Object {
-            (ConvertTo-PlainAddress $_).ToString() })
-    $direct = @(Get-SeriatimRemoteAddress -Port 11434 | ForEach-Object { ConvertTo-PlainAddress $_ } |
+            (ConvertTo-ComparedAddress $_).ToString() })
+    $direct = @(Get-SeriatimRemoteAddress -Port 11434 | ForEach-Object { ConvertTo-ComparedAddress $_ } |
             Where-Object {
-                -not [System.Net.IPAddress]::IsLoopback($_) -and $allowed -notcontains $_.ToString()
+                -not [System.Net.IPAddress]::IsLoopback($_) -and
+                (($_.IsIPv6LinkLocal -and $_.ScopeId -eq 0) -or $allowed -notcontains $_.ToString())
             })
     return $direct.Count
 }

@@ -46,7 +46,7 @@ BeforeAll {
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
             Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
             Remote = @(); Category = 'Private'; Rules = @(); Excluded = @()
-            LocalRules = 'NotConfigured'
+            LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 DirectUsersMoved = $true
@@ -163,7 +163,7 @@ Describe 'install.ps1' {
         Mock Get-SeriatimAce { }
         Mock Remove-SeriatimAce { $global:Fake.Calls += "unace $Path $Account" } -ModuleName journal
         Mock Get-SeriatimProcess { }
-        Mock Get-SeriatimHostAddress { '192.0.2.1' }
+        Mock Get-SeriatimHostAddress { $global:Fake.HostAddresses }
         Mock Get-SeriatimRemoteAddress { $global:Fake.Remote }
         Mock Get-SeriatimLoopbackAlias { 'Loopback Pseudo-Interface 1' }
         Mock Get-SeriatimNetworkCategory { $global:Fake.Category }
@@ -536,6 +536,10 @@ Describe 'install.ps1' {
             change = { $global:Fake.Arguments.Remove('DirectUsersMoved') } }
         @{ name = 'an open direct connection'; message = '1 connection(s)*'
             change = { $global:Fake.Remote = '127.0.0.1', '::ffff:192.0.2.10', '192.0.2.1', '198.51.100.7' } }
+        @{ name = "a peer with this host's link-local address on another link"; message = '1 connection(s)*'
+            change = { $global:Fake.HostAddresses = @('fe80::7%3'); $global:Fake.Remote = @('fe80::7%5') } }
+        @{ name = 'a link-local peer without a zone'; message = '1 connection(s)*'
+            change = { $global:Fake.HostAddresses = @('fe80::7'); $global:Fake.Remote = @('fe80::7') } }
         @{ name = 'an excluded secondary adapter'; message = '*excluded from the firewall*'
             change = { $global:Fake.Excluded = @('Ethernet 2') } }
         @{ name = 'a gateway on a public network'; message = '*not on the Private profile*'
@@ -557,7 +561,8 @@ Describe 'install.ps1' {
     It '[WI7] lets a rule that step 10 disables pass' {
         $global:Fake.Rules = @(
             (New-Rule @{}), (New-Rule @{ LocalPort = @('Any'); Program = 'C:\x\ollama.exe' }))
-        $global:Fake.Remote = @('192.0.2.10')
+        $global:Fake.HostAddresses = @('192.0.2.1', 'fe80::7%3')
+        $global:Fake.Remote = @('192.0.2.10', 'fe80::7%3')
         { Invoke-Install } | Should -Throw '*phase 2 is not implemented*'
     }
 }
