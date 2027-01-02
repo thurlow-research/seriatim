@@ -46,21 +46,28 @@ sidecar_gone() {
     done
 }
 
-# signal_orphans SIGNAL: send it to each sidecar that runs from the installed programs. Call it
-# only once its job is gone, when launchd no longer stops them and can't start them again.
-# A command line doesn't prove who owns a process, so the signal is sent as the sidecar's
-# account, never as root: the kernel refuses it for any other account's process.
+# managed_process PID: whether the system, not the command line, says that the process belongs
+# to the sidecar's account and runs an installed program. lsof lists the program first.
+managed_process() {
+    local found program
+    found="$(sys_lsof -a -p "$1" -u "$NODE_ACCOUNT" -d txt -Fn 2>/dev/null)" || return 1
+    program="$(printf '%s\n' "$found" | awk '/^n/ { print substr($0, 2); exit }')"
+    case "$program" in
+        "$PROGRAMS"/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# signal_orphans SIGNAL: send it to each sidecar left that is ours. Call it only once the job is
+# gone, when launchd no longer stops them and can't start them again. It is sent as the
+# sidecar's account, never as root, so the kernel refuses it for any other account's process.
 signal_orphans() {
-    local pid program
+    local pid
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 0
     for pid in $(sidecars); do
-        program="$(printf '%s\n' "$PROCESSES" | awk -v pid="$pid" '$1 == pid { print $3 }')"
-        case "$program" in
-            "$PROGRAMS"/*)
-                seriatim_log WARN "sending $1 to a sidecar left without its job"
-                sys_as_account "$NODE_ACCOUNT" /bin/kill "-$1" "$pid" 2>/dev/null || true
-                ;;
-        esac
+        managed_process "$pid" || continue
+        seriatim_log WARN "sending $1 to a sidecar left without its job"
+        sys_as_account "$NODE_ACCOUNT" /bin/kill "-$1" "$pid" 2>/dev/null || true
     done
 }
 

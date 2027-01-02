@@ -56,7 +56,15 @@ with open(sys.argv[1], "wb") as f:
     base_python() { echo "$test_python"; }
     seriatim_journal_trusted() { [ -e "$1" ]; }
     sys_plist_buddy() { return 1; }
-    sys_lsof() { return 1; }
+    # lsof's program of one process, listed only if the account asked about owns it:
+    # owner.PID marks another account's, exe.PID names another program.
+    sys_lsof() {
+        local program="$PROGRAMS/python/bin/python3.12"
+        [ "$1 $2 $4 $5 $6 $7 $8" = "-a -p -u _seriatim-node -d txt -Fn" ] || return 1
+        [ ! -f "$FIX/owner.$3" ] || return 1
+        [ ! -f "$FIX/exe.$3" ] || program="$(cat "$FIX/exe.$3")"
+        printf 'p%s\nftxt\nn%s\n' "$3" "$program"
+    }
     # The environment a running process has, one entry a line in the fixture.
     process_environment() { [ ! -f "$FIX/env.$1" ] || tr '\n' '\0' <"$FIX/env.$1"; }
     # A signal ends its process, unless the fixture says the process ignores it. As the kernel
@@ -241,6 +249,8 @@ fault() {
 @test "[MG3] a sidecar process left behind is logged and nothing is started" {
     serving
     : >"$FIX/stuck"
+    : >"$FIX/ignores-TERM"
+    : >"$FIX/ignores-KILL"
     run guard
     [ "$status" -ne 0 ]
     [ "$(loaded_node)" = 0 ]
@@ -470,11 +480,15 @@ orphan() {
     orphan
     echo "300 1 $PROGRAMS/venv/bin/python -m seriatim_node" >>"$FIX/ps"
     : >"$FIX/owner.300"
+    # The account's own process, whose command line names a program it doesn't run.
+    echo "301 1 $PROGRAMS/venv/bin/python -m seriatim_node" >>"$FIX/ps"
+    put exe.301 /usr/bin/python3
     fault skipped
     run guard
     [ "$status" -ne 0 ] || return 1
     [ "$(grep -c '^200 ' "$FIX/ps")" = 0 ] || return 1
-    [ "$(grep -c '^300 ' "$FIX/ps")" = 1 ] || return 1
+    [ "$(grep -c '^30[01] ' "$FIX/ps")" = 2 ] || return 1
+    [ "$(called 'kill -TERM 300')$(called 'kill -TERM 301')" = 00 ] || return 1
     [[ "$output" == *"not confirmed gone"* ]]
 }
 
