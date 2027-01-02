@@ -672,3 +672,12 @@ orphan() {
     run guard
     [ "$(kicked)" = 1 ]
 }
+
+@test "[MG3] a journal lock that anyone but root can write is not taken" {
+    : >"$FIX/journal/lock"
+    echo "$FIX/journal/lock" >"$FIX/untrusted"
+    serving
+    run guard
+    [ "$status" -ne 0 ] || return 1
+    [ "$(booted_out)" = 1 ]
+}

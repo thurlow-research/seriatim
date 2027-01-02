@@ -233,8 +233,8 @@ seriatim_journal_lock() {
     fi
     SERIATIM_JOURNAL_LOCKED=""
     seriatim_journal_trusted "$2" || return 1
-    # Opening a pipe would wait for ever.
-    if [ -e "$2/lock" ] && [ ! -f "$2/lock" ]; then
+    # Opening a pipe would wait for ever, and a link would have root write elsewhere.
+    if ! root_file_or_none "$2/lock"; then
         printf "the journal lock can't be taken\n" >&2
         return 1
     fi
