@@ -31,16 +31,21 @@ def test_each_service_runs_through_logpipe_into_its_own_log_directory(name: str)
 
 
 @pytest.mark.parametrize("name", ["guard", "maintenance"])
-def test_each_root_job_starts_with_the_system_bash_which_checks_the_python(name: str) -> None:
+def test_each_root_job_checks_the_scripts_in_its_plist_before_reading_one(name: str) -> None:
     job = load(name)
+    shell, flag, program, *arguments = job["ProgramArguments"]
 
     assert job["Label"] == f"org.seriatim.{name}"
-    assert job["ProgramArguments"] == [
-        "/bin/bash",
-        "/usr/local/seriatim/scripts/root-job.sh",
+    assert (shell, flag) == ("/bin/bash", "-c")
+    assert arguments == [
+        "seriatim-root-job",
         f"{LOGS}/{name}/{name}.log",
         f"/usr/local/seriatim/scripts/{name}.sh",
     ]
+    # launchd checks who owns the plist, so the one startup step is the same text in both.
+    assert program == load("guard")["ProgramArguments"][2]
+    assert 'exec /bin/bash "$p/scripts/root-job.sh" "$@"' in program
+    assert "source " not in program
 
 
 def test_the_services_run_as_their_accounts_and_are_kept_alive() -> None:

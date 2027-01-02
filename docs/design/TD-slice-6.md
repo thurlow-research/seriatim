@@ -35,7 +35,7 @@ changing `node_exporter` (REQ-67); any change on the gateway.
 | `deploy/macos/install.sh` | install, upgrade and `--rollback` |
 | `deploy/macos/guard.sh` | keeps the packet-filter rule in place, and gates the sidecar on it (§4) |
 | `deploy/macos/logpipe.py` | runs a service and writes and rotates its log (§3) |
-| `deploy/macos/root-job.sh` | the entry of the two root jobs: checks the Python before running it (§3) |
+| `deploy/macos/root-job.sh` | runs the two root jobs, once their plists have checked the scripts: checks the Python and the log (§3) |
 | `deploy/macos/org.seriatim.{ollama,node,guard,maintenance}.plist` | launchd templates |
 | `deploy/macos/pins.sha256` | version, URL and SHA-256 of the pinned Python and `gh` |
 | `deploy/macos/requirements.txt` | the sidecar's dependencies with hashes, from `uv.lock` |
@@ -190,10 +190,18 @@ behaves as without it. **Decided,** because the writer is then the rotator, and 
 as root in a directory a service account owns. The sidecar's listener is a child of the node
 job's process, which the owner item accepts.
 
-The guard's and maintenance's plists run as root, so they start `root-job.sh` with the system's
-`/bin/bash`, not the installed Python. It runs `logpipe.py`, with `-I -S`, only after the Python
-and `logpipe.py` pass §2's rule. If they don't, it runs the job's script without them, appending
-to the log only where root alone can write, so the guard still stops the sidecar.
+The guard's and maintenance's plists run as root, so no installed file is read before it passes
+§2's rule. Each plist holds the same startup step, run by `/bin/bash -c`, which uses only the
+system's tools: `/usr`, `/usr/local`, `/usr/local/seriatim` and everything under `scripts` must
+pass the rule. Only then does it run `root-job.sh`. If they don't pass, it runs nothing
+installed, unloads the node job, says so in the system log and exits. **Decided** to keep this
+step in the plist, because launchd loads a root plist only if root alone can write it, and an
+installed script can't vouch for itself.
+
+`root-job.sh` writes the job's log only where root alone can write the log and every directory
+above it. It runs `logpipe.py`, with `-I -S`, only if the log, the installed Python and
+`logpipe.py` pass §2's rule. Otherwise it runs the job's script without `logpipe.py`, so the
+guard still stops the sidecar, and appends to the log only if the log passes.
 
 ## 4. The firewall and the guard
 
