@@ -331,6 +331,8 @@ function Get-SeriatimFirewallProfile {
             Name = [string]$_.Name; Enabled = [string]$_.Enabled
             DefaultInboundAction = [string]$_.DefaultInboundAction
             DisabledInterfaceAliases = $_.DisabledInterfaceAliases
+            AllowInboundRules = [string]$_.AllowInboundRules
+            AllowLocalFirewallRules = [string]$_.AllowLocalFirewallRules
         }
     }
 }
@@ -408,6 +410,75 @@ function Get-SeriatimPeer {
         if ($item.LocalPort -eq $Port -and $item.RemotePort -eq $ClientPort -and
             (& $isLoopback $item.LocalAddress) -and (& $isLoopback $item.RemoteAddress)) {
             [int]$item.OwningProcess
+        }
+    }
+}
+
+# Whether an allow rule admits a listener: its protocol, ports, program and service all do.
+function Test-SeriatimRuleReach($Rule, [int]$Port, [string[]]$Programs, [string]$Service) {
+    if (@('TCP', '6', 'Any') -notcontains $Rule.Protocol) { return $false }
+    if ($Rule.Package) { return $false }
+    if (@('Any', '*', $Service) -notcontains $Rule.Service) { return $false }
+    if ($Rule.Program -ne 'Any') {
+        $program = [Environment]::ExpandEnvironmentVariables($Rule.Program)
+        if ((($program -split '\\')[-1]) -ne 'ollama.exe' -and $Programs -notcontains $program) {
+            return $false
+        }
+    }
+    foreach ($item in @($Rule.LocalPort)) {
+        $text = [string]$item
+        if ($text -eq 'Any') { return $true }
+        if ($text -match '^(\d+)(?:-(\d+))?$') {
+            $low = [int]$Matches[1]
+            $high = if ($Matches[2]) { [int]$Matches[2] } else { $low }
+            if ($Port -ge $low -and $Port -le $high) { return $true }
+        }
+    }
+    return $false
+}
+
+# What is wrong with the firewall profiles for a restriction to hold (TD-slice-5 §6).
+function Get-SeriatimProfileProblem {
+    param([object[]]$Profiles, [string[]]$Loopback)
+    $excluded = @{}
+    foreach ($item in $Profiles) {
+        if ($item.Enabled -ne 'True') { "the $($item.Name) profile is off" }
+        if ($item.DefaultInboundAction -ne 'Block') {
+            "the $($item.Name) profile does not block inbound by default"
+        }
+        # The gateway's rule is a local one on Private: a policy that ignores it admits no one.
+        # Only a value that says so is taken: an unreadable one is not.
+        $accepts = 'True', 'NotConfigured'
+        if ($item.Name -eq 'Private' -and ($accepts -notcontains $item.AllowInboundRules -or
+                $accepts -notcontains $item.AllowLocalFirewallRules)) {
+            'the Private profile ignores local inbound allow rules, or does not say it applies them'
+        }
+        if ($null -eq $item.DisabledInterfaceAliases) {
+            "the $($item.Name) profile's excluded interfaces can't be read"
+        }
+        foreach ($alias in @($item.DisabledInterfaceAliases)) {
+            if ($alias -and $alias -ne 'NotConfigured' -and $Loopback -notcontains $alias) {
+                $excluded[$alias] = $true
+            }
+        }
+    }
+    if ($excluded.Count -gt 0) { "$($excluded.Count) interface(s) are excluded from the firewall" }
+}
+
+function Get-SeriatimHostAddress {
+    # Every address of this host, a link-local one with its zone.
+    Get-NetIPAddress -ErrorAction Stop | ForEach-Object { [string]$_.IPAddress }
+}
+
+function Get-SeriatimRemoteAddress {
+    # The far address of each open connection to a local port, a half-closed one included: it
+    # can still carry bytes one way. Filtered here, because a query by state fails when nothing
+    # matches, as on a drained node.
+    param([Parameter(Mandatory = $true)][int]$Port)
+    $open = 'Established', 'CloseWait', 'FinWait1', 'FinWait2'
+    foreach ($item in @(Get-NetTCPConnection -ErrorAction Stop)) {
+        if ($item.LocalPort -eq $Port -and $open -contains [string]$item.State) {
+            [string]$item.RemoteAddress
         }
     }
 }
@@ -764,6 +835,8 @@ Export-ModuleMember -Function Write-SeriatimLog, Read-SeriatimDeployConfig,
     Get-SeriatimStartupEntry, Get-SeriatimMachineEnvironment, Invoke-SeriatimProgram,
     Get-SeriatimFirewallProfile, Get-SeriatimLoopbackAlias, Get-SeriatimNetworkCategory,
     Get-SeriatimFirewallRule, Get-SeriatimPeer, Get-SeriatimStatus,
+    Test-SeriatimRuleReach, Get-SeriatimProfileProblem, Get-SeriatimHostAddress,
+    Get-SeriatimRemoteAddress,
     Get-SeriatimEnvironmentTime, Get-SeriatimFileTime, Get-SeriatimFileLine,
     Write-SeriatimLoadedRecord, Get-SeriatimServiceXml,
     Get-SeriatimAcl, Get-SeriatimChild, Protect-SeriatimPath, Add-SeriatimAce,

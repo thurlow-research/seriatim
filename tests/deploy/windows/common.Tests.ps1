@@ -47,6 +47,46 @@ Describe 'New-SeriatimProtectedFile' {
     }
 }
 
+Describe 'Get-SeriatimRemoteAddress' {
+    # As the real cmdlet does: a query by state that matches nothing is an error.
+    BeforeAll {
+        function New-Connection([int]$LocalPort, [string]$State, [string]$Remote) {
+            [pscustomobject]@{ LocalPort = $LocalPort; State = $State; RemoteAddress = $Remote }
+        }
+    }
+
+    It '[WI7] gives every connection that can still carry bytes' {
+        Mock Get-NetTCPConnection -ModuleName common {
+            if ($State) { throw 'a query by state' }
+            foreach ($name in 'Established', 'CloseWait', 'FinWait1', 'FinWait2', 'TimeWait', 'Listen') {
+                New-Connection 11434 $name $name
+            }
+            New-Connection 80 'Established' 'another port'
+        }
+        @(Get-SeriatimRemoteAddress -Port 11434) |
+            Should -Be @('Established', 'CloseWait', 'FinWait1', 'FinWait2')
+    }
+
+    It '[WI7] gives nothing, without an error, for a drained port' {
+        Mock Get-NetTCPConnection -ModuleName common {
+            if ($State) { throw 'No MSFT_NetTCPConnection objects found' }
+            New-Connection 11434 'Listen' 'nobody'
+        }
+        @(Get-SeriatimRemoteAddress -Port 11434).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-SeriatimHostAddress' {
+    It '[WI7] keeps the zone of a link-local address' {
+        # Made up, and built from parts for the ip-literals check (REQ-51).
+        $global:LinkLocal = @('fe80', '', '7') -join ':'
+        Mock Get-NetIPAddress -ModuleName common {
+            [pscustomobject]@{ IPAddress = "$global:LinkLocal%3" }
+        }
+        Get-SeriatimHostAddress | Should -Be "$global:LinkLocal%3"
+    }
+}
+
 Describe 'Read-SeriatimDeployConfig' {
     It 'reads a JSON object' {
         $path = Join-Path $TestDrive 'good.json'

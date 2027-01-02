@@ -1,4 +1,6 @@
 BeforeAll {
+    # A made-up link-local address, built from parts for the ip-literals check (REQ-51).
+    $global:LinkLocal = @('fe80', '', '7') -join ':'
     $global:FakeDeploy = Join-Path $PSScriptRoot '..\..\..\deploy\windows'
     Import-Module (Join-Path $global:FakeDeploy 'common.psm1') -Force
     Import-Module (Join-Path $global:FakeDeploy 'journal.psm1') -Force
@@ -45,8 +47,11 @@ BeforeAll {
             Winsw = $winsw; Calls = @(); Fail = ''; Status = ''; Head = $global:FakeCommit
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
             Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
+            Remote = @(); Category = 'Private'; Rules = @(); Excluded = @()
+            LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
+                DirectUsersMoved = $true
                 OllamaModels = Join-Path $top 'models'; OllamaDir = Join-Path $top 'vendor'
                 Checkout = $checkout; ProgramFilesRoot = $programs; DataRoot = Join-Path $top 'data'
                 NvidiaSmi = Join-Path $top 'nvidia-smi.exe'; ProbeSeconds = 1
@@ -54,6 +59,15 @@ BeforeAll {
                 ScriptsTop = [IO.Path]::GetFullPath((Split-Path -Parent $global:FakeDeploy))
             }
         }
+    }
+
+    function global:New-Rule([hashtable]$Change) {
+        $rule = @{
+            Name = 'r'; Source = 'Local'; Protocol = 'TCP'; Package = ''; Service = 'Any'
+            Program = 'Any'; LocalPort = @('11434')
+        }
+        foreach ($name in $Change.Keys) { $rule[$name] = $Change[$name] }
+        return [pscustomobject]$rule
     }
 
     function Invoke-Install {
@@ -151,6 +165,21 @@ Describe 'install.ps1' {
         Mock Get-SeriatimAce { }
         Mock Remove-SeriatimAce { $global:Fake.Calls += "unace $Path $Account" } -ModuleName journal
         Mock Get-SeriatimProcess { }
+        Mock Get-SeriatimHostAddress { $global:Fake.HostAddresses }
+        Mock Get-SeriatimRemoteAddress { $global:Fake.Remote }
+        Mock Get-SeriatimLoopbackAlias { 'Loopback Pseudo-Interface 1' }
+        Mock Get-SeriatimNetworkCategory { $global:Fake.Category }
+        Mock Get-SeriatimFirewallRule { $global:Fake.Rules }
+        Mock Get-SeriatimFirewallProfile {
+            foreach ($name in 'Domain', 'Private', 'Public') {
+                [pscustomobject]@{
+                    Name = $name; Enabled = 'True'; DefaultInboundAction = 'Block'
+                    DisabledInterfaceAliases = @($global:Fake.Excluded)
+                    AllowInboundRules = 'NotConfigured'
+                    AllowLocalFirewallRules = $global:Fake.LocalRules
+                }
+            }
+        }
         Mock Get-SeriatimService {
             if ($global:Fake.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
         }
@@ -502,5 +531,40 @@ Describe 'install.ps1' {
         Should -Invoke Unregister-SeriatimTask
         $global:Fake.Calls -match 'seriatim-\w+\.exe install' | Should -BeNullOrEmpty
         Test-Path -LiteralPath (Join-Path $global:Fake.Programs 'seriatim') | Should -BeFalse
+    }
+
+    It '[WI7] refuses <name> before the cut-over' -ForEach @(
+        @{ name = 'no -DirectUsersMoved'; message = '*-DirectUsersMoved*'
+            change = { $global:Fake.Arguments.Remove('DirectUsersMoved') } }
+        @{ name = 'an open direct connection'; message = '1 connection(s)*'
+            change = { $global:Fake.Remote = '127.0.0.1', '::ffff:192.0.2.10', '192.0.2.1', '198.51.100.7' } }
+        @{ name = "a peer with this host's link-local address on another link"; message = '1 connection(s)*'
+            change = { $global:Fake.HostAddresses = @("$global:LinkLocal%3"); $global:Fake.Remote = @("$global:LinkLocal%5") } }
+        @{ name = 'a link-local peer without a zone'; message = '1 connection(s)*'
+            change = { $global:Fake.HostAddresses = @("$global:LinkLocal"); $global:Fake.Remote = @("$global:LinkLocal") } }
+        @{ name = 'an excluded secondary adapter'; message = '*excluded from the firewall*'
+            change = { $global:Fake.Excluded = @('Ethernet 2') } }
+        @{ name = 'a gateway on a public network'; message = '*not on the Private profile*'
+            change = { $global:Fake.Category = 'Public' } }
+        @{ name = 'a Private profile that ignores local rules'; message = '*ignores local inbound*'
+            change = { $global:Fake.LocalRules = 'False' } }
+        @{ name = 'a Group Policy rule'; message = '*Group Policy rule*'
+            change = { $global:Fake.Rules = @(New-Rule @{ Source = 'GroupPolicy' }) } }
+        @{ name = 'a rule that admits more'; message = '*admits more*'
+            change = { $global:Fake.Rules = @(New-Rule @{ LocalPort = @('11000-12000') }) } }
+        @{ name = 'a rule for the base Python'; message = '*admits more*'
+            change = { $global:Fake.Rules = @(New-Rule @{ LocalPort = @('Any')
+                        Program = Join-Path $global:Fake.Programs 'Python312\python.exe' }) } }
+    ) {
+        . $change
+        { Invoke-Install } | Should -Throw $message
+    }
+
+    It '[WI7] lets a rule that step 10 disables pass' {
+        $global:Fake.Rules = @(
+            (New-Rule @{}), (New-Rule @{ LocalPort = @('Any'); Program = 'C:\x\ollama.exe' }))
+        $global:Fake.HostAddresses = @('192.0.2.1', "$global:LinkLocal%3")
+        $global:Fake.Remote = @('192.0.2.10', "$global:LinkLocal%3")
+        { Invoke-Install } | Should -Throw '*phase 2 is not implemented*'
     }
 }

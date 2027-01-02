@@ -59,6 +59,7 @@ BeforeAll {
                     [pscustomobject]@{
                         Name = $name; Enabled = 'True'; DefaultInboundAction = 'Block'
                         DisabledInterfaceAliases = @('NotConfigured')
+                        AllowInboundRules = 'NotConfigured'; AllowLocalFirewallRules = 'NotConfigured'
                     }
                 })
             Category     = 'Private'
@@ -443,6 +444,22 @@ Describe 'check-local-only' {
     ) {
         $script:Fake.Profiles[2].$Property = $Value
         (Invoke-Check)['firewall'] | Should -Be 'FAIL'
+    }
+
+    It "[WC8] fails firewall for a Private profile with <Property> '<Value>'" -ForEach @(
+        @{ Property = 'AllowInboundRules'; Value = 'False' }
+        @{ Property = 'AllowLocalFirewallRules'; Value = 'False' }
+        @{ Property = 'AllowInboundRules'; Value = '' }
+        @{ Property = 'AllowLocalFirewallRules'; Value = '' }
+    ) {
+        $script:Fake.Profiles[1].$Property = $Value
+        (Invoke-Check)['firewall'] | Should -Be 'FAIL'
+    }
+
+    It '[WC8] passes firewall for a Private profile that says it applies local rules' {
+        $script:Fake.Profiles[1].AllowInboundRules = 'True'
+        $script:Fake.Profiles[1].AllowLocalFirewallRules = 'True'
+        (Invoke-Check)['firewall'] | Should -Be 'PASS'
     }
 
     It '[WC8] fails firewall for a gateway interface that is not Private' {

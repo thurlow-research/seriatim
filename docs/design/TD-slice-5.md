@@ -234,11 +234,13 @@ is built beside its place with its first journal and renamed there.
    (step 8), the installer journals the full earlier content of each live file and then
    replaces it from `staged`. The journal's ACL covers the key the deploy config holds.
 7. Require `-DirectUsersMoved` (#195: direct users move first). Also refuse, naming only a
-   count, if a connection to 11434 is open from an address that is neither this host nor
-   the gateway. And refuse if the firewall item (§6) could not pass after step 10, judged
+   count, if a connection to 11434 is open, a half-closed one included, from an address that
+   is neither this host nor the gateway. A link-local address is compared with its zone, and
+   one without a zone counts as neither. And refuse if the firewall item (§6) could not pass after step 10, judged
    against the listeners the install will create (their program paths and service names are
    known now): a profile is off, allows inbound by default or excludes
-   an interface; the interface that routes to a
+   an interface; the Private profile doesn't say it applies local inbound allow rules (`True` or
+   `NotConfigured`); the interface that routes to a
    gateway address is not on the Private profile; a Group Policy rule reaches either port; or
    a local rule reaches one and also admits something else (see step 10). Each is listed for
    the operator, and the script changes neither the profile nor such a rule.
@@ -383,7 +385,7 @@ address, so its output can be pasted: it writes `<gateway>` or `<other>`.
 | copies | each of the five settings in §3 is unset on both sides or equal, and what was compared is what the running services loaded |
 | order | numeric `CUDA_VISIBLE_DEVICES` comes with `CUDA_DEVICE_ORDER=PCI_BUS_ID` |
 | service | `SERIATIM_NODE_OLLAMA_SERVICE` names the installed Ollama service |
-| firewall | every profile is on, blocks inbound by default and excludes no interface but loopback; the interface that routes to each gateway address is on Private; no allow rule reaches Ollama's port; the only one that reaches 11434 is the installer's, unaltered |
+| firewall | every profile is on, blocks inbound by default and excludes no interface but loopback; the Private profile says it applies local inbound allow rules; the interface that routes to each gateway address is on Private; no allow rule reaches Ollama's port; the only one that reaches 11434 is the installer's, unaltered |
 | metrics | a set metrics directory is one a running exporter reads with its textfile collector enabled; `N/A` when unset |
 | exposure | `/seriatim/status` reports exposure `local_only` (#195) |
 
@@ -550,8 +552,9 @@ rows for the gate, and `docs/CI-CD.md`.
 Each is filed as its own issue when this TD merges.
 
 **Decided (S5-4b):** step 7 moves to S5-4c, because its firewall test is WI7, which S5-4c
-accepts. Until S5-4c, `install.ps1` runs steps 1 to 6 and then undoes them and fails, so no
-node is left half installed.
+accepts. **Decided:** S5-4c is split, and step 7 (with WI7) is its first part. Until phase 2 is
+there, `install.ps1` runs steps 1 to 7 and then undoes them and fails, so no node is left half
+installed.
 
 | PR | content | acceptance |
 |---|---|---|

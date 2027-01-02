@@ -1,7 +1,7 @@
 # Install the Seriatim sidecar and Ollama as two services on a Windows node (SPEC REQ-57;
 # TD-slice-5 §2-§5). Run it elevated, from a clone of the release tag under %ProgramFiles%.
 #
-# This version does phase 1 only: it prepares, and nothing that serves changes. Phase 2, the
+# This version does phase 1 and step 7 only: nothing that serves changes. Phase 2, the
 # cut-over, is not implemented yet, so every run ends by undoing what phase 1 did and failing.
 # Windows PowerShell 5.1.
 [CmdletBinding()]
@@ -313,6 +313,68 @@ function Test-Probe($Journal, [string]$Scripts) {
     } finally {
         Unregister-SeriatimTask -Name $ProbeTask
     }
+}
+
+# An address as it compares: with its zone, and an IPv4-mapped one as IPv4.
+function ConvertTo-ComparedAddress([string]$Text) {
+    $address = [System.Net.IPAddress]::Parse($Text)
+    if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+    return $address
+}
+
+# How many open connections to the sidecar's port are not known to come from this host or a
+# gateway. A link-local address names a peer only with its zone, so one without is not known.
+function Get-DirectConnectionCount([string[]]$Gateways) {
+    $allowed = @(@(Get-SeriatimHostAddress) + $Gateways | ForEach-Object {
+            (ConvertTo-ComparedAddress $_).ToString() })
+    $direct = @(Get-SeriatimRemoteAddress -Port 11434 | ForEach-Object { ConvertTo-ComparedAddress $_ } |
+            Where-Object {
+                -not [System.Net.IPAddress]::IsLoopback($_) -and
+                (($_.IsIPv6LinkLocal -and $_.ScopeId -eq 0) -or $allowed -notcontains $_.ToString())
+            })
+    return $direct.Count
+}
+
+# Why the firewall item (§6) could not pass after step 10, judged against the listeners the
+# install will create, the venv's Python first. A local rule that admits nothing else is disabled
+# there, so it is no bar. A rule for the base Python also admits every other script it runs.
+function Get-FirewallBar([string[]]$Gateways, [int]$OllamaPort, [string[]]$Programs) {
+    $profiles = @(Get-SeriatimFirewallProfile)
+    if ($profiles.Count -ne 3) { 'the three firewall profiles were not read' }
+    Get-SeriatimProfileProblem -Profiles $profiles -Loopback @(Get-SeriatimLoopbackAlias)
+    foreach ($address in $Gateways) {
+        if ((Get-SeriatimNetworkCategory -Address $address) -ne 'Private') {
+            'the interface that routes to a gateway is not on the Private profile'
+        }
+    }
+    $ports = @("$OllamaPort", '11434')
+    foreach ($rule in @(Get-SeriatimFirewallRule)) {
+        if (-not ((Test-SeriatimRuleReach $rule $OllamaPort @() $OllamaService) -or
+                (Test-SeriatimRuleReach $rule 11434 $Programs $NodeService))) { continue }
+        if ($rule.Source -ne 'Local') {
+            "the Group Policy rule '$($rule.Name)' reaches the port of Ollama or the sidecar"
+            continue
+        }
+        $program = [Environment]::ExpandEnvironmentVariables($rule.Program)
+        $alone = @($rule.LocalPort | Where-Object { $ports -notcontains [string]$_ }).Count -eq 0 -or
+            ($program -split '\\')[-1] -eq 'ollama.exe' -or $program -eq $Programs[0] -or
+            @($OllamaService, $NodeService) -contains $rule.Service
+        if (-not $alone) {
+            "the rule '$($rule.Name)' reaches the port of Ollama or the sidecar and admits more"
+        }
+    }
+}
+
+# The interpreters that will listen for the sidecar: the venv's, and the one it launches.
+function Get-SidecarProgram([string]$VenvPython, [string]$Python) {
+    $VenvPython
+    $config = Join-Path (Split-Path -Parent (Split-Path -Parent $VenvPython)) 'pyvenv.cfg'
+    $base = Split-Path -Parent $Python
+    if (Test-Path -LiteralPath $config) {
+        $line = @(Get-Content -LiteralPath $config -Encoding UTF8 | Where-Object { $_ -match '^\s*home\s*=' })
+        if ($line.Count -gt 0) { $base = ($line[0] -split '=', 2)[1].Trim() }
+    }
+    Join-Path $base 'python.exe'
 }
 
 # --- step 1: what must hold before anything is read or changed --------------------------------
@@ -639,7 +701,16 @@ try {
     }
     Remove-Item -LiteralPath $download -Recurse -Force
 
-    # Step 7 and phase 2 (the cut-over) come with S5-4c.
+    # --- step 7: what must hold before the cut-over -----------------------------------------
+    if (-not $DirectUsersMoved) { throw 'move the direct users first, then give -DirectUsersMoved' }
+    $direct = Get-DirectConnectionCount $gateways
+    if ($direct -gt 0) {
+        throw "$direct connection(s) to 11434 come from neither this host nor the gateway"
+    }
+    $bars = @(Get-FirewallBar $gateways $port @(Get-SidecarProgram $venvPython $python))
+    if ($bars.Count -gt 0) { throw "the firewall check could not pass: $($bars -join '; ')" }
+
+    # Phase 2 (the cut-over) comes with S5-4c.
     throw 'phase 1 succeeded, but phase 2 is not implemented yet, so it is undone'
 } finally {
     # Also on Ctrl+C, which runs no catch. Every run ends here until phase 2 exists.
