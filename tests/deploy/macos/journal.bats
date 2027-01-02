@@ -365,6 +365,16 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     wait "$child"
 }
 
+@test "the lock file opened again, without the lock, does not count" {
+    three
+    reopened() {
+        exec 9>>"$dir/lock"
+        seriatim_journal_add "$python" "$file" d
+    }
+    run reopened
+    [ "$status" -eq 1 ]
+}
+
 @test "a descriptor that is another file does not count as the lock" {
     three
     exec 9>>"$tmp/other"
@@ -393,17 +403,46 @@ print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$file"
 
 @test "a commit whose directory flush fails is told apart from one that wrote nothing" {
     three
+    no_flush True
+    run seriatim_journal_commit "$python" "$file"
+    [ "$status" -eq 4 ]
+    [ "$(states "$file")" = "complete pending pending pending" ]
+}
+
+# Makes the directory flush fail, for the operations that match the Python condition.
+no_flush() {
     SERIATIM_JOURNAL_PY='
-import fcntl, os, stat
+import fcntl, os, stat, sys
 fcntl.F_FULLFSYNC = None
 real = os.fsync
 def fsync(fd):
-    if stat.S_ISDIR(os.fstat(fd).st_mode):
+    if ('"$1"') and stat.S_ISDIR(os.fstat(fd).st_mode):
         raise OSError("no flush")
     real(fd)
 os.fsync = fsync
 '"$SERIATIM_JOURNAL_PY"
-    run seriatim_journal_commit "$python" "$file"
+}
+
+@test "a rollback that can't durably mark the journal unfinished undoes nothing" {
+    three
+    no_flush True
+    run seriatim_journal_undo "$python" "$file" undo
     [ "$status" -eq 4 ]
-    [ "$(states "$file")" = "complete pending pending pending" ]
+    [ ! -s "$tmp/calls" ]
+    [ "$(states "$file")" = "open pending pending pending" ]
+}
+
+@test "a mark that was published but not flushed does not count as a failed undo" {
+    three
+    no_flush 'sys.argv[1] == "mark"'
+    seriatim_journal_undo "$python" "$file" undo
+    [ "$(states "$file")" = "rolledback undone undone undone" ]
+}
+
+@test "a new journal that was published but not flushed is still named" {
+    seriatim_journal_lock "$python" "$dir"
+    no_flush True
+    run seriatim_journal_new "$python" "$dir"
+    [ "$status" -eq 4 ]
+    [ "$output" = "$dir/1.json" ]
 }

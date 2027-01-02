@@ -7,6 +7,8 @@
 # A write returns 4 if the new journal is in place, and a reader sees it, but its directory
 # could not be flushed, so a power loss may bring back the old one. It did not succeed: after
 # a commit that returns 4, go back with seriatim_journal_undo while still holding the lock.
+# That returns 4 too while the flush still fails: it has marked the journal unfinished and
+# undone nothing, so call it again. The guard starts nothing meanwhile.
 # shellcheck shell=bash
 
 SERIATIM_JOURNAL_DIR="/Library/Application Support/seriatim/journal"
@@ -127,7 +129,12 @@ def main(op, *argv):
         names = numbered(argv[0])
         number = int(names[-1][:-5]) + 1 if names else 1
         path = os.path.join(argv[0], "%d.json" % number)
-        save(path, {"status": "open", "entries": []})
+        try:
+            save(path, {"status": "open", "entries": []})
+        except SystemExit:
+            # Published: the caller needs the file to go back.
+            print(path)
+            raise
         print(path)
     else:
         path = argv[0]
@@ -282,18 +289,19 @@ seriatim_journal_commit() {
 # seriatim_journal_undo PYTHON FILE UNDO [kept]: call "UNDO KIND ARGUMENT..." for each pending
 # entry, newest first; with "kept", for the kept ones too (a rollback that removes Seriatim).
 # UNDO returns 0 once the change is undone, $SERIATIM_JOURNAL_KEEP to keep it while the node
-# stays deployed, and anything else to leave it pending. A failed entry doesn't stop the others, and a later call
-# does only what is left. UNDO runs in a subshell, so it can't set the caller's variables, and
-# with set -e off, so it must check each command itself. It
-# must accept a change that never happened, or that it has already undone. Returns 0 when
-# nothing is pending, and then the journal is rolledback.
+# stays deployed, and anything else to leave it pending. A failed entry doesn't stop the
+# others, and a later call does only what is left. UNDO runs in a subshell, so it can't set
+# the caller's variables, and with set -e off, so it must check each command itself. It must
+# accept a change that never happened, or that it has already undone. Returns 0 when nothing
+# is pending, and then the journal is rolledback.
 seriatim_journal_undo() {
     local python="$1" file="$2" undo="$3" kept="${4:-}"
-    local index count arg status state i left=0 ended=""
+    local index count arg status state marked i left=0 ended=""
     local args
     seriatim_journal_held "$python" "$(dirname "$file")" || return 1
     seriatim_journal_trusted "$file" || return 1
-    seriatim_journal_py "$python" reopen "$file" "$kept" || return 1
+    # Nothing is undone unless the journal is durably unfinished first.
+    seriatim_journal_py "$python" reopen "$file" "$kept" || return
     while IFS= read -r -d '' index <&8; do
         if [ "$index" = end ]; then
             ended=1
@@ -317,8 +325,11 @@ seriatim_journal_undo() {
             "$SERIATIM_JOURNAL_KEEP") state=kept ;;
             *) state=pending ;;
         esac
-        if [ "$state" != pending ] && ! seriatim_journal_py "$python" mark "$file" "$index" "$state"; then
-            state=pending
+        if [ "$state" != pending ]; then
+            marked=0
+            seriatim_journal_py "$python" mark "$file" "$index" "$state" || marked=$?
+            # With 4 the mark is in the file. If a power loss loses it, UNDO runs again.
+            [ "$marked" -eq 0 ] || [ "$marked" -eq 4 ] || state=pending
         fi
         if [ "$state" = pending ]; then
             left=1
