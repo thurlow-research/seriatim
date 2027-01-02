@@ -105,6 +105,7 @@ def test_defaults():
         "other_use_warn_share": 0.10,  # TD-slice-4c §6
         "unload_recheck_s": 30,  # TD-slice-4c §6 (S4c-3d)
         "metrics_textfile_dir": None,  # TD-slice-4d §4
+        "allowed_peers": None,  # TD-slice-6 §4.3
     }
     assert Settings.model_fields["allow_unauthenticated"].default is False
     assert str(s.ollama_url) == "http://127.0.0.1:11435/"
@@ -725,6 +726,7 @@ def test_main_runs_uvicorn_with_one_h11_worker(node_env, monkeypatch, tmp_path):
         "host": "127.0.0.1",
         "port": 12345,
         "http": "h11",
+        "proxy_headers": False,
         "workers": 1,
         "lifespan": "on",
         "log_config": None,
