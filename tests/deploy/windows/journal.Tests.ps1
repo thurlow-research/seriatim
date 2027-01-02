@@ -75,7 +75,10 @@ Describe 'the journal' {
             -Detail (Join-Path $wrappers 'a-service.exe')
         Add-SeriatimJournalEntry -Journal $journal -Kind ace -Target $script:data `
             -Detail 'NT SERVICE\a-service'
-        Mock Get-SeriatimService -ModuleName journal { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
+        $global:Gone = $false
+        Mock Get-SeriatimService -ModuleName journal {
+            if (-not $global:Gone) { [pscustomobject]@{ Name = $Name; ProcessId = 0; State = 'Stopped' } }
+        }
         Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 0; Output = @() } }
         Mock Remove-SeriatimAce -ModuleName journal { throw 'busy' }
 
@@ -88,9 +91,57 @@ Describe 'the journal' {
         @(Undo-SeriatimJournal -Journal $journal -WarningAction SilentlyContinue).Count | Should -Be 2
         Test-Path -LiteralPath $wrappers | Should -BeTrue
 
-        Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 0; Output = @() } }
+        Mock Invoke-SeriatimTool -ModuleName journal {
+            $global:Gone = $true
+            [pscustomobject]@{ ExitCode = 0; Output = @() }
+        }
         @(Undo-SeriatimJournal -Journal $journal).Count | Should -Be 0
         Test-Path -LiteralPath $wrappers | Should -BeFalse
+    }
+
+    It '[WI3] stops a running Ollama before it removes it' {
+        $global:Ollama = @{ Calls = @(); State = 'Running' }
+        Mock Get-SeriatimService -ModuleName journal {
+            if ($global:Ollama.State) {
+                [pscustomobject]@{ Name = $Name; ProcessId = 0; State = $global:Ollama.State }
+            }
+        }
+        Mock Invoke-SeriatimTool -ModuleName journal {
+            $global:Ollama.Calls += "$($Arguments -join ' ')"
+            $global:Ollama.State = if ($Arguments[0] -eq 'stop') { 'Stopped' } else { '' }
+            [pscustomobject]@{ ExitCode = 0; Output = @() }
+        }
+        $journal = New-SeriatimJournal -DataRoot $script:data
+        Add-SeriatimJournalEntry -Journal $journal -Kind service -Target 'seriatim-ollama' `
+            -Detail 'seriatim-ollama.exe'
+
+        @(Undo-SeriatimJournal -Journal $journal -StopSeconds 0).Count | Should -Be 0
+
+        $global:Ollama.Calls | Should -Be @('stop seriatim-ollama', 'uninstall')
+    }
+
+    It '[WI3] keeps a service and its files when <name>' -ForEach @(
+        @{ name = 'it does not stop'; state = 'Running'; uninstalls = 0 }
+        @{ name = 'it is still registered after the uninstall'; state = 'Stopped'; uninstalls = 1 }
+    ) {
+        $global:Ollama = @{ State = $state }
+        Mock Get-SeriatimService -ModuleName journal {
+            [pscustomobject]@{ Name = $Name; ProcessId = 0; State = $global:Ollama.State }
+        }
+        Mock Invoke-SeriatimTool -ModuleName journal { [pscustomobject]@{ ExitCode = 0; Output = @() } }
+        $files = Join-Path $script:data 'winsw'
+        New-Item -ItemType Directory -Path $files | Out-Null
+        $journal = New-SeriatimJournal -DataRoot $script:data
+        Add-SeriatimJournalEntry -Journal $journal -Kind path -Target $files
+        Add-SeriatimJournalEntry -Journal $journal -Kind service -Target 'seriatim-ollama' `
+            -Detail (Join-Path $files 'seriatim-ollama.exe')
+
+        @(Undo-SeriatimJournal -Journal $journal -StopSeconds 0 -WarningAction SilentlyContinue).Count |
+            Should -Be 2
+
+        Test-Path -LiteralPath $files | Should -BeTrue
+        Should -Invoke Invoke-SeriatimTool -ModuleName journal -Times $uninstalls -Exactly `
+            -ParameterFilter { $Arguments[0] -eq 'uninstall' }
     }
 
     It 'refuses a data directory with no journal' {
@@ -330,6 +381,21 @@ Describe 'the firewall rule wrappers' {
         Remove-SeriatimFirewallRule -Name 'a[1]'
         Should -Invoke Enable-NetFirewallRule -ModuleName common -Times 1 -Exactly
         Should -Invoke Remove-NetFirewallRule -ModuleName common -Times 1 -Exactly
+    }
+
+    It '[WI7] reads a policy with no enabled inbound allow rule as empty' {
+        Mock Get-NetFirewallRule -ModuleName common {
+            # The provider answers a filtered query that matches nothing with an error.
+            if ($Direction -or $Enabled -or $Action) { throw 'no matching rules' }
+            [pscustomobject]@{ InstanceID = 'a'; Direction = 'Inbound'; Enabled = 'False'; Action = 'Allow' }
+            [pscustomobject]@{ InstanceID = 'b'; Direction = 'Outbound'; Enabled = 'True'; Action = 'Allow' }
+        }
+        Mock Get-NetFirewallPortFilter -ModuleName common { }
+        Mock Get-NetFirewallApplicationFilter -ModuleName common { }
+        Mock Get-NetFirewallServiceFilter -ModuleName common { }
+        Mock Get-NetFirewallAddressFilter -ModuleName common { }
+
+        @(Get-SeriatimFirewallRule).Count | Should -Be 0
     }
 
     It 'leaves a rule that is gone' {

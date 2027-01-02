@@ -170,9 +170,37 @@ function Assert-SeriatimSameDirectory {
     if ([string]$now -ne $Entry.identity) { throw 'its path no longer names the directory that was changed' }
 }
 
+function Wait-SeriatimService {
+    # Until no service of that name is left that the filter picks.
+    param([string]$Name, [scriptblock]$While, [int]$Seconds, [string]$Problem)
+    $until = (Get-Date).AddSeconds($Seconds)
+    while (@(Get-SeriatimService -Name $Name | Where-Object $While).Count -gt 0) {
+        if ((Get-Date) -ge $until) { throw $Problem }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Remove-SeriatimService {
+    # Windows only marks a running service for deletion, and WinSW's uninstall doesn't stop it.
+    # So it is stopped first, and counts as removed only once it is gone.
+    param([string]$Name, [string]$Wrapper, [int]$Seconds)
+    $service = @(Get-SeriatimService -Name $Name)
+    if ($service.Count -eq 0) { return }
+    if ($service[0].State -ne 'Stopped') {
+        # What counts is what is read back, not what sc.exe answers.
+        $null = Invoke-SeriatimServiceControl 'stop', $Name
+        Wait-SeriatimService -Name $Name -While { $_.State -ne 'Stopped' } -Seconds $Seconds `
+            -Problem 'a service did not stop'
+    }
+    $run = Invoke-SeriatimTool -FilePath $Wrapper -Arguments @('uninstall')
+    if ($run.ExitCode -ne 0) { throw 'a service could not be removed' }
+    Wait-SeriatimService -Name $Name -While { $true } -Seconds $Seconds `
+        -Problem 'a service is still registered'
+}
+
 function Undo-SeriatimEntry {
     # Each undo accepts a change that never happened: the entry is written first.
-    param([Parameter(Mandatory = $true)]$Entry)
+    param([Parameter(Mandatory = $true)]$Entry, [int]$StopSeconds)
     switch ($Entry.kind) {
         'path' {
             if (Test-Path -LiteralPath $Entry.target) {
@@ -181,10 +209,7 @@ function Undo-SeriatimEntry {
         }
         'service' {
             # detail is the WinSW executable that registered it.
-            if (@(Get-SeriatimService -Name $Entry.target).Count -gt 0) {
-                $run = Invoke-SeriatimTool -FilePath $Entry.detail -Arguments @('uninstall')
-                if ($run.ExitCode -ne 0) { throw 'a service could not be removed' }
-            }
+            Remove-SeriatimService -Name $Entry.target -Wrapper $Entry.detail -Seconds $StopSeconds
         }
         'ace' {
             Assert-SeriatimSameDirectory -Entry $Entry
@@ -224,12 +249,13 @@ function Invoke-SeriatimUndo {
     param(
         [Parameter(Mandatory = $true)]$Journal,
         [Parameter(Mandatory = $true)]$Entry,
-        [object[]]$Entries
+        [object[]]$Entries,
+        [int]$StopSeconds
     )
     if ($Entry.state -ne 'pending') { return }
     if (Test-SeriatimStillNeeded -Entry $Entry -Entries $Entries) { return }
     try {
-        Undo-SeriatimEntry -Entry $Entry
+        Undo-SeriatimEntry -Entry $Entry -StopSeconds $StopSeconds
         $Entry.state = 'undone'
         Save-SeriatimJournal -Journal $Journal
     } catch {
@@ -327,7 +353,8 @@ function Undo-SeriatimJournal {
         }
     }
     foreach ($entry in $others) {
-        Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries
+        Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries `
+            -StopSeconds $StopSeconds
     }
     if ($held) {
         $removed = @($entries | Where-Object {
@@ -335,7 +362,8 @@ function Undo-SeriatimJournal {
         try {
             Assert-SeriatimSidecarDown -Removed:$removed -Seconds $StopSeconds
             foreach ($entry in $rules) {
-                Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries
+                Invoke-SeriatimUndo -Journal $Journal -Entry $entry -Entries $entries `
+                    -StopSeconds $StopSeconds
             }
         } catch {
             Write-Warning "the firewall is left as it is: $($_.Exception.Message)"

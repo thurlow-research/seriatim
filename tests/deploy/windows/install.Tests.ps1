@@ -48,7 +48,7 @@ BeforeAll {
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
             Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
             Remote = @(); Category = 'Private'; Rules = @(); Excluded = @()
-            LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
+            VenvHome = $true; LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 DirectUsersMoved = $true
@@ -107,6 +107,9 @@ BeforeAll {
                 $Arguments[[array]::IndexOf($Arguments, '-o') + 1]) -Force
         } elseif ($text -match '^python\.exe -I -m venv ') {
             New-File (Join-Path $Arguments[-1] 'Scripts\python.exe')
+            if ($global:Fake.VenvHome) {
+                New-File (Join-Path $Arguments[-1] 'pyvenv.cfg') "home = $(Split-Path -Parent $FilePath)"
+            }
         } elseif ($text -match ' install$' -and $FilePath -match 'seriatim-') {
             $name = (Get-Item $FilePath).BaseName
             $global:Fake.Services[$name] = $true
@@ -184,7 +187,9 @@ Describe 'install.ps1' {
             if ($global:Fake.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
         }
         Mock Get-SeriatimService {
-            if ($global:Fake.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
+            if ($global:Fake.Services.ContainsKey($Name)) {
+                [pscustomobject]@{ Name = $Name; ProcessId = 0; State = 'Stopped' }
+            }
         } -ModuleName journal
         Mock Invoke-SeriatimTool { Invoke-FakeTool $FilePath $Arguments } -ModuleName journal
         Mock Invoke-SeriatimProgram {
@@ -558,6 +563,11 @@ Describe 'install.ps1' {
     ) {
         . $change
         { Invoke-Install } | Should -Throw $message
+    }
+
+    It '[WI7] refuses a venv with no usable home before the cut-over' {
+        $global:Fake.VenvHome = $false
+        { Invoke-Install } | Should -Throw '*no usable home in pyvenv.cfg*'
     }
 
     It '[WI7] lets a rule that step 10 disables pass' {

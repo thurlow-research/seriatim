@@ -243,7 +243,8 @@ is built beside its place with its first journal and renamed there.
    `NotConfigured`); the interface that routes to a
    gateway address is not on the Private profile; a Group Policy rule reaches either port; or
    a local rule reaches one and also admits something else (see step 10). Each is listed for
-   the operator, and the script changes neither the profile nor such a rule.
+   the operator, and the script changes neither the profile nor such a rule. It also refuses a
+   venv, new or kept, whose `pyvenv.cfg` names no `home` that holds `python.exe`.
 
 **Phase 2, cut over (#195's order).** The installer never starts `seriatim-node` unless §6's
 firewall item passes: on a first install, on an upgrade and on going back to an earlier
@@ -355,6 +356,9 @@ install's is kept.
   task waits for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
+- **A service is stopped before it is removed.** Windows only marks a running service for
+  deletion. The undo stops it, reads back that it stopped, and counts it as removed only once
+  it is gone.
 - **An undo keeps what a pending one still needs:** a service's files while the service is
   still registered, and a service while an access rule for its account is still to be removed.
 - **Access rules go back to what they were.** Before adding an account's rule, the journal
