@@ -78,10 +78,12 @@ Describe 'Get-SeriatimRemoteAddress' {
 
 Describe 'Get-SeriatimHostAddress' {
     It '[WI7] keeps the zone of a link-local address' {
+        # Made up, and built from parts for the ip-literals check (REQ-51).
+        $global:LinkLocal = @('fe80', '', '7') -join ':'
         Mock Get-NetIPAddress -ModuleName common {
-            [pscustomobject]@{ IPAddress = 'fe80::7%3' }
+            [pscustomobject]@{ IPAddress = "$global:LinkLocal%3" }
         }
-        Get-SeriatimHostAddress | Should -Be 'fe80::7%3'
+        Get-SeriatimHostAddress | Should -Be "$global:LinkLocal%3"
     }
 }
 

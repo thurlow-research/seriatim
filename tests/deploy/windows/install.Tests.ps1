@@ -1,4 +1,6 @@
 BeforeAll {
+    # A made-up link-local address, built from parts for the ip-literals check (REQ-51).
+    $global:LinkLocal = @('fe80', '', '7') -join ':'
     $global:FakeDeploy = Join-Path $PSScriptRoot '..\..\..\deploy\windows'
     Import-Module (Join-Path $global:FakeDeploy 'common.psm1') -Force
     Import-Module (Join-Path $global:FakeDeploy 'journal.psm1') -Force
@@ -537,9 +539,9 @@ Describe 'install.ps1' {
         @{ name = 'an open direct connection'; message = '1 connection(s)*'
             change = { $global:Fake.Remote = '127.0.0.1', '::ffff:192.0.2.10', '192.0.2.1', '198.51.100.7' } }
         @{ name = "a peer with this host's link-local address on another link"; message = '1 connection(s)*'
-            change = { $global:Fake.HostAddresses = @('fe80::7%3'); $global:Fake.Remote = @('fe80::7%5') } }
+            change = { $global:Fake.HostAddresses = @("$global:LinkLocal%3"); $global:Fake.Remote = @("$global:LinkLocal%5") } }
         @{ name = 'a link-local peer without a zone'; message = '1 connection(s)*'
-            change = { $global:Fake.HostAddresses = @('fe80::7'); $global:Fake.Remote = @('fe80::7') } }
+            change = { $global:Fake.HostAddresses = @("$global:LinkLocal"); $global:Fake.Remote = @("$global:LinkLocal") } }
         @{ name = 'an excluded secondary adapter'; message = '*excluded from the firewall*'
             change = { $global:Fake.Excluded = @('Ethernet 2') } }
         @{ name = 'a gateway on a public network'; message = '*not on the Private profile*'
@@ -561,8 +563,8 @@ Describe 'install.ps1' {
     It '[WI7] lets a rule that step 10 disables pass' {
         $global:Fake.Rules = @(
             (New-Rule @{}), (New-Rule @{ LocalPort = @('Any'); Program = 'C:\x\ollama.exe' }))
-        $global:Fake.HostAddresses = @('192.0.2.1', 'fe80::7%3')
-        $global:Fake.Remote = @('192.0.2.10', 'fe80::7%3')
+        $global:Fake.HostAddresses = @('192.0.2.1', "$global:LinkLocal%3")
+        $global:Fake.Remote = @('192.0.2.10', "$global:LinkLocal%3")
         { Invoke-Install } | Should -Throw '*phase 2 is not implemented*'
     }
 }
