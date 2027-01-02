@@ -159,6 +159,23 @@ print([e["args"][0] for e in json.load(open(sys.argv[1]))["entries"]])' "$file"
     [ "$status" -eq 1 ]
 }
 
+@test "locking again keeps the lock when the check itself fails" {
+    seriatim_journal_lock "$python" "$dir"
+    # A Python that fails only the ownership check, and one that can't start at all.
+    printf '#!/bin/sh\n[ "$7" != held ] || exit 1\nexec "%s" "$@"\n' "$python" >"$tmp/broken"
+    chmod +x "$tmp/broken"
+    for probe in "$tmp/broken" "$tmp/missing"; do
+        # Not under run: a subshell could not drop this shell's lock.
+        status=0
+        seriatim_journal_lock "$probe" "$dir" 2>"$tmp/err" || status=$?
+        [ "$status" -eq 1 ]
+        [[ "$(cat "$tmp/err")" == *"the journal lock can't be checked"* ]] || return 1
+        run other
+        [ "$status" -eq 1 ]
+    done
+    seriatim_journal_held "$python" "$dir"
+}
+
 @test "an undo that sets the loop's variables can't mark the wrong entry" {
     three
     meddle() { index=0 left=0; [ "$1" != c ]; }

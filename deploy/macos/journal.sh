@@ -20,7 +20,7 @@ SERIATIM_JOURNAL_KEEP=86
 # The one reader and writer of a journal file. A write is flushed to the disk, then replaces the
 # file in one step, so an interruption leaves the old journal or the new one.
 SERIATIM_JOURNAL_PY='
-import datetime, fcntl, json, os, re, sys, tempfile, time
+import datetime, errno, fcntl, json, os, re, sys, tempfile, time
 
 STATES = ("pending", "undone", "kept")
 
@@ -110,9 +110,17 @@ def lock(seconds):
 
 def held(path):
     # fd 9 must still be the lock file, and hold the lock: a subshell can have closed it.
-    mine, there = os.fstat(9), os.stat(path)
-    need((mine.st_dev, mine.st_ino) == (there.st_dev, there.st_ino))
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # Exit 3 only when fd 9 is known not to hold it. Any other failure says nothing either way.
+    try:
+        mine, there = os.fstat(9), os.stat(path)
+        if (mine.st_dev, mine.st_ino) != (there.st_dev, there.st_ino):
+            sys.exit(3)
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        # Closed, no lock file any more, or another holds it.
+        if error.errno not in (errno.EBADF, errno.ENOENT, errno.EAGAIN):
+            raise
+        sys.exit(3)
 
 
 def main(op, *argv):
@@ -205,11 +213,19 @@ seriatim_journal_trusted() {
 # SECONDS (default 0). It is held until seriatim_journal_unlock or the shell ends. Start a
 # process that outlives the shell with 9>&-, or it holds the lock too.
 seriatim_journal_lock() {
-    # Opening the file again would drop the lock for a moment, and another run could take it.
-    if [ -n "$SERIATIM_JOURNAL_LOCKED" ] &&
-        seriatim_journal_py "$1" held "$SERIATIM_JOURNAL_LOCKED/lock"; then
-        seriatim_journal_held "$1" "$2"
-        return
+    # Opening the file again would drop the lock for a moment, and another run could take it. So
+    # only a check that says it is not held (3) opens it again.
+    if [ -n "$SERIATIM_JOURNAL_LOCKED" ]; then
+        local status=0
+        seriatim_journal_py "$1" held "$SERIATIM_JOURNAL_LOCKED/lock" || status=$?
+        if [ "$status" -eq 0 ]; then
+            seriatim_journal_held "$1" "$2"
+            return
+        fi
+        if [ "$status" -ne 3 ]; then
+            printf "the journal lock can't be checked\n" >&2
+            return 1
+        fi
     fi
     SERIATIM_JOURNAL_LOCKED=""
     seriatim_journal_trusted "$2" || return 1
