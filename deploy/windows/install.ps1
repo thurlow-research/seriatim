@@ -366,14 +366,19 @@ function Get-FirewallBar([string[]]$Gateways, [int]$OllamaPort, [string[]]$Progr
 }
 
 # The interpreters that will listen for the sidecar: the venv's, and the one it launches.
-function Get-SidecarProgram([string]$VenvPython, [string]$Python) {
-    $VenvPython
-    $config = Join-Path (Split-Path -Parent (Split-Path -Parent $VenvPython)) 'pyvenv.cfg'
-    $base = Split-Path -Parent $Python
+# A kept venv may name an interpreter that is gone, or none: its launcher could not start.
+function Get-SidecarProgram([string]$VenvPython) {
+    $venv = Split-Path -Parent (Split-Path -Parent $VenvPython)
+    $config = Join-Path $venv 'pyvenv.cfg'
+    $base = ''
     if (Test-Path -LiteralPath $config) {
         $line = @(Get-Content -LiteralPath $config -Encoding UTF8 | Where-Object { $_ -match '^\s*home\s*=' })
         if ($line.Count -gt 0) { $base = ($line[0] -split '=', 2)[1].Trim() }
     }
+    if (-not $base -or -not (Test-Path -LiteralPath (Join-Path $base 'python.exe'))) {
+        throw "$venv has no usable home in pyvenv.cfg: repair the venv, then run this again"
+    }
+    $VenvPython
     Join-Path $base 'python.exe'
 }
 
@@ -707,7 +712,7 @@ try {
     if ($direct -gt 0) {
         throw "$direct connection(s) to 11434 come from neither this host nor the gateway"
     }
-    $bars = @(Get-FirewallBar $gateways $port @(Get-SidecarProgram $venvPython $python))
+    $bars = @(Get-FirewallBar $gateways $port @(Get-SidecarProgram $venvPython))
     if ($bars.Count -gt 0) { throw "the firewall check could not pass: $($bars -join '; ')" }
 
     # Phase 2 (the cut-over) comes with S5-4c.

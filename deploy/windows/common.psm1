@@ -382,7 +382,10 @@ function Get-SeriatimFirewallRule {
     $program = ConvertTo-SeriatimFilterTable @(Get-NetFirewallApplicationFilter @store)
     $service = ConvertTo-SeriatimFilterTable @(Get-NetFirewallServiceFilter @store)
     $address = ConvertTo-SeriatimFilterTable @(Get-NetFirewallAddressFilter @store)
-    Get-NetFirewallRule @store -Direction Inbound -Enabled True -Action Allow | ForEach-Object {
+    # Selected here: asked to filter, the provider raises an error when no rule matches.
+    Get-NetFirewallRule @store | Where-Object {
+        $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow'
+    } | ForEach-Object {
         $id = $_.InstanceID
         [pscustomobject]@{
             Name = [string]$_.Name; Source = [string]$_.PolicyStoreSourceType

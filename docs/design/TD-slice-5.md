@@ -243,7 +243,8 @@ is built beside its place with its first journal and renamed there.
    `NotConfigured`); the interface that routes to a
    gateway address is not on the Private profile; a Group Policy rule reaches either port; or
    a local rule reaches one and also admits something else (see step 10). Each is listed for
-   the operator, and the script changes neither the profile nor such a rule.
+   the operator, and the script changes neither the profile nor such a rule. It also refuses a
+   venv, new or kept, whose `pyvenv.cfg` names no `home` that holds `python.exe`.
 
 **Phase 2, cut over (#195's order).** The installer never starts `seriatim-node` unless §6's
 firewall item passes: on a first install, on an upgrade and on going back to an earlier
@@ -355,6 +356,9 @@ install's is kept.
   task waits for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
+- **A service is stopped before it is removed.** Windows only marks a running service for
+  deletion. The undo stops it, reads back that it stopped, and counts it as removed only once
+  it is gone.
 - **An undo keeps what a pending one still needs:** a service's files while the service is
   still registered, and a service while an access rule for its account is still to be removed.
 - **Access rules go back to what they were.** Before adding an account's rule, the journal
@@ -538,11 +542,11 @@ rows for the gate, and `docs/CI-CD.md`.
 | WC10 | an item that can't be read fails, the rest still run, and no address is printed |
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
-| WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
+| WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending; a running service is stopped before it is removed, and one that won't stop or stays registered keeps its entry and files pending |
 | WI4 | a script directory, a directory above it or a module that a non-administrator can write is refused before any module is loaded; a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a checkout whose Git metadata or configuration reaches outside it (a `.git` file, `commondir`, an alternate object store, an included file) is refused before the first Git command, and every Git command names the repository; a user's Git configuration isn't read, and no `pip` configuration file is; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
-| WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |
+| WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over, as does a venv with no usable `home`; a policy with no enabled inbound allow rule reads as empty |
 | WI8 | a failed upgrade changes no live file before the services stop, and restores each replaced file's earlier content; with a tray entry that the vendor installer added again, the failed upgrade leaves no auto-start entry and no tray app, and the autostart item passes; disabled rules stay disabled and the sidecar starts only behind the firewall item; `-Rollback` undoes one journal, and `-Rollback -All` every one, `kept` entries included; a rollback whose firewall item fails leaves `seriatim-node` disabled and stopped, the task disabled and those entries pending |
 | WI9 | `requirements.txt` matches `uv.lock` |
 | WI10 | a Group Policy that blocks scripts, or a task probe with no marker, stops the install before phase 2; the probe runs from `staged`, not the checkout |

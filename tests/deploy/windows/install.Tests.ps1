@@ -48,7 +48,7 @@ BeforeAll {
             Wheel = 'wheel'; Policy = @('Undefined', 'Undefined'); Marker = $true; Writable = ''
             Reparse = ''; Services = @{}; StartModes = @{}; Probe = ''; ScriptWritable = ''
             Remote = @(); Category = 'Private'; Rules = @(); Excluded = @()
-            LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
+            VenvConfig = $null; LocalRules = 'NotConfigured'; HostAddresses = @('192.0.2.1')
             Arguments = @{
                 Tag = 'v1.2.3'; KeysFile = $keys; GatewayAddress = '192.0.2.10'
                 DirectUsersMoved = $true
@@ -107,6 +107,10 @@ BeforeAll {
                 $Arguments[[array]::IndexOf($Arguments, '-o') + 1]) -Force
         } elseif ($text -match '^python\.exe -I -m venv ') {
             New-File (Join-Path $Arguments[-1] 'Scripts\python.exe')
+            # $null stands for what venv writes; empty for no file.
+            $config = $global:Fake.VenvConfig
+            if ($null -eq $config) { $config = "home = $(Split-Path -Parent $FilePath)" }
+            if ($config) { New-File (Join-Path $Arguments[-1] 'pyvenv.cfg') $config }
         } elseif ($text -match ' install$' -and $FilePath -match 'seriatim-') {
             $name = (Get-Item $FilePath).BaseName
             $global:Fake.Services[$name] = $true
@@ -184,7 +188,9 @@ Describe 'install.ps1' {
             if ($global:Fake.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
         }
         Mock Get-SeriatimService {
-            if ($global:Fake.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; ProcessId = 0 } }
+            if ($global:Fake.Services.ContainsKey($Name)) {
+                [pscustomobject]@{ Name = $Name; ProcessId = 0; State = 'Stopped' }
+            }
         } -ModuleName journal
         Mock Invoke-SeriatimTool { Invoke-FakeTool $FilePath $Arguments } -ModuleName journal
         Mock Invoke-SeriatimProgram {
@@ -558,6 +564,15 @@ Describe 'install.ps1' {
     ) {
         . $change
         { Invoke-Install } | Should -Throw $message
+    }
+
+    It '[WI7] refuses a venv with <name> before the cut-over' -ForEach @(
+        @{ name = 'no pyvenv.cfg'; config = '' }
+        @{ name = 'no home line'; config = 'version = 3.12.0' }
+        @{ name = 'a home that holds no python.exe'; config = 'home = C:\no-such-python' }
+    ) {
+        $global:Fake.VenvConfig = $config
+        { Invoke-Install } | Should -Throw '*no usable home in pyvenv.cfg*'
     }
 
     It '[WI7] lets a rule that step 10 disables pass' {
