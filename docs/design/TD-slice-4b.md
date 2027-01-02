@@ -1318,7 +1318,10 @@ and nothing else.
   script removes it and says so. The PowerShell script restores the environment variables
   it set. Each script removes its directory before it prints `Recorded:`, so that line
   means nothing of the run is left but the recording; a directory it can't remove is named
-  in one sentence, `Recorded:` is not printed, and the exit code is then 1 (CP9).
+  in one sentence, `Recorded:` is not printed, and the exit code is then 1 (CP9). Windows
+  can keep an executable such as `uv.exe` locked for a moment after its process ends, so
+  the PowerShell script tries the removal again for 5 seconds before it gives up (CP9, on
+  `windows`).
 
   The script does nothing else: no service is touched, no setting changed, no shell profile
   or PATH changed, nothing run as administrator. It stops with one plain sentence on any

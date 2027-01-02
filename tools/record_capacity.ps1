@@ -176,10 +176,17 @@ try {
         [System.Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
     }
     if ($tmp -and (Test-Path -LiteralPath $tmp)) {
-        try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction Stop }
-        catch {
-            [Console]::Error.WriteLine("record_capacity: the temporary directory $tmp could not be removed ($($_.Exception.Message)); remove it by hand.")
-            $code = 1
+        # Windows can keep an executable (uv.exe) locked for a moment after its process has
+        # ended, so a removal that fails is tried again for 5 seconds. .NET sleeps, as
+        # Start-Sleep is a module's cmdlet (see Get-File).
+        for ($try = 1; ; $try++) {
+            try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction Stop; break }
+            catch {
+                if ($try -lt 20) { [System.Threading.Thread]::Sleep(250); continue }
+                [Console]::Error.WriteLine("record_capacity: the temporary directory $tmp could not be removed ($($_.Exception.Message)); remove it by hand.")
+                $code = 1
+                break
+            }
         }
     }
 }
