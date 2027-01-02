@@ -175,6 +175,171 @@ Describe 'rules go back only to the directory they came from' {
     }
 }
 
+Describe 'firewall rules are undone only behind a sidecar that cannot run' {
+    BeforeEach {
+        $script:data = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path "$script:data\journal" | Out-Null
+        $global:Node = @{
+            Calls = @(); Registered = $true; State = 'Running'; StartMode = 'Manual'
+            Stops = $true; Removes = $true; ConfigCode = 0; Process = $null; Pending = 0
+        }
+        Mock Get-SeriatimAcl -ModuleName journal { New-Acl }
+        Mock Get-SeriatimService -ModuleName journal {
+            if ($Name -eq 'seriatim-node' -and $global:Node.State -eq 'Stop Pending') {
+                if ($global:Node.Pending -gt 0) { $global:Node.Pending-- }
+                else { $global:Node.State = 'Stopped'; $global:Node.Calls += 'stopped' }
+            }
+            if ($Name -eq 'seriatim-node' -and $global:Node.Registered) {
+                [pscustomobject]@{
+                    Name = $Name; ProcessId = 0
+                    State = $global:Node.State; StartMode = $global:Node.StartMode
+                }
+            }
+        }
+        Mock Get-SeriatimProcess -ModuleName journal {
+            if ($global:Node.Process) { [pscustomobject]$global:Node.Process }
+        }
+        Mock Invoke-SeriatimTool -ModuleName journal {
+            $global:Node.Calls += "$($Arguments -join ' ')"
+            $code = 0
+            if ($Arguments[0] -eq 'config') {
+                $code = $global:Node.ConfigCode
+                if ($code -eq 0) { $global:Node.StartMode = 'Disabled' }
+            } elseif ($Arguments[0] -eq 'stop') {
+                if ($global:Node.Stops) {
+                    $global:Node.State = if ($global:Node.Pending) { 'Stop Pending' } else { 'Stopped' }
+                }
+            } elseif ($global:Node.Removes) {
+                $global:Node.Registered = $false
+            } else { $code = 1 }
+            [pscustomobject]@{ ExitCode = $code; Output = @() }
+        }
+        Mock Enable-SeriatimFirewallRule -ModuleName journal { $global:Node.Calls += "enable $Name" }
+        Mock Remove-SeriatimFirewallRule -ModuleName journal { $global:Node.Calls += "remove $Name" }
+        $script:journal = New-SeriatimJournal -DataRoot $script:data
+    }
+
+    It '[WI3] disables and stops the sidecar, then undoes the rules newest first' {
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-disabled -Target 'old'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-added -Target 'new'
+
+        @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0).Count | Should -Be 0
+
+        $global:Node.Calls | Should -Be @(
+            'config seriatim-node start= disabled', 'stop seriatim-node', 'remove new', 'enable old')
+    }
+
+    It '[WI3] removes a service it registered before it touches a rule' {
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+            -Detail 'seriatim-node.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-disabled -Target 'old'
+
+        @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0).Count | Should -Be 0
+
+        $global:Node.Calls[-2..-1] | Should -Be @('uninstall', 'enable old')
+    }
+
+    It '[WI3] removes nothing until a stopping sidecar has stopped' {
+        $global:Node.Pending = 2
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+            -Detail 'seriatim-node.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-disabled -Target 'old'
+
+        @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 30).Count | Should -Be 0
+
+        $global:Node.Calls[-3..-1] | Should -Be @('stopped', 'uninstall', 'enable old')
+    }
+
+    It '[WI3] keeps the service and its files under a sidecar that does not stop' {
+        $global:Node.Stops = $false
+        $made = Join-Path $script:data 'made'
+        New-Item -ItemType Directory -Path $made | Out-Null
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind path -Target $made
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+            -Detail 'seriatim-node.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-added -Target 'new'
+
+        $pending = @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0 `
+                -WarningAction SilentlyContinue)
+
+        $pending.Count | Should -Be 3
+        Test-Path -LiteralPath $made | Should -BeTrue
+        $global:Node.Calls | Should -Not -Contain 'uninstall'
+    }
+
+    It '[WI3] undoes only the task under a sidecar that does not stop' {
+        $global:Node.Stops = $false
+        $models = Join-Path $script:data 'models'
+        New-Item -ItemType Directory -Path $models | Out-Null
+        Mock Remove-SeriatimAce -ModuleName journal { $global:Node.Calls += 'ace' }
+        Mock Unregister-SeriatimTask -ModuleName journal { $global:Node.Calls += 'task' }
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-ollama' `
+            -Detail 'seriatim-ollama.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind ace -Target $models `
+            -Detail 'NT SERVICE\seriatim-node'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind task -Target 'weekly'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-added -Target 'new'
+
+        $pending = @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0 `
+                -WarningAction SilentlyContinue)
+
+        $pending.kind | Should -Be @('service', 'ace', 'rule-added')
+        $global:Node.Calls | Should -Be @(
+            'config seriatim-node start= disabled', 'stop seriatim-node', 'task')
+    }
+
+    It '[WI3] leaves the rules pending when <name>' -ForEach @(
+        @{ name = 'the sidecar cannot be disabled'; change = @{ ConfigCode = 5 }; registered = $false }
+        @{ name = 'the sidecar does not stop'; change = @{ Stops = $false }; registered = $false }
+        @{ name = 'a sidecar process is left'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = 'python.exe -m seriatim_node' } } }
+        @{ name = 'a quoted module name is left'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = 'python.exe -m "seriatim_node"' } } }
+        @{ name = 'the launcher is left'; registered = $false
+            change = @{ Process = @{ Name = 'powershell.exe'
+                    CommandLine = 'powershell -File "C:\s\start-service.ps1" -Service seriatim-node' } } }
+        @{ name = 'a Python process cannot be read'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = $null } } }
+        @{ name = 'the service removal fails'; change = @{ Removes = $false }; registered = $true }
+    ) {
+        foreach ($key in $change.Keys) { $global:Node[$key] = $change[$key] }
+        if ($registered) {
+            Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-node' `
+                -Detail 'seriatim-node.exe'
+        }
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-disabled -Target 'old'
+
+        $pending = @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0 `
+                -WarningAction SilentlyContinue)
+
+        $pending.kind | Should -Contain 'rule-disabled'
+        Should -Invoke Enable-SeriatimFirewallRule -ModuleName journal -Times 0
+        (Get-SeriatimJournalList -DataRoot $script:data).Status | Should -Be 'open'
+    }
+}
+
+Describe 'the firewall rule wrappers' {
+    BeforeEach {
+        Mock Get-NetFirewallRule -ModuleName common { [pscustomobject]@{ Name = 'a[1]' } }
+        Mock Enable-NetFirewallRule -ModuleName common { }
+        Mock Remove-NetFirewallRule -ModuleName common { }
+    }
+
+    It 'changes only the rule of exactly that name' {
+        Enable-SeriatimFirewallRule -Name 'a[1]'
+        Remove-SeriatimFirewallRule -Name 'a[1]'
+        Should -Invoke Enable-NetFirewallRule -ModuleName common -Times 1 -Exactly
+        Should -Invoke Remove-NetFirewallRule -ModuleName common -Times 1 -Exactly
+    }
+
+    It 'leaves a rule that is gone' {
+        Enable-SeriatimFirewallRule -Name 'a1'
+        Remove-SeriatimFirewallRule -Name 'a*'
+        Should -Invoke Enable-NetFirewallRule -ModuleName common -Times 0
+        Should -Invoke Remove-NetFirewallRule -ModuleName common -Times 0
+    }
+}
+
 Describe 'Get-SeriatimExporterSetting' {
     It 'keeps the root of a drive absolute' {
         $setting = Get-SeriatimExporterSetting -CommandLine (
