@@ -35,6 +35,7 @@ changing `node_exporter` (REQ-67); any change on the gateway.
 | `deploy/macos/install.sh` | install, upgrade and `--rollback` |
 | `deploy/macos/guard.sh` | keeps the packet-filter rule in place, and gates the sidecar on it (§4) |
 | `deploy/macos/logpipe.py` | runs a service and writes and rotates its log (§3) |
+| `deploy/macos/root-job.sh` | runs the two root jobs, once their plists have checked the scripts: rotates and opens the job's log (§3) |
 | `deploy/macos/org.seriatim.{ollama,node,guard,maintenance}.plist` | launchd templates |
 | `deploy/macos/pins.sha256` | version, URL and SHA-256 of the pinned Python and `gh` |
 | `deploy/macos/requirements.txt` | the sidecar's dependencies with hashes, from `uv.lock` |
@@ -180,13 +181,34 @@ start the sidecar by itself. `node.toml` is as on Windows, with `ollama_service 
 "org.seriatim.ollama"` and no capacity override.
 
 **Logs.** launchd doesn't rotate, and copy-and-truncate loses what is written between the two
-steps. So each plist runs `logpipe.py` (with the installed Python, as the job's account), which
+steps. So each service's plist runs `logpipe.py` (with the installed Python, as the job's account), which
 starts the service as its child with stdout and stderr on a pipe, and is the only writer of the
 log. Between two writes, when the log passes 10 MB, it renames it and opens a new one, keeping
-five. It forwards `SIGTERM` to the child and exits with the child's status, so `KeepAlive`
+five files in all: the log and four older ones. It rotates between whole lines, so a record is in
+one file; a line longer than twice the limit doesn't stop rotation. It forwards `SIGTERM` to the child and exits with the child's status, so `KeepAlive`
 behaves as without it. **Decided,** because the writer is then the rotator, and nothing runs
 as root in a directory a service account owns. The sidecar's listener is a child of the node
 job's process, which the owner item accepts.
+
+The guard's and maintenance's plists run as root, so no installed file is read before it passes
+§2's rule. Each plist holds the same startup step, run by `/bin/bash -c`, which uses only the
+system's tools: `/usr`, `/usr/local`, `/usr/local/seriatim` and everything under `scripts` must
+pass the rule, and the scripts the two jobs run (`root-job.sh`, `lib.sh`, `guard.sh`,
+`check-local-only.sh`, `journal.sh`, `maintenance.sh`, `update-models.sh`) must each be a file
+that isn't empty. Only then does it run
+`root-job.sh`. If not, it runs nothing
+installed, unloads the node job, says so in the system log and exits. **Decided** to keep this
+step in the plist, because launchd loads a root plist only if root alone can write it, and an
+installed script can't vouch for itself.
+
+`root-job.sh` starts the job's script under the system's bash, with no installed program before
+it and no `logpipe.py`. It uses the job's log only if root alone can write the log and every
+directory above it, and the log is a regular file or not there yet. It then rotates a log that
+has passed 10 MB, keeping five files, and appends the script's output to it. Otherwise it says so
+in the system log and runs the script without the log. **Decided,** because each root job runs
+once at a time and ends, so it needs no long-running writer, and then neither a log nor an
+interpreter can keep the guard from checking the sidecar. `logpipe.py` itself, which the services
+use, writes only a regular file and drops the data for anything else.
 
 ## 4. The firewall and the guard
 
@@ -245,6 +267,7 @@ the journal's lock:
    `/usr/local/etc/seriatim/pf.token` (root, 0600) isn't listed by `pfctl -s References`, run
    `pfctl -E` and store the new token. Another program releasing its reference then can't turn
    `pf` off. A run that finds its token listed takes no second one.
+   A run that can't hold it stops the node job and leaves it off.
 3. If `policy_holds` fails, first `bootout` the node job and confirm its processes are gone, so
    no listener or open connection outlives the policy; log at error; then load the anchor's
    rules and check again.
@@ -253,6 +276,31 @@ the journal's lock:
 So the sidecar never listens before the restriction holds, after a boot included, and stops
 when a run finds that it no longer does. A fault the guard can't repair (a skipped interface, an
 earlier rule) leaves the sidecar off.
+
+A sidecar process that outlived its job counts as a loaded job for steps 1 to 3. A job is gone only
+when `launchctl` says it has no such service, not when the query fails. The guard reads Ollama's
+port only from `127.0.0.1:<port>`, the form the installer writes, and stops the sidecar for
+any other. While the Ollama job runs, its process must have the same `OLLAMA_HOST`: launchd keeps
+the definition it loaded, so an edited plist can name a port nothing serves. If they differ, or
+the process's environment can't be read, the guard stops the sidecar and leaves the anchor as it
+is. A loaded Ollama job with no process can't be asked: an anchor that already holds the policy
+stands, but the guard loads no new one until the job runs.
+
+**Every doubt ends at the stop.** Each file a run reads (the node plist, the deploy config,
+Ollama's plist, the `pf` token, the journals and their lock, the maintenance summary) is opened
+only if it is a regular file that root alone can write, as is every directory above it, and for
+the journals as §2 already asks. Anything else, a pipe or a directory included, is a file that
+can't be read: nothing waits on it, and each such failure takes the path its read error takes.
+A token path that is neither such a file nor absent takes no new reference, so none goes
+unrecorded, and the sidecar stops. Stopping it reads no file.
+
+A run stops the sidecar at most once, whatever it finds wrong. Once the job is gone, the guard
+sends `SIGTERM` to each sidecar left that is its own, and `SIGKILL` if one is still there after
+70 s, as launchd would. **Decided:** the account says whose a process is, not
+a file it has open or maps: only the sidecar runs under `_seriatim-node` while the guard holds
+the lock. So the guard signals each sidecar left as that account, never as root, and the kernel
+refuses its signal to any other account's process. A lookalike of another account is left alone,
+the processes count as not confirmed gone, and nothing is loaded. The guard repairs the policy either way.
 
 ### 4.3 The sidecar's own source check
 
@@ -467,7 +515,8 @@ As TD-slice-5 §7. `maintenance.sh` also verifies that the guard and node jobs a
 the check's firewall and owner items do. A node that slept through the calendar time runs the
 job on waking (`StartCalendarInterval`); one that was off doesn't, so the guard starts it when
 `last-maintenance.json` is over eight days old, or, if there is none yet, when the commit time
-in the journal is.
+in the journal is. The guard starts overdue maintenance at most once a day, so a run that can't
+write its summary isn't restarted every minute.
 
 Both write under `/Library/Application Support/seriatim/logs/maintenance`, which only root may
 be able to change, up to every parent. `maintenance.sh` keeps one `maintenance-<time>.log` for
@@ -548,7 +597,7 @@ names.
 | S6-1 | bats in CI, `bats_td.py`, `td-test-ids` reading it (a gate change: the maintainer approves), `lib.sh`, REQ-63, §7.9, `docs/CI-CD.md` | BT1, and a deliberately failing bats test turns `test` red | 10, 40 KB |
 | S6-2 | `check-local-only.sh`, `policy_holds` in `lib.sh` | MC1–MC7 | 4, 60 KB |
 | S6-3 | `journal.sh`: entries, lock, undo in reverse, pending entries | MJ1 | 3, 30 KB |
-| S6-4 | `guard.sh`, `logpipe.py`, the `pf` rules, the plists, the pins | MG1–MG5 | 11, 60 KB |
+| S6-4 | `guard.sh`, `root-job.sh`, `logpipe.py`, the `pf` rules, the plists, the pins | MG1–MG5 | 14, 80 KB |
 | S6-8 | the sidecar's source check (REQ-15a), `PEER_NOT_ALLOWED` in ADR-001 and the contract; before S6-6 | NP1 | 8, 35 KB |
 | S6-5 | `install.sh` phase 1, `requirements.txt`, ADR-001 T14's row for the pinned downloads | MI2, MI4, MI9 | 5, 70 KB |
 | S6-6 | `install.sh` phase 2, upgrade and `--rollback` | MI1, MI3, MI5–MI8, MI10 | 4, 120 KB |

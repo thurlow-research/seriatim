@@ -1,0 +1,4 @@
+# The pinned downloads of a macOS node (TD-slice-6 §2), one a line:
+# <name> <version> <SHA-256> <URL>
+python 3.12.16+20261215 608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255 https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz
+gh 2.108.0 1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509 https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_arm64.zip
