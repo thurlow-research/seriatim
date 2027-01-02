@@ -193,8 +193,9 @@ job's process, which the owner item accepts.
 The guard's and maintenance's plists run as root, so no installed file is read before it passes
 §2's rule. Each plist holds the same startup step, run by `/bin/bash -c`, which uses only the
 system's tools: `/usr`, `/usr/local`, `/usr/local/seriatim` and everything under `scripts` must
-pass the rule, and the scripts the guard needs (`root-job.sh`, `lib.sh`, `guard.sh`,
-`check-local-only.sh`, `journal.sh`) must each be a file that isn't empty. Only then does it run
+pass the rule, and the scripts the two jobs run (`root-job.sh`, `lib.sh`, `guard.sh`,
+`check-local-only.sh`, `journal.sh`, `maintenance.sh`, `update-models.sh`) must each be a file
+that isn't empty. Only then does it run
 `root-job.sh`. If not, it runs nothing
 installed, unloads the node job, says so in the system log and exits. **Decided** to keep this
 step in the plist, because launchd loads a root plist only if root alone can write it, and an

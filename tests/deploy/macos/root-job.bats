@@ -130,7 +130,7 @@ installed() {
     mkdir -p "$scripts"
     : >"$FIX/acl"
     echo 'printf "%s\n" "$*" >>"$FIX/started"' >"$scripts/root-job.sh"
-    for name in lib guard check-local-only journal; do echo : >"$scripts/$name.sh"; done
+    for name in lib guard check-local-only journal maintenance update-models; do echo : >"$scripts/$name.sh"; done
     chmod -R go-w "$FIX/usr"
 }
 
@@ -167,7 +167,7 @@ rejected() {
             rejected "$name" || return 1
         done
 
-        for path in root-job lib guard check-local-only journal; do
+        for path in root-job lib guard check-local-only journal maintenance update-models; do
             installed
             rm "$FIX/usr/local/seriatim/scripts/$path.sh"
             rejected "$name" || return 1

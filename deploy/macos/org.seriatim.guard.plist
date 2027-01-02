@@ -16,7 +16,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 p=/usr/local/seriatim
 complete=yes
-for f in root-job lib guard check-local-only journal; do
+for f in root-job lib guard check-local-only journal maintenance update-models; do
     [ -f "$p/scripts/$f.sh" ] && [ -s "$p/scripts/$f.sh" ] || complete=
 done
 if [ "$complete" = yes ] &&
