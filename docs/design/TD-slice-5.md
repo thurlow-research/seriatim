@@ -554,7 +554,9 @@ Each is filed as its own issue when this TD merges.
 **Decided (S5-4b):** step 7 moves to S5-4c, because its firewall test is WI7, which S5-4c
 accepts. **Decided:** S5-4c is split, and step 7 (with WI7) is its first part. Until phase 2 is
 there, `install.ps1` runs steps 1 to 7 and then undoes them and fails, so no node is left half
-installed.
+installed. The next part is the journal's undo of firewall rules, which runs only behind a
+sidecar that is disabled, stopped and, on a first install, removed (§5). The weekly task joins
+that hold with step 12, which registers it.
 
 | PR | content | acceptance |
 |---|---|---|
