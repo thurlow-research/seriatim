@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -37,10 +38,19 @@ class Log:
         self.line = 0  # the bytes written of a line that has not ended
 
     def _open(self) -> None:
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        self.fd = os.open(self.path, flags, 0o644)
-        os.fchmod(self.fd, 0o644)  # all may read, whatever the umask
-        self.size = os.fstat(self.fd).st_size
+        # Non-blocking, so that a pipe nobody reads fails rather than holds the service up.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK
+        fd = os.open(self.path, flags | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("the log is not a regular file")
+            os.fchmod(fd, 0o644)  # all may read, whatever the umask
+        except OSError:
+            os.close(fd)
+            raise
+        self.fd = fd
+        self.size = info.st_size
 
     def close(self) -> None:
         if self.fd is not None:

@@ -35,7 +35,7 @@ changing `node_exporter` (REQ-67); any change on the gateway.
 | `deploy/macos/install.sh` | install, upgrade and `--rollback` |
 | `deploy/macos/guard.sh` | keeps the packet-filter rule in place, and gates the sidecar on it (§4) |
 | `deploy/macos/logpipe.py` | runs a service and writes and rotates its log (§3) |
-| `deploy/macos/root-job.sh` | runs the two root jobs, once their plists have checked the scripts: checks the Python and the log (§3) |
+| `deploy/macos/root-job.sh` | runs the two root jobs, once their plists have checked the scripts: rotates and opens the job's log (§3) |
 | `deploy/macos/org.seriatim.{ollama,node,guard,maintenance}.plist` | launchd templates |
 | `deploy/macos/pins.sha256` | version, URL and SHA-256 of the pinned Python and `gh` |
 | `deploy/macos/requirements.txt` | the sidecar's dependencies with hashes, from `uv.lock` |
@@ -181,7 +181,7 @@ start the sidecar by itself. `node.toml` is as on Windows, with `ollama_service 
 "org.seriatim.ollama"` and no capacity override.
 
 **Logs.** launchd doesn't rotate, and copy-and-truncate loses what is written between the two
-steps. So each plist runs `logpipe.py` (with the installed Python, as the job's account), which
+steps. So each service's plist runs `logpipe.py` (with the installed Python, as the job's account), which
 starts the service as its child with stdout and stderr on a pipe, and is the only writer of the
 log. Between two writes, when the log passes 10 MB, it renames it and opens a new one, keeping
 five files in all: the log and four older ones. It rotates between whole lines, so a record is in
@@ -198,10 +198,14 @@ installed, unloads the node job, says so in the system log and exits. **Decided*
 step in the plist, because launchd loads a root plist only if root alone can write it, and an
 installed script can't vouch for itself.
 
-`root-job.sh` writes the job's log only where root alone can write the log and every directory
-above it. It runs `logpipe.py`, with `-I -S`, only if the log, the installed Python and
-`logpipe.py` pass §2's rule. Otherwise it runs the job's script without `logpipe.py`, so the
-guard still stops the sidecar, and appends to the log only if the log passes.
+`root-job.sh` starts the job's script under the system's bash, with no installed program before
+it and no `logpipe.py`. It uses the job's log only if root alone can write the log and every
+directory above it, and the log is a regular file or not there yet. It then rotates a log that
+has passed 10 MB, keeping five files, and appends the script's output to it. Otherwise it says so
+in the system log and runs the script without the log. **Decided,** because each root job runs
+once at a time and ends, so it needs no long-running writer, and then neither a log nor an
+interpreter can keep the guard from checking the sidecar. `logpipe.py` itself, which the services
+use, writes only a regular file and drops the data for anything else.
 
 ## 4. The firewall and the guard
 

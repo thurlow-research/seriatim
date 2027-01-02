@@ -9,83 +9,85 @@ setup() {
     SCRIPTS="$FIX/scripts"
     : >"$FIX/untrusted"
 
-    # The installed Python, and what root owns: neither exists here.
-    find_python() { echo /v/python; }
-    base_python() { echo /p/python3.12; }
+    # What root owns does not exist here.
     root_only_chain() { ! grep -qxF -- "$1" "$FIX/untrusted"; }
+    logger() { printf '%s\n' "$*" >>"$FIX/syslog"; }
     # What would replace the job's process.
-    sys_exec() { printf '%s\n' "$*" >>"$FIX/started"; }
+    sys_exec() {
+        printf '%s\n' "$*" >>"$FIX/started"
+        echo the script ran
+    }
 }
 
 job() { root_job "$FIX/logs/guard.log" "$FIX/scripts/guard.sh"; }
 
-# Only the system's bash ran the script, with neither the installed Python nor logpipe.py.
-ran_without_them() {
-    [ "$(cat "$FIX/started")" = "/bin/bash $FIX/scripts/guard.sh" ]
+# Only the system's bash ran the script.
+ran() { [ "$(cat "$FIX/started")" = "/bin/bash $FIX/scripts/guard.sh" ]; }
+
+# The script ran without the log, and the system log says so.
+ran_without_the_log() {
+    ran || return 1
+    [[ "$output" == *"the script ran"* ]] || return 1
+    grep -q "log can't be used" "$FIX/syslog"
 }
 
-@test "a trusted Python runs logpipe.py without site start-up" {
+@test "the script runs under the system's bash, with its output in the log" {
     run job
 
     [ "$status" = 0 ] || return 1
-    [ "$(cat "$FIX/started")" = \
-        "/p/python3.12 -I -S $FIX/scripts/logpipe.py $FIX/logs/guard.log /bin/bash $FIX/scripts/guard.sh" ]
+    ran || return 1
+    [ "$(cat "$FIX/logs/guard.log")" = "the script ran" ] || return 1
+    [ ! -e "$FIX/syslog" ]
 }
 
-@test "a venv Python that fails the check is not run" {
-    find_python() { return 1; }
-
-    run job
-
-    ran_without_them || return 1
-    grep -q "can't be trusted" "$FIX/logs/guard.log"
-}
-
-@test "a pinned Python that fails the check is not run" {
-    base_python() { return 1; }
-
-    run job
-
-    ran_without_them
-}
-
-@test "a logpipe.py that anyone but root can write is not run" {
-    echo "$FIX/scripts/logpipe.py" >"$FIX/untrusted"
-
-    run job
-
-    ran_without_them
-}
-
-@test "a trusted Python writes no log that anyone but root can write" {
+@test "a log that anyone but root can write is left alone" {
     echo "$FIX/logs/guard.log" >"$FIX/untrusted"
-    : >"$FIX/logs/guard.log"
+    echo before >"$FIX/logs/guard.log"
 
     run job
 
-    ran_without_them || return 1
-    [ ! -s "$FIX/logs/guard.log" ]
+    ran_without_the_log || return 1
+    [ "$(cat "$FIX/logs/guard.log")" = before ]
 }
 
-@test "a log directory that anyone but root can write gets no logpipe.py" {
+@test "a log directory that anyone but root can write gets no log" {
     echo "$FIX/logs" >"$FIX/untrusted"
 
     run job
 
-    ran_without_them || return 1
+    ran_without_the_log || return 1
     [ ! -e "$FIX/logs/guard.log" ]
 }
 
-@test "nothing is appended to a log that anyone but root can write" {
-    find_python() { return 1; }
-    echo "$FIX/logs/guard.log" >"$FIX/untrusted"
-    : >"$FIX/logs/guard.log"
+@test "a pipe at the log path does not hold the script up" {
+    mkfifo "$FIX/logs/guard.log"
 
     run job
 
-    ran_without_them || return 1
-    [ ! -s "$FIX/logs/guard.log" ] || return 1
-    [[ "$output" == *"can't be trusted"* ]]
+    ran_without_the_log
+}
+
+@test "a directory at the log path does not stop the script" {
+    mkdir "$FIX/logs/guard.log"
+
+    run job
+
+    ran_without_the_log
+}
+
+@test "a full log is rotated before the script runs, keeping five files" {
+    local number
+    MAX_LOG_BYTES=10
+    echo "a full log of more than ten bytes" >"$FIX/logs/guard.log"
+    for number in 1 2 3 4; do echo "old $number" >"$FIX/logs/guard.log.$number"; done
+
+    run job
+
+    [ "$(cat "$FIX/logs/guard.log")" = "the script ran" ] || return 1
+    [ "$(cat "$FIX/logs/guard.log.1")" = "a full log of more than ten bytes" ] || return 1
+    [ "$(cat "$FIX/logs/guard.log.2")" = "old 1" ] || return 1
+    [ "$(cat "$FIX/logs/guard.log.4")" = "old 3" ] || return 1
+    [ ! -e "$FIX/logs/guard.log.5" ]
 }
 
 # The startup step of a root plist, as launchd runs it, with the fixture as /usr and /usr/local
@@ -189,7 +191,7 @@ rejected() {
     local name scripts="$FIX/usr/local/seriatim/scripts" source="$BATS_TEST_DIRNAME/../../../deploy/macos"
     for name in guard maintenance; do
         installed
-        cp "$source/root-job.sh" "$source/check-local-only.sh" "$source/lib.sh" "$scripts/"
+        cp "$source/root-job.sh" "$source/lib.sh" "$scripts/"
         echo 'echo the script ran' >"$scripts/$name.sh"
         chmod -R go-w "$FIX/usr"
         # Owned by this user, not by root.

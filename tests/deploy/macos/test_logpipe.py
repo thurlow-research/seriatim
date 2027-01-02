@@ -126,6 +126,25 @@ def test_what_a_grandchild_writes_after_the_child_has_gone_is_logged(tmp_path: P
     assert log.read_bytes() == b"late\n"
 
 
+@pytest.mark.td("MG2")
+@pytest.mark.parametrize("read", [False, True], ids=["unread", "read"])
+def test_a_pipe_at_the_log_path_does_not_hold_the_service_up(tmp_path: Path, read: bool) -> None:
+    log = tmp_path / "node.log"
+    os.mkfifo(log)
+    reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK) if read else None
+    try:
+        process = start(log, "import sys\nprint('x' * 1048576)\nsys.exit(7)\n")
+        try:
+            assert process.wait(timeout=30) == 7
+        finally:
+            process.kill()
+        if reader is not None:
+            assert os.read(reader, 1) == b""  # nothing was written into it
+    finally:
+        if reader is not None:
+            os.close(reader)
+
+
 def test_a_command_that_cannot_start_is_logged_and_gives_127(tmp_path: Path) -> None:
     log = tmp_path / "x.log"
     process = subprocess.run(
