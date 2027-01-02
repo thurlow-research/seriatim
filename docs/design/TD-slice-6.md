@@ -246,6 +246,7 @@ the journal's lock:
    `/usr/local/etc/seriatim/pf.token` (root, 0600) isn't listed by `pfctl -s References`, run
    `pfctl -E` and store the new token. Another program releasing its reference then can't turn
    `pf` off. A run that finds its token listed takes no second one.
+   A run that can't hold it stops the node job and leaves it off.
 3. If `policy_holds` fails, first `bootout` the node job and confirm its processes are gone, so
    no listener or open connection outlives the policy; log at error; then load the anchor's
    rules and check again.
@@ -254,6 +255,11 @@ the journal's lock:
 So the sidecar never listens before the restriction holds, after a boot included, and stops
 when a run finds that it no longer does. A fault the guard can't repair (a skipped interface, an
 earlier rule) leaves the sidecar off.
+
+A sidecar process that outlived its job counts as a loaded job for steps 1 to 3. A job is gone only
+when `launchctl` says it has no such service, not when the query fails. The guard reads Ollama's
+port only from `127.0.0.1:<port>`, the form the installer writes, and stops the sidecar for
+any other.
 
 ### 4.3 The sidecar's own source check
 
