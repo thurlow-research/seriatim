@@ -383,19 +383,43 @@ Describe 'the firewall rule wrappers' {
         Should -Invoke Remove-NetFirewallRule -ModuleName common -Times 1 -Exactly
     }
 
-    It '[WI7] reads a policy with no enabled inbound allow rule as empty' {
+    It '[WI7] reads <count> rule(s) from a policy with <name>' -ForEach @(
+        @{ name = 'no enabled inbound allow rule'; enabled = 'False'; count = 0 }
+        @{ name = 'one enabled inbound allow rule'; enabled = 'True'; count = 1 }
+    ) {
+        $global:Third = $enabled
         Mock Get-NetFirewallRule -ModuleName common {
             # The provider answers a filtered query that matches nothing with an error.
-            if ($Direction -or $Enabled -or $Action) { throw 'no matching rules' }
+            foreach ($filter in 'Direction', 'Enabled', 'Action') {
+                if ($PesterBoundParameters.ContainsKey($filter)) { throw 'no matching rules' }
+            }
             [pscustomobject]@{ InstanceID = 'a'; Direction = 'Inbound'; Enabled = 'False'; Action = 'Allow' }
             [pscustomobject]@{ InstanceID = 'b'; Direction = 'Outbound'; Enabled = 'True'; Action = 'Allow' }
+            [pscustomobject]@{
+                InstanceID = 'c'; Name = 'third'; PolicyStoreSourceType = 'Local'; Profile = 'Private'
+                Direction = 'Inbound'; Enabled = $global:Third; Action = 'Allow'
+            }
         }
-        Mock Get-NetFirewallPortFilter -ModuleName common { }
-        Mock Get-NetFirewallApplicationFilter -ModuleName common { }
-        Mock Get-NetFirewallServiceFilter -ModuleName common { }
-        Mock Get-NetFirewallAddressFilter -ModuleName common { }
+        Mock Get-NetFirewallPortFilter -ModuleName common {
+            [pscustomobject]@{ InstanceID = 'c'; Protocol = 'TCP'; LocalPort = '11434'; RemotePort = 'Any' }
+        }
+        Mock Get-NetFirewallApplicationFilter -ModuleName common {
+            [pscustomobject]@{ InstanceID = 'c'; Program = 'Any'; Package = '' }
+        }
+        Mock Get-NetFirewallServiceFilter -ModuleName common {
+            [pscustomobject]@{ InstanceID = 'c'; Service = 'Any' }
+        }
+        Mock Get-NetFirewallAddressFilter -ModuleName common {
+            [pscustomobject]@{ InstanceID = 'c'; LocalAddress = 'Any'; RemoteAddress = 'Any' }
+        }
 
-        @(Get-SeriatimFirewallRule).Count | Should -Be 0
+        $rules = @(Get-SeriatimFirewallRule)
+
+        $rules.Count | Should -Be $count
+        if ($count) {
+            $rules[0].Name | Should -Be 'third'
+            $rules[0].LocalPort | Should -Be '11434'
+        }
     }
 
     It 'leaves a rule that is gone' {
