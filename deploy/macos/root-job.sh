@@ -18,12 +18,10 @@ MAX_LOG_BYTES=$((10 * 1024 * 1024))
 
 sys_exec() { exec "$@"; }
 
-# usable_log LOG: whether root alone can write it and every directory above it, and it is a
-# regular file or not there yet. Opening anything else, such as a pipe, can wait for ever.
+# usable_log LOG: whether its directory is root's alone, and it is a file of root's or not there
+# yet (lib.sh).
 usable_log() {
-    root_only_chain "$(dirname "$1")" || return 1
-    [ -e "$1" ] || [ -L "$1" ] || return 0
-    [ -f "$1" ] && root_only_chain "$1"
+    root_only_chain "$(dirname "$1")" && root_file_or_none "$1"
 }
 
 # Five files in all, as logpipe.py keeps. The job is its log's only writer, runs once at a

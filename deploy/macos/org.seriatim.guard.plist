@@ -15,7 +15,12 @@
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 p=/usr/local/seriatim
-if found="$(find /usr /usr/local "$p" -prune \( ! -user 0 -o -type l -o -perm -020 -o -perm -002 \) -print &&
+complete=yes
+for f in root-job lib guard check-local-only journal; do
+    [ -f "$p/scripts/$f.sh" ] && [ -s "$p/scripts/$f.sh" ] || complete=
+done
+if [ "$complete" = yes ] &&
+    found="$(find /usr /usr/local "$p" -prune \( ! -user 0 -o -type l -o -perm -020 -o -perm -002 \) -print &&
         find "$p/scripts" \( ! -user 0 -o -type l -o -perm -020 -o -perm -002 \) -print)" &&
     [ -z "$found" ] &&
     acl="$(ls -lde /usr /usr/local "$p" "$p/scripts" && ls -lAeR "$p/scripts")" &&
@@ -25,7 +30,7 @@ if found="$(find /usr /usr/local "$p" -prune \( ! -user 0 -o -type l -o -perm -0
 then
     exec /bin/bash "$p/scripts/root-job.sh" "$@"
 fi
-logger -t seriatim "ERROR the installed scripts can't be trusted: stopping the sidecar"
+logger -t seriatim "ERROR the installed scripts are incomplete or can't be trusted: stopping the sidecar"
 launchctl bootout system/org.seriatim.node
 exit 1
 ]]></string>

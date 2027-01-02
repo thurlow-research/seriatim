@@ -46,26 +46,14 @@ sidecar_gone() {
     done
 }
 
-# managed_process PID: whether the system, not the command line, says that the process belongs
-# to the sidecar's account and runs an installed program. lsof lists the program first.
-managed_process() {
-    local found program
-    found="$(sys_lsof -a -p "$1" -u "$NODE_ACCOUNT" -d txt -Fn 2>/dev/null)" || return 1
-    program="$(printf '%s\n' "$found" | awk '/^n/ { print substr($0, 2); exit }')"
-    case "$program" in
-        "$PROGRAMS"/*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# signal_orphans SIGNAL: send it to each sidecar left that is ours. Call it only once the job is
-# gone, when launchd no longer stops them and can't start them again. It is sent as the
-# sidecar's account, never as root, so the kernel refuses it for any other account's process.
+# signal_orphans SIGNAL: send it to each sidecar left. Call it only once the job is gone, when
+# launchd no longer stops them and can't start them again. It is sent as the sidecar's account,
+# which nothing else runs under, never as root: the kernel says whose a process is, and refuses
+# the signal to any other account's. It reads no file.
 signal_orphans() {
     local pid
     PROCESSES="$(sys_ps -axww -o pid=,ppid=,command= 2>/dev/null)" || return 0
     for pid in $(sidecars); do
-        managed_process "$pid" || continue
         seriatim_log WARN "sending $1 to a sidecar left without its job"
         sys_as_account "$NODE_ACCOUNT" /bin/kill "-$1" "$pid" 2>/dev/null || true
     done
@@ -106,6 +94,8 @@ stop_sidecar() {
 # releasing its own can't turn pf off. A run that finds its token listed takes no second one.
 hold_reference() {
     local token references listed=0 output
+    # A token that can't be read, or can't be stored over, takes no new reference.
+    root_file_or_none "$PF_TOKEN" || return 1
     token="$(cat "$PF_TOKEN" 2>/dev/null)"
     references="$(sys_pfctl -s References 2>/dev/null)" || return 1
     reference_listed "$token" "$references" || listed=$?
@@ -144,6 +134,7 @@ store_token() {
 read_policy_inputs() {
     local gateways gateway host
     ADDRESSES=()
+    root_file "$CONFIG" && root_file "$LAUNCH_DAEMONS/$OLLAMA_JOB.plist" || return 1
     gateways="$(seriatim_deploy_config "$PY" "$CONFIG" gateway_addresses)" || return 1
     while IFS= read -r gateway; do
         if [ -n "$gateway" ]; then ADDRESSES[${#ADDRESSES[@]}]="$gateway"; fi
@@ -236,12 +227,13 @@ guard_sidecar() {
 maintenance_due() {
     local list state file
     local complete=()
+    root_file_or_none "$SUMMARY" || return 2
     list="$(seriatim_journal_list "$PY" "$SERIATIM_JOURNAL_DIR")" || return 2
     while read -r state file; do
         [ "$state" != complete ] || complete[${#complete[@]}]="$file"
     done <<<"$list"
     "$PY" -I -S -c '
-import calendar, json, os, sys, time
+import calendar, json, os, stat, sys, time
 
 summary, kicked, journals = sys.argv[1], sys.argv[2], sys.argv[3:]
 now = time.time()
@@ -253,7 +245,8 @@ def age(text):
 
 def due():
     try:
-        if 0 <= now - os.stat(kicked).st_mtime < 86400:
+        mark = os.lstat(kicked)
+        if stat.S_ISREG(mark.st_mode) and 0 <= now - mark.st_mtime < 86400:
             return False
     except FileNotFoundError:
         pass
@@ -308,7 +301,8 @@ keep_maintenance() {
 
 guard() {
     local python state status=0
-    if ! { python="$(find_python)" && PY="$(base_python "$python")"; }; then
+    if ! { root_file "$NODE_PLIST" &&
+        python="$(find_python)" && PY="$(base_python "$python")"; }; then
         seriatim_log ERROR "the installed Python can't be trusted"
         stop_sidecar
         return 1

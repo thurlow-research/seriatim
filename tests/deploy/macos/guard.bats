@@ -50,6 +50,7 @@ with open(sys.argv[1], "wb") as f:
     : >"$FIX/calls"
     references 4242
     put pf.token 4242
+    : >"$NODE_PLIST"
 
     # The installed Python, and what root owns: neither exists here.
     find_python() { echo /v/python; }
@@ -58,15 +59,6 @@ with open(sys.argv[1], "wb") as f:
     : >"$FIX/untrusted"
     root_only_chain() { ! grep -qxF -- "$1" "$FIX/untrusted"; }
     sys_plist_buddy() { return 1; }
-    # lsof's program of one process, listed only if the account asked about owns it:
-    # owner.PID marks another account's, exe.PID names another program.
-    sys_lsof() {
-        local program="$PROGRAMS/python/bin/python3.12"
-        [ "$1 $2 $4 $5 $6 $7 $8" = "-a -p -u _seriatim-node -d txt -Fn" ] || return 1
-        [ ! -f "$FIX/owner.$3" ] || return 1
-        [ ! -f "$FIX/exe.$3" ] || program="$(cat "$FIX/exe.$3")"
-        printf 'p%s\nftxt\nn%s\n' "$3" "$program"
-    }
     # The environment a running process has, one entry a line in the fixture.
     process_environment() { [ ! -f "$FIX/env.$1" ] || tr '\n' '\0' <"$FIX/env.$1"; }
     # A signal ends its process, unless the fixture says the process ignores it. As the kernel
@@ -419,8 +411,8 @@ kicked() { called "launchctl kickstart system/org.seriatim.maintenance"; }
 @test "[MG3] a sidecar that outlived its job keeps the policy on an unfinished install" {
     journal open
     put ps "1 0 /sbin/launchd" "200 1 /v/python -m seriatim_node"
-    # Not from the installed programs, so the guard may not end it.
-    put exe.200 /v/python
+    # Another account's, so the guard can't end it.
+    : >"$FIX/owner.200"
     run guard
     [ "$status" -ne 0 ]
     [ -n "$(rules)" ]
@@ -515,16 +507,22 @@ orphan() {
     orphan
     echo "300 1 $PROGRAMS/venv/bin/python -m seriatim_node" >>"$FIX/ps"
     : >"$FIX/owner.300"
-    # The account's own process, whose command line names a program it doesn't run.
-    echo "301 1 $PROGRAMS/venv/bin/python -m seriatim_node" >>"$FIX/ps"
-    put exe.301 /usr/bin/python3
     fault skipped
     run guard
     [ "$status" -ne 0 ] || return 1
     [ "$(grep -c '^200 ' "$FIX/ps")" = 0 ] || return 1
-    [ "$(grep -c '^30[01] ' "$FIX/ps")" = 2 ] || return 1
-    [ "$(called 'kill -TERM 300')$(called 'kill -TERM 301')" = 00 ] || return 1
+    [ "$(grep -c '^300 ' "$FIX/ps")" = 1 ] || return 1
     [[ "$output" == *"not confirmed gone"* ]]
+}
+
+# The account says whose a process is: no program path or open file is asked about.
+@test "[MG3] the account's orphan is ended whatever program it runs" {
+    journal open
+    put ps "1 0 /sbin/launchd" "200 1 /v/python -m seriatim_node"
+    fault skipped
+    run guard
+    [ "$(called 'kill -TERM 200')" = 1 ] || return 1
+    [[ "$output" != *"not confirmed gone"* ]] || return 1
 }
 
 @test "[MG3] a process the job leaves behind gets TERM, not only KILL" {
@@ -621,4 +619,56 @@ orphan() {
     [ "$(booted_out)" = 1 ]
     [ "$(called 'pfctl load')" = 0 ]
     [ "$(loaded_node)" = 0 ]
+}
+
+# Each file the guard reads, and what can't be read as one.
+@test "[MG3] a policy input or token that is no regular file of root's stops the sidecar" {
+    local file kind path
+    for file in CONFIG OLLAMA PF_TOKEN NODE_PLIST; do
+        for kind in pipe directory untrusted absent; do
+            [ "$file $kind" != "PF_TOKEN absent" ] || continue
+            rm -rf "$FIX"
+            setup
+            serving
+            seriatim_pf_rules "$python" 11435 192.0.2.1 >"$FIX/pf/rules.com.apple_000.seriatim"
+            path="${!file:-$LAUNCH_DAEMONS/org.seriatim.ollama.plist}"
+            case "$kind" in
+                pipe) rm "$path" && mkfifo "$path" ;;
+                directory) rm "$path" && mkdir "$path" ;;
+                untrusted) echo "$path" >"$FIX/untrusted" ;;
+                absent) rm "$path" ;;
+            esac
+            run guard
+            [ "$status" -ne 0 ] || { echo "$file $kind: status" >&2; return 1; }
+            [ "$(booted_out)" = 1 ] || { echo "$file $kind: not stopped" >&2; return 1; }
+            [ "$(loaded_node)" = 0 ] || return 1
+            # A reference that could not be recorded is never taken.
+            [ "$(called 'pfctl -E')" = 0 ] || return 1
+        done
+    done
+}
+
+@test "[MG5] a journal, its lock or a summary that is a pipe does not hold the guard up" {
+    local path
+    for path in journal/2.json journal/lock last-maintenance.json; do
+        rm -rf "$FIX"
+        setup
+        serving
+        mkfifo "$FIX/$path"
+        run guard
+        # Each is reported, whatever the run then returns.
+        [[ "$output" == *"can't be"* ]] || { echo "$path: $output" >&2; return 1; }
+        [ "$(kicked)" = 0 ] || return 1
+    done
+}
+
+@test "[MG5] a link at the kick mark does not put the maintenance off" {
+    journal complete 2020-01-01T00:00:00Z
+    echo new >"$FIX/other"
+    touch -t 202001010000 "$FIX/other"
+    ln -s other "$KICKED"
+    touch -h -t 202001010000 "$KICKED"
+    touch "$FIX/other"
+    run guard
+    [ "$(kicked)" = 1 ]
 }

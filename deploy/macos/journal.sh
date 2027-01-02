@@ -233,6 +233,11 @@ seriatim_journal_lock() {
     fi
     SERIATIM_JOURNAL_LOCKED=""
     seriatim_journal_trusted "$2" || return 1
+    # Opening a pipe would wait for ever.
+    if [ -e "$2/lock" ] && [ ! -f "$2/lock" ]; then
+        printf "the journal lock can't be taken\n" >&2
+        return 1
+    fi
     exec 9>>"$2/lock" || return 1
     local taken=0
     seriatim_journal_py "$1" lock "${3:-0}" || taken=$?
@@ -270,6 +275,10 @@ seriatim_journal_list() {
     names="$(seriatim_journal_py "$1" names "$2")" || return 1
     for name in $names; do
         seriatim_journal_trusted "$2/$name" || return 1
+        if [ ! -f "$2/$name" ]; then
+            printf "a journal can't be read: %s\n" "$2/$name" >&2
+            return 1
+        fi
         status="$(seriatim_journal_py "$1" status "$2/$name")" || {
             printf "a journal can't be read: %s\n" "$2/$name" >&2
             return 1

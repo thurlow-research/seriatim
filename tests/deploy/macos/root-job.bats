@@ -125,12 +125,12 @@ print(program)
 
 # The installed scripts, with an entry that only records that it ran.
 installed() {
-    local scripts="$FIX/usr/local/seriatim/scripts"
+    local scripts="$FIX/usr/local/seriatim/scripts" name
     rm -rf "$FIX/usr" "$FIX/launchctl" "$FIX/acl.on"
     mkdir -p "$scripts"
     : >"$FIX/acl"
     echo 'printf "%s\n" "$*" >>"$FIX/started"' >"$scripts/root-job.sh"
-    : >"$scripts/lib.sh"
+    for name in lib guard check-local-only journal; do echo : >"$scripts/$name.sh"; done
     chmod -R go-w "$FIX/usr"
 }
 
@@ -167,8 +167,18 @@ rejected() {
             rejected "$name" || return 1
         done
 
+        for path in root-job lib guard check-local-only journal; do
+            installed
+            rm "$FIX/usr/local/seriatim/scripts/$path.sh"
+            rejected "$name" || return 1
+
+            installed
+            : >"$FIX/usr/local/seriatim/scripts/$path.sh"
+            rejected "$name" || return 1
+        done
+
         installed
-        ln -s lib.sh "$FIX/usr/local/seriatim/scripts/journal.sh"
+        ln -s lib.sh "$FIX/usr/local/seriatim/scripts/other.sh"
         rejected "$name" || return 1
 
         installed

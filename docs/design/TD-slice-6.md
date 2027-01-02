@@ -193,7 +193,9 @@ job's process, which the owner item accepts.
 The guard's and maintenance's plists run as root, so no installed file is read before it passes
 §2's rule. Each plist holds the same startup step, run by `/bin/bash -c`, which uses only the
 system's tools: `/usr`, `/usr/local`, `/usr/local/seriatim` and everything under `scripts` must
-pass the rule. Only then does it run `root-job.sh`. If they don't pass, it runs nothing
+pass the rule, and the scripts the guard needs (`root-job.sh`, `lib.sh`, `guard.sh`,
+`check-local-only.sh`, `journal.sh`) must each be a file that isn't empty. Only then does it run
+`root-job.sh`. If not, it runs nothing
 installed, unloads the node job, says so in the system log and exits. **Decided** to keep this
 step in the plist, because launchd loads a root plist only if root alone can write it, and an
 installed script can't vouch for itself.
@@ -283,13 +285,21 @@ the process's environment can't be read, the guard stops the sidecar and leaves 
 is. A loaded Ollama job with no process can't be asked: an anchor that already holds the policy
 stands, but the guard loads no new one until the job runs.
 
+**Every doubt ends at the stop.** Each file a run reads (the node plist, the deploy config,
+Ollama's plist, the `pf` token, the journals and their lock, the maintenance summary) is opened
+only if it is a regular file that root alone can write, as is every directory above it, and for
+the journals as §2 already asks. Anything else, a pipe or a directory included, is a file that
+can't be read: nothing waits on it, and each such failure takes the path its read error takes.
+A token path that is neither such a file nor absent takes no new reference, so none goes
+unrecorded, and the sidecar stops. Stopping it reads no file.
+
 A run stops the sidecar at most once, whatever it finds wrong. Once the job is gone, the guard
 sends `SIGTERM` to each sidecar left that is its own, and `SIGKILL` if one is still there after
-70 s, as launchd would. A command line proves nothing, so `lsof` must show that the process
-belongs to `_seriatim-node` and runs a program under `/usr/local/seriatim`, and the guard
-signals as that account, never as root: the kernel refuses its signal to any other account's
-process. A lookalike is left alone, the processes count as not confirmed gone, and nothing is
-loaded. The guard repairs the policy either way.
+70 s, as launchd would. **Decided:** the account says whose a process is, not
+a file it has open or maps: only the sidecar runs under `_seriatim-node` while the guard holds
+the lock. So the guard signals each sidecar left as that account, never as root, and the kernel
+refuses its signal to any other account's process. A lookalike of another account is left alone,
+the processes count as not confirmed gone, and nothing is loaded. The guard repairs the policy either way.
 
 ### 4.3 The sidecar's own source check
 

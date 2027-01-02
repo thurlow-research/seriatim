@@ -157,6 +157,14 @@ root_only_chain() {
     done
 }
 
+# Whether a path is a regular file that root alone can write, and every directory above it. A
+# file a root job reads passes this before it is opened: opening anything else, such as a
+# pipe, can wait for ever.
+root_file() { root_only_chain "$1" && [ -f "$1" ]; }
+
+# The same for a file that may not be there yet.
+root_file_or_none() { [ ! -e "$1" ] && [ ! -L "$1" ] || root_file "$1"; }
+
 SERIATIM_PF_ANCHOR="com.apple/000.seriatim"
 SERIATIM_SIDECAR_PORT=11434
 
