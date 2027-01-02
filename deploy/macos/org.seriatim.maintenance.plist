@@ -18,7 +18,7 @@ p=/usr/local/seriatim
 if found="$(find /usr /usr/local "$p" -prune \( ! -user 0 -o -type l -o -perm -020 -o -perm -002 \) -print &&
         find "$p/scripts" \( ! -user 0 -o -type l -o -perm -020 -o -perm -002 \) -print)" &&
     [ -z "$found" ] &&
-    acl="$(ls -lde /usr /usr/local "$p" && ls -lAeR "$p/scripts")" &&
+    acl="$(ls -lde /usr /usr/local "$p" "$p/scripts" && ls -lAeR "$p/scripts")" &&
     { printf '%s\n' "$acl" |
         grep -Eq '^ *[0-9]+: .* allow .*(write|append|delete|add_file|add_subdirectory|chown)'
         [ "$?" = 1 ]; }

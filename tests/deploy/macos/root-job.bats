@@ -106,8 +106,16 @@ print(program)
     launchctl() { printf '%s\n' "$*" >>"$FIX/launchctl"; }
     logger() { :; }
     export -f launchctl logger
-    if [ "$(uname)" != Darwin ] || [ -s "$FIX/acl" ]; then
-        ls() { cat "$FIX/acl"; }
+    if [ "$(uname)" != Darwin ] || [ -s "$FIX/acl" ] || [ -e "$FIX/acl.on" ]; then
+        # $FIX/acl, and an entry on the directory $FIX/acl.on names, if -lde asks for it.
+        ls() {
+            local on arg
+            cat "$FIX/acl"
+            on="$(cat "$FIX/acl.on" 2>/dev/null)"
+            for arg; do
+                if [ "$1" = -lde ] && [ "$arg" = "$on" ]; then echo " 0: user:someone allow add_file"; fi
+            done
+        }
         export -f ls
     fi
     /bin/bash -c "$program" seriatim-root-job "$log" "$FIX/usr/local/seriatim/scripts/$name.sh"
@@ -116,7 +124,7 @@ print(program)
 # The installed scripts, with an entry that only records that it ran.
 installed() {
     local scripts="$FIX/usr/local/seriatim/scripts"
-    rm -rf "$FIX/usr" "$FIX/launchctl"
+    rm -rf "$FIX/usr" "$FIX/launchctl" "$FIX/acl.on"
     mkdir -p "$scripts"
     : >"$FIX/acl"
     echo 'printf "%s\n" "$*" >>"$FIX/started"' >"$scripts/root-job.sh"
@@ -164,6 +172,12 @@ rejected() {
         installed
         echo " 0: user:someone allow write" >"$FIX/acl"
         rejected "$name" || return 1
+
+        for path in usr usr/local usr/local/seriatim usr/local/seriatim/scripts; do
+            installed
+            echo "$FIX/$path" >"$FIX/acl.on"
+            rejected "$name" || return 1
+        done
 
         installed
         rm -rf "$FIX/usr/local/seriatim/scripts"

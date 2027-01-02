@@ -55,6 +55,8 @@ with open(sys.argv[1], "wb") as f:
     find_python() { echo /v/python; }
     base_python() { echo "$test_python"; }
     seriatim_journal_trusted() { [ -e "$1" ]; }
+    : >"$FIX/untrusted"
+    root_only_chain() { ! grep -qxF -- "$1" "$FIX/untrusted"; }
     sys_plist_buddy() { return 1; }
     # lsof's program of one process, listed only if the account asked about owns it:
     # owner.PID marks another account's, exe.PID names another program.
@@ -350,6 +352,17 @@ time.sleep(30)' "$FIX/journal/lock" "$FIX/held" 3>&- &
     [ "$(loaded_node)" = 0 ]
 }
 
+@test "[MG4] no token is written where anyone but root can write" {
+    rm "$PF_TOKEN"
+    references 9999
+    echo "$FIX" >"$FIX/untrusted"
+    run guard
+    [ "$status" -ne 0 ] || return 1
+    [ ! -e "$PF_TOKEN" ] || return 1
+    [ "$(called 'pfctl -X 5151')" = 1 ] || return 1
+    [ "$(loaded_node)" = 0 ]
+}
+
 maintenance_loaded() {
     called "launchctl bootstrap system $LAUNCH_DAEMONS/org.seriatim.maintenance.plist"
 }
@@ -455,6 +468,15 @@ with open(sys.argv[1], "wb") as f:
         [ "$(booted_out)" = 1 ] || return 1
         [ "$(loaded_node)" = 0 ] || return 1
     done
+}
+
+@test "[MG5] no kick mark is written where anyone but root can write" {
+    journal complete 2020-01-01T00:00:00Z
+    echo "$FIX" >"$FIX/untrusted"
+    run guard
+    [ "$status" -ne 0 ] || return 1
+    [ ! -e "$KICKED" ] || return 1
+    [ "$(kicked)" = 0 ]
 }
 
 @test "[MG5] a file that is no journal does not hide overdue maintenance" {

@@ -132,6 +132,8 @@ hold_reference() {
 
 store_token() {
     local staged="$PF_TOKEN.new"
+    # Root writes only where root alone can (TD-slice-6 §2).
+    root_only_chain "$(dirname "$PF_TOKEN")" || return 1
     rm -f "$staged" || return 1
     (umask 077 && printf '%s\n' "$1" >"$staged") || return 1
     mv -f "$staged" "$PF_TOKEN"
@@ -298,7 +300,7 @@ keep_maintenance() {
             return 1
             ;;
     esac
-    : >"$KICKED" || return 1
+    root_only_chain "$(dirname "$KICKED")" && : >"$KICKED" || return 1
     seriatim_log INFO "starting the overdue maintenance"
     sys_launchctl kickstart "system/$MAINTENANCE_JOB"
 }
