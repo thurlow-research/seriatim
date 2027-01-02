@@ -476,6 +476,10 @@ each run and deletes those last written more than 30 days ago (the service logs 
 `time` (UTC), `ok`, `models` (each `model` and its `result`) and `checks` (each `id` and its
 `result`). The guard reads it from that path.
 
+`update-models.sh` pulls as the node account. It passes the admin key on standard input, because
+`sudo` logs its command line and any variable it keeps. Before each pull it checks that the
+sidecar job, and nothing else, listens on 11434, so the key goes to no other program.
+
 **Operator notes** for the README: with FileVault on, no daemon runs after a reboot until
 someone unlocks the disk; and the installer changes no sleep setting.
 
