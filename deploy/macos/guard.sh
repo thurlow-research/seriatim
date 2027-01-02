@@ -300,7 +300,8 @@ keep_maintenance() {
             return 1
             ;;
     esac
-    root_only_chain "$(dirname "$KICKED")" && : >"$KICKED" || return 1
+    # A new file, so that nothing an old link names is written.
+    root_only_chain "$(dirname "$KICKED")" && rm -f "$KICKED" && : >"$KICKED" || return 1
     seriatim_log INFO "starting the overdue maintenance"
     sys_launchctl kickstart "system/$MAINTENANCE_JOB"
 }

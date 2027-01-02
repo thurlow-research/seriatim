@@ -479,6 +479,17 @@ with open(sys.argv[1], "wb") as f:
     [ "$(kicked)" = 0 ]
 }
 
+@test "[MG5] a link where the kick mark goes is replaced, not written through" {
+    journal complete 2020-01-01T00:00:00Z
+    echo kept >"$FIX/other"
+    touch -t 202001010000 "$FIX/other"
+    ln -s other "$KICKED"
+    run guard
+    [ "$(kicked)" = 1 ] || return 1
+    [ ! -L "$KICKED" ] || return 1
+    [ "$(cat "$FIX/other")" = kept ]
+}
+
 @test "[MG5] a file that is no journal does not hide overdue maintenance" {
     journal complete 2020-01-01T00:00:00Z
     put journal/backup.json '{}'
