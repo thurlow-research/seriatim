@@ -531,3 +531,18 @@ orphan() {
     [ "$status" -eq 0 ]
     [ "$(loaded_node)" = 1 ]
 }
+
+@test "[MG3] an Ollama job with no process keeps a matching anchor and gets no new one" {
+    put jobs/org.seriatim.ollama ""
+    serving
+    seriatim_pf_rules "$python" 11435 192.0.2.1 >"$FIX/pf/rules.com.apple_000.seriatim"
+    run guard
+    [ "$status" -eq 0 ]
+    [ "$(booted_out)" = 0 ]
+    seriatim_pf_rules "$python" 11400 192.0.2.1 >"$FIX/pf/rules.com.apple_000.seriatim"
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
+    [ "$(called 'pfctl load')" = 0 ]
+    [ "$(loaded_node)" = 0 ]
+}

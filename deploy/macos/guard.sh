@@ -143,18 +143,24 @@ read_policy_inputs() {
     [[ "$host" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || return 1
     OLLAMA_PORT="${BASH_REMATCH[1]}"
     [ "$OLLAMA_PORT" -le 65535 ] || return 1
-    ollama_runs_at "$host"
+    local live=0
+    ollama_runs_at "$host" || live=$?
+    # No process to ask: an anchor that already names this port stands, but none replaces it.
+    CONFIRMED=1
+    [ "$live" != 2 ] || CONFIRMED=0
+    [ "$live" != 1 ]
 }
 
 # ollama_runs_at HOST: whether the running Ollama job has this OLLAMA_HOST. launchd keeps the
-# definition it loaded, so an edited plist can name a port that nothing serves. True when no
-# Ollama job runs; an environment that can't be read is not a yes.
+# definition it loaded, so an edited plist can name a port that nothing serves. Returns 0 if it
+# has, or no Ollama job is loaded; 2 if the loaded job has no process; else 1, an environment
+# that can't be read included.
 ollama_runs_at() {
     local text pid live
     job_absent "$OLLAMA_JOB" && return 0
     text="$(sys_launchctl print "system/$OLLAMA_JOB" 2>/dev/null)" || return 1
     pid="$(printf '%s\n' "$text" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')"
-    [ -n "$pid" ] || return 0
+    [ -n "$pid" ] || return 2
     live="$(process_environment "$pid" | tr '\0' '\n' | sed -n 's/^OLLAMA_HOST=//p')"
     [ "$live" = "$1" ]
 }
@@ -187,6 +193,10 @@ guard_sidecar() {
     # Stopped first, so no listener or open connection outlives the policy. The rules are
     # loaded even if a process is left: they only restrict.
     if [ "$policy" = 0 ]; then
+        if [ "$CONFIRMED" = 0 ]; then
+            seriatim_log ERROR "the Ollama job has no process to confirm its port: the anchor is left as it is"
+            return 1
+        fi
         load_rules || seriatim_log ERROR "the pf rules can't be loaded"
         if ! reason="$(policy_holds "$PY" "$OLLAMA_PORT" "${ADDRESSES[@]}")"; then
             seriatim_log ERROR "the pf policy still does not hold, the sidecar stays off: $reason"
