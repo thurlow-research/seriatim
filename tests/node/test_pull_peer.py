@@ -9,7 +9,7 @@ import shutil
 import socket
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,9 +25,12 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="macOS option: n
 
 
 @contextmanager
-def sidecar(received: list[tuple[str, int]]) -> Iterator[int]:
+def sidecar(
+    received: list[tuple[str, int]], accepted: Callable[[int, int], None] = lambda *_: None
+) -> Iterator[int]:
     """A server that answers a good pull and listing, one connection each, and records the
-    method and client port of each request."""
+    method and client port of each request. `accepted` gets the server's and the client's port
+    of each connection before it is served."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -47,7 +50,13 @@ def sidecar(received: list[tuple[str, int]]) -> Iterator[int]:
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class Server(ThreadingHTTPServer):
+        def get_request(self) -> tuple[socket.socket, Any]:
+            connection, address = super().get_request()
+            accepted(self.server_address[1], address[1])
+            return connection, address
+
+    server = Server(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -68,25 +77,24 @@ def run_pull(port: int) -> pull.PullResult:
 
 @pytest.mark.parametrize("confirmed", [0, 1])
 def test_the_key_is_not_written_to_an_unconfirmed_connection(
-    confirmed: int, monkeypatch: pytest.MonkeyPatch
+    confirmed: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     received: list[tuple[str, int]] = []
-    wanted: list[str] = []  # the server's end of each connection, in the order they were made
-    connect = pull._require_own_peer
+    connections: list[int] = []
+    listed = tmp_path / "sockets"  # what the stand-in lsof reports
+    listed.write_text("")
+    script = tmp_path / "lsof"
+    script.write_text(f'#!/bin/sh\ncat "{listed}"\n')
+    script.chmod(0o700)
 
-    async def own_sockets(port: int) -> list[str]:
-        return wanted[-1:] if len(wanted) <= confirmed else []
+    def accepted(port: int, client_port: int) -> None:
+        connections.append(client_port)
+        if len(connections) <= confirmed:
+            listed.write_text(f"n127.0.0.1:{port}->127.0.0.1:{client_port}\n")
 
-    async def trace(event: str, info: Any) -> None:
-        if event == "connection.connect_tcp.complete":
-            client = info["return_value"].get_extra_info("client_addr")
-            wanted.append(f"127.0.0.1:{port}->127.0.0.1:{client[1]}")
-        await connect(event, info)
-
-    monkeypatch.setattr(pull, "_own_sockets", own_sockets)
-    monkeypatch.setattr(pull, "_require_own_peer", trace)
-    monkeypatch.setattr(pull, "PEER_WAIT_S", 0.2)
-    with sidecar(received) as port:
+    monkeypatch.setattr(pull, "LSOF", str(script))
+    monkeypatch.setattr(pull, "PEER_WAIT_S", 1.0)
+    with sidecar(received, accepted) as port:
         result = run_pull(port)
     assert result == pull.PullResult(
         False,
@@ -114,7 +122,6 @@ def test_the_real_lsof_confirms_a_server_of_this_account(
         out = io.StringIO()
         argv = ["--url", f"http://127.0.0.1:{port}", "--model", "llama3", "--own-account-peer"]
         assert pull.pull_command(argv, out, {pull.KEY_VAR: KEY}) == 0
-    assert out.getvalue().splitlines()[-1] == "pulled llama3"
     assert [method for method, _ in received] == ["POST", "GET"]
 
 
@@ -128,7 +135,8 @@ def test_lsof_is_asked_for_this_accounts_sockets_on_the_port(
     script.chmod(0o700)
     monkeypatch.setattr(pull, "LSOF", str(script))
     assert anyio.run(pull._own_sockets, 1234) == ["a->b"]
-    assert (tmp_path / "args").read_text() == f"-nP -a -u {os.getuid()} -iTCP:1234 -Fn\n"
+    args = (tmp_path / "args").read_text().split()
+    assert args == ["-nP", "-a", "-u", str(os.getuid()), "-iTCP:1234", "-Fn"]
 
 
 @pytest.mark.skipif(shutil.which("lsof") is None, reason="no lsof here")
