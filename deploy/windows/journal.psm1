@@ -261,6 +261,18 @@ function Suspend-SeriatimSidecar {
     }
 }
 
+function Test-SeriatimSidecarProcess {
+    # WinSW, the launcher it starts (start-service.ps1) or the Python that runs the module. A
+    # PowerShell or Python whose command line can't be read may be one of them, so it counts.
+    param([Parameter(Mandatory = $true)]$Process)
+    if ($Process.Name -eq "$($script:NodeService).exe") { return $true }
+    if (@('powershell.exe', 'python.exe', 'pythonw.exe') -notcontains $Process.Name) { return $false }
+    $line = [string]$Process.CommandLine
+    return (-not $line -or
+        $line -match '-m\s*"?seriatim_node("|\s|$)' -or
+        $line -match 'start-service\.ps1.*\s-Service\s+"?seriatim-node("|\s|$)')
+}
+
 function Assert-SeriatimSidecarDown {
     # Read back that the sidecar can't start and that none of its processes is left. A journal
     # that registered the service removes it, so then it has to be gone.
@@ -268,11 +280,9 @@ function Assert-SeriatimSidecarDown {
     $until = (Get-Date).AddSeconds($Seconds)
     while ($true) {
         $service = @(Get-SeriatimService -Name $script:NodeService)
-        $left = @(Get-SeriatimProcess | Where-Object {
-                $_.Name -eq "$($script:NodeService).exe" -or
-                $_.CommandLine -match '-m\s+seriatim_node(\s|$)' })
+        $left = @(Get-SeriatimProcess | Where-Object { Test-SeriatimSidecarProcess -Process $_ })
         $problem = ''
-        if ($left.Count -gt 0) { $problem = 'a process of the sidecar is still running' }
+        if ($left.Count -gt 0) { $problem = 'a process that is, or may be, the sidecar is still running' }
         if ($service.Count -gt 0) {
             if ($Removed) { $problem = 'the sidecar service is still registered' }
             elseif ($service[0].State -ne 'Stopped' -or $service[0].StartMode -ne 'Disabled') {
@@ -290,8 +300,8 @@ function Undo-SeriatimJournal {
     .SYNOPSIS
     Undo a journal's pending entries, newest first. A step that fails doesn't stop the others,
     except those it still needs, and stays pending. Firewall rules are undone last, and only
-    once the sidecar is confirmed unable to run; until then its service and the journalled
-    files stay too. Returns the entries still pending.
+    once the sidecar is confirmed unable to run; until then only the weekly task is undone.
+    Returns the entries still pending.
     #>
     param(
         [Parameter(Mandatory = $true)]$Journal,
@@ -311,10 +321,9 @@ function Undo-SeriatimJournal {
             $held = $true
         } catch {
             Write-Warning "the firewall is left as it is: $($_.Exception.Message)"
-            # Nor are the service and the files taken from a sidecar that may still run.
-            $others = @($others | Where-Object {
-                    $_.kind -ne 'path' -and
-                    -not ($_.kind -eq 'service' -and $_.target -eq $script:NodeService) })
+            # Nor is anything taken from a sidecar that may still run: its service and files,
+            # its account's rights or its Ollama. The weekly task only starts maintenance.
+            $others = @($others | Where-Object { $_.kind -eq 'task' })
         }
     }
     foreach ($entry in $others) {

@@ -316,11 +316,15 @@ install's is kept.
 - **The sidecar is disabled before the firewall widens.** A rollback that changes a live
   service, file or rule first disables `seriatim-node`, sets `seriatim-ollama` to manual start
   and disables the task, then stops `seriatim-node`. It reads back that the service is
-  disabled and stopped, and that none of its processes is left. Disabled, and not only manual,
+  disabled and stopped, and that none of its processes is left: WinSW, the launcher
+  (`start-service.ps1`) and the Python that runs the module. A PowerShell or Python process
+  whose command line can't be read counts as one of them. Disabled, and not only manual,
   because a recovery restart that Windows has already queued would otherwise start it again. A
   rollback that removes Seriatim then also removes the service, and confirms that it is gone.
   Only after all of this does it remove or change a rule, or re-enable one. If any of it fails,
-  the firewall is left as it is, the tray app isn't started, and those entries stay pending.
+  the firewall is left as it is, the tray app isn't started, and everything but the weekly
+  task's entry stays pending: a sidecar that may still run keeps its files, its service, its
+  account's rights and its Ollama.
   An interruption at any point therefore leaves the sidecar unable to start, or behind the
   restriction, and not starting at boot.
 - **Going back to an earlier version keeps the guards.** When the node stays deployed (a
@@ -347,8 +351,8 @@ install's is kept.
   the gateway first. `-Rollback` says so and requires `-NotInGateway` for that case.
 - **The installer never changes a user or machine environment variable,** so the old Ollama
   reads the same settings it did before.
-- **A rollback step that fails** doesn't stop the others, except that the firewall and the
-  tray app wait for the sidecar to stop (above). Each entry is marked undone, `kept` or
+- **A rollback step that fails** doesn't stop the others, except that all but the weekly
+  task waits for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
 - **An undo keeps what a pending one still needs:** a service's files while the service is

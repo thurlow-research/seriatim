@@ -181,7 +181,7 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
         New-Item -ItemType Directory -Path "$script:data\journal" | Out-Null
         $global:Node = @{
             Calls = @(); Registered = $true; State = 'Running'; StartMode = 'Manual'
-            Stops = $true; Removes = $true; ConfigCode = 0; Process = ''; Pending = 0
+            Stops = $true; Removes = $true; ConfigCode = 0; Process = $null; Pending = 0
         }
         Mock Get-SeriatimAcl -ModuleName journal { New-Acl }
         Mock Get-SeriatimService -ModuleName journal {
@@ -197,9 +197,7 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
             }
         }
         Mock Get-SeriatimProcess -ModuleName journal {
-            if ($global:Node.Process) {
-                [pscustomobject]@{ Name = 'python.exe'; CommandLine = $global:Node.Process }
-            }
+            if ($global:Node.Process) { [pscustomobject]$global:Node.Process }
         }
         Mock Invoke-SeriatimTool -ModuleName journal {
             $global:Node.Calls += "$($Arguments -join ' ')"
@@ -269,11 +267,39 @@ Describe 'firewall rules are undone only behind a sidecar that cannot run' {
         $global:Node.Calls | Should -Not -Contain 'uninstall'
     }
 
+    It '[WI3] undoes only the task under a sidecar that does not stop' {
+        $global:Node.Stops = $false
+        $models = Join-Path $script:data 'models'
+        New-Item -ItemType Directory -Path $models | Out-Null
+        Mock Remove-SeriatimAce -ModuleName journal { $global:Node.Calls += 'ace' }
+        Mock Unregister-SeriatimTask -ModuleName journal { $global:Node.Calls += 'task' }
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind service -Target 'seriatim-ollama' `
+            -Detail 'seriatim-ollama.exe'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind ace -Target $models `
+            -Detail 'NT SERVICE\seriatim-node'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind task -Target 'weekly'
+        Add-SeriatimJournalEntry -Journal $script:journal -Kind rule-added -Target 'new'
+
+        $pending = @(Undo-SeriatimJournal -Journal $script:journal -StopSeconds 0 `
+                -WarningAction SilentlyContinue)
+
+        $pending.kind | Should -Be @('service', 'ace', 'rule-added')
+        $global:Node.Calls | Should -Be @(
+            'config seriatim-node start= disabled', 'stop seriatim-node', 'task')
+    }
+
     It '[WI3] leaves the rules pending when <name>' -ForEach @(
         @{ name = 'the sidecar cannot be disabled'; change = @{ ConfigCode = 5 }; registered = $false }
         @{ name = 'the sidecar does not stop'; change = @{ Stops = $false }; registered = $false }
-        @{ name = 'a sidecar process is left'; change = @{ Process = 'python.exe -m seriatim_node' }
-            registered = $false }
+        @{ name = 'a sidecar process is left'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = 'python.exe -m seriatim_node' } } }
+        @{ name = 'a quoted module name is left'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = 'python.exe -m "seriatim_node"' } } }
+        @{ name = 'the launcher is left'; registered = $false
+            change = @{ Process = @{ Name = 'powershell.exe'
+                    CommandLine = 'powershell -File "C:\s\start-service.ps1" -Service seriatim-node' } } }
+        @{ name = 'a Python process cannot be read'; registered = $false
+            change = @{ Process = @{ Name = 'python.exe'; CommandLine = $null } } }
         @{ name = 'the service removal fails'; change = @{ Removes = $false }; registered = $true }
     ) {
         foreach ($key in $change.Keys) { $global:Node[$key] = $change[$key] }
