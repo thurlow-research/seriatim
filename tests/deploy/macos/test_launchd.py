@@ -33,6 +33,7 @@ def test_the_services_run_as_their_accounts_and_are_kept_alive() -> None:
         job = load(name)
         assert job["UserName"] == f"_seriatim-{name}"
         assert job["KeepAlive"] is True
+        assert job["ExitTimeOut"] == 60
     assert load("node")["ProgramArguments"][4:] == ["@VENV_PYTHON@", "-m", "seriatim_node"]
     assert load("ollama")["EnvironmentVariables"]["OLLAMA_NUM_PARALLEL"] == "1"
 

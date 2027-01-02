@@ -21,8 +21,9 @@ SUMMARY="/Library/Application Support/seriatim/logs/maintenance/last-maintenance
 # When the guard last started the maintenance job, so one that leaves no summary is not
 # started again every minute.
 KICKED="/usr/local/etc/seriatim/maintenance.kicked"
-# How long to wait, in seconds, for the sidecar's processes to end.
-STOP_WAIT=20
+# How long to wait, in seconds, for the sidecar's processes to end: longer than its plist's
+# ExitTimeOut, after which launchd kills it.
+STOP_WAIT=70
 
 # sidecar_gone PIDS: whether the node job is not loaded, none of PIDS is left and no sidecar
 # runs. A process table that can't be read is not a yes.
@@ -143,6 +144,11 @@ guard_sidecar() {
     [ "$held" = 1 ] || return 1
     [ "$state" = committed ] || return 0
     job_loaded "$NODE_JOB" && return 0
+    # One that outlived its job still has its port and its connections.
+    if ! sidecar_gone ""; then
+        seriatim_log ERROR "a sidecar process outside its job is left: nothing is loaded"
+        return 1
+    fi
     seriatim_log INFO "loading the sidecar"
     if ! sys_launchctl bootstrap system "$NODE_PLIST"; then
         seriatim_log ERROR "the sidecar can't be loaded"
@@ -206,6 +212,20 @@ keep_maintenance() {
     sys_launchctl kickstart "system/$MAINTENANCE_JOB"
 }
 
+# Whether another process holds the journal's lock, as an installer run does.
+locked_elsewhere() {
+    "$PY" -I -S -c '
+import fcntl, sys
+
+with open(sys.argv[1], "a") as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+sys.exit(1)
+' "$SERIATIM_JOURNAL_DIR/lock"
+}
+
 guard() {
     local python state status=0
     if ! { python="$(find_python)" && PY="$(base_python "$python")"; }; then
@@ -218,7 +238,12 @@ guard() {
         return 1
     fi
     # An installer run holds it, and looks after the sidecar until it ends.
-    seriatim_journal_lock "$PY" "$SERIATIM_JOURNAL_DIR" || return 0
+    if ! seriatim_journal_lock "$PY" "$SERIATIM_JOURNAL_DIR"; then
+        locked_elsewhere && return 0
+        seriatim_log ERROR "the journal lock can't be taken"
+        stop_sidecar
+        return 1
+    fi
     if ! state="$(seriatim_journal_state "$PY" "$SERIATIM_JOURNAL_DIR")"; then
         seriatim_log ERROR "the journal can't be read: the install is not taken as committed"
         state=unreadable

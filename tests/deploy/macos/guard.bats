@@ -23,6 +23,8 @@ setup() {
     mkdir -p "$FIX/pf" "$FIX/jobs" "$FIX/journal" "$FIX/LaunchDaemons"
     # Looked up once: sourcing the script narrows PATH.
     python="${python:-$(command -v python3)}"
+    # Under its own name: guard() has a local "python", which a stub would read instead.
+    test_python="$python"
     source "$BATS_TEST_DIRNAME/../../../deploy/macos/guard.sh"
     CONFIG="$FIX/seriatim-deploy.json"
     PF_TOKEN="$FIX/pf.token"
@@ -44,14 +46,14 @@ with open(sys.argv[1], "wb") as f:
     put pf/main 'anchor "com.apple/*" all'
     put pf/nat 'rdr-anchor "com.apple/*" all'
     put pf/anchors "  com.apple" "  com.apple/000.seriatim"
-    : >"$FIX/ps"
+    put ps "1 0 /sbin/launchd"
     : >"$FIX/calls"
     references 4242
     put pf.token 4242
 
     # The installed Python, and what root owns: neither exists here.
     find_python() { echo /v/python; }
-    base_python() { echo "$python"; }
+    base_python() { echo "$test_python"; }
     seriatim_journal_trusted() { [ -e "$1" ]; }
     sys_plist_buddy() { return 1; }
     sys_lsof() { return 1; }
@@ -70,7 +72,7 @@ with open(sys.argv[1], "wb") as f:
         case "$1" in
             bootout)
                 rm -f "$FIX/jobs/${2##*/}"
-                [ -f "$FIX/stuck" ] || : >"$FIX/ps"
+                [ -f "$FIX/stuck" ] || put ps "1 0 /sbin/launchd"
                 ;;
             bootstrap)
                 name="${3##*/}"
@@ -168,6 +170,17 @@ fault() {
         off) put pf/info "Status: Disabled for 0 days 00:01:00" ;;
         no-anchor) put pf/main 'anchor "other/*" all' ;;
         qualified) put pf/main 'anchor "com.apple/*" inet all' ;;
+        from) put pf/main 'anchor "com.apple/*" from 192.0.2.9 to any' ;;
+        to) put pf/main 'anchor "com.apple/*" from any to 192.0.2.9' ;;
+        anchor-pass)
+            put pf/anchors "  com.apple" "  com.apple/000.a" "  com.apple/000.seriatim"
+            put pf/rules.com.apple_000.a 'pass quick all'
+            ;;
+        quick-anchor)
+            put pf/main 'anchor "other" all quick' 'anchor "com.apple/*" all'
+            put pf/anchors "  com.apple" "  com.apple/000.seriatim" "  other"
+            put pf/rules.other 'pass all'
+            ;;
         skipped) put pf/interfaces "en0 (skip)" "lo0 (skip)" ;;
         pass) put pf/main 'pass quick all' 'anchor "com.apple/*" all' ;;
         block) put pf/main 'block drop quick proto tcp from any to any port = 11434' \
@@ -180,7 +193,8 @@ fault() {
 
 @test "[MG3] a fault the guard can't repair boots the sidecar out first and leaves it off" {
     local name
-    for name in off no-anchor qualified skipped pass block unparsed rdr binat; do
+    for name in off no-anchor qualified from to skipped pass anchor-pass quick-anchor \
+        block unparsed rdr binat; do
         rm -rf "$FIX"
         setup
         serving
@@ -219,7 +233,38 @@ fault() {
     [ "$status" -ne 0 ]
     [ "$(loaded_node)" = 0 ]
     [ -n "$(rules)" ]
-    [[ "$output" == *"not confirmed gone"* ]]
+    [[ "$output" == *"not confirmed gone"* ]] || return 1
+    # The next run, with the policy holding, starts no second one beside it.
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(loaded_node)" = 0 ]
+}
+
+@test "[MG1] a run that finds the journal lock held changes nothing" {
+    serving
+    : >"$FIX/journal/lock"
+    "$python" -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(30)' "$FIX/journal/lock" "$FIX/held" 3>&- &
+    local holder=$! tries=0
+    while [ ! -f "$FIX/held" ] && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    run guard
+    kill "$holder"
+    [ "$status" -eq 0 ]
+    [ ! -s "$FIX/calls" ]
+}
+
+@test "[MG3] a journal lock that can't be taken stops the sidecar" {
+    mkdir "$FIX/journal/lock"
+    serving
+    run guard
+    [ "$status" -ne 0 ]
+    [ "$(booted_out)" = 1 ]
 }
 
 @test "[MG3] a config that names no gateway stops the sidecar" {
