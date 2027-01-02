@@ -469,6 +469,13 @@ job on waking (`StartCalendarInterval`); one that was off doesn't, so the guard 
 `last-maintenance.json` is over eight days old, or, if there is none yet, when the commit time
 in the journal is.
 
+Both write under `/Library/Application Support/seriatim/logs/maintenance`, which only root may
+be able to change, up to every parent. `maintenance.sh` keeps one `maintenance-<time>.log` for
+each run and deletes those last written more than 30 days ago (the service logs are
+`logpipe.py`'s to rotate). It then replaces `last-maintenance.json` in one step. The file holds
+`time` (UTC), `ok`, `models` (each `model` and its `result`) and `checks` (each `id` and its
+`result`). The guard reads it from that path.
+
 **Operator notes** for the README: with FileVault on, no daemon runs after a reboot until
 someone unlocks the disk; and the installer changes no sleep setting.
 
