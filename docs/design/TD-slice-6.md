@@ -472,13 +472,18 @@ in the journal is.
 Both write under `/Library/Application Support/seriatim/logs/maintenance`, which only root may
 be able to change, up to every parent. `maintenance.sh` keeps one `maintenance-<time>.log` for
 each run and deletes those last written more than 30 days ago (the service logs are
-`logpipe.py`'s to rotate). It then replaces `last-maintenance.json` in one step. The file holds
+`logpipe.py`'s to rotate). It checks the directory's existing ancestors before it creates what
+is missing. It then replaces `last-maintenance.json` in one step, from a staging file of that
+run's own, so of two runs at once the one that finishes last is published. The file holds
 `time` (UTC), `ok`, `models` (each `model` and its `result`) and `checks` (each `id` and its
 `result`). The guard reads it from that path.
 
 `update-models.sh` pulls as the node account. It passes the admin key on standard input, because
 `sudo` logs its command line and any variable it keeps. Before each pull it checks that the
-sidecar job, and nothing else, listens on 11434, so the key goes to no other program.
+sidecar job, and nothing else, listens on 11434. The listener can change after that check, so
+it also runs `seriatim-node pull --own-account-peer`: before a byte is written to a new
+connection, `/usr/sbin/lsof` must show its other end as a socket of the node account, or the
+pull fails. The key then goes to no other account's program.
 
 **Operator notes** for the README: with FileVault on, no daemon runs after a reboot until
 someone unlocks the disk; and the installer changes no sleep setting.

@@ -18,10 +18,20 @@ LOG_DIR="/Library/Application Support/seriatim/logs/maintenance"
 
 run_update() { /bin/bash "$SCRIPTS/update-models.sh"; }
 
+# make_trusted_dir DIR: create what is missing of DIR, each part only below a chain that root
+# alone can write. A chain that fails is left as it was.
+make_trusted_dir() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        root_only_chain "$1"
+        return
+    fi
+    make_trusted_dir "$(dirname "$1")" || return 1
+    mkdir "$1" 2>/dev/null || [ -d "$1" ]
+}
+
 # Root writes and deletes here, so only root may be able to change it or any parent of it.
 log_dir_ready() {
-    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
-    root_only_chain "$LOG_DIR"
+    make_trusted_dir "$LOG_DIR" && root_only_chain "$LOG_DIR"
 }
 
 # Delete this script's own logs last written more than 30 days ago. The service logs are
@@ -31,10 +41,11 @@ delete_old_logs() {
 }
 
 # write_summary PYTHON OUTPUT: write last-maintenance.json from the update's output lines,
-# replacing it in one step.
+# replacing it in one step. Each run stages in a file of its own, so two runs at once publish
+# whole summaries, and the one that finishes last stays.
 write_summary() {
     "$1" -I -S -c '
-import datetime, json, os, re, sys
+import datetime, json, os, re, sys, tempfile
 
 models, checks = [], []
 for line in sys.stdin.read().splitlines():
@@ -54,11 +65,16 @@ summary = {
     "checks": checks,
 }
 path = os.path.join(sys.argv[1], "last-maintenance.json")
-with open(path + ".new", "w", encoding="utf-8") as f:
-    json.dump(summary, f)
-    f.write("\n")
-os.chmod(path + ".new", 0o644)
-os.replace(path + ".new", path)
+fd, staged = tempfile.mkstemp(dir=sys.argv[1], prefix="last-maintenance.", suffix=".new")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(summary, f)
+        f.write("\n")
+    os.chmod(staged, 0o644)
+    os.replace(staged, path)
+finally:
+    if os.path.exists(staged):
+        os.remove(staged)
 ' "$LOG_DIR" "$2" <<<"$3"
 }
 

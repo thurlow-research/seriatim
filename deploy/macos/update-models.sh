@@ -61,8 +61,8 @@ pull_one() {
         printf '%s\n' "$2" |
             sys_as_account "$NODE_ACCOUNT" /bin/bash -c \
                 'IFS= read -r SERIATIM_PULL_KEY && export SERIATIM_PULL_KEY && exec "$@" </dev/null' \
-                bash "$1" -I -m seriatim_node pull --url "$SIDECAR_URL" --model "$3" \
-                2>/dev/null | tail -n 1
+                bash "$1" -I -m seriatim_node pull --own-account-peer \
+                --url "$SIDECAR_URL" --model "$3" 2>/dev/null | tail -n 1
     )" || status=$?
     case "$line" in
         "pulled $3")

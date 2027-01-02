@@ -73,7 +73,7 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
     [ "$status" -eq 0 ]
     [ "$(grep -c -- '--model a:1 ' "$CALLS")" -eq 1 ]
     [ "$(grep -c -- '--model c:1 ' "$CALLS")" -eq 1 ]
-    [ "$(grep -c -- '-m seriatim_node pull --url http://127.0.0.1:11434 ' "$CALLS")" -eq 2 ]
+    [ "$(grep -c -- '-m seriatim_node pull --own-account-peer --url http://127.0.0.1:11434 ' "$CALLS")" -eq 2 ]
     [ "$(tail -n 1 "$CALLS")" = check ]
     [ "$(sed -n 1p <<<"$output")" = "pulled a:1" ]
 }
@@ -179,8 +179,19 @@ print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' \
     [ "$(summary ok)" = false ]
 }
 
-@test "a log directory others can write stops maintenance before anything runs" {
+@test "a log directory others can write stops maintenance before anything is made or runs" {
     UNSAFE=1 run maintain
     [ "$status" -ne 0 ]
     [ ! -s "$CALLS" ]
+    [ ! -e "$FIX/logs" ]
+}
+
+@test "another run's staging file is left alone, and none of this run's is left behind" {
+    mkdir -p "$FIX/logs/maintenance"
+    echo other >"$FIX/logs/maintenance/last-maintenance.json.new"
+    run maintain
+    [ "$status" -eq 0 ]
+    [ "$(cat "$FIX/logs/maintenance/last-maintenance.json.new")" = other ]
+    [ "$(summary ok)" = true ]
+    [ "$(find "$FIX/logs/maintenance" -name 'last-maintenance.*' | wc -l)" -eq 2 ]
 }

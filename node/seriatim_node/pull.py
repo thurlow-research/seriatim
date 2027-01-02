@@ -12,6 +12,7 @@ import json
 import math
 import os
 import queue
+import subprocess  # nosec B404 # only for lsof, with a fixed path and no shell
 import sys
 import threading
 import time
@@ -33,6 +34,8 @@ MAX_TAGS_BYTES = 16 * 1024 * 1024
 SUCCESS = {"status": "success"}
 PROGRESS_BACKLOG = 1000
 OUTPUT_GRACE_S = 10.0
+LSOF = "/usr/sbin/lsof"  # macOS's; only `--own-account-peer` runs it
+PEER_WAIT_S = 5.0  # for the server to accept the connection, which is when it gets an owner
 
 Progress = Callable[[dict[str, Any]], None]
 
@@ -50,6 +53,37 @@ class _Failed(Exception):
     pass
 
 
+async def _own_sockets(port: int) -> list[str]:
+    """`<local>-><remote>` of each TCP socket on `port` that this process's account holds."""
+    done = await anyio.run_process(
+        [LSOF, "-nP", "-a", "-u", str(os.getuid()), f"-iTCP:{port}", "-Fn"],
+        check=False,  # it exits 1 when it finds nothing
+        stderr=subprocess.DEVNULL,
+    )
+    return [
+        line[1:] for line in done.stdout.decode(errors="replace").splitlines() if line[:1] == "n"
+    ]
+
+
+async def _require_own_peer(event: str, info: Mapping[str, Any]) -> None:
+    """An httpcore trace hook: it runs on each new connection, before any byte is written to it,
+    and refuses one whose other end is not a socket of this process's account (IPv4 only)."""
+    if event != "connection.connect_tcp.complete":
+        return
+    stream = info["return_value"]
+    client, server = stream.get_extra_info("client_addr"), stream.get_extra_info("server_addr")
+    wanted = f"{server[0]}:{server[1]}->{client[0]}:{client[1]}"
+    try:
+        with anyio.move_on_after(PEER_WAIT_S):
+            while wanted not in await _own_sockets(server[1]):
+                await anyio.sleep(0.05)
+            return
+    except OSError:
+        pass
+    await stream.aclose()
+    raise _Failed("the connection's other end is not confirmed as this account's")
+
+
 async def pull_and_verify(
     url: str,
     key: str,
@@ -59,12 +93,16 @@ async def pull_and_verify(
     total_timeout_s: float = TOTAL_TIMEOUT_S,
     stall_timeout_s: float = STALL_TIMEOUT_S,
     transport: httpx.AsyncBaseTransport | None = None,
+    own_account_peer: bool = False,
 ) -> PullResult:
     """REQ-54a's five steps for one sidecar, its admin key and one model.
 
     `on_progress` runs on the event loop, so it must not block: no timeout can fire while it does.
+    With `own_account_peer`, the key is written only to a connection that `_require_own_peer`
+    accepts.
     """
     step = "pull"
+    extensions = {"trace": _require_own_peer} if own_account_peer else {}
     deadline = time.monotonic() + total_timeout_s
     try:
         with anyio.move_on_after(total_timeout_s):
@@ -76,7 +114,9 @@ async def pull_and_verify(
                 trust_env=False,
                 transport=transport,
             ) as client:
-                request = client.build_request("POST", "/api/pull", json={"model": model})
+                request = client.build_request(
+                    "POST", "/api/pull", json={"model": model}, extensions=extensions
+                )
                 with anyio.fail_after(stall_timeout_s):
                     response = await client.send(request, stream=True)
                 try:
@@ -87,7 +127,7 @@ async def pull_and_verify(
                 finally:
                     await response.aclose()
                 step = "verify"
-                await _verify(client, model, stall_timeout_s)
+                await _verify(client, model, stall_timeout_s, extensions)
                 # A timeout only interrupts a wait: buffered answers and a slow caller have none.
                 if time.monotonic() < deadline:
                     return PullResult(True)
@@ -173,11 +213,13 @@ def _object(raw: bytes, failure: str) -> dict[str, Any]:
     return value
 
 
-async def _verify(client: httpx.AsyncClient, model: str, stall_s: float) -> None:
+async def _verify(
+    client: httpx.AsyncClient, model: str, stall_s: float, extensions: dict[str, Any]
+) -> None:
     body = bytearray()
     deadline = time.monotonic() + stall_s  # for the whole step: decoding and matching too
     with anyio.fail_after(stall_s):
-        async with client.stream("GET", "/api/tags") as response:
+        async with client.stream("GET", "/api/tags", extensions=extensions) as response:
             if response.status_code != 200:
                 raise _Failed(f"the model listing answered HTTP {response.status_code}")
             async for chunk in response.aiter_bytes():
@@ -277,6 +319,7 @@ def pull_command(
     parser.add_argument("--model", required=True)
     parser.add_argument("--total-timeout", type=_seconds, default=TOTAL_TIMEOUT_S)
     parser.add_argument("--stall-timeout", type=_seconds, default=STALL_TIMEOUT_S)
+    parser.add_argument("--own-account-peer", action="store_true")
     key = environ.get(KEY_VAR, "")
     try:
         args = parser.parse_args(list(argv))
@@ -305,6 +348,7 @@ def pull_command(
             total_timeout_s=args.total_timeout,
             stall_timeout_s=args.stall_timeout,
             transport=transport,
+            own_account_peer=args.own_account_peer,
         )
 
     deadline = time.monotonic() + args.total_timeout
