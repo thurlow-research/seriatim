@@ -183,7 +183,8 @@ start the sidecar by itself. `node.toml` is as on Windows, with `ollama_service 
 steps. So each plist runs `logpipe.py` (with the installed Python, as the job's account), which
 starts the service as its child with stdout and stderr on a pipe, and is the only writer of the
 log. Between two writes, when the log passes 10 MB, it renames it and opens a new one, keeping
-five. It forwards `SIGTERM` to the child and exits with the child's status, so `KeepAlive`
+five files in all: the log and four older ones. It rotates between whole lines, so a record is in
+one file; a line longer than twice the limit doesn't stop rotation. It forwards `SIGTERM` to the child and exits with the child's status, so `KeepAlive`
 behaves as without it. **Decided,** because the writer is then the rotator, and nothing runs
 as root in a directory a service account owns. The sidecar's listener is a child of the node
 job's process, which the owner item accepts.
@@ -467,7 +468,8 @@ As TD-slice-5 §7. `maintenance.sh` also verifies that the guard and node jobs a
 the check's firewall and owner items do. A node that slept through the calendar time runs the
 job on waking (`StartCalendarInterval`); one that was off doesn't, so the guard starts it when
 `last-maintenance.json` is over eight days old, or, if there is none yet, when the commit time
-in the journal is.
+in the journal is. The guard starts overdue maintenance at most once a day, so a run that can't
+write its summary isn't restarted every minute.
 
 Both write under `/Library/Application Support/seriatim/logs/maintenance`, which only root may
 be able to change, up to every parent. `maintenance.sh` keeps one `maintenance-<time>.log` for
