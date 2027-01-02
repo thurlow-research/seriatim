@@ -61,6 +61,7 @@ from seriatim_node.config import (
     check_capacity,
     keyring,
     load_settings,
+    peer_address,
 )
 from seriatim_node.gate import SERIATIM_ROUTES, Gate, Kind, PathError, check_raw_path, classify
 from seriatim_node.num_ctx import LimitsError
@@ -87,6 +88,7 @@ class ErrorCode(StrEnum):
     AUTH_MISSING = "AUTH_MISSING"
     AUTH_INVALID = "AUTH_INVALID"
     FORBIDDEN_SCOPE = "FORBIDDEN_SCOPE"
+    PEER_NOT_ALLOWED = "PEER_NOT_ALLOWED"
     NOT_FOUND = "NOT_FOUND"
     MODEL_NOT_FOUND = "MODEL_NOT_FOUND"
     METHOD_NOT_ALLOWED = "METHOD_NOT_ALLOWED"
@@ -136,6 +138,7 @@ ERROR_TABLE: Mapping[ErrorCode, ErrorSpec] = MappingProxyType(
         _E.AUTH_MISSING: ErrorSpec(401, False, True),
         _E.AUTH_INVALID: ErrorSpec(401, False, True),
         _E.FORBIDDEN_SCOPE: ErrorSpec(403, False, True),
+        _E.PEER_NOT_ALLOWED: ErrorSpec(403, False, True),
         _E.NOT_FOUND: ErrorSpec(404, False, True),
         _E.MODEL_NOT_FOUND: ErrorSpec(404, False, True),
         _E.METHOD_NOT_ALLOWED: ErrorSpec(405, False, True),
@@ -860,11 +863,34 @@ class _Dispatcher:
             record.kind = counted["kind"]
             record.close()
 
+    def _peer_allowed(self, scope: Scope) -> bool:
+        """REQ-15a: with `allowed_peers` set, only loopback and the listed addresses. The
+        peer is the socket's (uvicorn's proxy headers are off), and an unknown one is
+        refused."""
+        allowed = self.settings.allowed_peers
+        if allowed is None:
+            return True
+        client = scope.get("client")
+        peer = None if client is None else peer_address(client[0])
+        return peer is not None and (peer.is_loopback or str(peer) in allowed)
+
     async def _request(
         self, scope: Scope, receive: Receive, send: Send, counted: dict[str, str]
     ) -> None:
         rid = request_id_from(scope["headers"])
         method = scope["method"]
+        if not self._peer_allowed(scope):  # first: before auth, and the body is never read
+            self.log.event("peer_refused", level="WARNING", request_id=rid)
+            await self.reply(
+                send,
+                ErrorCode.PEER_NOT_ALLOWED,
+                "this address is not allowed",
+                request_id=rid,
+                method=method,
+                outcome="forbidden",
+                extra_headers=[(b"connection", b"close")],
+            )
+            return
         if scope["http_version"] != "1.1":
             await self.reply(
                 send,
@@ -1586,6 +1612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         host=settings.listen_host,
         port=settings.listen_port,
         http="h11",
+        proxy_headers=False,  # REQ-15a: a header never names the peer
         workers=1,  # REQ-21: the gate is in-process state
         lifespan="on",
         log_config=None,

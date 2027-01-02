@@ -86,8 +86,9 @@ else.
   reparse point), owned by Administrators or SYSTEM, with no one else allowed to write, delete
   or change permissions. Anything else, or a root with no journal of ours, is refused with
   nothing changed, because a planted journal would steer an elevated `-Rollback`.
-- **`seriatim-deploy.json` holds a plaintext key,** so inheritance is off on it and its ACL is
-  set before the key is written: Administrators and SYSTEM only.
+- **`seriatim-deploy.json` holds a plaintext key,** so inheritance is off on it and the file is
+  created with its ACL (never restricted afterwards, which would leave an earlier handle open):
+  Administrators and SYSTEM only. `node.toml` is created the same way.
 - **Nothing that anyone but an administrator can write is ever run by SYSTEM or an
   administrator.** The weekly task runs as SYSTEM, so its scripts, its Python and its config
   are writable by Administrators only.
@@ -98,6 +99,15 @@ else.
   anyone else. The same holds for every directory above it, up to `%ProgramFiles%`, so no one
   can swap the checkout. **Decided,** because an elevated script is only as trusted as the
   files it runs from.
+- **The checkout is a self-contained clone,** so that Git takes no repository data or
+  configuration from elsewhere. Before the first Git command, `install.ps1` refuses a `.git` that is not a repository
+  directory (a linked worktree has a file), a `.git\commondir` or
+  `.git\objects\info\alternates`, and a repository config that includes another file. It names
+  `--git-dir` and `--work-tree` to every Git command, so Git can't find a repository above the
+  checkout. Every Git command also sets `core.attributesFile` and `core.excludesFile` to `NUL`,
+  because Git reads the user's own files for those even without a global config, and
+  `core.fsmonitor` to `false`. Git's system config is still read: it belongs to the protected
+  Git install.
 - **And so are the programs.** `git`, `gh` and the base Python (which a venv still loads its
   libraries from) must be machine installs under `%ProgramFiles%` that pass the same checks,
   and are run by absolute path. The installer's `git` calls ignore the user's configuration
@@ -117,8 +127,10 @@ else.
   because a silent default would leave a moved node with no models, and moving many gigabytes
   makes the install and going back slow and fragile.
 - **Python** must be 3.12 or later, installed for all users and protected as above. If there
-  is none, the installer installs it with `winget --scope machine`, and stops if that fails;
-  one that is writable by others is refused.
+  is none, the installer stops and names the `winget install --scope machine` command; one that
+  is writable by others is refused. **Decided:** the installer doesn't run `winget` itself,
+  because `winget` is a per-user alias that the user can change, and nothing like that is run
+  elevated.
 
 ## 3. The services
 
@@ -150,7 +162,7 @@ which have no `SERIATIM_NODE_` prefix (it rejects any other key):
   `listen_port = 11434`;
 - `ollama_url`, the loopback address at Ollama's port, and `ollama_service =
   "seriatim-ollama"`;
-- `[[keys]]`, `metrics_textfile_dir` (§4), and the copies of the Ollama settings:
+- `[[keys]]` and the copies of the Ollama settings (the metrics directory is set in the XML, §4):
   `ollama_context_length`, `ollama_kv_cache_type`, `ollama_flash_attention`,
   `cuda_visible_devices` and `cuda_device_order`;
 - `capacity_probe = "cpu-only"` when the deploy config says so.
@@ -165,15 +177,31 @@ restart that is already queued.
 ```
 install.ps1 -Tag vX.Y.Z[-rc.N] -KeysFile <file> -GatewayAddress <address[,…]>
             -DirectUsersMoved (-OllamaModels <dir> | -NewModelStore)
-            [-OllamaDir <dir>] [-OllamaPort <n>]
+            [-OllamaDir <dir>] [-OllamaPort <n>] [-DeployConfig <file>]
 ```
 
-`-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client.
+`-KeysFile` holds the key entries (id, scope, SHA-256) of the gateway and any other client, as
+a JSON array of `{"id", "scope", "sha256"}`. **Decided:** JSON, because Windows PowerShell 5.1
+reads no TOML. The id `node-scripts` is the installer's own.
+
+`-DeployConfig <file>` gives the node's own settings (`models`, `ollama`, `maintenance`,
+`capacity_probe`), as JSON; without it an installed node keeps what it has. **Decided:** a file,
+because step 1 needs `cpu-only` before any installed config exists.
 The installer also generates one `admin` key for the node's own scripts, puts its hash in
 `node.toml`, and puts the key only in `seriatim-deploy.json`.
 
+A module runs as soon as it is loaded. So before `install.ps1` loads `common.psm1` or
+`journal.psm1`, its own inline code applies §2's rule to the two files, to itself, to its
+directory and to each directory above it up to `%ProgramFiles%`, and refuses a script that
+does not lie under `%ProgramFiles%`.
+
 **Phase 1, prepare. Nothing that serves changes.** A failure here rolls back what was
 journalled (§5), and the node serves as before.
+
+One installer runs at a time: after step 1 it holds `%ProgramFiles%\seriatim-install.lock`
+open until it ends. An existing `%ProgramFiles%\seriatim` must pass §2's checks, and on a node
+with no completed install it must be empty, and `node.toml` absent. A new `%ProgramData%\seriatim`
+is built beside its place with its first journal and renamed there.
 
 1. Require an elevated session, `git` and `gh` (protected, §2), `gh` with a working login, and
    `nvidia-smi` or the deploy config's `cpu-only`. Refuse if Group Policy sets the execution policy to
@@ -187,10 +215,12 @@ journalled (§5), and the node serves as before.
    then the wheel with `--no-deps`. **Decided:** wheels only, because the installer runs
    elevated, and building a source archive runs its build code and fetches a build backend
    that the hash list doesn't cover. A dependency with no wheel for the node's Python stops
-   the install here.
+   the install here. Neither `pip` call reads a configuration file (`PIP_CONFIG_FILE=nul`),
+   which could install outside the venv, where the journal's undo doesn't reach.
 5. Download WinSW and compare it with `winsw.sha256`. Write the scripts to `staged` from the
    Git objects of the commit step 2 verified (`git archive <commit>`), never by copying the
-   working files, and prove the unattended call from that copy: register a
+   working files (`requirements.txt` and `winsw.sha256` are read from that copy too, which is
+   therefore made before step 3), and prove the unattended call from it: register a
    one-shot task as SYSTEM that runs `task-probe.ps1` as §7 runs a script, start it, require
    its marker within 60 s in a directory only administrators can write, and remove it.
 6. Copy Ollama, write the XML files and configs, and register both services with WinSW,
@@ -252,7 +282,9 @@ the service can replace it. §11 proves that with an `offline` and `online` thro
 `--collectors.enabled` and has `--collector.textfile.directories` (§6's condition), the
 installer takes the first directory, sets `SERIATIM_NODE_METRICS_TEXTFILE_DIR`, and grants
 the node service inherited modify rights there. Otherwise it leaves the setting unset and
-says so. It never changes the exporter.
+says so. That includes a directory that doesn't exist, isn't a full path (`D:` alone is the
+current directory on D:), or is reached through a junction or other link (§5). It never
+changes the exporter.
 
 **Upgrade.** The one upgrade entry point is the same command on an installed node, with a
 newer tag, a newer `-OllamaDir` (REQ-56 step 3), or both, from a clone at that tag. Phase 1
@@ -317,11 +349,23 @@ install's is kept.
   tray app wait for the sidecar to stop (above). Each entry is marked undone, `kept` or
   pending, the script lists the pending ones and exits non-zero, and a later `-Rollback`
   retries only those. A journal with a pending entry is unfinished.
+- **An undo keeps what a pending one still needs:** a service's files while the service is
+  still registered, and a service while an access rule for its account is still to be removed.
+- **Access rules go back to what they were.** Before adding an account's rule, the journal
+  records the account's earlier explicit rules, and before replacing a directory's rules, all
+  of them. A model store that was there before `-NewModelStore` gets only the second record.
+- **Rules go back only to the directory they came from.** Each such entry keeps the directory's
+  file ID. A path through a junction or other link is refused before anything changes
+  (`-OllamaModels`), and at undo a path that is gone, goes through a link or names another
+  directory leaves the entry pending. **Decided:** refuse links rather than follow them,
+  because a link can be repointed; give the real path. The file ID is unique only within a volume, so a disk
+  swapped under the same drive letter is not detected.
 - **If the recorded user has no session,** the tray start stays pending: the script names the
   user, whose restored auto-start runs Ollama at their next logon.
 - **A reboot during an unfinished cut-over** leaves the node not serving (no automatic
   service, no auto-start). `-Rollback` restores it.
-- State, logs and models are never deleted.
+- State, logs and models are never deleted once a node has cut over. A run that never did
+  removes the `run`, `state` and `logs` directories it made itself, and never models.
 
 ## 6. The local-only check
 
@@ -489,7 +533,7 @@ rows for the gate, and `docs/CI-CD.md`.
 | WI1 | a good install does §4's steps in order; `init-state` gets the config and runs after the ACLs; automatic start and the enabled task come only after the check and the completed journal |
 | WI2 | a failure in phase 1 changes nothing that serves, and undoes what was journalled |
 | WI3 | a failure at each phase 2 step of a first install restores auto-start, rules, ACLs, services and the task, and never starts the tray app elevated; the sidecar is started only after the firewall item passes, and no rule is removed or re-enabled until its processes are gone; a stop that can't be confirmed leaves the firewall entries pending; an interruption after any write of the cut-over or the rollback leaves the sidecar unable to start or restricted, and not starting at boot; with a recovery restart queued and the service removal failing, the sidecar doesn't start and the firewall entries stay pending |
-| WI4 | a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a user's Git configuration isn't read; a working file changed after step 2 doesn't change the staged task scripts |
+| WI4 | a script directory, a directory above it or a module that a non-administrator can write is refused before any module is loaded; a failed release verification, checkout mismatch or WinSW hash stops before phase 2; a dependency with no compatible wheel stops phase 1 and nothing is built from source; a checkout outside `%ProgramFiles%`, or one that a non-administrator can write, is refused in every mode, as are a writable or reparse-point directory above it and a `git`, `gh` or base Python that a non-administrator can write; a checkout whose Git metadata or configuration reaches outside it (a `.git` file, `commondir`, an alternate object store, an included file) is refused before the first Git command, and every Git command names the repository; a user's Git configuration isn't read, and no `pip` configuration file is; a working file changed after step 2 doesn't change the staged task scripts |
 | WI5 | an unfinished journal refuses a new install; `-Rollback` from another session completes it; one failed step doesn't stop the others and stays pending for a retry; the tray starts for the recorded user with limited rights, or stays pending; going back to the node without Seriatim refuses without `-NotInGateway` |
 | WI6 | the XML and `node.toml` set §3's values, the ACLs are §2's (the `run` directory, the effective access to the deploy config, and a root that already exists included), registration precedes them, the settings loader accepts the generated `node.toml`, an untrusted root or journal is refused unread, and the node's key is only in the deploy config |
 | WI7 | a missing `-DirectUsersMoved`, an open direct connection, or a firewall that can't pass (an excluded secondary adapter included) refuses before the cut-over |
@@ -505,6 +549,10 @@ rows for the gate, and `docs/CI-CD.md`.
 
 Each is filed as its own issue when this TD merges.
 
+**Decided (S5-4b):** step 7 moves to S5-4c, because its firewall test is WI7, which S5-4c
+accepts. Until S5-4c, `install.ps1` runs steps 1 to 6 and then undoes them and fails, so no
+node is left half installed.
+
 | PR | content | acceptance |
 |---|---|---|
 | S5-1 | `pull.py`, `seriatim-node pull` and `show-config` | PV1–PV6, SC1 |
@@ -512,7 +560,7 @@ Each is filed as its own issue when this TD merges.
 | S5-3 | `check-local-only.ps1` | WC1–WC10 |
 | S5-4a | `task-probe.ps1`, the WinSW pin, `requirements.txt` | WI9 |
 | S5-4b | the WinSW templates and start script; then, in a second PR, `install.ps1` phase 1 and the journal | WI2, WI4, WI10 (second PR) |
-| S5-4c | `install.ps1` phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
+| S5-4c | `install.ps1` step 7 and phase 2, upgrade and `-Rollback` | WI1, WI3, WI5–WI8, WI11 |
 | S5-5 | `update-models.ps1`, `maintenance.ps1`, the task, `measure-cancel.ps1`, the operator README; `Enforced: yes` | WU1–WU3 |
 
 ## 11. The manual node run

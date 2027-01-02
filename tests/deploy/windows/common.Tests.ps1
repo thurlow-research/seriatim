@@ -21,6 +21,32 @@ Describe 'Write-SeriatimLog' {
     }
 }
 
+Describe 'New-SeriatimProtectedFile' {
+    It 'gives a new file its rules before anything is written to it' {
+        $path = Join-Path $TestDrive 'protected.json'
+        $stream = New-SeriatimProtectedFile -Path $path -Grant @{
+            'S-1-5-32-544' = 'FullControl'; 'S-1-5-18' = 'FullControl' }
+        try {
+            $stream.Length | Should -Be 0
+            $acl = Get-Acl -LiteralPath $path
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $sids = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+                    ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
+            $sids | Should -Be @('S-1-5-18', 'S-1-5-32-544')
+        } finally {
+            $stream.Dispose()
+        }
+    }
+
+    It 'refuses a file that already exists, leaving it as it was' {
+        $path = Join-Path $TestDrive 'existing.json'
+        Set-Content -LiteralPath $path -Value 'not-a-real-key' -Encoding ASCII
+        { New-SeriatimProtectedFile -Path $path -Grant @{ 'S-1-5-32-544' = 'FullControl' } } |
+            Should -Throw
+        Get-Content -LiteralPath $path | Should -Be 'not-a-real-key'
+    }
+}
+
 Describe 'Read-SeriatimDeployConfig' {
     It 'reads a JSON object' {
         $path = Join-Path $TestDrive 'good.json'
